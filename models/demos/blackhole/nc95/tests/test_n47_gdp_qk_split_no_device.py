@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of the N47 probe switches (NC95_GDP_QKW, NC95_GDP_F10; timing what-ifs, default off). The kernels
-themselves: tools/n47_qk_check.py on the simulator (off bitwise the int kernels; xfer and f10 bitwise the default;
-none finite and different)."""
+"""No-device checks of N47 (gdp_step's q / k prologue once per dv pair; NC95_GDP_QKW=xfer default, none = the
+duplicated N19 form). The kernels themselves: tools/n47_qk_check.py on the simulator (default bitwise the none form
+and the int kernels)."""
 
 from pathlib import Path
 
@@ -23,23 +23,28 @@ def _gdp_step():
     return gdp_step
 
 
-@pytest.mark.parametrize("v,mode", [("", 0), ("0", 0), ("off", 0), ("none", 1), ("xfer", 2)])
-def test_qkw_switch(monkeypatch, v, mode):
+@pytest.mark.parametrize("v,on", [("xfer", True), ("none", False)])
+def test_qkw_switch(monkeypatch, v, on):
     monkeypatch.setenv("NC95_GDP_QKW", v)
-    assert _gdp_step().qkw_mode() == mode
+    assert _gdp_step().qk_split() is on
 
 
-def test_qkw_default_off_and_rejects(monkeypatch):
+def test_qkw_default_on_and_rejects(monkeypatch):
     g = _gdp_step()
     monkeypatch.delenv("NC95_GDP_QKW", raising=False)
-    monkeypatch.delenv("NC95_GDP_F10", raising=False)
-    assert g.qkw_mode() == 0 and not g.f10_on()
-    monkeypatch.setenv("NC95_GDP_QKW", "1")
-    with pytest.raises(ValueError):
-        g.qkw_mode()
-    monkeypatch.setenv("NC95_GDP_F10", "yes")
-    with pytest.raises(ValueError):
-        g.f10_on()
+    assert g.qk_split()
+    for bad in ("", "0", "off", "1"):
+        monkeypatch.setenv("NC95_GDP_QKW", bad)
+        with pytest.raises(ValueError):
+            g.qk_split()
+
+
+def test_no_probe_paths_left():
+    """The timing-only probe paths (ceiling mapping, F10 reads) are gone from gdp_step."""
+    srcs = [p for p in (FUSED / "gdp_step").rglob("*") if p.suffix in (".py", ".cpp", ".h")]
+    for p in [FUSED / "kernels" / HEADER, *srcs]:
+        t = p.read_text()
+        assert "GDP_F10" not in t and "kmap" not in t and "q_from_k" not in t and "#ifdef GDP_QKW" not in t, p
 
 
 def test_probe_header_only_in_gdp_step():

@@ -25,7 +25,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "../../kernels/gdp_dm.h"
 #include "cbs.h"
-#include "../../kernels/gdp_qk_once.h"  // N47 probe (off unless GDP_QKW)
+#include "../../kernels/gdp_qk_once.h"  // N47 q / k once per dv pair
 
 using namespace gdp;
 using namespace gdp_dm;
@@ -38,14 +38,6 @@ constexpr uint32_t dvs = get_compile_time_arg_val(3);
 using SP = Split<dvs>;  // N19 dv split
 constexpr uint32_t ct = SP::ct, dvl = SP::dvl, stl = SP::stl;
 static_assert(rows + 3 <= face_rows, "X3 inside the top faces");
-// N47 probe F10 (GDP_F10): the P, window and history tiles read as their top faces only (the first 1 KB of the bf16
-// tile, rows 0..15): X3 and the slots use rows < 16 only; the P padding rows (faces 2-3 included) are zeroed below as
-// before; the window / X3 bottom faces then hold L1 leftovers, which reach only the history's padding rows.
-#ifdef GDP_F10
-constexpr uint32_t pw_bytes = 2 * bf16_face_bytes;
-#else
-constexpr uint32_t pw_bytes = bf16_tile_bytes;
-#endif
 // lanes mode: row0 + rows <= 16 (the lanes' rows inside the top faces; checked on the host)
 }  // namespace
 
@@ -143,13 +135,13 @@ void kernel_main() {
         col[g] = SP::col(g, q0, k0, v0, d);
     }
     for (uint32_t g = 0; g < ct; ++g) {
-        if (!gdp_qk::owns_tile(g, d)) {  // N47 probe: the other half's q / k tiles
+        if (!gdp_qk::owns_tile(g, d)) {  // N47: the other half's q / k tiles
             continue;
         }
-        noc_async_read(P.get_noc_addr(col[g]), p_l1 + g * bf16_tile_bytes, pw_bytes);
-        noc_async_read(W.get_noc_addr(col[g]), x3_l1 + g * bf16_tile_bytes, pw_bytes);
+        noc_async_read(P.get_noc_addr(col[g]), p_l1 + g * bf16_tile_bytes, bf16_tile_bytes);
+        noc_async_read(W.get_noc_addr(col[g]), x3_l1 + g * bf16_tile_bytes, bf16_tile_bytes);
         if (redirect) {  // the history tile to slot 3g (free until the slot copies below)
-            noc_async_read(HI.get_noc_addr(col[g]), slot_l1 + 3 * g * bf16_tile_bytes, pw_bytes);
+            noc_async_read(HI.get_noc_addr(col[g]), slot_l1 + 3 * g * bf16_tile_bytes, bf16_tile_bytes);
         }
         const uint32_t tb = tap_l1 + 4 * g * bf16_tile_bytes;
         for (uint32_t f = 0; f < 2; ++f) {  // row 0 (and 1) of each face column: 64 B
@@ -197,7 +189,8 @@ void kernel_main() {
     fill_words(zero_l1, 2 * bf16_face_bytes / 4, 0);
 
     noc_async_read_barrier();
-    if constexpr (dvs == 2 && !gdp_qk::on) {  // window / history reads landed: half 0 may overwrite the shared q / k columns
+    // window / history reads landed: half 0 may overwrite the shared q / k columns (N47 split: none are shared)
+    if constexpr (dvs == 2 && !gdp_qk::on) {
         if (d == 1) {
             noc_semaphore_inc(get_noc_addr(mate_x, mate_y, get_semaphore(2)), 1);
         }

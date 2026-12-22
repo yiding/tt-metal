@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""N47 probe check: gdp_step with the q / k prologue once per dv pair (NC95_GDP_QKW) and / or top-face input reads
-(NC95_GDP_F10) vs the default step on the same random inputs (P padding rows NaN in every arm). Chained calls (state
-carried); B = 1 and N13 lanes; verify calls with snapshots / history, the second one with the N29 commit fold or not.
-
-Expected: "xfer", "f10" and "xfer+f10" bitwise the default on out, S, window, snapshots and history (logical rows);
-"none" runs to completion with finite outputs and differs (the timing ceiling, deliberately wrong).
+"""N47 check: gdp_step with the q / k prologue once per dv pair (default, NC95_GDP_QKW=xfer) vs the duplicated form
+(arm "none", NC95_GDP_QKW=none) and, with --ref-rev, vs another revision's kernels (arm "ref") on the same random
+inputs (P padding rows NaN in every arm). Chained calls (state carried); B = 1 and N13 lanes; verify calls with
+snapshots / history, the second one with the N29 commit fold or not. Every arm must be bitwise the default on out, S,
+window, snapshots and history. --only ARM runs that arm alone (no comparison; e.g. for the kernel-config telemetry).
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so python models/demos/blackhole/nc95/tools/n47_qk_check.py \
         --rows 1 3 --lanes 1 2
@@ -22,10 +21,7 @@ import torch
 
 from models.demos.blackhole.nc95.tt import runtime as R
 
-ARMS = {"off": {}, "xfer": {"NC95_GDP_QKW": "xfer"}, "f10": {"NC95_GDP_F10": "1"},
-        "xfer+f10": {"NC95_GDP_QKW": "xfer", "NC95_GDP_F10": "1"}, "none": {"NC95_GDP_QKW": "none"},
-        "none+f10": {"NC95_GDP_QKW": "none", "NC95_GDP_F10": "1"}}
-EXPECT_EQUAL = {"ref", "xfer", "f10", "xfer+f10"}
+ARMS = {"split": {}, "none": {"NC95_GDP_QKW": "none"}}
 
 
 def main():
@@ -34,7 +30,8 @@ def main():
     ap.add_argument("--lanes", type=int, nargs="*", default=[1, 2])
     ap.add_argument("--heads", type=int, default=12)
     ap.add_argument("--fold", type=int, nargs="*", default=[0, 1])
-    ap.add_argument("--arms", nargs="*", default=["xfer", "f10", "xfer+f10", "none"])
+    ap.add_argument("--arms", nargs="*", default=["none"])
+    ap.add_argument("--only", help="run this arm alone (split, none or ref), no comparison")
     ap.add_argument("--seed", type=int, default=47)
     ap.add_argument("--ref-rev", help="also run arm 'ref': this revision's reader / compute / writer (expected bitwise "
                     "the default: the switches off change nothing)")
@@ -84,8 +81,7 @@ def main():
                                memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def set_env(arm):
-        for k in ("NC95_GDP_QKW", "NC95_GDP_F10"):
-            os.environ.pop(k, None)
+        os.environ.pop("NC95_GDP_QKW", None)
         os.environ.update(ARMS.get(arm, {}))
         for k, path in kernels.items():
             setattr(gdp_step, k, ref_paths[k] if arm == "ref" else path)
@@ -107,7 +103,7 @@ def main():
                         ins.append((P, db.bfloat16()))
                     acc = [(rows - 2 - l) % rows for l in range(B)]
                     outs = {}
-                    for arm in ["off"] + a.arms:
+                    for arm in ([a.only] if a.only else ["split"] + a.arms):
                         set_env(arm)
                         Ss = [dev(s, ttnn.float32) for s in S0]
                         Ws = [dev(w, ttnn.bfloat16) for w in W0]
@@ -126,7 +122,10 @@ def main():
                                 step["hist"] = [host(h) for h in hists]
                             seq.append(step)
                         outs[arm] = seq
-                    ref = outs["off"]
+                    if a.only:
+                        print("RAN", a.only, B, rows, fold, flush=True)
+                        continue
+                    ref = outs["split"]
                     for arm in a.arms:
                         case = {"arm": arm, "lanes": B, "rows": rows, "fold": fold, "bitwise": True, "diff": [],
                                 "finite": all(bool(torch.isfinite(t).all()) for st in outs[arm] for v in st.values()
@@ -139,17 +138,15 @@ def main():
                                         case["bitwise"] = False
                                         case["diff"].append({"step": k, "name": name, "lane": li,
                                                              "max_abs": float((u - v).abs().nan_to_num(1e30).max())})
-                        case["ok"] = case["finite"] and (case["bitwise"] if arm in EXPECT_EQUAL else True)
-                        if arm not in EXPECT_EQUAL:
-                            case["diff"] = case["diff"][:3]
+                        case["ok"] = case["finite"] and case["bitwise"]
                         print("CASE", json.dumps(case), flush=True)
                         res["cases"].append(case)
     finally:
-        set_env("off")
+        set_env("split")
         R.close_mesh(mesh)
         for path in ref_paths.values():
             os.remove(path)
-    res["all_ok"] = bool(res["cases"]) and all(c["ok"] for c in res["cases"])
+    res["all_ok"] = bool(a.only) or (bool(res["cases"]) and all(c["ok"] for c in res["cases"]))
     res["wall_s"] = time.time() - t0
     print(json.dumps({"all_ok": res["all_ok"], "cases": len(res["cases"]), "wall_s": round(res["wall_s"], 1)}),
           flush=True)

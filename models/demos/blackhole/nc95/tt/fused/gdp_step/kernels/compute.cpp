@@ -40,7 +40,7 @@
 #include "../../kernels/gdp_split.h"
 #include "../../kernels/gdp_prologue_rows.h"  // N44
 #include "cbs.h"
-#include "../../kernels/gdp_qk_once.h"  // N47 probe (off unless GDP_QKW)
+#include "../../kernels/gdp_qk_once.h"  // N47 q / k once per dv pair
 #include "../../kernels/gdp_zone.h"  // DP12 measurement zones (off by default)
 
 using namespace ckernel;
@@ -146,7 +146,7 @@ ALWI void conv(uint32_t d) {
         CircularBuffer(cb_slot).wait_front(3 * (g + 1));
         CircularBuffer(cb_tap).wait_front(4 * (g + 1));
         const uint32_t out = g < q_tiles ? cb_qc : (g < q_tiles + k_tiles ? cb_kc : cb_v);
-        if (!gdp_qk::owns_tile(g, d)) {  // N47 probe: the other half's tile (slot pushed, never read)
+        if (!gdp_qk::owns_tile(g, d)) {  // N47: the other half's tile (slot pushed, never read)
             CircularBuffer(out).reserve_back(1);
             CircularBuffer(out).push_back(1);
             continue;
@@ -267,7 +267,7 @@ ALWI void l2_norm(uint32_t src, uint32_t base, uint32_t out_h, uint32_t out_l) {
 }
 
 // k columns: transposes of the k rows (column t = k_t); hi stays exact through the TF32 source, lo loses < 2^-21
-ALWI void k_columns(uint32_t src, uint32_t out, uint32_t d) {
+ALWI void k_columns(uint32_t src, uint32_t out) {
     CircularBuffer(src).wait_front(k_tiles);
     reconfig_data_format_srca(src);
     transpose_init(src);
@@ -275,7 +275,7 @@ ALWI void k_columns(uint32_t src, uint32_t out, uint32_t d) {
     CircularBuffer(out).reserve_back(k_tiles);
     for (uint32_t i = 0; i < k_tiles; ++i) {
         tile_regs_acquire();
-        transpose_tile(src, gdp_qk::kmap(i / head_tiles, d) * head_tiles + i % head_tiles, 0);
+        transpose_tile(src, i, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, out);
@@ -336,15 +336,14 @@ ALWI void row_times_state(uint32_t ah, uint32_t al, uint32_t a0) {
 }
 
 // householder i of row t: state (in_c exact, cb_sh / cb_sl split) -> out_c, then its split; cb_outs too if asked
-ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c, uint32_t out_c, bool to_writer,
-                      uint32_t ki) {  // ki: the k rows used (i; N47 probe "none": an owned k)
+ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c, uint32_t out_c, bool to_writer) {
     // vread = k_ti S^T (row t valid)
     GZB("g-vread")
     CircularBuffer(cb_sh).wait_front(stl);
     CircularBuffer(cb_sl).wait_front(stl);
     pack_reconfig_data_format(cb_vread);
     tile_regs_acquire();
-    row_times_state(cb_kh, cb_kl, ki * head_tiles);
+    row_times_state(cb_kh, cb_kl, i * head_tiles);
     tile_regs_commit();
     tile_regs_wait();
     CircularBuffer(cb_vread).reserve_back(dvl);
@@ -442,17 +441,13 @@ ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c,
 }
 
 // o_t = (q S^T) * scale masked to row t, added into the o rows (cb_oacc)
-ALWI void read_out(uint32_t t, uint32_t d) {
+ALWI void read_out(uint32_t t) {
     GZONE("g-out")
     CircularBuffer(cb_sh).wait_front(stl);
     CircularBuffer(cb_sl).wait_front(stl);
     pack_reconfig_data_format(cb_oacc);
     tile_regs_acquire();
-    if (gdp_qk::q_from_k(d)) {  // N47 probe "none": half 1 has no q rows; k_1's stand in
-        row_times_state(cb_kh, cb_kl, head_tiles);
-    } else {
-        row_times_state(cb_qh, cb_ql, 0);
-    }
+    row_times_state(cb_qh, cb_ql, 0);
     binop_with_scalar_tile_init();
     for (uint32_t j = 0; j < dvl; ++j) {
         mul_unary_tile(j, qk_scale_bits);
@@ -580,7 +575,7 @@ void kernel_main() {
         const uint32_t oh = n == 0 ? cb_qh : cb_kh, ol = n == 0 ? cb_ql : cb_kl;
         if (!gdp_qk::on || gdp_qk::owns_norm(n, d)) {
             l2_norm(n == 0 ? cb_qc : cb_kc, n == 0 ? 0 : (n - 1) * head_tiles, oh, ol);
-        } else {  // N47 probe: the other half's norm (its rows land there in "xfer"; unread in "none")
+        } else {  // N47: the other half's norm (its writer writes the rows into these slots)
             CircularBuffer(oh).reserve_back(head_tiles);
             CircularBuffer(ol).reserve_back(head_tiles);
             CircularBuffer(oh).push_back(head_tiles);
@@ -588,15 +583,15 @@ void kernel_main() {
         }
     }
     GZE
-    if constexpr (gdp_qk::mode == 2) {  // the other half's q / k rows have landed (writer token)
+    if constexpr (gdp_qk::on) {  // the other half's q / k rows have landed (writer token)
         CircularBuffer(gdp_qk::cb_qkx).wait_front(1);
         CircularBuffer(gdp_qk::cb_qkx).pop_front(1);
     }
     CircularBuffer(cb_qc).pop_front(q_tiles);
     CircularBuffer(cb_kc).pop_front(k_tiles);
     GZB("g-kcol")
-    k_columns(cb_kh, cb_kth, d);
-    k_columns(cb_kl, cb_ktl, d);
+    k_columns(cb_kh, cb_kth);
+    k_columns(cb_kl, cb_ktl);
     GZE
 
     CircularBuffer(cb_gall).wait_front(1 + dbt);
@@ -616,12 +611,12 @@ void kernel_main() {
             const uint32_t beta_bits = read_tile_value(cb_gall, 1 + c / 32, elem(t, c % 32));
             const bool even = (i % 2) == 0;
 #ifdef GDP_DEBUG
-            householder(t, i, beta_bits, even ? cb_sa : cb_sb, even ? cb_sb : cb_sa, false, i);
+            householder(t, i, beta_bits, even ? cb_sa : cb_sb, even ? cb_sb : cb_sa, false);
 #else
-            householder(t, i, beta_bits, even ? cb_sa : cb_sb, even ? cb_sb : cb_sa, i == 2, gdp_qk::kmap(i, d));
+            householder(t, i, beta_bits, even ? cb_sa : cb_sb, even ? cb_sb : cb_sa, i == 2);
 #endif
         }
-        read_out(t, d);
+        read_out(t);
     }
     CircularBuffer(cb_sb).wait_front(stl);
     CircularBuffer(cb_sb).pop_front(stl);

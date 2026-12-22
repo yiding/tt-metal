@@ -18,7 +18,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "../../kernels/gdp_dm.h"
 #include "cbs.h"
-#include "../../kernels/gdp_qk_once.h"  // N47 probe (off unless GDP_QKW)
+#include "../../kernels/gdp_qk_once.h"  // N47 q / k once per dv pair
 
 using namespace gdp;
 using namespace gdp_dm;
@@ -74,7 +74,7 @@ void kernel_main() {
     for (uint32_t g = 0; g < ct; ++g) {
         col[g] = SP::col(g, q0, k0, v0, d);
     }
-    // dv split: the q / k columns are the same on both halves: half 0 writes them (N47 probe: each half its own)
+    // dv split: the q / k columns are the same on both halves: half 0 writes them (N47 split: each half its own)
     const uint32_t g0 = (d == 0 || gdp_qk::on) ? 0 : q_tiles + k_tiles;
 
     // window / history
@@ -108,7 +108,7 @@ void kernel_main() {
     noc_async_write_barrier();
     CircularBuffer(cb_x3).pop_front(ct);
 
-    if constexpr (gdp_qk::mode == 2) {  // N47 probe "xfer": this half's normalised q / k rows into the other half's CBs
+    if constexpr (gdp_qk::on) {  // N47: this half's normalised q / k rows into the other half's CBs
         constexpr uint32_t fb = fp32_tile_bytes;
         // compute pushes q, k_0, k_1, k_2 in order (slots it does not compute without a pack)
         const uint32_t nk = d == 0 ? head_tiles : k_tiles;

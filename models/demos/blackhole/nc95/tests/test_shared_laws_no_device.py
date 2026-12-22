@@ -104,3 +104,35 @@ def test_kernels_index_laws_with_qbase():
         # every lane-major law index (l * K + .. / o * K + ..) is offset by qbase
         for m in re.finditer(r"\(([^()]*\b[lo] \* K \+[^()]*)\)", code):
             assert "qbase" in m.group(1), (name, m.group(1))
+
+
+def test_drop_ends_one_lanes_record(fake):
+    """N34: SharedLaws.drop(lane) after a lane's state is rewritten outside its decoders (prefix-cache restore / rollback
+    / reset / prefill): an identical (drafts, params, position) on the new history must not `keep` the old history's
+    laws; the other lane's record stays. LaneDriver._state_changed (the prefix cache's DeviceOps hook) calls it, and so
+    does the vLLM backend's (N35)."""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.nc95.tt.lanes import LaneDriver
+    from models.demos.blackhole.nc95.tt.prefix_cache import DeviceOps
+
+    laws = SC.SharedLaws(None, 1024, 2, 2, 3)
+    params = S.SamplingParams(temperature=1.0, top_p=1.0, min_p=0.005)
+    laws.own = [((5, 6), params, 900), ((7, 8), params, 1200)]
+    laws.writer = [11, 22]
+    sc = SC.SampCtl.__new__(SC.SampCtl)
+    sc.laws, sc.lane0 = laws, 1
+    assert sc.keep(0, [7, 8], params, 1200)
+    laws.drop(1)
+    assert not sc.keep(0, [7, 8], params, 1200) and laws.writer[1] is None
+    assert laws.own[0] == ((5, 6), params, 900) and laws.writer[0] == 11
+    drv = LaneDriver.__new__(LaneDriver)  # the prefix cache's change hook drops the lane through it
+    drv.laws = laws
+    drv.multi = SimpleNamespace(_dev_next=(1, (7, 8), 1200))
+    drv.one = [SimpleNamespace(_dev_next=None), SimpleNamespace(_dev_next=(1, (7, 8), 1200))]
+    ops = DeviceOps.__new__(DeviceOps)
+    ops.on_change = drv._state_changed
+    laws.own[1], laws.writer[1] = ((7, 8), params, 1200), 22
+    ops._changed(1)
+    assert laws.own[1] is None and laws.writer[1] is None and laws.own[0] is not None
+    assert drv.multi._dev_next is None and drv.one[1]._dev_next is None

@@ -668,8 +668,7 @@ class LaneDriver:
                 d._dev_next = None
         laws = getattr(self, "laws", None)
         if laws is not None:
-            laws.own[lane] = None
-            laws.writer[lane] = None
+            laws.drop(lane)
 
     def _admit(self, lane, req):
         m, st = self.m, self.states[lane]

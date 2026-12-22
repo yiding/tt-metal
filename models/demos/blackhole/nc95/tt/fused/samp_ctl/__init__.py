@@ -65,6 +65,14 @@ class SharedLaws:
         self.own = [None] * lanes
         self.writer = [None] * lanes  # id of the decoder whose sampled step last wrote the lane's slots
 
+    def drop(self, lane: int):
+        """N34: lane `lane`'s state was rewritten outside its decoders (prefix-cache restore / rollback / reset /
+        prefill): its record is dropped, so laws noted for another history are never kept on an identical (drafts,
+        params, position); its next sampled step takes the drafts as point masses (as after start()). The device slots
+        are left as they are (no valid record points at them); the other lanes' records stay."""
+        self.own[lane] = None
+        self.writer[lane] = None
+
 
 class SampCtl:
     """ctl: the decoder's N22 spec_ctl.Ctl (lanes, R, k, positions, one-hots, idx buffers). vocab: full V; tp cards.

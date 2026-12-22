@@ -194,6 +194,18 @@ def _conn(ck, prefix, max_forget):
     }
 
 
+def release_failed_pass(e: BaseException, masks=None) -> None:
+    """N35: drop the device tensors a failed prefill pass still holds: the finished frames' locals in the exception's
+    traceback (traceback.clear_frames; the running frames stay), the mask cache, then a collection for cycles."""
+    import gc
+    import traceback
+
+    traceback.clear_frames(e.__traceback__)
+    if masks is not None:
+        masks.clear()
+    gc.collect()
+
+
 class NC95Device:
     def __init__(self, mesh, max_ctx: int = 8192, blocks: list[int] | None = None, load_mtp: bool = True,
                  expert_ck: str = "hifi4", cache: str | None = None, load_head: bool | None = None,
@@ -413,6 +425,12 @@ class NC95Device:
                 blk = [F.allocate((1, 1, EMB_EVICT_BLOCK_MB * 256, 1024), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh)]
         try:
             return self._prefill_fixed(tokens, st, seg, mtp, params, hook)
+        except BaseException as e:
+            # N35: a failed pass's tensors are still referenced by the exception's frames; the table upload below
+            # needs their DRAM back (post2 g_gate262 2026-12-22: OOM uploading the 805 MB table after a miss).
+            # Their locals go (the traceback keeps the lines), then the masks; the caller resets the state.
+            release_failed_pass(e, self.masks)
+            raise
         finally:
             try:
                 emb.upload()

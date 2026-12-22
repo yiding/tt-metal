@@ -87,6 +87,23 @@ def make_cache(ops, lanes, seg, mode, cls=None, env=None):
     return cls(ops, lanes, seg, strict_cold=mode == "strict", **kw)
 
 
+def refuse_short_cache_continuations(m, st) -> None:
+    """N35: a prefix cache continues states from any position. With a DSA key cache shorter than topk (max_ctx below
+    2048) and NC95_DSA_PREFILL_SELECT >= 2, those passes take the dense continuation path, which the serving open does
+    not warm (tt/serving.dense_cont_passes is empty), so the first continuation would miss. Not a served size: refused
+    at open."""
+    from models.demos.blackhole.nc95.tt import serving as SV
+
+    bi, layer = SV._dsa_layer(m)
+    if not SV.CONTINUE or layer is None or SV.PREFILL_SELECT < 2:
+        return
+    smax = layer.smax(st["layers"][bi])
+    if smax < layer.topk:
+        raise ValueError(f"nc95: the prefix cache needs --max-model-len >= {layer.topk} (the DSA key cache holds {smax} "
+                         f"rows < topk {layer.topk}: continuations there take a path the serving open does not warm). "
+                         "Raise --max-model-len or set NC95_VLLM_PREFIX_CACHE=0")
+
+
 class NC95DeviceBackend:
     """The device side of NC95VLLMAdapter (tools/nc95_vllm_core.py) on one NC95Device."""
 
@@ -115,6 +132,8 @@ class NC95DeviceBackend:
         self.plain = [Decoder(m, st) for st in self.states]
         self.serving = None
         self.cache, self.cache_mode, self.last_prefix = None, prefix_cache_mode(), None
+        if self.cache_mode != "off":
+            refuse_short_cache_continuations(m, self.states[0])
         if open_serving:
             from models.demos.blackhole.nc95.tt.serving import open_serving as _open
 

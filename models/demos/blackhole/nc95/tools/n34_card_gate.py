@@ -88,6 +88,8 @@ def main():
     ap.add_argument("--seg", type=int, default=None)
     ap.add_argument("--scenarios", nargs="*", default=["hits", "conv", "fronts"])
     ap.add_argument("--grid", type=int, nargs="*", default=[8192, 32768, 131072])
+    ap.add_argument("--hit-arms", nargs="*", default=["greedy", "sampled"], choices=["greedy", "sampled"],
+                    help="hits scenario arms (N48 card plan: greedy only, one case per depth)")
     ap.add_argument("--conv-len", type=int, default=5000)
     ap.add_argument("--conv-steps", type=int, default=12)
     ap.add_argument("--fronts-n", type=int, default=48)
@@ -205,7 +207,7 @@ def main():
                 if h + 300 >= rows_max:
                     continue
                 A, B = src[: h + 300], src[: h + 77] + oth[1000:1200]
-                for arm, prm in (("greedy", None), ("sampled", DEV_PARAMS)):
+                for arm, prm in [x for x in (("greedy", None), ("sampled", DEV_PARAMS)) if x[0] in a.hit_arms]:
                     t0r, gr, s_cold = cold(B, prm)
                     ref = state_hash(len(B), gr, t0r)
                     reps = {k: v for k, v in ref.items() if k.startswith("dsa")}

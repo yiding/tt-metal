@@ -49,8 +49,10 @@ def f32bits(v: float) -> int:
 
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
-        fidelity: str | None = None, dedup: int | None = None, rows_out: bool = False):
-    """rows_out (N39): the output as row-major fp32 [1, 1, T, L] live rows (an all-reduce input, tt/fused/ar_rows)."""
+        fidelity: str | None = None, dedup: int | None = None, rows_out: bool = False, gather: bool = False):
+    """rows_out (N39): the output as row-major fp32 [1, 1, T, L] live rows (an all-reduce input, tt/fused/ar_rows).
+    gather (N49 / B1 stage 2, TP2, with rows_out): the TP2 all-gather rides in this program (tt/fused/line_gather):
+    returns the gathered [2, 1, T, L] row-major, byte for byte ttnn.all_gather(dim 0)'s of the rows_out output."""
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     banked = isinstance(w1, XL.Banked)
@@ -74,7 +76,20 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     WST = (S + 31) // 32
     cs = resid.cores_for(mesh, N)
     noc = resid.noc_coords(mesh)
-    out = fp.allocate([1, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT if rows_out else ttnn.TILE_LAYOUT, mesh)
+    assert not gather or rows_out, "gather: the rows form"
+    if gather:
+        from models.demos.blackhole.nc95.tt.fused import line_gather as LG
+
+        assert T <= LG.MAX_ROWS, T
+        GH = LG.link_bytes(L)
+        assert GH % 128 == 0, GH  # an owner's column tile (128 bytes of a row) never straddles the links
+        links = LG.transport_cores(mesh, exclude=cs)
+        per_link = [sum(1 for m in range(LT) if (m * 128) // GH == lk) for lk in range(LG.LINKS)]
+        staging = ttnn.allocate_tensor_on_device(ttnn.Shape([LG.LINKS * T, GH // 4]), FP32, ttnn.ROW_MAJOR_LAYOUT,
+                                                 mesh, LG.staging_config(links, T, GH))
+        out = fp.allocate([2, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    else:
+        out = fp.allocate([1, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT if rows_out else ttnn.TILE_LAYOUT, mesh)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     ids_bytes = (2 * S + 63) // 64 * 64
     lat_face = (T + 1) // 2 * 64
@@ -104,7 +119,6 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     assert NA <= NB
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, named=[("banked", int(banked)),
                                                               ("dedup", int(DEDUP if dedup is None else dedup))])
-    writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=[("XIDX_OUT_RM", "1")] if rows_out else ())
     fid = getattr(ttnn.MathFidelity, fidelity or FIDELITY)
     compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid)
     tb = fp.TILE_BYTES
@@ -113,6 +127,26 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
              (12, FP32, 1), (13, U32, 1), (14, U32, 1), (15, FP32, WST), (16, BF16, 1))
     cbs = [fp.cb_descriptor(i, dt, tb[dt], n, crs) for i, dt, n in table]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
-    fp.run_program([lat, w1t, w2t, ids, ws, out], fp.program_descriptor([reader, writer, compute], cbs, sems))
+    if not gather:
+        writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=[("XIDX_OUT_RM", "1")] if rows_out else ())
+        fp.run_program([lat, w1t, w2t, ids, ws, out], fp.program_descriptor([reader, writer, compute], cbs, sems))
+        out.update_tensor_topology(lat.tensor_topology())
+        return out
+    noc_of = [noc[(t.x, t.y)] for t in links]
+    every = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in list(cs) + links])
+    defs = [("XIDX_OUT_RM", "1"), ("XIDX_GATHER", "1"), ("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))]
+
+    def build(rank, connections):
+        # every core gets the gather args (only the owners, q == 0, use them); owner m's link: (m * 128) // GH
+        rt = [(c, wa + [rank, staging.buffer_address(), GH, *noc_of[(wa[4] * 128) // GH]]) for c, wa in w_rt]
+        writer = fp.writer_kernel(WRITER, crs, w_cta, rt, defines=defs)
+        snd = LG.sender_kernels(mesh, rank, links, staging, out, T=T, H=GH, producers=per_link,
+                                connections=connections)
+        ready = ttnn.SemaphoreDescriptor(id=LG.READY_SEM, core_ranges=every, initial_value=0)
+        return fp.program_descriptor([reader, writer, compute, *snd], cbs, sems + [ready])
+
+    LG.launch(build, [lat, w1t, w2t, ids, ws, staging, out],
+              ("experts_idx.gather", T, L, k, N, banked, Qs, nA, tuple((c.x, c.y) for c in cs)))
+    ttnn.deallocate(staging)  # in queue order: the next program to take these L1 bytes runs after this one
     out.update_tensor_topology(lat.tensor_topology())
     return out

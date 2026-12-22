@@ -137,3 +137,84 @@ def test_sender_kernel_protocol_order():
     data_inc = src[i_data:src.index("connection.close()")]
     assert "data_addr, 0), 1, true}" in data_inc  # flush flag on the inc
     assert "noc_semaphore_set(barrier, 0)" in src and "noc_semaphore_set(data, 0)" in src
+
+
+# ---- stage 2: the experts_idx (MoE latent) gather
+
+
+def test_xidx_link_split():
+    """L = 768: 24 owner column tiles of 128 bytes per row, 12 per link; none straddles"""
+    H = LG.link_bytes(768)
+    assert H == 1536 and H % 128 == 0
+    per_link = [sum(1 for m in range(768 // 32) if (m * 128) // H == lnk) for lnk in range(LG.LINKS)]
+    assert per_link == [12, 12]
+
+
+def test_xidx_transport_cores_outside_experts_cores():
+    """experts_idx runs on resid.cores_for(mesh, 96) (row-major from (0, 0)); the transport pair is outside them"""
+    cs = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
+    got = LG.transport_cores(_mesh(), exclude=cs)
+    assert not {(c.x, c.y) for c in got} & {(c.x, c.y) for c in cs}
+    assert [(c.x, c.y) for c in got] == [(10, 9), (9, 9)]  # the unshard's pair too (no shared producers there)
+
+
+def test_xidx_writer_gather_order():
+    src = open(os.path.join(os.path.dirname(LG.__file__), "..", "experts_idx", "kernels", "writer.cpp")).read()
+    blk = src[src.index("#ifdef XIDX_GATHER"):src.index("#else", src.index("#ifdef XIDX_GATHER"))]
+    assert blk.index("noc_async_write_barrier()") < blk.index("noc_semaphore_inc(") < blk.index("noc_async_atomic_barrier()")
+    assert "rank * T + t" in blk
+
+
+@pytest.mark.parametrize("xidx,rows,T,want", [(True, True, 1, True), (True, True, 8, True), (False, True, 1, False),
+                                               (True, False, 1, False)])
+def test_moe_asks_xidx_gather(monkeypatch, xidx, rows, T, want):
+    from models.demos.blackhole.nc95.tt import moe as M
+    from models.demos.blackhole.nc95.tt.fused import experts_idx
+
+    monkeypatch.setattr(LG, "ENABLED", True)
+    monkeypatch.setattr(LG, "XIDX", xidx)
+    monkeypatch.setattr(M, "EXPERTS_FUSED", True)
+    calls = []
+    monkeypatch.setattr(experts_idx, "run", lambda *a, rows_out=False, gather=False, **k: calls.append((rows_out, gather)) or "o")
+    m = M.MoELayer.__new__(M.MoELayer)
+    m.ops = types.SimpleNamespace(tp=2)
+    m.k, m.w1, m.w2 = 10, object(), object()
+    m.d = types.SimpleNamespace(expert_hidden=4096, latent=768, relu2_clamp=16.0)
+    m.cfg = {("idx", T, M.IDX_BW): (None, None)}
+    lat = types.SimpleNamespace(shape=(1, 1, T, 768))
+    assert m.experts_slots(lat, object(), object(), rows=rows) == "o"
+    assert calls == [(rows, want)]
+
+
+@pytest.mark.parametrize("T", [9, 12, 16])
+def test_moe_banked_rows_stay_ungathered(monkeypatch, T):
+    """9..16 rows: the banked 8-row pieces (experts_idx per piece, TILE, concatenated): never the gather, the rows
+    form is not taken either (TILE [1, 1, T, L]), so Ops.all_reduce gathers it (the CCL path)"""
+    from models.demos.blackhole.nc95.tt import moe as M
+    from models.demos.blackhole.nc95.tt.fused import experts_idx
+
+    monkeypatch.setattr(LG, "ENABLED", True)
+    monkeypatch.setattr(LG, "XIDX", True)
+    monkeypatch.setattr(M, "EXPERTS_FUSED", True)
+    calls = []
+    monkeypatch.setattr(experts_idx, "run", lambda *a, rows_out=False, gather=False, **k: calls.append((rows_out, gather)) or "piece")
+    monkeypatch.setattr(ttnn, "slice", lambda t, *a, **k: "s")
+    monkeypatch.setattr(ttnn, "deallocate", lambda *a, **k: None)
+    tile = types.SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.float32, shape=(1, 1, T, 768))
+    monkeypatch.setattr(ttnn, "concat", lambda ts, dim: tile)
+    m = M.MoELayer.__new__(M.MoELayer)
+    m.ops = types.SimpleNamespace(tp=2)
+    m.k, m.w1, m.w2, m.banked = 10, object(), object(), True
+    m.d = types.SimpleNamespace(expert_hidden=4096, latent=768, relu2_clamp=16.0)
+    m.cfg = {("idx", T, M.IDX_BW): (None, None)}
+    out = m.experts_slots(types.SimpleNamespace(shape=(1, 1, T, 768)), object(), object(), rows=True)
+    assert out is tile and calls == [(False, False)] * ((T + 7) // 8)
+    o = O.Ops.__new__(O.Ops)
+    o.tp = 2
+    o.f32 = lambda x: x
+    got = []
+    g = types.SimpleNamespace(shape=(2, 1, O.ccl_rows(T), 768))
+    o.cc = types.SimpleNamespace(all_gather=lambda x, dim, memory_config: got.append(dim) or g)
+    monkeypatch.setattr(O, "pad_rows", lambda x, Tp: x)
+    o.all_reduce(out, parts=True)
+    assert got == [0]  # the CCL gather of the TILE parts, not the rows pass-through

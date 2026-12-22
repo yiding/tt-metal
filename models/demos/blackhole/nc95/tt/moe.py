@@ -267,7 +267,11 @@ class MoELayer:
         if EXPERTS_FUSED and c <= 8:
             from models.demos.blackhole.nc95.tt.fused import experts_idx
 
-            return experts_idx.run(lat, ids, w, self.w1, self.w2, k, self.d.relu2_clamp, rows_out=rows)
+            from models.demos.blackhole.nc95.tt.fused import line_gather
+
+            # N49 / B1 stage 2: the TP2 all-gather inside the experts program (Ops.all_reduce passes it through)
+            gather = bool(rows) and line_gather.XIDX and line_gather.admit(c, ops.tp)
+            return experts_idx.run(lat, ids, w, self.w1, self.w2, k, self.d.relu2_clamp, rows_out=rows, gather=gather)
         if self.banked:  # 9..16 rows: experts_idx on 8-row pieces (each row only reads its own k slots)
             from models.demos.blackhole.nc95.tt.fused import experts_idx
 

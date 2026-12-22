@@ -11,6 +11,11 @@
 // Compile-time args: 0 T, 1 KK, 2 LT, 3 KQ, 4 Q, 5 CT; TensorAccessorArgs of the output.
 // Runtime args: out address; is_a, n0, nA; m, q; sem_h, sem_p; owner NoC (4); then LT destination NoCs (4 each):
 // NoC 0 x, y, NoC 1 x, y (this kernel's NoC pair is used).
+// XIDX_GATHER (N49 / B1 stage 2, with XIDX_OUT_RM; tt/fused/line_gather): the output is the gathered [2, 1, T, L]
+// (this rank's rows = pages rank * T + t) and each owner's row segment (column tile m: 128 bytes of row t) also goes to
+// its link's transport-core staging (row t at staging + t * H + (m * 128) % H); after the writes landed the owner
+// raises the link core's ready semaphore (program semaphore XIDX_GATHER_READY_SEM). Extra runtime args after the LT
+// destination NoCs: rank, staging address, H, link core NoC 0 x, y, NoC 1 x, y.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -154,12 +159,33 @@ void kernel_main() {
         CircularBuffer(cb_out).wait_front(1);
         const uint32_t src = CircularBuffer(cb_out).get_read_ptr();
         if constexpr (out_rm) {  // row t: column tile m's 32 values at byte m * 128 of page t
+#ifdef XIDX_GATHER
+            const uint32_t ga = dst_base + 4 * LT;
+            const uint32_t rank = get_arg_val<uint32_t>(ga);
+            const uint32_t staging = get_arg_val<uint32_t>(ga + 1);
+            const uint32_t H = get_arg_val<uint32_t>(ga + 2);
+            const uint32_t lx = get_arg_val<uint32_t>(ga + 3 + 2 * noc_index), ly = get_arg_val<uint32_t>(ga + 4 + 2 * noc_index);
+            const uint32_t in_link = (m * 2 * fp32_row_bytes) % H;  // a column tile never straddles a link (host-checked)
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t f = 0; f < 2; ++f) {
+                    const uint32_t s_l1 = src + f * fp32_face_bytes + t * fp32_row_bytes;
+                    noc_async_write(s_l1, OUT.get_noc_addr(rank * T + t, m * 2 * fp32_row_bytes + f * fp32_row_bytes),
+                                    fp32_row_bytes);
+                    noc_async_write(s_l1, get_noc_addr(lx, ly, staging + t * H + in_link + f * fp32_row_bytes),
+                                    fp32_row_bytes);
+                }
+            }
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(lx, ly, get_semaphore(XIDX_GATHER_READY_SEM)), 1);
+            noc_async_atomic_barrier();
+#else
             for (uint32_t t = 0; t < T; ++t) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     noc_async_write(src + f * fp32_face_bytes + t * fp32_row_bytes,
                                     OUT.get_noc_addr(t, m * 2 * fp32_row_bytes + f * fp32_row_bytes), fp32_row_bytes);
                 }
             }
+#endif
         } else {
         for (uint32_t f = 0; f < 2; ++f) {  // faces 0-1: rows 0..T-1 live, rows T..15 zero
             noc_async_write(src + f * fp32_face_bytes, OUT.get_noc_addr(m, f * fp32_face_bytes), T * fp32_row_bytes);

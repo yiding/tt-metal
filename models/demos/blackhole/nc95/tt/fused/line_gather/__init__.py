@@ -30,6 +30,7 @@ from models.demos.blackhole.nc95.tt import fused as F
 
 NAME = "line_gather"
 ENABLED = os.environ.get("NC95_AR_FUSED", "1") != "0"  # B1 off switch (separate ttnn.all_gather when 0)
+XIDX = os.environ.get("NC95_AR_FUSED_XIDX", "1") != "0"  # B1 stage 2 alone: the experts_idx (MoE latent) gather
 LINKS = 2
 READY_SEM = 4  # program semaphore id on producers + transport cores: producers raise it on their link's core
 MAX_PACKET = 4096  # payload bytes per fabric packet (the fabric's 4352-byte packet holds 4 KB of data)

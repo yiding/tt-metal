@@ -36,6 +36,10 @@ CLOCK_MHZ = 1350  # Blackhole AICLK (spin cycles per us)
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 3, 6])
+    ap.add_argument("--form", choices=["unshard", "xidx"], default="unshard",
+                    help="xidx (stage 2): experts_idx (k 10 of --experts local experts, bf4) -> [all_gather] -> the latent "
+                         "norm (resid.norm on the gathered parts), the MoE latent AR")
+    ap.add_argument("--experts", type=int, default=80)
     ap.add_argument("--K", type=int, default=2048)
     ap.add_argument("--N", type=int, default=3072)
     ap.add_argument("--skew-us", type=float, default=20.0)
@@ -50,6 +54,7 @@ def main():
     import ttnn
 
     from models.demos.blackhole.nc95.tt import dsmm
+    from models.demos.blackhole.nc95.tt.fused import experts_idx
     from models.demos.blackhole.nc95.tt.fused import line_gather as LG
     from models.demos.blackhole.nc95.tt.fused import resid
 
@@ -69,14 +74,40 @@ def main():
                             layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard, memory_config=plan.weight_memory_config())
         nw = ttnn.from_torch(1 + 0.1 * torch.randn(1, 1, 32, a.N, generator=g), dtype=FP32, layout=ttnn.TILE_LAYOUT,
                              device=mesh, mesh_mapper=rep, memory_config=DR)
+        L, Hx, E, kx = 768, 4096, a.experts, 10
+        if a.form == "xidx":
+            w1 = ttnn.from_torch(torch.randn(2, E, L, Hx, generator=g) * 0.05, dtype=ttnn.bfloat4_b,
+                                 layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard, memory_config=DR)
+            w2 = ttnn.from_torch(torch.randn(2, E, Hx, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b,
+                                 layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard, memory_config=DR)
+            nwl = resid.replicate_rows(1 + 0.1 * torch.randn(L, generator=g), mesh)
+
+        def xidx_in(T):
+            S_ = kx * T
+            lat = ttnn.from_torch(torch.randn(2, 1, T, L, generator=g), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                  device=mesh, mesh_mapper=shard, memory_config=DR)
+            ids_h = torch.randint(0, E, (2, 1, 1, S_), generator=g)
+            ws_h = torch.rand(2, 1, S_, 1, generator=g) + 0.05
+            off = torch.rand(2, 1, 1, S_, generator=g) < 0.5  # about half the slots' experts are on the other card
+            ids_h[off] = 0
+            ws_h[off.view(2, 1, S_, 1)] = 0
+            ids = ttnn.from_torch(ids_h.to(torch.int32), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                  mesh_mapper=shard, memory_config=DR)
+            ws = ttnn.from_torch(ws_h, dtype=FP32, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard,
+                                 memory_config=DR)
+            return lat, ids, ws
+
         def l1():
             return int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank)
 
         for T in a.rows:
             l1_base = l1()
             xh = [torch.randn(2, 1, T, a.K, generator=g) for _ in range(a.inputs)]  # card c's T live rows
-            xs = [ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard,
-                                  memory_config=plan.activation_memory_config()) for x in xh]
+            if a.form == "xidx":
+                xs = [xidx_in(T) for _ in range(a.inputs)]
+            else:
+                xs = [ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard,
+                                      memory_config=plan.activation_memory_config()) for x in xh]
             S = ttnn.from_torch(torch.randn(1, 3, T, a.N, generator=g), dtype=FP32, layout=ttnn.TILE_LAYOUT,
                                 device=mesh, mesh_mapper=rep, memory_config=DR)
 
@@ -84,6 +115,13 @@ def main():
                 if sk:
                     LG.spin(mesh, i % 2, skew, S)
                 LG.ENABLED = fused
+                if a.form == "xidx":
+                    lat, ids, ws = xs[i % a.inputs]
+                    y = experts_idx.run(lat, ids, ws, w1, w2, kx, 16.0, rows_out=True, gather=fused)
+                    gath = y if fused else cc.all_gather(y, dim=0, memory_config=DR)
+                    if not fused:
+                        ttnn.deallocate(y)
+                    return gath, resid.norm(gath, nwl), []
                 y = dsmm.linear(None, w, plan, dtype=FP32, ck=ck, xs=xs[i % a.inputs], rows=True)
                 gath = y if fused else cc.all_gather(y, dim=0, memory_config=DR)
                 if not fused:
@@ -121,7 +159,7 @@ def main():
                 bad = 0
                 for i, (r, n_) in enumerate(zip(ref, new)):
                     rg, ng = host(r[0]), host(n_[0])
-                    shape_ok = tuple(n_[0].shape) == (2, 1, T, a.N)
+                    shape_ok = tuple(n_[0].shape) == (2, 1, T, L if a.form == "xidx" else a.N)
                     same = shape_ok and all(torch.equal(p, q) for p, q in zip(rg, ng))
                     same &= all(torch.equal(p, q) for o1, o2 in zip(r[2], n_[2]) for p, q in zip(host(o1), host(o2)))
                     same &= all(torch.equal(p, q) for p, q in zip(host(r[1]), host(n_[1])))
@@ -146,7 +184,8 @@ def main():
                       f"{s['median'] - f['median']:.2f} low {s['min'] - f['max']:.2f} high {s['max'] - f['min']:.2f}; bitwise "
                       f"{res['bitwise'][f'R{T}_{sk}']}", flush=True)
             for x in xs:
-                ttnn.deallocate(x)
+                for u in (x if isinstance(x, tuple) else (x,)):
+                    ttnn.deallocate(u)
             ttnn.deallocate(S)
             res.setdefault("l1_per_bank", []).append({"R": T, "base": l1_base, "end": l1()})
             print(f"R{T} L1 per bank {l1_base} -> {l1()} after the arms", flush=True)

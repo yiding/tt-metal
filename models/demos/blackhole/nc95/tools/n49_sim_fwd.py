@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """N49 (B1 stage 1) in-model check, light (simulator-sized, TP2, no head / MTP): NC95Device.forward on a block subset
-with the fused unshard gather (tt/fused/line_gather, NC95_AR_FUSED) on vs off; adapted from n39_sim_fwd. Per arm, from a fresh state: forward(6 tokens) then 2 x forward(1 token), and
+with the fused gathers (tt/fused/line_gather: unshard + experts_idx, NC95_AR_FUSED) on vs off; adapted from
+n39_sim_fwd. Per arm, from a fresh state: forward(6 tokens) then 2 x forward(1 token), and
 from another fresh state forward(3 tokens); every returned hidden must be bitwise equal between the arms, and the fused
 gather must have run in the "on" arm only (unshard(gather=True) calls counted). Rows <= 16 through `_forward_fused_resid` (called directly:
 forward_x takes it only with all blocks loaded), so the fused residual with the gathered parts (every AR site: gdp wo,
@@ -36,10 +37,17 @@ def main():
     import ttnn
 
     from models.demos.blackhole.nc95.tt import model as M
-    from models.demos.blackhole.nc95.tt.fused import ar_rows, line_gather
+    from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, line_gather
 
     n_un = [0]
-    un_orig = ar_rows.unshard
+    n_x = [0]
+    un_orig, x_orig = ar_rows.unshard, experts_idx.run
+
+    def x_count(*args, **kw):
+        n_x[0] += bool(kw.get("gather"))
+        return x_orig(*args, **kw)
+
+    experts_idx.run = x_count
 
     def un_count(*args, **kw):
         n_un[0] += bool(kw.get("gather"))
@@ -62,7 +70,7 @@ def main():
 
         for arm in ("off", "on"):
             line_gather.ENABLED = arm == "on"
-            n_un[0] = 0
+            n_un[0] = n_x[0] = 0
             hs = []
             st = m.new_state(mtp=False)
             hs.append(fwd(toks[:6], st))
@@ -70,22 +78,24 @@ def main():
             hs.append(fwd(toks[7:8], st))
             st2 = m.new_state(mtp=False)
             hs.append(fwd(toks[:3], st2))
-            res[arm] = {"h": [torch.stack(R.card_tensors(h)) for h in hs], "gathers": n_un[0]}
-            print(arm, "gathers", n_un[0], "rows", [int(h.shape[-2]) for h in res[arm]["h"]], flush=True)
+            res[arm] = {"h": [torch.stack(R.card_tensors(h)) for h in hs], "gathers": n_un[0], "xidx_gathers": n_x[0]}
+            print(arm, "gathers", n_un[0], "xidx", n_x[0], "rows", [int(h.shape[-2]) for h in res[arm]["h"]], flush=True)
             for s in (st, st2):
                 m.reset_state(s) if hasattr(m, "reset_state") else None
         eq = [torch.equal(x, y) for x, y in zip(res["off"]["h"], res["on"]["h"])]
         finite = all(bool(torch.isfinite(x).all()) for x in res["on"]["h"])
         out["h_bitwise"] = eq
         out["gathers"] = {k: v["gathers"] for k, v in res.items()}
+        out["xidx_gathers"] = {k: v["xidx_gathers"] for k, v in res.items()}
         out["finite"] = finite
-        out["ok"] = all(eq) and finite and res["on"]["gathers"] > 0 and res["off"]["gathers"] == 0
+        out["ok"] = all(eq) and finite and res["on"]["gathers"] > 0 and res["off"]["gathers"] == 0 and \
+            res["on"]["xidx_gathers"] > 0 and res["off"]["xidx_gathers"] == 0
     finally:
-        ar_rows.unshard = un_orig
+        ar_rows.unshard, experts_idx.run = un_orig, x_orig
         R.close_mesh(mesh)
     out["secs"] = round(time.time() - t_start, 1)
     out["load_end"] = load_avg()
-    print("RESULT", "ALL OK" if out.get("ok") else "MISMATCH", {k: out.get(k) for k in ("h_bitwise", "gathers", "finite")},
+    print("RESULT", "ALL OK" if out.get("ok") else "MISMATCH", {k: out.get(k) for k in ("h_bitwise", "gathers", "xidx_gathers", "finite")},
           flush=True)
     json.dump(out, open(a.out, "w"), indent=1)
     return 0 if out.get("ok") else 1

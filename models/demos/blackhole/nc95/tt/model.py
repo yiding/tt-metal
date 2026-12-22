@@ -76,11 +76,16 @@ EMB_EVICT_BLOCK_MB = int(os.environ.get("NC95_EMB_EVICT_BLOCK_MB", "0"))
 
 
 def prefill_need_mb(seg: int, max_ctx: int = 0) -> float:
-    """Worst-case prefill DRAM transient per card (MB) of a `seg`-row pass (N33 recalibration, n26_seg_peak graph
-    capture after the prefill frees, the drafter frees, N32's fixed forms and option 3's 2048-row select sub-segments:
-    seg 8192 peaks 1037-1048 MB at pass 0 (incl. the first prefill's persistents), 952-954 MB at every depth to 262k,
-    drafter 920 MB): 0.128 MB per row, no key-count term (the select's score blocks and sub-segments are bounded).
-    max_ctx is kept for callers; it no longer matters."""
+    """Worst-case prefill DRAM transient per card (MB) of a `seg`-row pass: 0.128 MB per row, no key-count term.
+    Calibration (N33, n26_seg_peak graph capture, prefill + drafter frees, N32 fixed forms, DSA select for every pass
+    with more than topk keys, int 66cc81a3 + N33 frees; re-measured with NC95_DSA_PREFILL_SELECT=2 on 9911f97a + N33,
+    qE e_peak262k, identical): seg 8192 at 262k peaks 1037.3 MB at pass 0 (incl. the first prefill's persistents;
+    top items: the 302 MB resid output, five 100.7 MB fp32 temps of DSA.project's layer_norm), 895-954 MB at every
+    later depth, drafter 919.7 MB; 0.128 x 8192 = 1048.6. A long prompt's passes take the select path under SELECT=1
+    and =2 alike (pos + T > topk), so the flip does not change these peaks. SELECT=2 adds the select path for passes
+    of <= topk keys (rows <= 2048: resid and layer_norm items scale with rows; score blocks bounded by
+    PREFILL_SCORE_MB). That small-pass peak is not measured separately; it is bounded by the 8192-row peak above.
+    max_ctx is kept for callers; it does not matter."""
     return 0.128 * seg
 # N32: fixed-shape serving. Prefill passes run on a fixed set of row forms (the pass rows `seg` and the tail forms
 # below it, `prefill_forms`); a tail of n rows is padded to the smallest form >= n with pad tokens whose rows never

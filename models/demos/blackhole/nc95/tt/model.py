@@ -138,6 +138,9 @@ def plan_prefill(P: int, pass_rows: int, room: int, forms: tuple[int, ...] | Non
 # drafter's prefill pass stays composed)
 MTP_NORM_FUSED = os.environ.get("NC95_MTP_NORM_FUSED", "1") != "0"
 MTP_NORM_MAX_ROWS = resid.MAX_ROWS  # (mtp_x's composed path has a local named resid)
+# N49 (H2): the MTP layer's attention and MoE all-reduces as gathered parts (N39 rows form) summed inside the following
+# one-stream norms with the residual add folded in (resid.run add=): bitwise the composed all-reduce + ttnn.add (TP > 1).
+MTP_AR_FOLD = os.environ.get("NC95_MTP_AR_FOLD", "1") != "0"
 # N13: concurrent sequences (lanes). Default 1; 2 = two sequences decoded together (tt/lanes.py), each at most
 # LANE_MAX_CTX context. Per-lane state is a list of B new_state() dicts; forward_x / mtp_x take such a list with a
 # lanes position (tt/lanes.LanePos) and run every row-wise op on all B x rows rows, the mixers per lane.
@@ -844,6 +847,11 @@ class NC95Device:
         hh = resid.norm(ops.f32(hidden), m["norm_h_r"])
         x = ops.linear(ttnn.concat([e, hh], dim=-1), self.W["mtp.linear"], dtype=ttnn.float32)
         _, (a, short) = resid.run(x, reads=[((1.0,), m["attn_norm_r"]), ((1.0,), m["short_norm_r"])])
+        if MTP_AR_FOLD and ops.tp > 1:  # N49: res = AR(att) + x and y = AR(moe) folded into the norms that read them
+            g = m["dsa"](a, lane_mtp(st), pos, self.masks, parts=True)
+            res, (f,) = resid.run(g, add=x, keep=True, reads=[((1.0,), m["ffn_norm_r"])])
+            y = m["moe"](short, f, parts=True)
+            return resid.run(y, add=res, reads=[((1.0,), m["norm_r"])])[1][0]
         att = m["dsa"](a, lane_mtp(st), pos, self.masks)
         res = ttnn.add(att, x)
         f = resid.norm(res, m["ffn_norm_r"])

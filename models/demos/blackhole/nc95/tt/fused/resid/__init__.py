@@ -97,17 +97,27 @@ class ZParts:
         return ps[0] if tp == 1 else ttnn.concat(ps, dim=0)
 
 
-def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, shards=None):
+def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, shards=None, add=None, keep=False):
     """Returns (S' or None, [outputs of the reads]).
     shards (N29, decode rows only): per read None or an L1 width-sharded memory config (the DRAM-sharded matmul's
     activation layout, tt/dsmm Plan.activation_memory_config): that read's tiles are also written there; the outputs
     are then (dram, shard) pairs for those reads. reads: [(f[3] host floats, norm_w replicated fp32 [1,1,32,D])].
     y: [1|tp, 1, rows, D] or ZParts. A one-stream S (reads only) may be gathered partials [tp, 1, rows, D] (summed in
-    card order first; N18). More than MAX_ROWS rows (prefill): the rows form (run_rows)."""
+    card order first; N18). More than MAX_ROWS rows (prefill): the rows form (run_rows).
+    add (N49, the one-stream fold of the MTP layer's ARs): S is the gathered parts [tp, 1, rows, D] (TILE or N39 rows)
+    or a ZParts; v = sum_c (S_c [+ zs * z]) + add (add fp32 TILE [1, 1, rows, D]; ops.all_reduce's card-order sum, then
+    ttnn.add) and the reads mix v; keep: v is also returned as S' fp32 [1, 1, rows, D] (else None)."""
+    z = None
+    if add is not None:
+        assert y is None and int(tuple(add.shape)[-2]) <= MAX_ROWS and add.dtype == FP32, "fold: one stream, decode rows"
+        assert add.layout == ttnn.TILE_LAYOUT, add.layout
+        if isinstance(S, ZParts):
+            S, z, zs = S.g, S.z, S.zs
+    else:
+        assert not keep, "keep: a fold"
     mesh = S.device()
     sh = tuple(S.padded_shape)
     rows = int(tuple(S.shape)[-2])
-    z = None
     if isinstance(y, ZParts):
         if rows > MAX_ROWS:
             y = y.resolve()
@@ -121,11 +131,13 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     SP = sh[0]
     s_rm = S.layout == ttnn.ROW_MAJOR_LAYOUT  # N39: gathered row-major parts (tt/fused/ar_rows)
     if s_rm:
-        assert NS == 1 and SP > 1 and S.dtype == FP32 and y is None, (sh, S.dtype)
+        assert NS == 1 and SP > 1 and S.dtype == FP32 and y is None, (sh, S.dtype)  # (a fold's add is not y)
         sh = (SP, 1, 32, sh[3])
     assert NS in (1, 3) and sh[2] == 32 and rows <= MAX_ROWS, sh
     assert SP == 1 or NS == 1 and y is None, "S parts: a one-stream read"
     assert NS == 3 or y is None, "one stream: reads only"
+    fold = add is not None
+    assert not fold or (NS == 1 and S.dtype == FP32 and tuple(add.shape)[1:] == (1, rows, sh[3])), (sh, tuple(add.shape))
     D = sh[3]
     DT = D // 32
     N = cores or max(n for n in range(1, min(CORES, DT) + 1) if DT % n == 0)  # D = 768: 24
@@ -137,20 +149,23 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     cs = cores_for(mesh, N)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     noc = noc_coords(mesh)
-    y_dtype = y.dtype if write else FP32
+    y_dtype = y.dtype if write else FP32  # a fold's add: fp32
     y_rm = write and y.layout == ttnn.ROW_MAJOR_LAYOUT  # N39: gathered row-major parts (tt/fused/ar_rows)
     assert not y_rm or y_dtype == FP32, y_dtype
     YP = int(tuple(y.shape)[0]) if write else 1  # gathered TP partials (ops.all_gather_parts): summed in order
     assert not write or tuple(y.shape)[1:] == (1, rows, D), (tuple(y.shape), rows, D)
-    y_t = y if write else S
+    y_t = y if write else (add if fold else S)
     nws = [r[1] for r in reads] + [S] * (2 - nr)
     if z is not None:
         assert tuple(z.padded_shape) == (1, 1, 32, D) and z.dtype == FP32, (tuple(z.padded_shape), z.dtype)
     z_t = z if z is not None else S
-    Sn = fp.allocate(list(tuple(S.shape)), FP32, ttnn.TILE_LAYOUT, mesh) if write else None
+    if write:
+        Sn = fp.allocate(list(tuple(S.shape)), FP32, ttnn.TILE_LAYOUT, mesh)
+    else:
+        Sn = fp.allocate([1, 1, rows, D], FP32, ttnn.TILE_LAYOUT, mesh) if keep else None
     outs = [fp.allocate([1, 1, rows, D], BF16, ttnn.TILE_LAYOUT, mesh) for _ in range(nr)]
-    out_t = outs + [Sn if write else S] * (2 - nr)
-    sn_t = Sn if write else S
+    out_t = outs + [Sn if Sn is not None else S] * (2 - nr)
+    sn_t = Sn if Sn is not None else S
 
     shards = list(shards or []) + [None] * (nr - len(shards or []))
     sh_t, mask, tpc, sh_cores = [None, None], 0, 1, []
@@ -172,7 +187,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     r_cta = [K, N, int(write), nr, DT, fp.TILE_BYTES[y_dtype]]
     for t in (S, y_t, *nws, z_t):
         r_cta += fp.accessor_args(t)
-    w_cta = [K, N, int(write), nr, DT, mask, tpc]
+    w_cta = [K, N, 1 if write else (2 if keep else 0), nr, DT, mask, tpc]
     for t in (sn_t, *out_t):
         w_cta += fp.accessor_args(t)
     c_rt = [f32bits(v) for v in (list(ret) if write else [0.0] * 3) + (list(wr) if write else [0.0] * 3)]
@@ -197,6 +212,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         defs.append(("RESID_Y_RM", "1"))
     if z is not None:
         defs += [("RESID_Z", "1"), ("RESID_ZS", f"{f32bits(zs):#x}u")]
+    if fold:
+        defs.append(("RESID_A", "1"))
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     copy = [0, 2, 4, 5, 6, 7, 11] + ([1] if y_dtype == FP32 else []) + ([13] if z is not None else [])
@@ -206,9 +223,10 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
     shs = [t for t in sh_t if t is not None]
-    io = [S] + ([y] if write else []) + ([z] if z is not None else []) + [r[1] for r in reads] + ([Sn] if write else []) + outs + shs
+    io = [S] + ([y] if write else []) + ([add] if fold else []) + ([z] if z is not None else []) + [r[1] for r in reads] + \
+        ([Sn] if Sn is not None else []) + outs + shs
     fp.run_program(io, desc)
-    for t in ([Sn] if write else []) + outs + shs:
+    for t in ([Sn] if Sn is not None else []) + outs + shs:
         t.update_tensor_topology(S.tensor_topology())
     return Sn, [o if sh_t[r] is None else (o, sh_t[r]) for r, o in enumerate(outs)]
 

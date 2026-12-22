@@ -4,7 +4,8 @@
 // nc95 fused residual-stream program, reader: this core's K hidden tiles of the 3 streams, of the written block output
 // (a write) and of each read's norm weight (rows replicated); the ones tile; then, per read, waits until all N cores
 // have delivered their partial (semaphore r) and hands the gathered tiles to compute.
-// Compile-time args: 0 K, 1 N, 2 write, 3 reads, 4 D tiles, 5 y page bytes; TensorAccessorArgs of S, y, nw0, nw1, z.
+// Compile-time args: 0 K, 1 N, 2 write, 3 reads, 4 D tiles, 5 y page bytes; TensorAccessorArgs of S, y (a fold's
+// addend), nw0, nw1, z.
 // Runtime args: addresses of S, y, nw0, nw1; first hidden tile k0; semaphore ids of reads 0, 1; address of z.
 
 #include "api/dataflow/dataflow_api.h"
@@ -37,7 +38,13 @@ constexpr uint32_t SP = RESID_SP;  // S parts (one stream only): gathered partia
 #ifndef RESID_Z
 #define RESID_Z 0
 #endif
-constexpr bool has_z = RESID_Z != 0;  // a write's replicated term z [1, 1, rows, D] fp32 (N18)
+constexpr bool has_z = RESID_Z != 0;  // a write's (or a fold's) replicated term z [1, 1, rows, D] fp32 (N18)
+#ifndef RESID_A
+#define RESID_A 0
+#endif
+// N49 one-stream fold: the addend a [1, 1, rows, D] fp32 TILE comes in as y (cb_y, K tiles), z as for a write
+constexpr bool fold1 = RESID_A != 0;
+constexpr bool y_in = do_write || fold1;
 #ifndef RESID_ROWS
 #define RESID_ROWS 16
 #endif
@@ -115,7 +122,7 @@ void kernel_main() {
             }
         }
     }
-    if constexpr (do_write) {
+    if constexpr (y_in) {
         CircularBuffer(cb_y).reserve_back(YP * K);
         const uint32_t ly = CircularBuffer(cb_y).get_write_ptr();
         for (uint32_t p = 0; p < YP; ++p) {
@@ -153,7 +160,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     CircularBuffer(cb_s).push_back(NS * SP * K);
-    if constexpr (do_write) {
+    if constexpr (y_in) {
         CircularBuffer(cb_y).push_back(YP * K);
         if constexpr (has_z) {
             CircularBuffer(cb_z).push_back(K);

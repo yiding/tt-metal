@@ -19,7 +19,10 @@ using namespace resid;
 namespace {
 constexpr uint32_t K = get_compile_time_arg_val(0);
 constexpr uint32_t N = get_compile_time_arg_val(1);
-constexpr bool do_write = get_compile_time_arg_val(2) != 0;
+// 2: 0 none, 1 the 3 new streams (a write), 2 (N49) a one-stream fold's sum kept as S' [1, 1, rows, D]
+constexpr uint32_t sn_mode = get_compile_time_arg_val(2);
+constexpr bool do_write = sn_mode != 0;
+constexpr uint32_t sn_streams = sn_mode == 2 ? 1 : 3;
 constexpr uint32_t reads = get_compile_time_arg_val(3);
 constexpr uint32_t DT = get_compile_time_arg_val(4);
 constexpr uint32_t shard_mask = get_compile_time_arg_val(5);
@@ -66,9 +69,9 @@ void kernel_main() {
         CircularBuffer(cb_part).pop_front(1);
     }
     if constexpr (do_write) {
-        CircularBuffer(cb_sn).wait_front(3 * K);
+        CircularBuffer(cb_sn).wait_front(sn_streams * K);
         const uint32_t l = CircularBuffer(cb_sn).get_read_ptr();
-        for (uint32_t s = 0; s < 3; ++s) {
+        for (uint32_t s = 0; s < sn_streams; ++s) {
             for (uint32_t k = 0; k < K; ++k) {
                 noc_async_write(l + (s * K + k) * fp32_tile_bytes, SN.get_noc_addr(s * DT + k0 + k), fp32_tile_bytes);
             }

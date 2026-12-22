@@ -75,10 +75,19 @@ constexpr uint32_t SP = RESID_SP;  // one-stream reads of gathered partials: x =
 #endif
 constexpr bool has_z = RESID_Z != 0;  // y = sum_p (y_p + zs * z) (N18: MoE tail part_c + routed / tp, folded)
 // y = y_0 + y_1 + ... (ops.all_reduce's local sum, same order; fp32 exact add)
+#ifndef RESID_A
+#define RESID_A 0
+#endif
+// N49 one-stream fold (the MTP layer's ARs): v = sum_p (S_p [+ zs * z]) + a, packed to cb_sn (the writer stores it as
+// a one-stream S' when kept), then the reads mix v. The composed order: ops.all_reduce's card-order sum (with the MoE
+// tail's per-card + routed / tp first), then ttnn.add(., a).
+constexpr bool fold1 = RESID_A != 0;
 static_assert(YP == 1 || do_write, "y parts");
 static_assert(SP == 1 || NS == 1, "S parts: one stream only");
-static_assert(!has_z || do_write, "z: a write");  // streams: 3 (the residual) or 1 (a plain norm; reads only)
+static_assert(!has_z || do_write || fold1, "z: a write or a one-stream fold");  // streams: 3 (the residual) or 1
 static_assert(NS == 3 || (NS == 1 && !do_write), "streams");
+static_assert(!fold1 || (NS == 1 && !do_write), "fold: one stream");
+constexpr uint32_t SPR = fold1 ? 1 : SP;  // parts the reads sum (a fold sums them first)
 #ifndef RESID_ZS
 #define RESID_ZS 0x3F000000u
 #endif
@@ -185,6 +194,48 @@ void kernel_main() {
         src = cb_sn;
     }
 
+    if constexpr (fold1) {
+        CircularBuffer(cb_y).wait_front(K);
+        if constexpr (has_z) {
+            CircularBuffer(cb_z).wait_front(K);
+        }
+        CircularBuffer(cb_sn).reserve_back(K);
+        pack_reconfig_data_format(cb_sn);
+        for (uint32_t k = 0; k < K; ++k) {
+            tile_regs_acquire();
+            copy_in(cb_s, k, 0);
+            if constexpr (has_z) {
+                copy_in(cb_z, k, 2);
+                binop_with_scalar_tile_init();
+                mul_s<LIVE, ROWS>(2, zs_bits);
+                add_binary_tile_init();
+                add<LIVE, ROWS>(0, 2, 0);
+            }
+            for (uint32_t p = 1; p < SP; ++p) {
+                copy_in(cb_s, p * K + k, 1);
+                add_binary_tile_init();
+                if constexpr (has_z) {
+                    add<LIVE, ROWS>(1, 2, 1);
+                }
+                add<LIVE, ROWS>(0, 1, 0);
+            }
+            copy_in(cb_y, k, 1);
+            add_binary_tile_init();
+            add<LIVE, ROWS>(0, 1, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_sn);
+            tile_regs_release();
+        }
+        CircularBuffer(cb_sn).push_back(K);
+        CircularBuffer(cb_y).pop_front(K);
+        if constexpr (has_z) {
+            CircularBuffer(cb_z).pop_front(K);
+        }
+        CircularBuffer(cb_sn).wait_front(K);
+        src = cb_sn;
+    }
+
     // mixes and partial sums of squares of every read, then (after the exchange) the normed outputs
     for (uint32_t r = 0; r < reads; ++r) {
         CircularBuffer(cb_mix).reserve_back(K);
@@ -204,7 +255,7 @@ void kernel_main() {
                 add<LIVE, ROWS>(0, 2, 0);
             } else {
                 copy_in(src, k, 0);
-                for (uint32_t p = 1; p < SP; ++p) {
+                for (uint32_t p = 1; p < SPR; ++p) {
                     copy_tile(src, p * K + k, 1);
                     add_binary_tile_init();
                     add<LIVE, ROWS>(0, 1, 0);
@@ -319,5 +370,8 @@ void kernel_main() {
     CircularBuffer(cb_s).pop_front(NS * SP * K);
     if constexpr (do_write) {
         CircularBuffer(cb_sn).pop_front(3 * K);
+    }
+    if constexpr (fold1) {
+        CircularBuffer(cb_sn).pop_front(K);
     }
 }

@@ -272,6 +272,10 @@ class DeviceOps:
         self._changed(lane)
 
     def prefill(self, lane, tokens, mtp, params, hook):
+        # N29: an own continuation prefills on the lane's state as the last generation left it; when that generation's
+        # end_turn saved no point (same history already stored) a folded commit is still pending, and GDP mix refuses
+        # a pending state outside a folding verify. Settle it first (a no-op when nothing is pending).
+        settle(gdp_states(self.m, self.states[lane]))
         self._changed(lane)
         h = None if hook is None else (lambda st, b: hook(b))
         return self.m.prefill(tokens, self.states[lane], seg=self.seg, mtp=mtp, params=params, hook=h)

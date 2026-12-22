@@ -78,3 +78,24 @@ def test_rollback_refuses_state_left_pending(monkeypatch):
     monkeypatch.setattr(gdp, "settle", lambda states, keep=None: None)
     with pytest.raises(RuntimeError, match="N29"):
         _ops([_lane_state("ctl")]).rollback(0, 1)
+
+
+class _PrefillModel(_Model):
+    def __init__(self, log):
+        self.log = log
+
+    def prefill(self, tokens, st, **kw):
+        bad = [s for bi, s in st["layers"].items() if bi in (0, 2) and dict.get(s, "pend") is not None]
+        assert not bad, "N29: GDP state with a pending folded commit used without settle()"  # as GDPLayer.mix
+        self.log.append(("prefill", len(tokens)))
+        return 7, None
+
+
+def test_prefill_settles_pending_first(rec):
+    """an own continuation after an end_turn that saved no point (the same history already stored): the lane's
+    state still carries the generation's pending folded commit when DeviceOps.prefill runs"""
+    states = [_lane_state("ctl")]
+    ops = _ops(states)
+    ops.m = _PrefillModel(rec)
+    assert ops.prefill(0, [1, 2, 3], True, None, None) == (7, None)
+    assert [r[0] for r in rec] == ["settle", "prefill"]

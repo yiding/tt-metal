@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N35: a prefill from a cached prefix that raises is contained by tools/nc95_vllm.NC95DeviceBackend._prefill.
+
+vLLM ends every running request when a step raises (engine dead), so one failed continuation (e.g. a program-cache
+miss under serving rules) would stop the server. The backend logs it (mode, start, front, pass forms), counts it
+(stats prefill_retries: the serve gates FAIL on any, n35_serve_gate.hand_back_errors), releases the failed pass,
+drops the lane's history and points, resets the lane, and prefills the prompt cold once. A cold failure, or a failure
+of the retry, propagates. The other lane's state (KV, GDP, drafter rows, pending token, verify snapshots) and its
+points are untouched.
+
+The real PrefixCache and backend method run over N34's FakeOps (tests/test_prefix_cache_no_device.py).
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+nv = pytest.importorskip("models.demos.blackhole.nc95.tools.nc95_vllm")
+from models.demos.blackhole.nc95.tests.test_prefix_cache_no_device import ROOM, SEG, FakeOps, _toks  # noqa: E402
+from models.demos.blackhole.nc95.tt import prefix_cache as PC  # noqa: E402
+
+
+class FailingOps(FakeOps):
+    """FakeOps whose next prefill(s) raise: fail = number of prefills to fail; cold = also fail cold ones"""
+
+    def __init__(self, lanes):
+        super().__init__(lanes)
+        self.fail, self.fail_cold = 0, False
+
+    def prefill(self, lane, tokens, mtp, params, hook):
+        start = self.st[lane]["pos"]
+        if self.fail and (start > 0 or self.fail_cold):
+            self.fail -= 1
+            self.st[lane]["kv"] = self.st[lane]["kv"][:start] + ["garbage"]  # a half-written pass
+            raise RuntimeError("TT_THROW: program cache miss occurred, but cache misses are forbidden")
+        return super().prefill(lane, tokens, mtp, params, hook)
+
+
+def _backend(lanes=2):
+    ops = FailingOps(lanes)
+    cache = PC.PrefixCache(ops, lanes, SEG, budget=1 << 40)
+    be = object.__new__(nv.NC95DeviceBackend)
+    be.m = SimpleNamespace(masks={}, cache_rows=lambda: ROOM)
+    be.lanes, be.spec, be.seg, be.cache, be.cache_mode = lanes, True, SEG, cache, "1"
+    be.one, be.multi, be.plain, be.laws = [None] * lanes, None, [None] * lanes, None
+    be.stats = {"prefill": 0, "hand_back": {}, "hand_back_errors": 0, "prefill_retries": 0}
+    be.last_prefix = None
+    ops.on_change = be._state_changed
+    return ops, cache, be
+
+
+def _other_lane(ops, cache, lane):
+    return copy.deepcopy(ops.st[lane]), sorted(k for k, e in cache.store.entries.items() if e.point.where == f"lane:{lane}")
+
+
+def test_failed_own_continuation_is_retried_cold(caplog):
+    ops, cache, be = _backend()
+    p0, p1 = _toks(300, 1), _toks(260, 2)
+    be._prefill(0, p0, True, None)
+    be._prefill(1, p1, True, None)
+    ops.decode(1, [7, 8, 9])  # lane 1: a pending spec step (snapshots, pending token)
+    other = _other_lane(ops, cache, 1)
+    cold_t0 = FakeOps(1).prefill(0, p0 + _toks(500, 3), True, None, None)[0]
+
+    ops.fail = 1
+    with caplog.at_level(logging.ERROR):
+        t0, _ = be._prefill(0, p0 + _toks(500, 3), True, None)
+    assert t0 == cold_t0 and be.stats["prefill_retries"] == 1
+    assert be.last_prefix["mode"] == "cold" and cache.last_decision.mode == "cold"
+    assert ("reset", 0) in ops.calls
+    line = [r.getMessage() for r in caplog.records if "prefill retried cold" in r.getMessage()]
+    assert len(line) == 1 and "mode own, start 300, front 12, P 800" in line[0]
+    assert "nc95 prefix cache: lane 0" in line[0]  # what n35_serve_gate.hand_back_errors counts
+    assert _other_lane(ops, cache, 1) == other  # lane 1 untouched
+    assert cache.lanes[0].pos == 800  # the cold prefill's bookkeeping
+
+
+def test_failed_host_restore_is_retried_cold_and_drops_the_lanes_points():
+    ops, cache, be = _backend()
+    a, b = _toks(600, 4), _toks(300, 5)
+    be._prefill(0, a, True, None)
+    be._prefill(0, b, True, None)  # lane 0 takes another history: a's points spilled to the host
+    ops.fail = 1
+    be._prefill(0, a + _toks(40, 6), True, None)
+    assert be.stats["prefill_retries"] == 1 and be.last_prefix["mode"] == "cold"
+
+
+def test_cold_failure_propagates_without_retry():
+    ops, cache, be = _backend()
+    ops.fail, ops.fail_cold = 1, True
+    with pytest.raises(RuntimeError, match="forbidden"):
+        be._prefill(0, _toks(300, 7), True, None)
+    assert be.stats["prefill_retries"] == 0
+
+
+def test_a_failing_retry_propagates():
+    ops, cache, be = _backend()
+    p0 = _toks(300, 8)
+    be._prefill(0, p0, True, None)
+    ops.fail, ops.fail_cold = 2, True
+    with pytest.raises(RuntimeError, match="forbidden"):
+        be._prefill(0, p0 + _toks(100, 9), True, None)
+    assert be.stats["prefill_retries"] == 1

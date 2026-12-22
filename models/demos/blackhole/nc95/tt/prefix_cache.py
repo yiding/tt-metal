@@ -75,6 +75,7 @@ class PrefixCache:
         self.save_grid, self.save_prompt, self.save_turn = grid_points, prompt_points, turn_points
         self.stats = {"prefills": 0, "tokens": 0, "reused": 0, "modes": {}, "drafter": {}, "saved": {}, "spills": 0,
                       "rollbacks": 0}
+        self.last_decision: Decision | None = None
 
     # ---------------------------------------------------------------------------------------------- decide
     def decide(self, lane: int, tokens, mtp: bool = False) -> Decision:
@@ -98,11 +99,14 @@ class PrefixCache:
         return best
 
     # ---------------------------------------------------------------------------------------------- prefill
-    def prefill(self, lane: int, tokens, mtp: bool = False, params=None):
-        """Prefill `tokens` (the whole prompt) on `lane` from the best cached start. Returns (t0, g_last, Decision)."""
+    def prefill(self, lane: int, tokens, mtp: bool = False, params=None, cold: bool = False):
+        """Prefill `tokens` (the whole prompt) on `lane` from the best cached start (cold: from 0, whatever is cached;
+        N35: the retry after a failed cached prefill). Returns (t0, g_last, Decision); the decision is also kept as
+        last_decision before any device work (the caller's view when this raises)."""
         tokens = [int(t) for t in tokens]
         P = len(tokens)
-        d = self.decide(lane, tokens, mtp)
+        d = Decision("cold", 0) if cold else self.decide(lane, tokens, mtp)
+        self.last_decision = d
         ops, store = self.ops, self.store
         if d.mode in ("host", "cold"):
             if d.entry is not None:

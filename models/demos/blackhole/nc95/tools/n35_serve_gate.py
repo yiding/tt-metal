@@ -195,15 +195,17 @@ def log_lines(path):
 
 
 def hand_back_errors(path, since=0, settle_s=1.0):
-    """the backend's caught hand-back failures (tools/nc95_vllm.py release: each drops the lane's prefix points; the
-    server survives them) in the server log after line `since`; waits settle_s first (a request's release is logged
-    just after its last token is streamed)"""
+    """the backend's contained prefix-cache errors in the server log after line `since`: caught hand-back failures
+    (tools/nc95_vllm.py release: each drops the lane's prefix points) and cached prefills retried cold (N35:
+    NC95DeviceBackend._retry_cold); the server survives both, the gates FAIL on any. Waits settle_s first (a request's
+    release is logged just after its last token is streamed)"""
     if not path:
         return 0
     import time
 
     time.sleep(settle_s)
-    return sum(1 for ln in log_lines(path)[since:] if "nc95 prefix cache: lane" in ln and "hand-back failed" in ln)
+    return sum(1 for ln in log_lines(path)[since:]
+               if "nc95 prefix cache: lane" in ln and ("hand-back failed" in ln or "prefill retried cold" in ln))
 
 
 def server_lanes(path, since):

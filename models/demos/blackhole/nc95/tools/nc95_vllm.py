@@ -144,7 +144,8 @@ class NC95DeviceBackend:
         # whose worst-case transient fits the free DRAM after the states and decoders), as the n35_refs references
         self.seg = self.serving["seg"] if self.serving is not None else (seg or m.prefill_seg())
         self.seg_info = getattr(m, "prefill_seg_info", None)
-        self.stats = {"spec_b1": 0, "spec_multi": 0, "plain": 0, "prefill": 0, "hand_back": {}, "hand_back_errors": 0}
+        self.stats = {"spec_b1": 0, "spec_multi": 0, "plain": 0, "prefill": 0, "hand_back": {}, "hand_back_errors": 0,
+                      "prefill_retries": 0}
         if self.cache_mode != "off":
             from models.demos.blackhole.nc95.tt.prefix_cache import DeviceOps, PrefixCache
 
@@ -173,9 +174,38 @@ class NC95DeviceBackend:
             self.last_prefix = None
             return self.m.prefill(prompt, self.states[lane], seg=self.seg, mtp=spec, params=params)
         # mtp: the server's, not the request's: the drafter rows of every saved point and of the lane stay whole
-        t0, g_last, d = self.cache.prefill(lane, prompt, mtp=self.spec, params=params)
+        try:
+            t0, g_last, d = self.cache.prefill(lane, prompt, mtp=self.spec, params=params)
+        except Exception as e:  # noqa: BLE001 (vLLM ends every request on a step exception: contained, retried once)
+            d = self.cache.last_decision
+            if d is None or d.mode == "cold" or d.start == 0:
+                raise  # cold plans are warmed at the open: a cold failure is not retried
+            self._retry_cold(lane, prompt, d, e)
+            t0, g_last, d = self.cache.prefill(lane, prompt, mtp=self.spec, params=params, cold=True)
         self.last_prefix = {"mode": d.mode, "start": d.start, "drafter": d.drafter}
         return t0, g_last
+
+    def _retry_cold(self, lane, prompt, d, e):
+        """N35: a prefill from a cached prefix (own / lane / host) raised. Logged (start, front, pass forms, mode) and
+        counted (the serve gates FAIL on any), the failed pass's tensors released, the lane's history and points
+        dropped and its state reset; the caller then prefills the prompt cold. The other lane is not touched."""
+        from models.demos.blackhole.nc95.tt.model import release_failed_pass
+
+        P = len(prompt)
+        try:
+            from models.demos.blackhole.nc95.tt.model import plan_continue
+
+            forms = sorted({p[-1] for p in plan_continue(P, d.start, self.seg, self.m.cache_rows())})
+        except Exception:  # noqa: BLE001 (the log line must not fail)
+            forms = None
+        release_failed_pass(e, getattr(self.m, "masks", None))
+        self.stats["prefill_retries"] += 1
+        logger.error("nc95 prefix cache: lane %d prefill from a cached prefix failed (mode %s, start %d, front %d, P %d, "
+                     "pass forms %s: %s: %s); prefill retried cold, the lane's points are dropped", lane, d.mode,
+                     d.start, d.start % 32, P, forms, type(e).__name__, str(e)[:300])
+        self.cache.forget(lane)
+        self.cache.ops.reset(lane)
+        self._state_changed(lane)
 
     def prefill(self, lane, prompt, params, spec, logits):
         self._state_changed(lane)  # a new sequence on the lane: no decoder's device inputs continue it

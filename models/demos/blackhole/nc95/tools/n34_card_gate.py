@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import random
+import sys
 import time
 
 import torch
@@ -145,7 +146,7 @@ def main():
         m = NC95Device(mesh, max_ctx=a.max_ctx)
         st = m.new_state()
         spec, dec = SpecDecoder(m, st), Decoder(m, st)
-        serve_open(m, [st], [spec, dec], seg=a.seg, out=out)
+        serve_open(m, [st], [spec, dec], seg=a.seg, out=out, rollback=True)  # N35: end_turn's rollback program too
         seg = a.seg or m.serving["seg"] if getattr(m, "serving", None) else a.seg or m.prefill_seg()
         out["seg"] = seg
         rows_max = m.cache_rows()
@@ -325,7 +326,8 @@ def main():
         json.dump(out, open(a.out, "w"), indent=1)
         R.close_mesh(mesh)
     print("ALL OK" if out["ok"] else "FAIL", flush=True)
+    return 0 if out["ok"] else 1  # N35: a FAIL exits 1 (a queue stops on the rc; 2026-12-22 it printed FAIL with rc 0)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

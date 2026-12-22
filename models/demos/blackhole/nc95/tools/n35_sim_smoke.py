@@ -13,6 +13,7 @@ decoder) against the greedy plain decoder.
 
 import argparse
 import json
+import sys
 import time
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -147,7 +148,8 @@ def main():
     out.update({"ok": ok_all, "wall_s": time.time() - t_start, "load_end": load_avg()})
     json.dump(out, open(a.out, "w"), indent=1)
     print("N35 sim smoke", "PASS" if ok_all else "FAIL", round(out["wall_s"], 1), "s", flush=True)
+    return 0 if ok_all else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

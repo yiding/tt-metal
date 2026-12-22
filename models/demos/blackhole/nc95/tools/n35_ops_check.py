@@ -100,10 +100,17 @@ def main():
         prompts = [toks[i * 3000: i * 3000 + P] for i in range(a.lanes)]
         state = {}
 
-        def prefill(l, prompt, tag):
+        def prefill(l, prompt, tag, want=None):
             t0, _, nxt = be.prefill(l, prompt, None, True, False)
             state[l] = {"gen": [t0], "drafts": nxt, "p": len(prompt), "prompt": list(prompt)}
-            note(f"prefill {tag}", lane=l, P=len(prompt), prefix=be.last_prefix)
+            pre = be.last_prefix
+            note(f"prefill {tag}", lane=l, P=len(prompt), prefix=pre)
+            mode = pre.get("mode") if isinstance(pre, dict) else getattr(pre, "mode", None)
+            start = pre.get("start") if isinstance(pre, dict) else getattr(pre, "start", None)
+            if want is not None and not (mode == want and start and start % 32 == 0 and start < len(prompt)):
+                out["ok"] = False  # the step must exercise the continuation path it names
+                out.setdefault("wrong_mode", []).append({"step": tag, "lane": l, "want": want, "mode": mode,
+                                                         "start": start})
 
         def step(lanes):
             st = {l: (state[l]["gen"][-1], state[l]["drafts"], state[l]["p"] + len(state[l]["gen"]) - 1, None)
@@ -136,7 +143,7 @@ def main():
             ops.set_pos(l, P)
             ops.mtp_row(l, P - 1, state[l]["gen"][0], t)  # drafter row P-1 = (token P = t0, the kept hidden)
             note("mtp_row", lane=l)
-            prefill(l, prompts[l] + toks[50000:50040], "after mtp_row")
+            prefill(l, prompts[l] + toks[1500:1540], "after mtp_row", want="own")  # an off-grid own continuation
         # rollback for every verify row a, after a pending (folded) commit; then prefill + a step
         for a_ in range(R_):
             for l in range(a.lanes):
@@ -180,7 +187,8 @@ def main():
         note("release (end_turn)", hand_back=be.stats["hand_back"], errors=be.stats["hand_back_errors"],
              rollbacks=cache.stats["rollbacks"])
         out["ok"] &= be.stats["hand_back_errors"] == 0
-        prefill(0, prompts[0] + emitted[1:] + toks[60000:60030], "turn 2")
+        # the next turn continues the delivered history (prompt + every emitted token): an own continuation
+        prefill(0, prompts[0] + emitted + toks[1600:1630], "turn 2", want="own")
         step([0])
     except Exception as e:  # noqa: BLE001 (a miss is the finding)
         out["ok"] = False

@@ -45,6 +45,8 @@ def main():
     ap.add_argument("--conv-len", type=int, default=5000)
     ap.add_argument("--conv-steps", type=int, default=12)
     ap.add_argument("--fronts-n", type=int, default=48)
+    ap.add_argument("--fronts-end", type=int, default=3, help="continuations ending at the source's end (cache-end forms; "
+                                                              "miss check only, no cold reference: each is a ~full-context prefill)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     P = {p["id"]: p["tokens"] for p in json.load(open(a.prompts))}
@@ -207,9 +209,12 @@ def main():
                 base = rng.choice([0, seg, 2 * seg, 32 * rng.randrange(1, 64)] + ([4 * seg] if 4 * seg < rows_max else []))
                 s = min(rows_max - 400, base + (i % 32))
                 cases.append((max(1, s), min(rows_max - 8, s + rng.choice([1, 31, 32, 33, 200, seg - 5, seg + 40]))))
-            for s, Pn in cases:
+            L = min(len(src), rows_max - 8)
+            ends = [(L - seg - 19, L), (L - 300 + 5, L), ((L - 40) // 32 * 32 + 31, L - 9)][: a.fronts_end]
+            for s, Pn in cases + [(s_, P_, ) for s_, P_ in ends]:
                 if Pn > len(src):
                     continue
+                end_case = (s, Pn) in ends
                 m.reset_state(st)
                 m.prefill(src[:s], st, seg=seg, mtp=True)
                 h = st["h_last"]
@@ -218,13 +223,32 @@ def main():
                 t0, g = m.prefill(src[:Pn], st, seg=seg, mtp=True)
                 ttnn.synchronize_device(mesh)
                 s_c = time.time() - tb
-                hc = state_hash(Pn, g, t0)
-                t0c, gc, _ = cold(src[:Pn])
-                dd = diff(state_hash(Pn, gc, t0c), hc)  # row by row (first differing row tile per cache)
                 grid = s % seg == 0
-                if grid and dd:
-                    fail(f"fronts: grid start {s} not bitwise to cold: {dd[:6]}")
-                r = {"start": s, "front": s % 32, "P": Pn, "grid": grid, "t0_equal": t0 == t0c, "diff": dd[:12],
+                bad = []
+                if end_case:  # cache-end forms: the program-cache / L1_SMALL check below only
+                    t0c, dd = None, []
+                else:
+                    hc = state_hash(Pn, g, t0)
+                    t0c, gc, _ = cold(src[:Pn])
+                    hcold = state_hash(Pn, gc, t0c)
+                    dd = diff(hcold, hc)  # row by row (first differing row tile per cache)
+                    # a grid start runs the cold plan's passes for the target. The drafter row s-1 was rewritten here
+                    # by mtp_row (a 32-row pass, not the cold pass's form: N32 row-form dependence), so the MTP caches
+                    # may differ in that row's tile only, and the drafter output g (it attends to that row) may differ;
+                    # every other MTP tile must be bitwise (the hits scenario gates the cache path's drafter bitwise)
+                    mtp_key = f"dsa{len(dsa_states(m, st)) - 1}_"
+                    for k in sorted(hcold):
+                        if hcold[k] == hc.get(k) or k == "g":
+                            continue
+                        if k.startswith(mtp_key):
+                            tiles = {i for cx, cy in zip(hcold[k], hc[k]) for i, (u, v) in enumerate(zip(cx, cy)) if u != v}
+                            if tiles <= {(s - 1) // 32}:
+                                continue
+                        bad.append(k)
+                if grid and bad:
+                    fail(f"fronts: grid start {s} not bitwise to cold: {bad[:6]}")
+                r = {"start": s, "front": s % 32, "P": Pn, "grid": grid, "end": end_case,
+                     "t0_equal": None if end_case else t0 == t0c, "diff": dd[:12],
                      "cont_s": round(s_c, 3),
                      "entries": int(mesh.num_program_cache_entries()), "l1_small": l1s()}
                 out["fronts"].append(r)

@@ -100,3 +100,80 @@ def test_hand_back_errors_counts_log_window(tmp_path):
                                        ("garbage", {})])
 def test_parse_prefix(text, want):
     assert T.parse_prefix(text) == want
+
+
+def _run_turns(tmp_path, monkeypatch, starts, hand_back_line=False):
+    """n35_turns.main against a fake server: completion() answers 4 ids, the fake server log gets one prefill line
+    per request with the given starts (in request order), plus a hand-back failure line if asked"""
+    import json
+
+    prompts = tmp_path / "p.json"
+    prompts.write_text(json.dumps([{"id": "ctx32k", "tokens": _ids(20000)}]))
+    log = tmp_path / "serve.log"
+    log.write_text("")
+    calls = []
+
+    def completion(url, model, p, max_new, temperature, seed=None, stream=False, fields=None):
+        k = len(calls)
+        calls.append(len(p["tokens"]))
+        mode = "cold" if starts[k] == 0 else "lane"
+        with open(log, "a") as f:
+            f.write(f"INFO nc95 prefill: lane 0 slot 0, {len(p['tokens'])} tokens, spec (greedy), seed None, 0.1 s, "
+                    f"prefix {{'mode': '{mode}', 'start': {starts[k]}, 'drafter': 'ok'}}\n")
+            if hand_back_line and k == 0:
+                f.write("ERROR nc95 prefix cache: lane 0 hand-back failed (AssertionError: N29: x); its points are "
+                        "dropped\n")
+        return {"ids": [5, 6, 7, 8], "ttft_s": 0.1, "decode_tok_s": 50.0}
+
+    monkeypatch.setattr(T, "completion", completion)
+    monkeypatch.setattr(T, "hand_back_errors", lambda path, since=0: G.hand_back_errors(path, since, settle_s=0))
+    argv = ["n35_turns", "--prompts", str(prompts), "--out", str(tmp_path / "o.json"), "--convs", "ctx32k",
+            "--turns", str(len(starts)), "--greedy", "--cache", "strict", "--server-log", str(log), "--user-from",
+            "ctx32k", "--user-tokens", "10"]
+    monkeypatch.setattr(sys, "argv", argv)
+    return T.main(), json.loads((tmp_path / "o.json").read_text())
+
+
+def test_turns_main_passes_on_hits(tmp_path, monkeypatch):
+    rc, out = _run_turns(tmp_path, monkeypatch, [0, 16384, 16384])
+    assert rc == 0 and out["hand_back_errors"] == 0
+    assert out["summary"]["ctx32k"]["expected_start"] == [0, 16384, 16384]
+
+
+def test_turns_main_fails_on_a_cold_turn(tmp_path, monkeypatch):
+    rc, out = _run_turns(tmp_path, monkeypatch, [0, 0, 16384])
+    assert rc == 1 and "prefilled from 0" in out["summary"]["ctx32k"]["cache_fail"][0]
+
+
+def test_turns_main_fails_on_hand_back_errors(tmp_path, monkeypatch):
+    rc, out = _run_turns(tmp_path, monkeypatch, [0, 16384, 16384], hand_back_line=True)
+    assert rc == 1 and out["hand_back_errors"] == 1
+
+
+@pytest.mark.parametrize("bad", [False, True])
+def test_serve_gate_fails_on_hand_back_errors(tmp_path, monkeypatch, bad):
+    """n35_serve_gate.main with no checks: the verdict is the hand-back count of its server-log window alone"""
+    import json
+
+    prompts = tmp_path / "p.json"
+    prompts.write_text(json.dumps([{"id": "capital", "tokens": [1, 2, 3], "max_new": 4}]))
+    log = tmp_path / "serve.log"
+    log.write_text("ERROR nc95 prefix cache: lane 0 hand-back failed (before this gate)\n")
+    real_lines = G.log_lines
+
+    def log_lines(path):  # the gate takes its window start (1 line), then its run logs one failure line
+        lines = real_lines(path)
+        if bad and not log_lines.done:
+            log_lines.done = True
+            with open(path, "a") as f:
+                f.write("ERROR nc95 prefix cache: lane 0 hand-back failed (AssertionError: N29: x)\n")
+        return lines
+
+    log_lines.done = False
+    monkeypatch.setattr(G, "log_lines", log_lines)
+    monkeypatch.setattr(G, "wait_health", lambda url, timeout: 0.0)
+    out = tmp_path / "g.json"
+    monkeypatch.setattr(sys, "argv", ["n35_serve_gate", "--prompts", str(prompts), "--out", str(out), "--server-log",
+                                      str(log), "--checks"])
+    assert G.main() == (1 if bad else 0)
+    assert json.loads(out.read_text())["hand_back_errors"] == (1 if bad else 0)

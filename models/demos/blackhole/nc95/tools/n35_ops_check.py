@@ -45,18 +45,18 @@ def main():
     os.environ["NC95_VLLM_PREFIX_CACHE"] = "1"  # the backend builds the cache (and warms the rollback) as served
 
     from models.demos.blackhole.nc95.tools.common import load_avg
-    from models.demos.blackhole.nc95.tools.nc95_vllm import NC95DeviceBackend
     from models.demos.blackhole.nc95.tt import runtime as R
-    from models.demos.blackhole.nc95.tt.decode import SPEC_DEPTH
-    from models.demos.blackhole.nc95.tt.model import NC95Device
-    from models.demos.blackhole.nc95.tt.prefix_store import gdp_states, settle
-
-    import ttnn
 
     toks = next(c for c in json.load(open(CORPUS)) if c["id"] == "long")["tokens"]
     P = a.prompt_len
     out = {"args": vars(a), "load_start": load_avg(), "steps": [], "rollbacks": [], "ok": True}
-    mesh = R.open_mesh(a.tp)
+    mesh = R.open_mesh(a.tp)  # sets the TP before any module imports contracts (as n34_card_gate does)
+    import ttnn
+
+    from models.demos.blackhole.nc95.tools.nc95_vllm import NC95DeviceBackend
+    from models.demos.blackhole.nc95.tt.decode import SPEC_DEPTH
+    from models.demos.blackhole.nc95.tt.model import NC95Device
+    from models.demos.blackhole.nc95.tt.prefix_store import gdp_states, settle
     t_all = time.time()
 
     def host(t):

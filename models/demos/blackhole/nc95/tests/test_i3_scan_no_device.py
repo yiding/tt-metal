@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """I3 stage A without a device: kernels/samp_scan.h compiled for the host against samp.h's exact row test (Row::pass)
-and head_argmax's key rule, and the switches' defaults / defines."""
+and head_argmax's key rule, and the switches (default on) with their defines."""
 
 import re
 import subprocess
@@ -61,15 +61,32 @@ def test_prefilter_never_drops(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["head_sample", "head_argmax"])
-def test_switches_default_off(name, monkeypatch):
+def test_switches(name, monkeypatch):
+    """default on; NC95_SAMPLE_LIST=0 NC95_SCAN_LOOP=0 = no define (the pre-I3 kernel); each switch acts alone"""
     import importlib
 
-    for v in ("NC95_SAMPLE_LIST", "NC95_SCAN_LOOP", "NC95_SAMPLE_ZONES"):
-        monkeypatch.delenv(v, raising=False)
-    m = importlib.reload(importlib.import_module(f"models.demos.blackhole.nc95.tt.fused.{name}"))
-    assert not m.LOOP and not m.ZONES and not getattr(m, "LIST", False)
-    if name == "head_sample":
-        assert m._defines() == []
+    mod = importlib.import_module(f"models.demos.blackhole.nc95.tt.fused.{name}")
+
+    def load(**env):
+        for v in ("NC95_SAMPLE_LIST", "NC95_SCAN_LOOP", "NC95_SAMPLE_ZONES", "NC95_SAMPLE_LIST_CAP"):
+            monkeypatch.delenv(v, raising=False)
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        m = importlib.reload(mod)
+        assert not m.ZONES
+        return m, dict(m._defines()) if name == "head_sample" else None
+
+    try:
+        m, d = load()
+        assert m.LOOP and (d is None or d == {"SAMP_LIST": "64", "SAMP_LOOP": "1"})
+        m, d = load(NC95_SAMPLE_LIST="0", NC95_SCAN_LOOP="0")
+        assert not m.LOOP and not d and not getattr(m, "LIST", False)
+        m, d = load(NC95_SCAN_LOOP="0")
+        assert not m.LOOP and (d is None or d == {"SAMP_LIST": "64"})
+        m, d = load(NC95_SAMPLE_LIST="0")
+        assert m.LOOP and (d is None or d == {"SAMP_LOOP": "1"})
+    finally:
+        load()
 
 
 def test_i3_code_only_under_defines():

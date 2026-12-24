@@ -26,7 +26,9 @@ FP32 = ttnn.float32
 CORES = int(os.environ.get("NC95_ARGMAX_CORES", "64"))
 BATCH = int(os.environ.get("NC95_ARGMAX_BATCH", "8"))
 MAX_ROWS = 16
-LOOP = os.environ.get("NC95_SCAN_LOOP", "0") != "0"  # I3 stage A (default off): the block prefilter scan
+# I3 stage A: the block prefilter scan (kernels/samp_scan.h), on by default; NC95_SCAN_LOOP=0 = the pre-I3 scan (and
+# head_sample's), the same pairs
+LOOP = os.environ.get("NC95_SCAN_LOOP", "1") != "0"
 ZONES = os.environ.get("NC95_SAMPLE_ZONES", "0") != "0"  # measurement only
 
 

@@ -29,11 +29,13 @@ FP32 = ttnn.float32
 CORES = int(os.environ.get("NC95_SAMPLE_CORES", "64"))
 BATCH = int(os.environ.get("NC95_SAMPLE_BATCH", "8"))
 COLS = 16
-# I3 stage A (default off): keep the slice's kept (column, weight) pairs of the first pass and draw from them instead of
-# rescanning the slice. The same integers: a full list (LIST_CAP) falls back to a rescan past its last column.
-LIST = os.environ.get("NC95_SAMPLE_LIST", "0") != "0"
+# I3 stage A, both on by default (bitwise the same integers either way); off = the pre-I3 kernel, line for line:
+#   NC95_SAMPLE_LIST=0: the draw rescans the slice instead of walking the kept (column, weight) pairs of the first pass
+#     (up to NC95_SAMPLE_LIST_CAP per row and core; past a full list it rescans from the last listed column)
+#   NC95_SCAN_LOOP=0: no block prefilter in the scans (kernels/samp_scan.h); the same switch turns head_argmax's off
+LIST = os.environ.get("NC95_SAMPLE_LIST", "1") != "0"
 LIST_CAP = int(os.environ.get("NC95_SAMPLE_LIST_CAP", "64"))
-LOOP = os.environ.get("NC95_SCAN_LOOP", "0") != "0"  # the block prefilter scan (kernels/samp_scan.h; head_argmax too)
+LOOP = os.environ.get("NC95_SCAN_LOOP", "1") != "0"
 ZONES = os.environ.get("NC95_SAMPLE_ZONES", "0") != "0"  # measurement only
 
 

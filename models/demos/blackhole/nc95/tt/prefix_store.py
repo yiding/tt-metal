@@ -566,6 +566,7 @@ class Transfers:
         t0 = time.perf_counter()
         sg, pl = self.staging, image.tensors
         assert pl.chunk == sg.chunk, (pl.chunk, sg.chunk)
+        tv = 0.0  # NC95_PREFIX_VERIFY time, left out of the restore timing (as for a save)
         pairs = [kv_rows.Pair(s["kvp"], s["ik"]) for s in states]
         for i, (hk, hi, lo, n) in enumerate(pl.chunks):
             b = sg.pairs[i % 2]
@@ -574,9 +575,13 @@ class Transfers:
             self._h2d_all(hk, b.kv)
             self._h2d_all(hi, b.ik)
             if VERIFY:
+                t1 = time.perf_counter()
                 self._verify("restore", b, min(n, image.rows - lo), lo, (hk, hi))
+                tv += time.perf_counter() - t1
             kv_rows.run([kv_rows.Job(b, j * sg.chunk, p, lo, n) for j, p in enumerate(pairs)])
         for h, t in zip(pl.small, [t for s in states for t in (s["k"], s["v"])], strict=True):
             self._h2d_all(h, t)
         ttnn.synchronize_device(self.mesh)
-        self.timings.append(("kv_rows_h2d", image.nbytes, time.perf_counter() - t0))
+        self.timings.append(("kv_rows_h2d", image.nbytes, time.perf_counter() - t0 - tv))
+        if VERIFY:
+            self.timings.append(("kv_rows_verify", 0, tv))

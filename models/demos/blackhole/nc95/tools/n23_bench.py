@@ -134,8 +134,11 @@ def run_b1(m, st, prompts, arms, a, params_for):
 
 
 def run_b2(m, states, arms, a, P, params_for):
+    from models.demos.blackhole.nc95.tt import lanes as L
     from models.demos.blackhole.nc95.tt.lanes import LaneDriver
 
+    if a.ignore_eos:
+        L.EOS = -1  # no token ends a request (as n13_open131k)
     res = {}
     for arm in arms:
         k = depth_of(arm)

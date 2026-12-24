@@ -223,3 +223,48 @@ def test_failed_lane_spill_keeps_no_stale_base():
     assert (dB.mode, dB.start) == ("lane", 256)
     b = c.kv_base[0]
     assert b is None or (b[0].stored and b[0].tensors is not None)
+
+
+def test_identical_history_keeps_its_newest_points_on_the_host():
+    """c1 servet (2026-12-24): two chats with the same tokens alternate on one lane, then a short prompt takes it. The
+    second chat's prompt / turn points already exist (the first chat's, spilled to the host), so PrefixCache._save
+    adds no lane point; the short prompt's release has nothing to spill and the newest points stay reachable."""
+    ops, c = _cache(lanes=1)
+    doc = _toks(1100, 80)
+    A = doc + _toks(37, 81)
+    emA, _ = _turn(ops, c, 0, A, 20)
+    _, d = _turn(ops, c, 0, A, 20)  # the same prompt: the lane's own prompt point is not < P; lane mode at the grid
+    assert (d.mode, d.start) == ("lane", 1024)
+    A2 = A + emA + _toks(15, 82)
+    _turn(ops, c, 0, A2, 20)
+    _turn(ops, c, 0, A2, 20)
+    newest = max(e.point.h for e in c.store.entries.values())
+    _turn(ops, c, 0, _toks(22, 83), 5)
+    top = [e for e in c.store.entries.values() if e.point.h == newest]
+    assert top and all(e.point.where == "host" and e.kv is not None and e.kv.tensors is not None for e in top)
+    _, _, d = c.prefill(0, A2 + _toks(5, 84), mtp=True)  # the newest chat's next prompt: its prompt point, host
+    assert (d.mode, d.start) == ("host", len(A2))
+
+
+@pytest.mark.parametrize("why", ["overshoot_no_snapshot", "plain_steps"])
+def test_dropped_continuation_still_spills_the_points_up_to_the_prompt(why):
+    """end_turn without a usable continuation (overshoot past the last snapshot; nc95_vllm_core.hand_back keep=False
+    for plain / ahead steps) keeps the points up to the prompt on the lane with no LaneState. When another history
+    takes the lane they are spilled (were dropped before 2026-12-24: the docstring's "they stay" held only until then)."""
+    ops, c = _cache(lanes=1)
+    A = _toks(700, 90)
+    t0, _, _ = c.prefill(0, A, mtp=True)
+    gen = [t0] + [5000 + i for i in range(9)]
+    if why == "overshoot_no_snapshot":
+        ops.decode(0, gen[1:], True)
+        c.end_turn(0, gen[:6], gen, None)
+    else:
+        ops.decode(0, gen[1:], True)
+        c.end_turn(0, gen, gen + [gen[-1]], None)
+    assert c.lanes[0] is None
+    kept = sorted(e.point.h for e in c.store.lane_points(0))
+    assert kept and max(kept) == len(A)
+    _turn(ops, c, 0, _toks(90, 91), 2)  # another history takes the lane
+    assert all(e.point.where == "host" for e in c.store.entries.values() if e.point.h in kept)
+    _, _, d = c.prefill(0, A + _toks(20, 92), mtp=True)
+    assert (d.mode, d.start) == ("host", len(A))

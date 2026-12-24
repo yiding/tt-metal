@@ -285,9 +285,11 @@ class PrefixCache:
 
     def _release_lane(self, lane: int):
         """the lane takes another history: spill its points (one KV image) or drop them"""
-        L, st = self.lanes[lane], self.store
+        st = self.store
         mine = st.lane_points(lane)
-        if mine and self.spill and L is not None and max(e.point.h for e in mine) >= self.min_host:
+        # no LaneState (end_turn dropped the continuation: overshoot without a snapshot, plain / ahead steps) still
+        # leaves the points up to the prompt valid (_drop_lane_above(P) lowered the mark): spill them too
+        if mine and self.spill and max(e.point.h for e in mine) >= self.min_host:
             rows = max(e.point.h for e in mine)
             base = self.kv_mark(lane)
             kv = self.ops.save_kv(lane, rows) if base is None else self.ops.save_kv(lane, rows, base=base)

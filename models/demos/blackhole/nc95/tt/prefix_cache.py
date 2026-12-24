@@ -120,10 +120,20 @@ class PrefixCache:
         N35: the retry after a failed cached prefill). Returns (t0, g_last, Decision); the decision is also kept as
         last_decision before any device work (the caller's view when this raises)."""
         tokens = [int(t) for t in tokens]
-        P = len(tokens)
         self.last_decision = None  # a raise before the decision must not show the previous request's
         d = Decision("cold", 0) if cold else self.decide(lane, tokens, mtp)
         self.last_decision = d
+        try:
+            return self._prefill_from(lane, tokens, mtp, params, d)
+        except BaseException:
+            # the lane's rows and GDP state are unknown after a raise (a pass may have stopped part way; rows below
+            # the lane's points may be rewritten: a lane-mode / own front tile, the drafter row start-1): none of its
+            # points may be spilled later, whether or not the caller runs drop_failed (a cold failure is not retried)
+            self.forget(lane)
+            raise
+
+    def _prefill_from(self, lane: int, tokens, mtp: bool, params, d: Decision):
+        P = len(tokens)
         ops, store = self.ops, self.store
         if d.mode in ("host", "cold"):
             if d.entry is not None:
@@ -225,6 +235,8 @@ class PrefixCache:
             if k is not None and e.pins == 0:
                 self.store._drop(k)
                 dropped = True
+            elif k is None and e.point.where == f"lane:{lane}":
+                dropped = True  # this lane's point, already dropped by prefill's failure cleanup (forget)
         self.forget(lane)
         return dropped
 

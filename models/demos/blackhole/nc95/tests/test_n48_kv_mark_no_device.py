@@ -268,3 +268,71 @@ def test_dropped_continuation_still_spills_the_points_up_to_the_prompt(why):
     assert all(e.point.where == "host" for e in c.store.entries.values() if e.point.h in kept)
     _, _, d = c.prefill(0, A + _toks(20, 92), mtp=True)
     assert (d.mode, d.start) == ("host", len(A))
+
+
+class _Boom(RuntimeError):
+    pass
+
+
+def _failing_prefill(ops, after_hooks=1, smash_below=0):
+    """FakeOps.prefill that raises part way: after `after_hooks` grid saves (rows and GDP written up to there), first
+    overwriting `smash_below` rows below the pass's start (a lane-mode / own front tile or drafter row rewritten)"""
+    real = ops.prefill
+
+    def prefill(lane, tokens, mtp, params, hook):
+        n = [0]
+        s = ops.st[lane]
+        start = s["pos"]
+
+        def h(b):
+            hook(b)
+            n[0] += 1
+            if n[0] >= after_hooks:
+                for r in range(max(0, start - smash_below), start):
+                    s["kv"][r] = -1
+                    if r < len(s["dr"]):
+                        s["dr"][r] = -1
+                raise _Boom("pass failed")
+
+        return real(lane, tokens, mtp, params, h)
+
+    ops.prefill = prefill
+    return real
+
+
+@pytest.mark.parametrize("vllm_path", [False, True])
+@pytest.mark.parametrize("case", ["cold", "lane_smash", "own_smash"])
+def test_a_failed_prefill_leaves_no_lane_point_to_spill(case, vllm_path):
+    """1bdfac71 spills a lane without a LaneState. A prefill that raises part way must leave nothing a later release
+    could spill with overwritten rows: PrefixCache.prefill forgets the lane on any raise (a cold failure is not
+    retried by nc95_vllm, so drop_failed does not run there). Cases: cold over another history (grid points of the
+    failed pass were saved), lane mode and own mode with rows below the pass start rewritten before the raise."""
+    ops, c = _cache(lanes=1)
+    x = _toks(300, 100)
+    X = x + _toks(60, 101)
+    emX, _ = _turn(ops, c, 0, X, 6)
+    if case == "cold":
+        Y = _toks(500, 102)
+    elif case == "lane_smash":
+        Y = x + _toks(400, 103)  # lane mode at grid 256: X's points above are spilled first
+    else:
+        Y = X + emX + _toks(400, 104)  # own continuation of X
+    real = _failing_prefill(ops, after_hooks=1, smash_below=0 if case == "cold" else 40)
+    with pytest.raises(_Boom):
+        c.prefill(0, Y, mtp=True)
+    d = c.last_decision
+    assert d.mode == {"cold": "cold", "lane_smash": "lane", "own_smash": "own"}[case]
+    if vllm_path and d.mode != "cold":
+        c.drop_failed(0, d)
+    ops.prefill = real
+    assert c.store.lane_points(0) == [] and c.lanes[0] is None and c.kv_base[0] is None
+    n_saves = sum(1 for x_ in ops.calls if x_[0] == "save_kv")
+    ops.reset(0)  # nc95_vllm resets the lane after a failure
+    _turn(ops, c, 0, _toks(90, 105), 2)  # another history takes the lane: nothing of the failed lane to spill
+    assert sum(1 for x_ in ops.calls if x_[0] == "save_kv") == n_saves
+    for e in c.store.entries.values():  # every stored image holds its points' tokens (FakeOps rows are tokens)
+        if e.kv is not None:
+            assert -1 not in e.kv.tensors[0][: e.point.h]
+            assert -1 not in e.kv.tensors[1][: max(0, e.point.h - 1)]
+    _, _, d2 = c.prefill(0, X + emX + _toks(5, 106), mtp=True)  # X again: FakeOps checks the rows it restores
+    assert d2.mode in ("host", "cold")

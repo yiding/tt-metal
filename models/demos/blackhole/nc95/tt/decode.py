@@ -27,6 +27,7 @@ import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt import dsa as _dsa
+from models.demos.blackhole.nc95.tt import grammar
 from models.demos.blackhole.nc95.tt import residency as RS
 from models.demos.blackhole.nc95.tt.dsa import DevPos, ceil32
 from models.demos.blackhole.nc95.tt.ops import DRAM
@@ -460,7 +461,7 @@ class SpecDecoder:
         ctl.advance(pair)
 
     # N23 sampled units (device accept only): the draw, the rejection accept and the drafts' laws on the device
-    def _verify_s(self, Sp):
+    def _verify_s(self, Sp, masked=False):
         from models.demos.blackhole.nc95.tt.fused import gdp_commit, head_sample
 
         m, ctl, sc = self.m, self.ctl, self.sctl
@@ -468,7 +469,8 @@ class SpecDecoder:
             h = m.forward_x(self.vin.x, self.st, self.vin.devpos(self.key_ar, Sp))
         ttnn.copy(h, self.Hv)
         pos = [self.vin.pos_i[0]]
-        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, 1, self.R, self.k, probe=True, qbase=sc.qbase)
+        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, 1, self.R, self.k, probe=True, qbase=sc.qbase,
+                                     masked=masked)
         ctl.accept(pair)
         sc.accept(st)
         res = head_sample.residual(lg, pair, sc.sp, ctl.drafts, m.vocab_ar, pos, B=1, R=self.R, K=self.k, qc=sc.qcache,
@@ -500,9 +502,9 @@ class SpecDecoder:
         ttnn.copy(g, self.Hc)
         return self._pick_s(g, True)
 
-    def _step_units_s(self, Sp):
+    def _step_units_s(self, Sp, masked=False):
         ctl, emb = self.ctl, self.emb
-        self._verify_s(Sp)
+        self._verify_s(Sp, masked)
         emb.lookup(ctl.idx_d, self.din.x)
         pair = self._draft_s(Sp)
         for _ in range(self.k - 1):
@@ -511,7 +513,7 @@ class SpecDecoder:
         emb.lookup(ctl.idx_v, self.vin.x)
         ctl.advance(pair)
 
-    def _step_sampled(self, t0, drafts, p, params):
+    def _step_sampled(self, t0, drafts, p, params, masks=None):
         """step() under sampling params (N23): device accept path, sampled units; one record read per unit (stage 1)
         or per step (stage 2, NC95_SPEC_EMB)."""
         m, k, R, ctl, sc = self.m, self.k, self.R, self.ctl, self.sctl
@@ -527,24 +529,29 @@ class SpecDecoder:
                 self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
         else:
             self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
-        if fresh:  # the device's drafts are not this step's draws
+        cmp = drafts if masks is None else grammar.cap(drafts, masks)
+        if cmp != drafts:  # N53: a row whose allowed set is unknown must not be reached
+            ctl.set_drafts([cmp])
+            sc.invalidate()
+        elif fresh:  # the device's drafts are not this step's draws
             ctl.set_drafts([drafts])
             if not sc.keep(0, drafts, params, p):  # N45b: unless the shared slots hold exactly their laws
                 sc.invalidate()  # point-mass accept for them
         Sp = step_bucket(p + R, self.smax)
-        if self.use_trace and not self._s_ran and (("step_s" if emb else "verify_s"), Sp) not in self.traces:
+        kind, masked = grammar.step_kind(self, "step_s" if emb else "verify_s", Sp, masks, R)
+        if self.use_trace and not self._s_ran and (kind, Sp) not in self.traces:
             m.release_traces()  # new sampled units: their first (eager) runs happen with no trace alive (once: the
             # release clears warm, so releasing on every uncaptured step would keep the units eager forever)
         self._enter(Sp)
         if emb:
-            self._exec(("step_s", Sp), lambda: self._step_units_s(Sp))
+            self._exec((kind, Sp), lambda: self._step_units_s(Sp, masked))
             rec = ctl.read()
             tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
             nxt = [int(t) for t in ctl.picked(rec, k)[0]]
             t1 = t2 = t3 = time.time()
             self._dev_next = (int(tgt[a]), tuple(nxt), int(p) + a + 1)
         else:
-            self._exec(("verify_s", Sp), lambda: self._verify_s(Sp))
+            self._exec((kind, Sp), lambda: self._verify_s(Sp, masked))
             rec = ctl.read()
             tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
             t1 = time.time()
@@ -647,19 +654,27 @@ class SpecDecoder:
             out.append(tok)
         return out
 
-    def step(self, t0, drafts, p, params=None):
+    def step(self, t0, drafts, p, params=None, masks=None):
         """N29: the GDP states settled (pending commits of other decoders materialized) around _step"""
         from models.demos.blackhole.nc95.tt import gdp
 
         gdp.settle(self.gdp, keep=self.ctl if self.fold else None)
-        out = self._step(t0, drafts, p, params)
+        out = self._step(t0, drafts, p, params, masks)
         if self.fold:
             gdp.mark_pending(self.ctl, [self.gdp])
         return out
 
-    def _step(self, t0, drafts, p, params=None):
+    def _step(self, t0, drafts, p, params=None, masks=None):
         """One speculative step; returns (emitted tokens, next drafts). params (N23): sampling.SamplingParams; not
-        greedy -> the sampled step (rejection sampling on the device; device accept path and device params only)."""
+        greedy -> the sampled step (rejection sampling on the device; device accept path and device params only).
+        masks (N53): the allowed sets of the k + 1 verify rows (tt/grammar row values), greedy or sampled: the sampled
+        step with the mask program."""
+        if masks is not None:
+            from models.demos.blackhole.nc95.tt.sampling import GREEDY
+
+            params = GREEDY if params is None else params
+            assert self.dev and (params.greedy or params.device_ok), ("masked decode needs NC95_SPEC_DEV", params)
+            return self._step_sampled(t0, drafts, p, params, masks)
         if params is not None and not params.greedy:
             assert self.dev and params.device_ok, ("sampled speculative decode needs NC95_SPEC_DEV and device params", params)
             return self._step_sampled(t0, drafts, p, params)

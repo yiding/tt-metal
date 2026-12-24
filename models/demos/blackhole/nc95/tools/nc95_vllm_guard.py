@@ -13,7 +13,8 @@ server process imports that module when the plugin reads the model class (its co
 
 What every nc95 launch refuses (:func:`frontend_request_refusal`):
 
-* **structured outputs** (json, json_object, regex, choice, grammar, structural_tag): no path applies a grammar yet.
+* **structured outputs** (json, json_object, regex, choice, grammar, structural_tag) while the port does not declare
+  ``supports_device_grammar`` (:func:`grammar_is_served`; the model side of N53 is in tt/grammar.py).
   On an MTP launch the plugin's speculative admission refuses them first (argmax_ids serves no grammar); with MTP off
   they would reach the adapter as deferred device sampling, which it does not declare (an engine stop).
 * **non-text input** (images, audio: a multimodal engine input): the port is text only (no vision tower is loaded);
@@ -70,9 +71,16 @@ def launch_is_served_here(config: Any) -> bool:
     return any(ARCHITECTURE in str(name) for name in names)
 
 
+def grammar_is_served() -> bool:
+    """N53: whether this port declares the plugin's device grammar capability (then nothing here refuses a grammar)"""
+    from models.demos.blackhole.nc95.tools import nc95_vllm_core
+
+    return bool(nc95_vllm_core.BASE_CAPABILITIES.get("supports_device_grammar", False))
+
+
 def structured_output_refusal(params: Any) -> str | None:
     so = getattr(params, "structured_outputs", None)
-    if so is None:
+    if so is None or grammar_is_served():
         return None
     kinds = [k for k in ("json", "json_object", "regex", "choice", "grammar", "structural_tag")
              if getattr(so, k, None) not in (None, False)]

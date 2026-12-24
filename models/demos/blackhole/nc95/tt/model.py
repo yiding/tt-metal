@@ -217,6 +217,7 @@ class NC95Device:
         self.lanes = LANES if lanes is None else int(lanes)
         if self.lanes > 1 and max_ctx > LANE_MAX_CTX:
             raise ValueError(f"nc95: {self.lanes} lanes allow at most {LANE_MAX_CTX} context per lane (asked {max_ctx})")
+        self.mask_table = None  # N53 (open_masks)
         self.decoders = []  # traced decoders on this model (tt/decode.py); see release_traces
         self.evict_log = []  # N33: embedding release / upload records around prefills (addresses, moved, recaptured)
         self.mesh = mesh
@@ -861,10 +862,21 @@ class NC95Device:
         return self.ops.cc.all_gather(pair, dim=0, memory_config=DRAM)
 
     # ------------------------------------------------------------------------------------------------ sampling (N23)
-    def head_pair(self, h):
+    def open_masks(self, slots: int | None = None):
+        """N53: allocate the grammar mask table (tt/grammar.MaskTable) once, before any trace capture. A model that never
+        calls this has no table and runs no masked step."""
+        from models.demos.blackhole.nc95.tt import grammar
+
+        if self.mask_table is None:
+            self.mask_table = grammar.MaskTable(self.mesh, self.d.vocab, self.tp, slots or grammar.SLOTS)
+        return self.mask_table
+
+    def head_pair(self, h, masked=False):
         """the LM head logits fp32 [1, 1, T, V/tp] (kept for the sampler) and the gathered greedy pairs [tp, 1, T, 2]
-        (head_top1's, same programs)"""
+        (head_top1's, same programs). masked (N53): the logits under the mask table's current row index"""
         lg = self.ops.linear(h, self.W["head"], dtype=ttnn.float32)
+        if masked:
+            self.mask_table.apply(lg)
         if HEAD_ARGMAX_FUSED and int(tuple(lg.shape)[-2]) <= 16:
             from models.demos.blackhole.nc95.tt.fused import head_argmax
 
@@ -878,11 +890,12 @@ class NC95Device:
     def gather0(self, t):
         return t if self.tp == 1 else self.ops.cc.all_gather(t, dim=0, memory_config=DRAM)
 
-    def sample_rows(self, h, sp, drafts, pos, B, R, K, draft=False, probe=False, qc=None, qbase=0):
+    def sample_rows(self, h, sp, drafts, pos, B, R, K, draft=False, probe=False, qc=None, qbase=0,
+                    masked=False):
         """head + head_sample.rows: (lg, gathered pairs, gathered sample rows [tp, 1, T, 16])"""
         from models.demos.blackhole.nc95.tt.fused import head_sample
 
-        lg, pair = self.head_pair(h)
+        lg, pair = self.head_pair(h, masked)
         st = head_sample.rows(lg, pair, sp, drafts, self.vocab_ar, pos, B=B, R=R, K=K, draft=draft, probe=probe, qc=qc,
                               qbase=qbase)
         return lg, pair, self.gather0(st)

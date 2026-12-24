@@ -1,0 +1,423 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N53 no-device tests: grammar masks (tt/grammar.py: rows, cap, slot cache, trace kind), the masked law of a speculative
+step on the host mirror, and the adapter's deferred decode (tools/nc95_vllm_core.py) against a fake device and vLLM's
+step rules: structured, mixed, thinking, narrow and host-sampled steps.
+
+    PYTHONPATH=$PWD python -m pytest models/demos/blackhole/nc95/tests/test_n53_grammar_no_device.py
+"""
+
+from __future__ import annotations
+
+import random
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from models.demos.blackhole.nc95.tests import test_vllm_core_no_device as base
+from models.demos.blackhole.nc95.tests.test_vllm_core_no_device import K, V, FakeDevice, FakeRunner, Req, fake_types  # noqa: F401
+from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
+from models.demos.blackhole.nc95.tools import nc95_vllm_guard as guard
+from models.demos.blackhole.nc95.tt import grammar as GR
+from models.demos.blackhole.nc95.tt import sampling as S
+
+
+def pack(allowed, vocab=V):
+    b = np.zeros(vocab, dtype=bool)
+    b[list(allowed)] = True
+    return np.packbits(b, bitorder="little").view(np.int32).copy()
+
+
+# ------------------------------------------------------------------------------------------------ rows and cap
+def test_words_and_allows():
+    m = pack([0, 31, 32, 63])
+    assert GR.as_words(m, V).tolist() == m.tolist() and [GR.allows(m, t) for t in (0, 1, 31, 32, 62, 63)] == [1, 0, 1, 1, 0, 1]
+    assert GR.as_words(np.full(2, -1, np.int32), V) is None and GR.allows(None, 5)
+    assert GR.as_words(torch.from_numpy(m), V).tolist() == m.tolist()
+    with pytest.raises(AssertionError):
+        GR.as_words(m, 2 * V)
+    x = GR.mask_logits(torch.arange(V).float(), m)
+    assert torch.isfinite(x).nonzero().reshape(-1).tolist() == [0, 31, 32, 63]
+
+
+def test_cap():
+    U, m = GR.UNKNOWN, pack([5, 6])
+    assert GR.cap([5, 6], [None, m, None]) == [5, 6]
+    assert GR.cap([5, 6], [m, U, U]) == [GR.NO_TOKEN, 6]  # nothing known after row 0
+    assert GR.cap([5, 6], [m, None, U]) == [5, GR.NO_TOKEN]
+    assert GR.cap([7, 6], [m, U, U]) == [7, 6]  # the draft is not allowed: rejected anyway, its law is kept
+    assert GR.cap([5, 7], [m, m, U]) == [5, 7]
+    with pytest.raises(AssertionError):
+        GR.cap([5, 6], [U, U, U])
+
+
+# ------------------------------------------------------------------------------------------------ slot cache
+def test_slot_cache_lru_and_pins():
+    wrote = {}
+    c = GR.SlotCache(3, lambda s, r: wrote.__setitem__(s, r.copy()))
+    m = [pack([i]) for i in range(8)]
+    a = c.assign([m[0], None, m[1], m[0]])
+    assert a[1] is None and a[0] == a[3] != a[2] and c.stats["uploads"] == 2
+    b = c.assign([m[2], m[0]])  # 0 used again: 1 is the oldest
+    assert b[1] == a[0] and len(wrote) == 3
+    e = c.assign([m[3], m[0].copy()])
+    assert e == [a[2], a[0]] and c.stats["evictions"] == 1 and (wrote[e[0]] == m[3]).all()
+    # a full table of rows in one step, every set of it kept whatever the order
+    for _ in range(200):
+        rows = [m[i] for i in random.sample(range(8), 3)]
+        got = c.assign(rows)
+        assert len(set(got)) == 3 and all((wrote[s] == r).all() for s, r in zip(got, rows))
+    with pytest.raises(ValueError, match="3 slots"):
+        c.assign(m[:4])
+
+
+def test_slot_cache_failed_upload():
+    bad = [True]
+
+    def up(s, r):
+        if bad[0]:
+            raise RuntimeError("write")
+
+    c = GR.SlotCache(1, up)
+    with pytest.raises(RuntimeError):
+        c.assign([pack([1])])
+    bad[0] = False
+    assert c.assign([pack([1])]) == [0] and c.assign([pack([2])]) == [0]
+
+
+def test_step_kind():
+    """plain steps keep their own trace; they borrow a live masked trace (no row masked) only without one of their own"""
+    log = []
+    tab = SimpleNamespace(set_rows=lambda r: log.append(list(r)), warmed={3})
+    d = SimpleNamespace(traces={}, use_trace=True, m=SimpleNamespace(mask_table=None, release_traces=lambda: log.append("rel")))
+    assert GR.step_kind(d, "step_s", 64, None, 3) == ("step_s", False)  # no table at all
+    with pytest.raises(AssertionError):
+        GR.step_kind(d, "step_s", 64, [None] * 3, 3)
+    d.m.mask_table = tab
+    m = pack([1])
+    assert GR.step_kind(d, "step_s", 64, [m, None, GR.UNKNOWN], 3) == ("step_sm", True) and log == [[m, None, None]]
+    d.traces = {("step_sm", 64): 1}
+    assert GR.step_kind(d, "step_s", 64, None, 3) == ("step_sm", True) and log[-1] == []
+    assert GR.step_kind(d, "step_s", 128, None, 3) == ("step_s", False)
+    d.traces[("step_s", 64)] = 1
+    assert GR.step_kind(d, "step_s", 64, None, 3) == ("step_s", False)
+    GR.step_kind(d, "step_s", 64, [m] * 6, 6)  # a row count whose program never ran: no trace may be alive
+    assert log[-1] == "rel"
+
+
+# ------------------------------------------------------------------------------------------------ the law
+def chi2(counts, p):
+    n, keep = counts.sum(), p > 0
+    assert counts[~keep].sum() == 0  # no token outside the set
+    e = p[keep] * n
+    return float(((counts[keep] - e) ** 2 / e).sum()), int(keep.sum()) - 1
+
+
+@pytest.mark.parametrize("capped", [False, True])
+def test_masked_spec_law(capped):
+    """unmasked draft laws, masked target rows (the device's step on -inf logits): the first emitted token follows the
+    masked law, the second its own given the first; a capped draft (NO_TOKEN) leaves the plain masked draw"""
+    rng, V0, prm = np.random.default_rng(3), 64, S.SamplingParams(temperature=1.0, min_p=0.005)
+    lg = [torch.from_numpy(rng.normal(0, 1.5, V0)).float() for _ in range(2)]
+    ok = [np.unique(rng.integers(0, V0, 25)) for _ in range(2)]
+    Wp = [S.weights_t(GR.mask_logits(x, pack(o, V0)), prm) for x, o in zip(lg, ok)]
+    Wq = S.weights_t(lg[0] + torch.from_numpy(rng.normal(0, 0.7, V0)).float(), prm)
+    n1, n2 = np.zeros(V0), np.zeros(V0)
+    for i in range(12000):
+        d, _, _ = S.draft_mirror(Wq, i, 9, 0, 2, 1)
+        if capped:
+            W0 = np.append(Wp[0], 0)  # column V0: the id no logit has
+            assert not S.accept_test(S.hash32(i, 9, S.tag(S.DOM_ACC, 0)), int(W0[V0]), int(W0.sum()), None, None)
+            R = S.residual_weights(W0, None, int(W0.sum()), 0, V0)[:V0]
+            assert (R == Wp[0]).all()
+            em = [S.sample_mirror(R, i, 9, 0, 2, 1, "res")[0]]
+        else:
+            em, _ = S.spec_mirror(Wp, [Wq], [d], i, 8, 2, 1)
+        n1[em[0]] += 1
+        if len(em) > 1:
+            n2[em[1]] += 1
+    for n, x, o in ((n1, lg[0], ok[0]), (n2, lg[1], ok[1])):
+        if n.sum():
+            c, df = chi2(n, S.exact_probs(GR.mask_logits(x, pack(o, V0)), prm).numpy())
+            assert c < df + 4.5 * (2 * df) ** 0.5, (c, df)
+    assert capped or n2.sum() > 500
+
+
+# ------------------------------------------------------------------------------------------------ the adapter
+def order_logits(t):
+    """logits whose masked argmax is `gtruth`: t, else the next allowed id"""
+    return -((torch.arange(V) - t) % V).float()
+
+
+def gtruth(hist, seed, mask, eos_every=0):
+    t = base.truth(hist, seed, eos_every)
+    return t if mask is None else int(GR.mask_logits(order_logits(t), mask).argmax())
+
+
+class GDevice(FakeDevice):
+    grammar = True
+
+    def prefill(self, lane, prompt, params, spec, logits):
+        t0, lg, nxt = super().prefill(lane, prompt, params, spec, logits)
+        return t0, None if lg is None else order_logits(int(lg.argmax())), nxt
+
+    def spec_step(self, steps, masks=None):
+        self.log.append(("spec", tuple(sorted(steps)), tuple(sorted(masks or ()))))
+        out = {}
+        for lane, (t0, drafts, p, params) in steps.items():
+            h = self.hist[lane]
+            if len(h) == p:
+                h.append(t0)  # vLLM's host draw of the first token
+                self.seed[lane] = self._seed(params)
+            assert h[-1] == t0 and p == len(h) - 1 and len(drafts) == self.k
+            rows = (masks or {}).get(lane, [None] * (self.k + 1))
+            cmp, em = GR.cap(drafts, rows), []
+            for j in range(self.k + 1):
+                assert rows[j] is not GR.UNKNOWN, "a row without a known set was reached"
+                em.append(gtruth(h + em, self.seed[lane], rows[j], self.eos_every))
+                if j == self.k or cmp[j] != em[-1]:
+                    break
+            h += em
+            self.own[lane] = self._drafts(lane, h)
+            out[lane] = (em, list(self.own[lane]))
+        return out
+
+    def plain_step(self, lane, t0, p, params, mask=None):
+        self.log.append(("plain", lane))
+        h = self.hist[lane]
+        if len(h) == p:
+            h.append(t0)
+        assert h[p] == t0 and p == len(h) - 1
+        if params is not None:
+            self.seed[lane] = self._seed(params)
+        t = gtruth(h, self.seed[lane], mask, self.eos_every)
+        if params is None:
+            return order_logits(t)
+        h.append(t)
+        return t
+
+
+def rule(rid, out):
+    """a grammar over the output: unconstrained until a token divisible by 7 (the thinking), then sets by the history"""
+    n = next((i for i, t in enumerate(out) if t % 7 == 0), None)
+    if n is None:
+        return None
+    h = base._h("g", rid, out[-1], len(out))
+    return pack({(h >> s) % V for s in range(0, 24, 2)} | {3 + h % 60})
+
+
+class Front:
+    """vLLM's grammar flow between the fake runner and the adapter: host-sampled prefill of a structured request, drafts
+    trimmed to the grammar-valid prefix, deferred decode, bitmask rows [B, 1 + K, W] (all ones past a request's drafts)"""
+
+    def __init__(self, m, structured):
+        self.m, self.structured, self.run, self.mixed = m, structured, None, 0
+
+    def __getattr__(self, name):
+        return getattr(self.m, name)
+
+    def _is(self, slot):
+        r = self.run.slots[slot]
+        return r is not None and r.rid in self.structured
+
+    def prefill_forward(self, *, sampling_params, empty_slots, **kw):
+        if not any(self._is(s) for s in empty_slots) or sampling_params is None:
+            return self.m.prefill_forward(sampling_params=sampling_params, empty_slots=empty_slots, **kw)
+        lg = self.m.prefill_forward(sampling_params=None, empty_slots=empty_slots, **kw)
+        ids = []
+        for i, s in enumerate(empty_slots):
+            mk = rule(self.run.slots[s].rid, []) if self._is(s) else None
+            ids.append(int((lg[i, 0] if mk is None else GR.mask_logits(lg[i, 0], mk)).argmax()))
+        return torch.tensor(ids).view(-1, 1)
+
+    def decode_forward(self, *, tokens, sampling_params, num_valid_drafts=None, **kw):
+        live = [s for s in range(self.run.lanes) if self.run.slots[s] is not None]
+        if num_valid_drafts is not None:
+            kw["num_valid_drafts"] = num_valid_drafts
+        if not any(self._is(s) for s in live):
+            return self.m.decode_forward(tokens=tokens, sampling_params=sampling_params, **kw)
+        w = tokens.shape[1]
+        full = torch.full((self.run.lanes, w, V // 32), -1, dtype=torch.int32)
+        for s in live:
+            if not self._is(s):
+                continue
+            r = self.run.slots[s]
+            out, n = list(self.run.out[r.rid]), 0 if num_valid_drafts is None else int(num_valid_drafts[s])
+            for j in range(n + 1):
+                mk = rule(r.rid, out)
+                if mk is not None:
+                    full[s, j] = torch.from_numpy(mk)
+                if j < n:
+                    d = int(tokens[s, 1 + j])
+                    if not GR.allows(mk, d):
+                        num_valid_drafts[s] = j
+                        break
+                    out.append(d)
+        if sampling_params is None:  # a host-sampled neighbour: vLLM masks the logits itself
+            lg = self.m.decode_forward(tokens=tokens, sampling_params=None, **kw)
+            for s in live:
+                lg[s, 0][~torch.isfinite(GR.mask_logits(torch.zeros(V), full[s, 0].numpy()))] = float("-inf")
+            return lg
+        self.mixed += sum(self._is(s) for s in live) < len(live)
+        p = self.m.decode_forward(tokens=tokens, sampling_params=None, defer_device_sampling=True, **kw)
+        with pytest.raises(core.NC95VLLMError, match="pending"):
+            self.m.decode_forward(tokens=tokens, sampling_params=None, defer_device_sampling=True, **kw)
+        res = self.m.sample_deferred_decode(p, sampling_params, grammar_bitmask=full if w > 1 else full[:, 0])
+        with pytest.raises(core.NC95VLLMError, match="consumed"):
+            self.m.sample_deferred_decode(p, sampling_params, grammar_bitmask=full)
+        return res
+
+
+def serve(reqs, structured, lanes, spec=True, corrupt=0.0, accept=0.8, eos_every=0):
+    dev = GDevice(lanes, eos_every=eos_every, accept=accept)
+    m = core.NC95VLLMAdapter(dev, lanes=lanes, depth=K, speculative=spec, max_model_len=4096, vocab=V)
+    f = Front(m, structured)
+    run = f.run = FakeRunner(f, lanes, spec=spec, corrupt_drafts=corrupt)
+    for r in reqs:
+        run.add(r)
+    return run.run(), m, dev, f
+
+
+def want(req, structured, eos_every=0):
+    s, hist, out = (req.seed if req.sampled else 0), list(req.prompt), []
+    while True:
+        # (the fake's first token of a structured request is drawn by vLLM from seed-0 logits)
+        t = gtruth(hist, s if out or req.rid not in structured else 0,
+                   rule(req.rid, out) if req.rid in structured else None, eos_every)
+        out.append(t)
+        hist.append(t)
+        if t == core.EOS or t in req.stop_ids or len(out) >= req.max_tokens:
+            return out
+
+
+@pytest.mark.parametrize("lanes", [1, 2])
+@pytest.mark.parametrize("corrupt", [0.0, 0.3])
+@pytest.mark.parametrize("eos_every", [0, 23])
+def test_structured_and_plain_requests(lanes, corrupt, eos_every):
+    reqs = [Req(f"r{i}", base.prompt(i, 9 + i), temperature=[0.0, 1.0][i % 3 > 0], seed=100 + i, max_tokens=25 + 5 * i)
+            for i in range(10)]
+    st = {f"r{i}" for i in range(10) if i % 2 or i > 6}
+    out, m, dev, f = serve(reqs, st, lanes, corrupt=corrupt, eos_every=eos_every)
+    for r in reqs:
+        assert out[r.rid] == want(r, st, eos_every), r.rid
+    assert m.counters["masked_steps"] > 20 and (lanes == 1 or f.mixed > 5)
+    assert m.counters["plain_id_steps"] == m.counters["plain_logits_steps"] == 0  # every structured decode speculates
+    assert sum(len(v) for v in out.values()) > 1.2 * sum(x[0] == "spec" for x in dev.log)  # and accepts drafts
+
+
+def test_plain_lane_sees_the_same_steps_next_to_a_structured_one():
+    """a plain request prefilled on its own keeps its tokens and never gets a mask, whatever the neighbour's grammar (one
+    prefilled in the same call as a structured request is host-sampled by the plugin: still exact, but may be capped)"""
+    r = [Req("p", base.prompt(1), temperature=1.0, seed=5, max_tokens=60), Req("x", base.prompt(9), max_tokens=2),
+         Req("s", base.prompt(2), max_tokens=40)]
+    a = serve([r[0]], set(), 2)[0]["p"]
+    out, m, dev, f = serve(r, {"s"}, 2)
+    assert out["p"] == a and f.mixed > 5
+    assert not any(0 in x[2] for x in dev.log if x[0] == "spec")  # lane 0 never gets a mask
+
+
+def test_mtp_off_and_host_fallback_params():
+    reqs = [Req("a", base.prompt(3), temperature=0.7, top_p=0.9, seed=3), Req("b", base.prompt(4))]
+    for spec in (True, False):
+        out, m, dev, _ = serve(reqs, {"a", "b"}, 1, spec=spec)
+        assert out["a"] == want(reqs[0], {"a"}) and out["b"] == want(reqs[1], {"b"})
+        assert any(x[0] == "plain" for x in dev.log)  # top_p < 1: the model's host fallback, masked
+
+
+def test_host_sampled_neighbour_demotes_the_structured_lane():
+    reqs = [Req("s", base.prompt(5), max_tokens=60), Req("h", base.prompt(6), penalty=0.5, max_tokens=8),
+            Req("t", base.prompt(7), max_tokens=30)]
+    out, m, dev, _ = serve(reqs, {"s", "t"}, 2)
+    assert all(out[r.rid] == want(r, {"s", "t"}) for r in reqs)
+    s = [Req("s", base.prompt(5), max_tokens=60), Req("q", base.prompt(8), max_tokens=6),
+         Req("h", base.prompt(6), penalty=0.5, max_tokens=8)]
+    out, m, dev, _ = serve(s, {"s"}, 2)
+    assert m.counters["structured_demoted"] == 1 and all(out[r.rid] == want(r, {"s"}) for r in s)
+
+
+def dense(rows=1):
+    m = core.NC95VLLMAdapter(GDevice(1), lanes=1, depth=K, speculative=True, max_model_len=4096, vocab=V)
+    lg = m.prefill_forward(tokens=torch.tensor([[1, 5, 6]]), prompt_lens=[3], sampling_params=None)
+    sp = SimpleNamespace(temperature=[0.0], top_k=[V], top_p=[1.0], presence_penalty=[0.0], frequency_penalty=[0.0],
+                         repetition_penalty=[1.0], seed=[-1], enable_log_probs=[False], min_p=[0.0])
+    return m, sp, m.decode_forward(tokens=torch.tensor([[int(lg[0, 0].argmax())]]), start_pos=[3], defer_device_sampling=True)
+
+
+def test_deferred_validation_keeps_the_payload():
+    m, sp, p = dense()
+    for bad in (torch.zeros(1, V // 32, dtype=torch.int32), torch.ones(1, 1, dtype=torch.int32),
+                torch.ones(1, V // 32, dtype=torch.int64)):
+        with pytest.raises(core.NC95VLLMError):
+            m.sample_deferred_decode(p, sp, grammar_bitmask=bad)
+    with pytest.raises(core.NC95VLLMError, match="sampling_params"):
+        m.sample_deferred_decode(p, None, grammar_bitmask=torch.from_numpy(pack([9])).view(1, -1))
+    assert m.sample_deferred_decode(p, sp, grammar_bitmask=torch.from_numpy(pack([9])).view(1, -1)).tolist() == [[9]]
+
+
+def test_failed_deferred_decode_is_terminal():
+    m, sp, p = dense()
+    m.backend.spec_step = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("device"))
+    with pytest.raises(RuntimeError):
+        m.sample_deferred_decode(p, sp, grammar_bitmask=torch.from_numpy(pack([9])).view(1, -1))
+    with pytest.raises(core.NC95VLLMError, match="unknown"):
+        m.decode_forward(tokens=torch.tensor([[9]]), start_pos=[4], sampling_params=sp)
+
+
+# ------------------------------------------------------------------------------------------------ admission, first token
+def test_undeclared_capability_and_guard(monkeypatch):
+    """N53 stays off until the capability is approved: no table, no deferral, the guard refuses; declared, it admits"""
+    so = SimpleNamespace(structured_outputs=SimpleNamespace(json="{}"))
+    if not core.BASE_CAPABILITIES.get("supports_device_grammar", False):
+        assert guard.structured_output_refusal(so) is not None
+        m, _ = base.make()
+        assert not m.device_grammar_enabled
+        with pytest.raises(core.NC95VLLMError, match="not declared"):
+            m.decode_forward(tokens=torch.tensor([[5]]), start_pos=[3], defer_device_sampling=True)
+    monkeypatch.setitem(core.BASE_CAPABILITIES, "supports_device_grammar", True)
+    assert guard.structured_output_refusal(so) is None
+
+
+def test_first_token_logits_cover_the_full_vocabulary():
+    """the plugin samples a structured prefill on the host: the adapter returns all 262,144 columns of the last row, and
+    vLLM's bitmask picks from either card's half"""
+    N = core.VOCAB
+    lg = torch.randn(N)
+
+    class Dev:
+        grammar = True
+
+        def prefill(self, lane, prompt, params, spec, logits):
+            assert logits and params is None and spec  # with the drafter: the decode after it speculates
+            return None, lg, None
+
+    m = core.NC95VLLMAdapter(Dev(), lanes=1, depth=K, speculative=True, max_model_len=4096)
+    out = m.prefill_forward(tokens=torch.tensor([[1, 5]]), prompt_lens=[2], sampling_params=None)
+    assert out.shape == (1, 1, N) and torch.equal(out[0, 0], lg) and m.reqs[0].mode == "pending"
+    for ids in ([3, 70000], [131071, 131072], [N - 1]):
+        got = GR.mask_logits(out[0, 0], pack(ids, N))
+        assert int(got.argmax()) == max(ids, key=lambda t: float(lg[t]))
+    runner = pytest.importorskip("vllm_tt_plugin.model_runner")
+    x = out[0].clone()  # [1, V], as the plugin's host sampler sees it
+    me = SimpleNamespace(model_config=SimpleNamespace(get_vocab_size=lambda: N), structured_output_arange=torch.arange(0, 32))
+    runner.TTModelRunner.apply_grammar_bitmask(me, x, torch.from_numpy(pack([131071, N - 1], N)).view(1, -1))
+    assert torch.isfinite(x[0]).nonzero().reshape(-1).tolist() == [131071, N - 1]
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_unset_top_k_stays_on_the_device(structured):
+    """nc95 declares no max_device_top_k: a sampled row with top_k unset keeps the device sampler, structured or not"""
+    runner = pytest.importorskip("vllm_tt_plugin.model_runner").TTModelRunner
+    assert "max_device_top_k" not in core.BASE_CAPABILITIES
+    sampling = SimpleNamespace(bad_words_token_ids={}, has_active_logitsprocs=lambda ignore_min_p=False: False,
+                               temperature=torch.ones(1), top_k=torch.zeros(1, dtype=torch.int32))
+    me = SimpleNamespace(
+        sample_on_device_mode="all", model=SimpleNamespace(model_capabilities=dict(core.BASE_CAPABILITIES)), num_devices=2,
+        tt_data_parallel_size=1, seeded_sampling_policy="device", supports_device_grammar=True, supports_topk_logprobs=False,
+        model_config=SimpleNamespace(logits_processors=None),
+        input_batch=SimpleNamespace(sampling=sampling, no_penalties=True, no_allowed_token_ids=True, max_num_logprobs=None,
+                                    req_id_to_index={"r": 0}))
+    assert runner.check_perform_device_sampling(me, True, structured) is True
+    assert runner.check_perform_device_sampling(me, False, structured) is (not structured)  # the prefill: host

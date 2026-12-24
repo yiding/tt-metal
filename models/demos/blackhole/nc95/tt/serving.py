@@ -342,6 +342,15 @@ def warm_decoder(m, d, sampled: bool = True) -> int:
     return n
 
 
+def warm_masks(m, decoders) -> list:
+    """N53: the grammar mask program once per verify row count of the speculative decoders (NC95Device.open_masks ran:
+    a masked step is the sampled step plus this one program, whose hash holds neither the index nor an address)"""
+    rows = sorted({d.R * getattr(d, "B", 1) for d in decoders if isinstance(d, (SpecDecoder, LaneSpecDecoder)) and d.dev})
+    for T in rows if m.mask_table is not None else ():
+        m.mask_table.warm(T)
+    return rows if m.mask_table is not None else []
+
+
 def place_embedding(m, info: dict | None = None):
     """(N32 / N33) allocate the device embedding table as the last large buffer: after the states, decoder / lane
     buffers and every persistent tensor and program of the first prefills (the prefill warm), so an eviction of the
@@ -474,6 +483,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             flat.append(d)
     UNIT_S.clear()
     info["decode_steps"] = {type(d).__name__: warm_decoder(m, d, sampled) for d in flat}
+    info["mask_rows"] = warm_masks(m, flat)
     info["decode_s"] = round(time.time() - t1, 2)
     info["decode_unit_s"] = {k: dict(v) for k, v in UNIT_S.items()}
     if rollback:

@@ -34,6 +34,7 @@ import time
 import torch
 import ttnn
 
+from models.demos.blackhole.nc95.tt import grammar
 from models.demos.blackhole.nc95.tt import residency as RS
 from models.demos.blackhole.nc95.tt.decode import (
     COMMIT_FUSED,
@@ -352,7 +353,7 @@ class LaneSpecDecoder(_Traced):
         return [tg[l][: acc[l] + 1] for l in range(B)], [[int(t) for t in d] for d in nxt]
 
     # N23 sampled units (tt/decode.SpecDecoder's, per lane)
-    def _verify_s(self, Sps):
+    def _verify_s(self, Sps, masked=False):
         from models.demos.blackhole.nc95.tt.fused import gdp_commit, head_sample
 
         m, ctl, sc, B = self.m, self.ctl, self.sctl, self.B
@@ -360,7 +361,8 @@ class LaneSpecDecoder(_Traced):
             h = m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
         ttnn.copy(h, self.Hv)
         pos = [self.vin.pos_i[l][0] for l in range(B)]
-        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, B, self.R, self.k, probe=True, qbase=sc.qbase)
+        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, B, self.R, self.k, probe=True, qbase=sc.qbase,
+                                     masked=masked)
         ctl.accept(pair)
         sc.accept(st)
         res = head_sample.residual(lg, pair, sc.sp, ctl.drafts, m.vocab_ar, pos, B=B, R=self.R, K=self.k, qc=sc.qcache,
@@ -393,9 +395,9 @@ class LaneSpecDecoder(_Traced):
         ttnn.copy(g, self.Hc)
         return self._pick_s(g, True)
 
-    def _step_units_s(self, Sps):
+    def _step_units_s(self, Sps, masked=False):
         ctl, emb = self.ctl, self.emb
-        self._verify_s(Sps)
+        self._verify_s(Sps, masked)
         emb.lookup(ctl.idx_d, self.din.x)
         pair = self._draft_s(Sps)
         for _ in range(self.k - 1):
@@ -404,7 +406,7 @@ class LaneSpecDecoder(_Traced):
         emb.lookup(ctl.idx_v, self.vin.x)
         ctl.advance(pair)
 
-    def _step_sampled(self, t0s, drafts, ps, params):
+    def _step_sampled(self, t0s, drafts, ps, params, masks=None):
         m, k, B, R, ctl, sc = self.m, self.k, self.B, self.R, self.ctl, self.sctl
         ts = time.time()
         sc.set_params(params)
@@ -420,21 +422,27 @@ class LaneSpecDecoder(_Traced):
             rows += [int(t0s[l])] + drafts[l]
         if fresh or not emb:
             self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
-        if fresh:
-            ctl.set_drafts(drafts)
+        # N53: a structured lane's row whose allowed set is unknown must not be reached (grammar.cap)
+        cmp = drafts if masks is None else [d if mk is None else grammar.cap(d, mk) for d, mk in zip(drafts, masks)]
+        capped = [l for l in range(B) if cmp[l] != drafts[l]]
+        if fresh or capped:
+            ctl.set_drafts(cmp)
             # N45b: keep the lanes whose shared slots hold exactly these drafts' laws; point mass for the others
-            sc.invalidate([l for l in range(B) if not sc.keep(l, drafts[l], params[l], ps[l])])
+            sc.invalidate([l for l in range(B) if l in capped or
+                           (fresh and not sc.keep(l, drafts[l], params[l], ps[l]))])
         Sps = tuple(step_bucket(p + R, self.smax) for p in ps)
-        if self.use_trace and not self._s_ran and (("step_s" if emb else "verify_s"), Sps) not in self.traces:
+        rows = None if masks is None else [r for mk in masks for r in (mk if mk is not None else [None] * R)]
+        kind, masked = grammar.step_kind(self, "step_s" if emb else "verify_s", Sps, rows, B * R)
+        if self.use_trace and not self._s_ran and (kind, Sps) not in self.traces:
             m.release_traces()  # once (release clears warm; see decode.SpecDecoder._step_sampled)
         self._enter(Sps)
         if emb:
-            self._exec(("step_s", Sps), lambda: self._step_units_s(Sps))
+            self._exec((kind, Sps), lambda: self._step_units_s(Sps, masked))
             rec = ctl.read()
             tg, acc, nxt = ctl.tgt(rec), ctl.acc(rec), ctl.picked(rec, k)
             t1 = t2 = t3 = time.time()
         else:
-            self._exec(("verify_s", Sps), lambda: self._verify_s(Sps))
+            self._exec((kind, Sps), lambda: self._verify_s(Sps, masked))
             rec = ctl.read()
             tg, acc = ctl.tgt(rec), ctl.acc(rec)
             t1 = time.time()
@@ -560,20 +568,27 @@ class LaneSpecDecoder(_Traced):
         s["chain_ms"].append(1e3 * (t3 - t2))
         return [tg[l][: acc[l] + 1] for l in range(B)], nxt
 
-    def step(self, t0s, drafts, ps, params=None):
+    def step(self, t0s, drafts, ps, params=None, masks=None):
         """N29: the GDP states settled (pending commits of other decoders materialized) around _step"""
         from models.demos.blackhole.nc95.tt import gdp
 
         gdp.settle([s for g in self.gdp for s in g], keep=self.ctl if self.fold else None)
-        out = self._step(t0s, drafts, ps, params)
+        out = self._step(t0s, drafts, ps, params, masks)
         if self.fold:
             gdp.mark_pending(self.ctl, self.gdp)
         return out
 
-    def _step(self, t0s, drafts, ps, params=None):
+    def _step(self, t0s, drafts, ps, params=None, masks=None):
         """One speculative step of every lane: t0s[l] the last emitted token, drafts[l] its k drafts, ps[l] its
         position. Returns (emitted tokens per lane, next drafts per lane). params (N23): per-lane
-        sampling.SamplingParams (None / greedy for a greedy lane); any sampled lane -> the sampled step."""
+        sampling.SamplingParams (None / greedy for a greedy lane); any sampled lane -> the sampled step.
+        masks (N53): per lane None (not constrained) or its R rows' allowed sets (tt/grammar row values)."""
+        if masks is not None and any(mk is not None for mk in masks):  # N53: the sampled step with the mask program
+            from models.demos.blackhole.nc95.tt.sampling import GREEDY
+
+            params = [GREEDY if p is None else p for p in (params or [None] * self.B)]
+            assert self.dev and all(p.greedy or p.device_ok for p in params), params
+            return self._step_sampled(t0s, drafts, ps, params, masks)
         if params is not None and any(p is not None and not p.greedy for p in params):
             assert self.dev and all(p is None or p.greedy or p.device_ok for p in params), params
             from models.demos.blackhole.nc95.tt.sampling import GREEDY

@@ -107,7 +107,8 @@ def refuse_short_cache_continuations(m, st) -> None:
 class NC95DeviceBackend:
     """The device side of NC95VLLMAdapter (tools/nc95_vllm_core.py) on one NC95Device."""
 
-    def __init__(self, m: Any, lanes: int, depth: int, spec: bool, seg: int | None = None, open_serving: bool = True):
+    def __init__(self, m: Any, lanes: int, depth: int, spec: bool, seg: int | None = None, open_serving: bool = True,
+                 grammar: bool = False):
         from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
         from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder
         from models.demos.blackhole.nc95.tt.sampling import SamplingParams
@@ -116,6 +117,9 @@ class NC95DeviceBackend:
         # top_p < 1: the host fallback kind ("h"), whose logits host_logits() captures
         self.logits_params = SamplingParams(temperature=1.0, top_p=0.5, seed=0)
         self.states = [m.new_state(mtp=spec) for _ in range(lanes)]
+        self.grammar = bool(grammar)  # N53: the device mask table (8 MB per card), only when the capability is declared
+        if self.grammar and spec:
+            m.open_masks()
         # N45b: with two lanes, the lanes decoder and each lane's B=1 decoder share one lane-major draft-law store, so
         # a request's draft laws survive a switch between them (tt/lanes.LaneDriver's rule, NC95_SHARED_LAWS=0: off)
         self.laws = None
@@ -239,7 +243,9 @@ class NC95DeviceBackend:
         nxt = self.one[lane].start(g_last, len(prompt)) if spec else None
         return int(t0), None, nxt
 
-    def spec_step(self, steps):
+    def spec_step(self, steps, masks=None):
+        """masks (N53): {lane: the allowed sets of its verify rows, tt/grammar row values} for the structured lanes"""
+        kw = {}
         if len(steps) > 1:
             lanes = sorted(steps)
             assert lanes == list(range(self.lanes)), lanes
@@ -247,17 +253,30 @@ class NC95DeviceBackend:
             drafts = [steps[l][1] for l in lanes]
             ps = [steps[l][2] for l in lanes]
             params = [steps[l][3] for l in lanes]
-            em, nd = self.multi.step(t0s, drafts, ps, params=params if any(p is not None for p in params) else None)
+            if masks:
+                kw["masks"] = [masks.get(l) for l in lanes]
+            em, nd = self.multi.step(t0s, drafts, ps, params=params if any(p is not None for p in params) else None, **kw)
             self.stats["spec_multi"] += 1
             return {l: (list(em[i]), list(nd[i])) for i, l in enumerate(lanes)}
         (lane, (t0, drafts, p, params)), = steps.items()
-        em, nd = self.one[lane].step(t0, drafts, p, params=params)
+        if masks:
+            kw["masks"] = masks[lane]
+        em, nd = self.one[lane].step(t0, drafts, p, params=params, **kw)
         self.stats["spec_b1"] += 1
         return {lane: (list(em), list(nd))}
 
-    def plain_step(self, lane, t0, p, params):
+    def plain_step(self, lane, t0, p, params, mask=None):
+        """mask (N53): vLLM's allowed set of the row; the step then returns its logits and the draw is the host's
+        (sampling.host_sample, the model's own fallback law) over the allowed tokens"""
         d = self.plain[lane]
         self.stats["plain"] += 1
+        if mask is not None:
+            from models.demos.blackhole.nc95.tt import grammar as GR
+            from models.demos.blackhole.nc95.tt import sampling as SM
+
+            with host_logits() as got:
+                d.step([t0], p, params=self.logits_params)
+            return SM.host_sample(GR.mask_logits(got[-1], mask), params, p + 1)
         if params is None:
             with host_logits() as got:
                 d.step([t0], p, params=self.logits_params)
@@ -360,7 +379,8 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
 
         m = NC95Device(mesh_device, max_ctx=max_ctx, lanes=lanes, load_mtp=spec)
         logger.info("nc95: model loaded (%.1f s), max_ctx %d per lane, %d lane(s)", m.load_s, max_ctx, lanes)
-        backend = NC95DeviceBackend(m, lanes, depth, spec)
+        backend = NC95DeviceBackend(m, lanes, depth, spec,
+                                    grammar=cls.model_capabilities.get("supports_device_grammar", False))
         model = cls(backend, lanes=lanes, depth=depth, speculative=spec, max_model_len=int(max_seq_len))
         model.serving = backend.serving
         logger.info("nc95: prefill segment %s rows (%s)", backend.seg, backend.seg_info)

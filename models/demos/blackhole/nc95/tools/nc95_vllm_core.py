@@ -71,6 +71,7 @@ from typing import Any, Mapping, Sequence
 import torch
 
 from models.demos.blackhole.nc95.tools.nc95_vllm_guard import media_present
+from models.demos.blackhole.nc95.tt import grammar as GR
 from models.demos.blackhole.nc95.tt.sampling import GREEDY, SamplingParams
 
 logger = logging.getLogger("vllm.nc95")  # under "vllm": the server's logging config shows its info lines
@@ -326,7 +327,7 @@ class LaneRequest:
     lane: int
     slot: int
     prompt: list[int]
-    mode: str  # "spec" | "plain"
+    mode: str  # "spec" | "plain" | "pending" (N53: a host-sampled prefill; the first decode decides)
     kind: str  # the admission row kind
     params: SamplingParams | None
     seed: int | None
@@ -342,6 +343,9 @@ class LaneRequest:
     pending_logits: Any = None  # (a plain lane on a host-sampled step) the logits of that step
     verify: tuple | None = None  # (p, a) of the last speculative step (its GDP snapshots: N34 end_turn rollback)
     host_step_open: bool = False  # a host-sampled step ran past toks[-1]; vLLM's draw has not come back (sync)
+    # N53: speculates after a host-sampled prefill, i.e. may carry a grammar: rows without a mask from vLLM are unknown.
+    # Such a lane never holds a commit queue (every emitted token is a row vLLM asked for)
+    structured: bool = False
     started: float = field(default_factory=time.perf_counter)
 
     @property
@@ -361,7 +365,7 @@ class LaneRequest:
         """vLLM committed `token` at `position`: a decode input (scheduled: the scheduler's view, after its stop
         truncation) or a propose block entry (the runner's commit, before it)."""
         idx = int(position) - self.P
-        if self.mode == "plain" and idx == len(self.toks):
+        if (self.mode == "plain" or (self.mode == "pending" and not self.toks)) and idx == len(self.toks):
             self.toks.append(int(token))  # vLLM's host sampler drew it from the logits this lane returned
             self.host_step_open = False
         if not 0 <= idx < len(self.toks) or self.toks[idx] != int(token):
@@ -474,6 +478,38 @@ def spec_types() -> Any:
     return spec_decode
 
 
+@dataclass(eq=False)
+class DecodeCall:
+    """one validated decode_forward call; the payload of a deferred one (N53: vLLM's masks arrive after the submit)"""
+
+    rows: int
+    width: int
+    spec_mode: str | None
+    block: list
+    positions: list[int]
+    valid: list[int]
+    live: list[int]
+
+
+def mask_rows(grammar_bitmask: Any, call: DecodeCall, vocab: int) -> dict[int, list] | None:
+    """vLLM's bitmask [rows, W] or [rows, 1 + drafts, W] (int32, LSB first, 1 = allowed) as {live row: [the set of verify
+    row 0 .. num_valid_drafts]} in tt/grammar row values; None without a bitmask. A row that allows nothing raises."""
+    if grammar_bitmask is None:
+        return None
+    t = torch.as_tensor(grammar_bitmask)
+    if t.dtype != torch.int32 or t.dim() not in (2, 3) or t.shape[-1] * 32 != vocab or t.shape[0] < call.rows:
+        raise NC95VLLMError(f"grammar_bitmask {t.dtype} {tuple(t.shape)}: want int32 [{call.rows}, (rows,) {vocab // 32}]")
+    a = (t.unsqueeze(1) if t.dim() == 2 else t).cpu().numpy()
+    out = {}
+    for r in call.live:
+        if call.valid[r] + 1 > a.shape[1]:
+            raise NC95VLLMError(f"row {r}: {a.shape[1]} mask rows for {call.valid[r]} drafts")
+        out[r] = [GR.as_words(a[r, j], vocab) for j in range(call.valid[r] + 1)]
+        if any(m is not None and not m.any() for m in out[r]):
+            raise NC95VLLMError(f"row {r}: the grammar allows no token")
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ the adapter
 class NC95VLLMAdapter:
     """The plugin-facing model (module docstring). `backend` runs the device work:
@@ -481,6 +517,7 @@ class NC95VLLMAdapter:
         prefill(lane, prompt, params, spec, logits) -> (first token | None, logits | None, drafts | None)
         spec_step({lane: (t0, drafts, position, params)}) -> {lane: (emitted, next drafts)}
         plain_step(lane, t0, position, params) -> token (params) | fp32 logits [V] (params None)
+        with a grammar (N53): spec_step(steps, masks={lane: R row values}) and plain_step(.., mask=row value), tt/grammar's
         release(lane); close()
     """
 
@@ -509,6 +546,8 @@ class NC95VLLMAdapter:
         self.counters = Counter()
         self.calls = 0
         self.closed = False
+        self.pending: DecodeCall | None = None  # N53: the one deferred decode
+        self.failed: str | None = None
 
     # -- vLLM's text-generation protocol: inspected by the registry, never called on the TT path
     def embed_input_ids(self, input_ids: Any) -> Any:
@@ -642,11 +681,13 @@ class NC95VLLMAdapter:
             seed = api_seed if api_seed is not None else secrets.randbits(63)
             rs = row_sampling(sampling_params, r, seed, self.vocab)
             mode = "spec" if self.speculative and rs.speculates else "plain"
-            lane = self._choose_lane(prompt, mode == "spec")
+            if host and self.speculative and self.device_grammar_enabled:
+                mode = "pending"  # N53: vLLM samples a structured request's first token; its decode may speculate
+            lane = self._choose_lane(prompt, mode != "plain")
             req = LaneRequest(lane=lane, slot=slot, prompt=prompt, mode=mode, kind=rs.kind, params=rs.params,
                               seed=None if host else seed)
             started = time.perf_counter()
-            t0, logits, nxt = self.backend.prefill(lane, prompt, rs.params, mode == "spec", host)
+            t0, logits, nxt = self.backend.prefill(lane, prompt, rs.params, mode != "plain", host)
             self.counters[f"prefill_{mode}_{rs.kind}"] += 1
             if host:
                 if logits is None:
@@ -681,15 +722,20 @@ class NC95VLLMAdapter:
             raise TypeError("decode_input_update_contract 1: reset_batch is not accepted")
         if kwargs.pop("spec_logprobs", None) is not None:
             raise NC95VLLMError("spec_logprobs: logprobs are not answered by ids (spec_argmax_logprobs is undeclared)")
-        if kwargs.get("defer_device_sampling"):
+        defer = bool(kwargs.pop("defer_device_sampling", False))
+        if defer and not self.device_grammar_enabled:
             raise NC95VLLMError("deferred (grammar) device sampling is not declared")
+        if defer and sampling_params is not None:
+            raise NC95VLLMError("a deferred decode takes its sampling params with its masks (sample_deferred_decode)")
+        if self.pending is not None:
+            raise NC95VLLMError("a deferred decode is pending: sample_deferred_decode must consume it first")
         if not reload_inputs:
             raise NC95VLLMError("host tokens are authoritative on this adapter: reload_inputs must be True")
         if (spec_mode is None) != (num_valid is None):
             raise NC95VLLMError("spec_mode and num_valid_drafts arrive together (the contract's verify call)")
         if spec_mode is not None and spec_mode != ACCEPT_MODE:
             raise NC95VLLMError(f"spec_mode {spec_mode!r}: this plan serves {ACCEPT_MODE!r} only")
-        if spec_mode is not None and sampling_params is None:
+        if spec_mode is not None and sampling_params is None and not defer:
             raise NC95VLLMError("an argmax_ids verify of a host-sampled step (the plugin certifies device-sampled rows)")
         width = 1 if spec_mode is None else self.k + 1
         tokens = torch.as_tensor(tokens)
@@ -703,6 +749,39 @@ class NC95VLLMAdapter:
         live = [r for r in range(rows) if positions[r] >= 0]
         if not live:
             raise NC95VLLMError("a decode with no live row")
+        step = DecodeCall(rows, width, spec_mode, block, positions, valid, live)
+        if defer:  # the whole step is one trace: it runs when the masks are known
+            self.pending = step
+            return step
+        return self._decode(step, sampling_params, None)
+
+    # -- grammar (N53; the plugin's docs/DEVICE_GRAMMAR_CONTRACT.md, extended to argmax_ids verifies)
+    @property
+    def device_grammar_enabled(self) -> bool:
+        return bool(getattr(self.backend, "grammar", False))
+
+    def enable_device_grammar(self) -> None:
+        """Nothing to do: the mask table is allocated and its programs warmed at the serving open, before any trace."""
+        self._require_open()
+
+    def sample_deferred_decode(self, payload: Any, sampling_params: Any = None, *, grammar_bitmask: Any = None) -> Any:
+        """Run the pending deferred decode under vLLM's masks. Returns what the immediate decode_forward would."""
+        self._require_open()
+        if payload is None or payload is not self.pending:
+            raise NC95VLLMError("not the pending deferred decode (consumed already, or none was submitted)")
+        if sampling_params is None:
+            raise NC95VLLMError("a deferred decode samples on the device: sampling_params is missing")
+        masks = mask_rows(grammar_bitmask, payload, self.vocab)
+        self.pending = None
+        try:
+            return self._decode(payload, sampling_params, masks)
+        except BaseException as e:
+            self.failed = f"{type(e).__name__}: {e}"
+            raise
+
+    def _decode(self, step: DecodeCall, sampling_params: Any, masks: dict | None) -> Any:
+        rows, width, spec_mode, live = step.rows, step.width, step.spec_mode, step.live
+        block, positions, valid = step.block, step.positions, step.valid
         self.calls += 1
         call = self.calls
         reqs: dict[int, LaneRequest] = {}
@@ -723,6 +802,17 @@ class NC95VLLMAdapter:
                     req.seed = row_seed(sampling_params, r)
                     req.seed = secrets.randbits(63) if req.seed is None else req.seed
                 row_kind[r] = row_sampling(sampling_params, r, req.seed, self.vocab)
+            if req.mode == "pending":  # N53: only a request vLLM keeps on the device after a host prefill speculates
+                req.structured = row_kind[r].speculates
+                req.mode = "spec" if req.structured else "plain"
+                req.kind, req.params = row_kind[r].kind, row_kind[r].params
+            elif req.structured and req.mode == "spec" and row_kind[r].kind == "vllm_host":
+                # a host-sampled neighbour: vLLM masks this row's logits itself, so it needs them, not a drawn token. The
+                # lane has no queue; from here on it is a plain lane (no drafter rows any more)
+                if req.queue:
+                    raise NC95VLLMError(f"lane {req.lane}: a structured lane with uncommitted tokens {req.queue}")
+                req.mode, req.nxt = "plain", None
+                self.counters["structured_demoted"] += 1
             if req.mode == "spec" and row_kind[r].kind not in ("greedy", "device", "vllm_host"):
                 raise NC95VLLMError(f"row {r}: a speculating request's row became {row_kind[r].kind}")
             if req.mode == "plain" and drafts[r]:
@@ -731,7 +821,7 @@ class NC95VLLMAdapter:
         idle = [lane for lane, req in enumerate(self.reqs) if req is not None and lane not in named]
         if idle:
             raise NC95VLLMError(f"lanes {idle} hold running requests this decode does not name")
-        self._step_device(live, reqs, drafts, row_kind, call)
+        self._step_device(live, reqs, drafts, row_kind, call, masks)
         if spec_mode is not None:
             argmax = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
             for r in live:
@@ -761,7 +851,7 @@ class NC95VLLMAdapter:
             return [req.toks[-1]]  # the step's own token (one per call; ids only on a device-sampled step)
         return req.answer(drafts, call)
 
-    def _step_device(self, live, reqs, drafts, row_kind, call) -> None:
+    def _step_device(self, live, reqs, drafts, row_kind, call, masks=None) -> None:
         """Run the device for every row whose answer the queue does not cover (module docstring: lanes)."""
         spec_need = {}
         for r in live:
@@ -780,7 +870,7 @@ class NC95VLLMAdapter:
                     spec_need[r] = True
                     self.counters["ride_along"] += 1
         if spec_need:
-            steps = {}
+            steps, sets = {}, {}
             for r in spec_need:
                 req = reqs[r]
                 if req.device_pos + self.R > self.max_model_len + HEADROOM:
@@ -789,7 +879,17 @@ class NC95VLLMAdapter:
                 params = row_kind[r].params if row_kind[r].kind != "vllm_host" else req.params
                 steps[req.lane] = (req.toks[-1], req.device_drafts(drafts[r], self.k), req.device_pos,
                                    None if params is None or params.greedy else params)
-            res = self.backend.spec_step(steps)
+                if masks is None:
+                    continue
+                if req.structured:  # rows past vLLM's drafts: no set is known, they must not be reached
+                    steps[req.lane] = (steps[req.lane][0], (steps[req.lane][1] + [req.toks[-1]] * self.k)[: self.k],
+                                       *steps[req.lane][2:])
+                    sets[req.lane] = masks[r] + [GR.UNKNOWN] * (self.R - len(masks[r]))
+                elif any(m is not None for m in masks[r]):
+                    raise NC95VLLMError(f"row {r}: a grammar mask for a request whose prefill sampled on the device")
+            res = self.backend.spec_step(steps, masks=sets) if sets else self.backend.spec_step(steps)
+            if sets:
+                self.counters["masked_steps"] += 1
             self.counters[f"spec_steps_{len(steps)}"] += 1
             for r in spec_need:
                 req = reqs[r]
@@ -810,7 +910,9 @@ class NC95VLLMAdapter:
                 req.device_steps += 1
                 self.counters["plain_logits_steps"] += 1
             else:
-                tok = self.backend.plain_step(req.lane, req.toks[-1], req.device_pos, rk.params)
+                mk = None if masks is None else masks[r][0]
+                tok = (self.backend.plain_step(req.lane, req.toks[-1], req.device_pos, rk.params) if mk is None else
+                       self.backend.plain_step(req.lane, req.toks[-1], req.device_pos, rk.params, mask=mk))
                 req.verify = None
                 req.absorb([int(tok)], None, call)
                 self.counters["plain_id_steps"] += 1
@@ -877,6 +979,8 @@ class NC95VLLMAdapter:
     def _require_open(self) -> None:
         if self.closed:
             raise NC95VLLMError("the model is closed")
+        if self.failed is not None:
+            raise NC95VLLMError(f"a deferred decode failed after its submit ({self.failed}): the model state is unknown")
 
 
 

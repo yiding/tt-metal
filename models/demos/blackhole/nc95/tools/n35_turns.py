@@ -127,9 +127,10 @@ CHAT_FOLLOW = ["Summarize the part above you found most important in three sente
                "Give a one-line title for this conversation."]
 
 
-def chat_turn(url, model, msgs, max_new, temperature, seed):
+def chat_turn(url, model, msgs, max_new, temperature, seed, fields=None):
     body = {"model": model, "messages": msgs, "max_tokens": max_new, "temperature": temperature, "top_p": 1.0,
             "stream": True, "return_token_ids": True}
+    body.update(fields or {})
     if seed is not None:
         body["seed"] = seed
     r = post(url + "/v1/chat/completions", body, stream=True)
@@ -184,7 +185,16 @@ def main():
     ap.add_argument("--cache", choices=["strict", "1", "0"], default=os.environ.get("NC95_VLLM_PREFIX_CACHE"),
                     help="the server's prefix cache mode (default: NC95_VLLM_PREFIX_CACHE)")
     ap.add_argument("--seg", type=int, default=8192)
+    ap.add_argument("--fields", nargs="*", default=[], metavar="CONV=JSON",
+                    help="extra request fields for one conversation's requests, e.g. ctx8k='{\"logprobs\": 1}' "
+                         "(logprobs / penalties decode on plain steps on an MTP server)")
     a = ap.parse_args()
+    fields = {}
+    for f in a.fields:
+        c, _, js = f.partition("=")
+        fields[c] = json.loads(js)
+        if c not in a.convs:
+            ap.error(f"--fields {c}: not in --convs")
     if a.cache is None:
         ap.error("--cache (or NC95_VLLM_PREFIX_CACHE) is required: the cache check needs the server's mode")
     if a.cache != "0" and not a.server_log:
@@ -198,8 +208,12 @@ def main():
         for j, c in enumerate(a.convs):
             doc = "\n\n".join(open(f, errors="replace").read() for f in P[c]["source"])
             n = a.chat_chars[min(j, len(a.chat_chars) - 1)]
-            msgs[c] = [{"role": "user", "content": "Read this document, then answer briefly: what is it about?\n\n"
-                        + doc[:n]}]
+            if P[c].get("chat_question"):  # the document first, then this conversation's own question (two chats
+                # on one document share the document's rows)
+                msgs[c] = [{"role": "user", "content": doc[:n] + "\n\n" + P[c]["chat_question"]}]
+            else:
+                msgs[c] = [{"role": "user", "content": "Read this document, then answer briefly: what is it about?\n\n"
+                            + doc[:n]}]
     turns = {c: [] for c in a.convs}
     lock = threading.Lock()
     ok = True
@@ -209,10 +223,11 @@ def main():
     def one(c, k):
         seed = seed_for(a.seed, f"{c}.t{k}", 0)
         if a.api == "chat":
-            r = chat_turn(a.url, a.model, msgs[c], a.max_new, 0.0 if a.greedy else 1.0, None if a.greedy else seed)
+            r = chat_turn(a.url, a.model, msgs[c], a.max_new, 0.0 if a.greedy else 1.0, None if a.greedy else seed,
+                          fields.get(c))
         else:
             r = completion(a.url, a.model, {"tokens": hist[c]}, a.max_new, 0.0 if a.greedy else 1.0,
-                           seed=None if a.greedy else seed, stream=True)
+                           seed=None if a.greedy else seed, stream=True, fields=fields.get(c))
         return c, k, seed, r
 
     groups = [a.convs[j : j + a.concurrency] for j in range(0, len(a.convs), a.concurrency)]

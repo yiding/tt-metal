@@ -538,8 +538,9 @@ PREFILL_KEY_STEP = int(os.environ.get("NC95_PREFILL_KEY_STEP", "2048"))
 # N43: decode / verify / draft / chain / lanes rows of the select path (Sp > 2048) through one sparse_sdpa call per DSA
 # layer (tt/fused/sparse_attend: q38fn's decode form, key splits fixed for every row count) instead of gather + the fp32
 # composed chain. NOT bitwise (approximate exp, bf16 score / state tiles: ~2% relative attention error vs fp64, the
-# chain ~0.25%). Opt-in until the accuracy gates are accepted: 1 = on, 0 = the chain (default).
-FUSED_ATTN = os.environ.get("NC95_DSA_FUSED_ATTN", "0") != "0"
+# chain ~0.25%); accepted on reply rows against the CPU oracle (KL ratio 1.004-1.032 at 9k / 32k keys, tokens per
+# speculative step unchanged). On by default; NC95_DSA_FUSED_ATTN=0 = the chain, the outputs before N43.
+FUSED_ATTN = os.environ.get("NC95_DSA_FUSED_ATTN", "1") != "0"
 
 
 def fused_attn_applies(st, rows: int) -> bool:

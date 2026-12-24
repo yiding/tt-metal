@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """No-device checks of the N43 fused sparse attention shape rules (tt/fused/sparse_attend, dsa.fused_attn_applies):
-one key-split count for every row count the decoders run (N24 rule), within the grid, and the opt-in default."""
+one key-split count for every row count the decoders run (N24 rule), within the grid, and the default (on)."""
 
 import os
 
@@ -17,9 +17,9 @@ from models.demos.blackhole.nc95.tt.fused import sparse_attend as SA  # noqa: E4
 GRID = 110  # p150 compute grid used by nc95 (dsa_select deals over it)
 
 
-def test_default_off():
+def test_default_on():
     if "NC95_DSA_FUSED_ATTN" not in os.environ:
-        assert D.FUSED_ATTN is False
+        assert D.FUSED_ATTN is True
 
 
 def test_one_split_count_for_all_rows():

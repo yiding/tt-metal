@@ -370,12 +370,19 @@ def row_sampling(sampling_params: Any, row: int, seed: int, vocab: int = VOCAB) 
 
 
 # ------------------------------------------------------------------------------------------------ prefix reuse (N34)
-def choose_lane(cache: Any, prompt: Sequence[int], free: Sequence[int], mtp: bool) -> int:
-    """the free lane whose cached start for `prompt` is the longest (PrefixCache.decide; ties: the first free)"""
+def choose_lane(cache: Any, prompt: Sequence[int], free: Sequence[int], mtp: bool, prefer_empty: bool = False) -> int:
+    """the free lane whose cached start for `prompt` is the longest (PrefixCache.decide; ties: the first free).
+    prefer_empty (N54 S2, the shared pool): on a tie a lane holding no history (no continuation, no lane points)
+    first, so another lane's history stays until the pool needs its blocks (an idle-lane release) instead of being
+    spilled by the cold prefill at once"""
     if cache is None:
         return free[0]
     prompt = [int(t) for t in prompt]
-    return max(free, key=lambda lane: (cache.decide(lane, prompt, mtp).start, -lane))
+
+    def empty(lane):
+        return prefer_empty and cache.lanes[lane] is None and not cache.store.lane_points(lane)
+
+    return max(free, key=lambda lane: (cache.decide(lane, prompt, mtp).start, empty(lane), -lane))
 
 
 def hand_back(cache: Any, lane: int, emitted: Sequence[int], raw: Sequence[int], verify: tuple | None,

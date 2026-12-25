@@ -285,3 +285,15 @@ def test_backend_marks_busy_at_prefill_idle_at_release_and_releases_through_the_
     log.clear()
     be.release(0)
     assert log == [("finish", 0)]  # no prefix cache: nothing is reused, blocks back at once
+
+
+def test_a_cold_prompt_takes_an_empty_lane_first_on_the_shared_pool():
+    from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
+
+    ops, c = _served(nblocks=1 + 40)
+    a = _toks(600, 41)
+    _serve_turn(ops, c, 0, a, 6)
+    b = _toks(500, 42)
+    assert core.choose_lane(c, b, [0, 1], True) == 0  # today's rule (no shared pool): the first free lane
+    assert core.choose_lane(c, b, [0, 1], True, prefer_empty=True) == 1  # A's history stays on lane 0
+    assert core.choose_lane(c, a + _toks(9, 43), [0, 1], True, prefer_empty=True) == 0  # A's follow-up: its own lane

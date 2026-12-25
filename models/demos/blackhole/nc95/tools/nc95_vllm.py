@@ -182,7 +182,8 @@ class NC95DeviceBackend:
             self.laws.drop(lane)
 
     def choose_lane(self, prompt, free, spec):
-        return core.choose_lane(self.cache, prompt, free, self.spec)  # the prefill's mtp (below)
+        return core.choose_lane(self.cache, prompt, free, self.spec,  # the prefill's mtp (below)
+                                prefer_empty=bool(getattr(self.m, "paged_shared_blocks", None)))
 
     def _prefill(self, lane, prompt, spec, params):
         if self.cache is None:

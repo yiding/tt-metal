@@ -794,3 +794,347 @@ def test_cut_trace_records_each_overlapped_cut_in_order_and_costs_nothing_when_o
         assert (r[F["kernel_start"]], r[F["kernel_end"]], r[F["pairs"]]) == (1, 2, 4)
     s = SG.cut_trace_summary(recs)
     assert s["3_miss"]["cuts"] == 2 and "read" in s["3_miss"] and "handoff" in s["3_miss"]
+
+
+# -- N38 A: the cached layer's route before the mixer -----------------------------------------------------------------
+
+
+def test_pre_post_order_puts_the_route_before_and_the_shared_expert_after_the_resume(monkeypatch) -> None:
+    """pre: down, gate, the remapped route, the expert cut; post: the cached experts (the window's end), the resume
+    cut, + host_lat, the shared expert and its gather, the latent norm / up; the combine as _call_cached's."""
+    log = _Log()
+    moe, x = _moe_with_fakes(monkeypatch, log)
+    pre = moe.pre(x)
+    assert log == ["ds_shard", "linear:down", "linear:gate", "route:gate:dense=False:remap=remap(down)", "deallocate",
+                   "cut:3"]
+    log.clear()
+    out = moe.post(SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), pre, parts=True)
+    assert log == ["experts:down:rows=True", "resume:3", "add:acc+host_lat(acc,rows=True)",
+                   "linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True",
+                   "all_reduce:acc+h:True", "norm:ar(acc+h):cfg(up)", "linear:up"]
+    assert out == ("zparts", "ar(sw2)", "up") and moe._pre is None
+
+
+def test_pre_without_post_is_refused(monkeypatch) -> None:
+    log = _Log()
+    moe, x = _moe_with_fakes(monkeypatch, log)
+    xf = SimpleNamespace(name="xf", shape=(1, 1, 3, 3072))
+    pre = moe.pre(x)
+    with pytest.raises(AssertionError, match="twice"):
+        moe.pre(x)
+    with pytest.raises(AssertionError, match="without its post"):
+        moe(x, xf, parts=True)
+    moe.abort_pre()
+    with pytest.raises(AssertionError, match="without its pre"):
+        moe.post(xf, pre, parts=True)
+    moe(x, xf, parts=True)  # after the abort the layer runs as usual
+
+
+class _FakeFfn:
+    def __init__(self, log, cached=True):
+        self.log, self.cached, self._pre = log, cached, None
+
+    def cached_call(self, T):
+        return self.cached
+
+    def pre(self, xs):
+        self.log.append("pre")
+        self._pre = ("pre", xs)
+        return self._pre
+
+    def post(self, xf, pre, parts=False):
+        assert pre is self._pre
+        self._pre = None
+        self.log.append("post")
+        return SimpleNamespace(name="y_ffn")
+
+    def abort_pre(self):
+        self.log.append("abort")
+        self._pre = None
+
+    def __call__(self, xs, xf, parts=False, real=None):
+        self.log.append("call")
+        return SimpleNamespace(name="y_ffn")
+
+
+def _fused_model(monkeypatch, log, ffn, mixer=None):
+    from models.demos.blackhole.nc95.tt import model as MD
+    from models.demos.blackhole.nc95.tt import moe as MO
+
+    m = MD.NC95Device.__new__(MD.NC95Device)
+    m.masks = None
+    m.ops = SimpleNamespace()
+    m.layers = {14: {"kind": "dsa", "ffn": "moe", "ffn_mod": ffn, "conn_a_h": {"ret": 0, "write": 0},
+                     "conn_f_h": {"read": 0, "ret": 0, "write": 0}, "ffn_norm_r": None,
+                     "mixer": mixer or (lambda xm, ls, pos, masks, parts=False: (log.append("mixer"),
+                                                                                    SimpleNamespace(name="y"))[1])}}
+    monkeypatch.setattr(MD.NC95Device, "_ds_sh", lambda self, xcfg, bi: None)
+    monkeypatch.setattr(MD.NC95Device, "_reads_of", lambda self, bi: [])
+    monkeypatch.setattr(MD.NC95Device, "_ds_att", lambda self, outs: outs)
+    monkeypatch.setattr(MD.resid, "run", lambda S, **kw: (log.append("write"), (S, [SimpleNamespace(name="xf")]))[1])
+    monkeypatch.setattr(MO, "CACHED_PRE_MIXER", True)
+    xs = SimpleNamespace(name="xs", shape=(1, 1, 3, 3072))
+    st = {"layers": {14: {}}}
+    return m, xs, st
+
+
+def test_fused_block_runs_pre_before_the_mixer_and_post_after_its_write(monkeypatch) -> None:
+    log = []
+    m, xs, st = _fused_model(monkeypatch, log, _FakeFfn(log))
+    m._fused_block(14, "S", ["xm", xs], st, 5, None)
+    assert log == ["pre", "mixer", "write", "post", "write"]
+
+
+@pytest.mark.parametrize("case", ["resident", "switch_off", "trace_dict"])
+def test_fused_block_keeps_todays_order_outside_the_cached_pre_mixer_path(monkeypatch, case) -> None:
+    from models.demos.blackhole.nc95.tt import moe as MO
+
+    log = []
+    ffn = _FakeFfn(log, cached=case != "resident")
+    m, xs, st = _fused_model(monkeypatch, log, ffn)
+    if case == "switch_off":
+        monkeypatch.setattr(MO, "CACHED_PRE_MIXER", False)
+    m._fused_block(14, "S", ["xm", xs], st, 5, None, trace={} if case == "trace_dict" else None)
+    assert log == ["mixer", "write", "call", "write"]
+
+
+def test_fused_block_aborts_the_pre_when_the_mixer_raises(monkeypatch) -> None:
+    log = []
+    ffn = _FakeFfn(log)
+
+    def bad(xm, ls, pos, masks, parts=False):
+        raise RuntimeError("mixer failed")
+
+    m, xs, st = _fused_model(monkeypatch, log, ffn, mixer=bad)
+    with pytest.raises(RuntimeError, match="mixer failed"):
+        m._fused_block(14, "S", ["xm", xs], st, 5, None)
+    assert log == ["pre", "abort"] and ffn._pre is None
+
+
+def test_fused_block_refuses_the_cached_pre_path_with_prefill_frees(monkeypatch) -> None:
+    log = []
+    m, xs, st = _fused_model(monkeypatch, log, _FakeFfn(log))
+    with pytest.raises(AssertionError, match="frees"):
+        m._fused_block(14, "S", ["xm", xs], st, 5, None, free=True)
+    assert log == []
+
+
+# _fused_block as it was before N38 A (db56e8f4), frozen: the reference the whole-model check below compares against
+_FUSED_BLOCK_BEFORE_A = '''
+def _fused_block_before_a(self, bi, S, outs, st, pos, nxt, trace=None, free=False, xcfg=None):
+    def drop(*ts):
+        if free:
+            for t in ts:
+                if isinstance(t, ttnn.Tensor):
+                    ttnn.deallocate(t)
+
+    def write(S, **kw):
+        Sn, outs = resid.run(S, **kw)
+        if free and Sn.buffer_address() != S.buffer_address():
+            ttnn.deallocate(S)
+        drop(kw.get("y"))
+        return Sn, self._ds_att(outs)
+
+    pp = RESID_FOLD and trace is None
+    real = getattr(pos, "nreal", None)
+    L = self.layers[bi]
+    xm = outs[0]
+    xs = outs[1] if L["ffn"] == "moe" else None
+    ls = lane_layer(st, bi)
+    if L["kind"] == "gdp":
+        dev = not isinstance(pos, int)
+        y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, parts=pp,
+                       real=real, front=getattr(pos, "front", 0))
+    else:
+        y = L["mixer"](xm, ls, pos, self.masks, parts=pp)
+    drop(xm)
+    if trace is not None:
+        trace[(bi, "mixer")] = y
+    cr = L["conn_a_h"]
+    if L["ffn"] != "none":
+        sh = self._ds_sh(xcfg, bi)
+        S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])],
+                         shards=sh and sh[:1])
+        y = L["ffn_mod"](xf, parts=pp) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, parts=pp, real=real)
+        drop(xf, xs)
+        if trace is not None:
+            trace[(bi, "ffn")] = y
+        cr = L["conn_f_h"]
+    return write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=self._reads_of(nxt), shards=self._ds_sh(xcfg, nxt))
+'''
+
+
+def _nm(v):
+    """a recorded value by name (fakes are SimpleNamespaces with a name)"""
+    if isinstance(v, SimpleNamespace):  # incl. _FakeS
+        return getattr(v, "name", repr(v))
+    if isinstance(v, (list, tuple)):
+        return type(v)(_nm(x) for x in v)
+    if isinstance(v, dict):
+        return {k: _nm(x) for k, x in v.items()}
+    return v
+
+
+class _FakeS(SimpleNamespace):
+    def buffer_address(self):
+        return 0  # the write keeps S in place (no deallocate of a fake)
+
+
+class _RecMoe:
+    """a MoE layer recording its calls; cached: the layer is one of K128's 14 cached ordinals"""
+
+    def __init__(self, log, bi, cached):
+        self.log, self.bi, self.cached, self._pre = log, bi, cached, None
+
+    def cached_call(self, T):
+        return self.cached
+
+    def pre(self, xs):
+        self.log.append(("pre", _nm(xs)))
+        self._pre = ("pre", xs)
+        return self._pre
+
+    def post(self, xf, pre, parts=False):
+        assert pre is self._pre
+        self._pre = None
+        self.log.append(("ffn", "post", _nm(xf), parts))
+        return SimpleNamespace(name=f"yf{self.bi}")
+
+    def abort_pre(self):
+        self.log.append(("abort",))
+        self._pre = None
+
+    def __call__(self, xs, xf, parts=False, real=None):
+        self.log.append(("ffn", "moe", _nm(xs), _nm(xf), parts, real))
+        return SimpleNamespace(name=f"yf{self.bi}")
+
+
+def _whole_model(monkeypatch, log, cached_blocks):
+    """every block of the real layer pattern (40: gdp/dsa x none/moe/dense), with recording fakes and the real
+    per-block keys (a block without an ffn has no conn_f_h / ffn_norm_r, as NC95Device builds it)"""
+    from models.demos.blackhole.nc95 import config as C
+    from models.demos.blackhole.nc95.tt import model as MD
+
+    blocks = C.load_dims().blocks
+    m = MD.NC95Device.__new__(MD.NC95Device)
+    m.masks = SimpleNamespace(name="masks")
+    m.ops = SimpleNamespace(ds_attach=lambda *a: pytest.fail("no DS tuple outs here"))
+    m.readout_h, m.final_norm_r = "readout", "final_norm"
+    m.layers = {}
+    for bi, b in enumerate(blocks):
+
+        def gdp(xm, ls, verify=None, chunked=None, parts=None, real=None, front=None, bi=bi):
+            log.append(("mixer", "gdp", _nm(xm), _nm(ls), verify, chunked, parts, real, front))
+            return SimpleNamespace(name=f"ym{bi}")
+
+        def dsa(xm, ls, pos, masks, parts=None, bi=bi):
+            log.append(("mixer", "dsa", _nm(xm), _nm(ls), _nm(pos), _nm(masks), parts))
+            return SimpleNamespace(name=f"ym{bi}")
+
+        L = {"kind": b["mixer"], "ffn": b["ffn"], "mixer": gdp if b["mixer"] == "gdp" else dsa,
+             "conn_a_h": {"read": f"a{bi}.read", "ret": f"a{bi}.ret", "write": f"a{bi}.write"},
+             "attn_norm_r": f"attn_norm{bi}"}
+        if b["ffn"] != "none":
+            L["conn_f_h"] = {"read": f"f{bi}.read", "ret": f"f{bi}.ret", "write": f"f{bi}.write"}
+            L["ffn_norm_r"] = f"ffn_norm{bi}"
+        if b["ffn"] == "moe":
+            L["ffn_mod"] = _RecMoe(log, bi, bi in cached_blocks)
+            L["short_read_h"], L["short_norm_r"] = f"s{bi}.read", f"short_norm{bi}"
+        elif b["ffn"] == "dense":
+
+            def dense(xf, parts=None, bi=bi):
+                log.append(("ffn", "dense", _nm(xf), parts))
+                return SimpleNamespace(name=f"yf{bi}")
+
+            L["ffn_mod"] = dense
+        m.layers[bi] = L
+
+    m._nw = 0
+
+    def run(S, **kw):
+        m._nw += 1  # the write's ordinal within one block run (reset by _run_block)
+        log.append(("write", _nm(S), {k: _nm(v) for k, v in kw.items()}))
+        return _FakeS(name=f"S{m._nw}"), [SimpleNamespace(name=f"r{m._nw}.{i}")
+                                                   for i in range(len(kw["reads"]))]
+
+    monkeypatch.setattr(MD.resid, "run", run)
+    g = dict(vars(MD))
+    exec(_FUSED_BLOCK_BEFORE_A, g)
+    return m, blocks, g["_fused_block_before_a"]
+
+
+def _cached_blocks_k128():
+    from models.demos.blackhole.nc95 import config as C
+    from models.demos.blackhole.nc95.tt import expert_cache as EC
+
+    blocks = C.load_dims().blocks
+    moe = [i for i, b in enumerate(blocks) if b["ffn"] == "moe"]
+    res = set(EC.resident_for(128, 14))
+    return {moe[o] for o in range(len(moe)) if o not in res}
+
+
+def _run_block(m, fn, log, blocks, bi, trace, free, xcfg, pos):
+    log.clear()
+    m._nw = 0
+    nxt = bi + 1 if bi + 1 < len(blocks) else None
+    outs = [SimpleNamespace(name=f"xm{bi}")]
+    if blocks[bi]["ffn"] == "moe":
+        outs.append(SimpleNamespace(name=f"xs{bi}", shape=(1, 1, 3, 3072)))
+    st = {"layers": {bi: SimpleNamespace(name=f"ls{bi}")}}
+    tr = {} if trace else None
+    ret = fn(m, bi, _FakeS(name="S0"), outs, st, pos, nxt, trace=tr, free=free, xcfg=xcfg)
+    return list(log), _nm(ret), _nm(tr)
+
+
+_WHOLE_ARMS = [dict(trace=False, free=False, xcfg=None), dict(trace=False, free=False, xcfg="X"),
+               dict(trace=True, free=False, xcfg=None), dict(trace=False, free=True, xcfg="X")]
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_fused_block_matches_the_version_before_a_over_every_block_of_the_real_pattern(monkeypatch, on) -> None:
+    """Every block of the 40 (the 8 without an ffn, the 4 dense, the 28 MoE): the switch off is the version before A
+    call for call (mixer, writes with their ret / write / reads / shards, the ffn, the trace dict, the returned
+    reads); the switch on differs only on K128's 14 cached MoE blocks in a decode call: pre before the mixer and post
+    in place of the MoE call, every argument the same. A trace dict or prefill's frees keep the old order there."""
+    from models.demos.blackhole.nc95.tt import model as MD
+    from models.demos.blackhole.nc95.tt import moe as MO
+
+    log = []
+    cached = _cached_blocks_k128()
+    assert len(cached) == 14
+    m, blocks, before = _whole_model(monkeypatch, log, cached)
+    assert len(blocks) == 40 and {b["ffn"] for b in blocks} == {"none", "moe", "dense"}
+    monkeypatch.setattr(MO, "CACHED_PRE_MIXER", on)
+    changed = set()
+    for arm in _WHOLE_ARMS:
+        for bi in range(len(blocks)):
+            ref = _run_block(m, before, log, blocks, bi, pos=5, **arm)
+            if on and arm["free"] and bi in cached:
+                with pytest.raises(AssertionError, match="frees"):
+                    _run_block(m, MD.NC95Device._fused_block, log, blocks, bi, pos=5, **arm)
+                continue
+            got = _run_block(m, MD.NC95Device._fused_block, log, blocks, bi, pos=5, **arm)
+            if on and bi in cached and not arm["trace"]:
+                changed.add(bi)
+                rl, rr, rt = ref
+                mixer, w1, call, w2 = rl
+                assert call[:2] == ("ffn", "moe") and w1[0] == w2[0] == "write"
+                exp = [("pre", call[2]), mixer, w1, ("ffn", "post", call[3], call[4]), w2]
+                assert got == (exp, rr, rt), (bi, arm)
+            else:
+                assert got == ref, (bi, arm)
+            assert m.layers[bi].get("ffn_mod") is None or getattr(m.layers[bi]["ffn_mod"], "_pre", None) is None
+    assert changed == (cached if on else set())
+
+
+def test_cached_call_is_the_call_paths_condition(monkeypatch) -> None:
+    from models.demos.blackhole.nc95.tt import moe as MO
+
+    log = _Log()
+    moe, _ = _moe_with_fakes(monkeypatch, log)
+    assert moe.cached_call(1) and moe.cached_call(16) and not moe.cached_call(17)
+    moe.cache = None
+    assert not moe.cached_call(1)
+    import os
+
+    assert MO.CACHED_PRE_MIXER is (os.environ.get("NC95_EXPERT_CACHE_PRE_MIXER", "0") == "1")

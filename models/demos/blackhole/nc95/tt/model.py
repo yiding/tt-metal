@@ -29,6 +29,7 @@ from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, MaskCache, Pref
 from models.demos.blackhole.nc95.tt.fused import resid
 from models.demos.blackhole.nc95.tt.gdp import GDPLayer
 from models.demos.blackhole.nc95.tt.moe import DenseFFN, MoELayer
+from models.demos.blackhole.nc95.tt import moe as moe_mod
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 
@@ -789,25 +790,42 @@ class NC95Device:
         xm = outs[0]
         xs = outs[1] if L["ffn"] == "moe" else None
         ls = lane_layer(st, bi)
-        if L["kind"] == "gdp":
-            dev = not isinstance(pos, int)
-            y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, parts=pp,
-                           real=real, front=getattr(pos, "front", 0))
-        else:
-            y = L["mixer"](xm, ls, pos, self.masks, parts=pp)
-        drop(xm)
-        if trace is not None:
-            trace[(bi, "mixer")] = y
-        cr = L["conn_a_h"]
-        if L["ffn"] != "none":
-            sh = self._ds_sh(xcfg, bi)
-            S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])],
-                             shards=sh and sh[:1])
-            y = L["ffn_mod"](xf, parts=pp) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, parts=pp, real=real)
-            drop(xf, xs)
+        ffn = L["ffn_mod"] if L["ffn"] == "moe" else None
+        # N38 A: a cached layer's route + record + expert cut before the mixer (decided once here; never a pre without
+        # its post: an exception aborts it, a debug run (trace dict) keeps today's order)
+        pre = None
+        if ffn is not None and moe_mod.CACHED_PRE_MIXER and ffn.cached_call(int(tuple(xs.shape)[-2])):
+            assert not free, "N38 A: the cached path never meets prefill's frees"
+            if trace is None:
+                pre = ffn.pre(xs)
+        try:
+            if L["kind"] == "gdp":
+                dev = not isinstance(pos, int)
+                y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev,
+                               parts=pp, real=real, front=getattr(pos, "front", 0))
+            else:
+                y = L["mixer"](xm, ls, pos, self.masks, parts=pp)
+            drop(xm)
             if trace is not None:
-                trace[(bi, "ffn")] = y
-            cr = L["conn_f_h"]
+                trace[(bi, "mixer")] = y
+            cr = L["conn_a_h"]
+            if L["ffn"] != "none":
+                sh = self._ds_sh(xcfg, bi)
+                S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])],
+                                 shards=sh and sh[:1])
+                if pre is not None:
+                    y, pre = ffn.post(xf, pre, parts=pp), None
+                elif L["ffn"] == "dense":
+                    y = L["ffn_mod"](xf, parts=pp)
+                else:
+                    y = L["ffn_mod"](xs, xf, parts=pp, real=real)
+                drop(xf, xs)
+                if trace is not None:
+                    trace[(bi, "ffn")] = y
+                cr = L["conn_f_h"]
+        finally:
+            if pre is not None:  # the mixer or its write raised after pre(): nothing of this layer runs on
+                ffn.abort_pre()
         return write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=self._reads_of(nxt), shards=self._ds_sh(xcfg, nxt))
 
     def block_cover(self):

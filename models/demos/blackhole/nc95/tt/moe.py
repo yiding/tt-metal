@@ -73,6 +73,13 @@ RELU2_ROWS = os.environ.get("NC95_RELU2_ROWS", "1") != "0"
 # bitwise either way; 0 = the S4 order (experts first) for the A/B.
 CACHED_SHARED_FIRST = os.environ.get("NC95_EXPERT_CACHE_SHARED_FIRST", "1") != "0"
 
+# N38 A: in a cached layer of the fused decode block (model._fused_block) the router, the latent down and the record
+# run before the mixer (they read the block input xs, as the mixer does), the expert cut follows them, and the device
+# window is the mixer + its residual write + the cached experts; after the resume cut: + host_lat, the shared expert
+# (which then hides resid.run's launch), the latent norm / up. Same programs, independent of each other: bitwise.
+# 0 (default until the card gate) = today's order.
+CACHED_PRE_MIXER = os.environ.get("NC95_EXPERT_CACHE_PRE_MIXER", "0") == "1"
+
 
 def _relu2_bf16(ops, x, clamp, w_next=None):
     """Ops.bf16(Ops.relu2(x, clamp)) of a bf16 linear output. w_next (N29): the DS weight the result feeds: its
@@ -122,6 +129,8 @@ def _vec(mesh, x):
 
 
 class MoELayer:
+    _pre = None  # N38 A: an open pre() (route before the mixer) awaiting its post()
+
     def __init__(self, ops: Ops, W: dict, name: str, ck, prefix: str, d, expert_ck="hifi4"):
         self.ops, self.d = ops, d
         self.E = d.n_experts // ops.tp
@@ -462,7 +471,8 @@ class MoELayer:
         if self.banked and T > 16:
             indexed = False  # the banked layout has no composed indexed path: the fused grouped one
         if indexed:  # indexed mode: at most E ids per call
-            if self.cache is not None and ROUTE_FUSED and T <= 16:
+            if self.cached_call(T):
+                assert self._pre is None, "MoELayer: a pre() without its post()"
                 return self._call_cached(xs, xf, return_routing, parts)
             if ROUTE_FUSED and T <= 16:
                 self._xsh = ops.ds_shard(xs, self.gate, self.down)  # one activation shard for gate and down (or None)
@@ -500,12 +510,12 @@ class MoELayer:
         acc = ops.all_reduce(acc)  # [1, 1, T, 768] fp32, all experts
         return self._tail(acc, xf, routing, return_routing, parts)
 
-    def _call_cached(self, xs, xf, return_routing, parts):
-        """N38: the indexed fused path of a cached layer (tt/cache_path): down before the route (the remapped route
-        records lat), the expert cut after it, the cached experts and the shared expert in the device window, the resume
-        cut, the host's miss sum (host_lat, in the experts output's layout: N39 rows or TILE) added before the latent
-        all-reduce. Same ops as the resident path but the add (probe: + 0.0) and the order (down / gate; in the window the
-        shared expert before the cached experts, CACHED_SHARED_FIRST: independent programs)."""
+    def cached_call(self, T: int) -> bool:
+        """The cached path's condition (``__call__``'s, and model._fused_block's choice of pre / post)."""
+        indexed = T < INDEXED_ROWS and T * self.k <= self.E and not (self.banked and T > 16)
+        return bool(indexed and self.cache is not None and ROUTE_FUSED and T <= 16)
+
+    def _pre_route(self, xs, return_routing):
         ops, cache = self.ops, self.cache
         T = int(tuple(xs.shape)[-2])
         self._xsh = ops.ds_shard(xs, self.gate, self.down)
@@ -520,6 +530,46 @@ class MoELayer:
                 ttnn.deallocate(self._xsh)
             self._xsh = None
         cache.cut(self, T)
+        return T, lat, routing, ids, w
+
+    def pre(self, xs):
+        """N38 A, before the block's mixer: down, gate, the remapped route + record, the expert cut. The caller must
+        call :meth:`post` (or :meth:`abort_pre` on an exception) before anything else of this layer."""
+        assert self._pre is None, "MoELayer.pre twice without post"
+        T = int(tuple(xs.shape)[-2])
+        assert self.cached_call(T), T
+        self._pre = self._pre_route(xs, False)
+        return self._pre
+
+    def abort_pre(self) -> None:
+        self._pre = None
+
+    def post(self, xf, pre, parts=False):
+        """N38 A, after the mixer's residual write: the cached experts (the window's end), the resume cut, + host_lat,
+        the shared expert, the latent norm / up, the combine."""
+        assert pre is not None and pre is self._pre, "MoELayer.post without its pre"
+        self._pre = None
+        ops, cache = self.ops, self.cache
+        T, lat, routing, ids, w = pre
+        fold = AR_FOLD and SMALL_FUSED and ops.tp > 1
+        rows = fold and ar_rows.admit(T, ops.tp)
+        zfold = self._zfold(parts, T)
+        acc = self.experts_slots(lat, ids, w, rows=rows, weights=cache.weights(self))
+        cache.resume(self, T)
+        acc = ttnn.add(acc, cache.host_lat(T, acc))
+        part = self._shared(xf, zfold)
+        pg = ops.all_reduce(part, parts=True) if zfold else None
+        routed = self._routed(ops.all_reduce(acc, parts=fold))
+        return self._combine(part, routed, zfold, parts, pg)
+
+    def _call_cached(self, xs, xf, return_routing, parts):
+        """N38: the indexed fused path of a cached layer (tt/cache_path): down before the route (the remapped route
+        records lat), the expert cut after it, the cached experts and the shared expert in the device window, the resume
+        cut, the host's miss sum (host_lat, in the experts output's layout: N39 rows or TILE) added before the latent
+        all-reduce. Same ops as the resident path but the add (probe: + 0.0) and the order (down / gate; in the window the
+        shared expert before the cached experts, CACHED_SHARED_FIRST: independent programs)."""
+        ops, cache = self.ops, self.cache
+        T, lat, routing, ids, w = self._pre_route(xs, return_routing)
         fold = AR_FOLD and SMALL_FUSED and ops.tp > 1  # the latent norm sums the gathered parts
         rows = fold and ar_rows.admit(T, ops.tp)
         zfold = self._zfold(parts, T)

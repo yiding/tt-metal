@@ -1,0 +1,177 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""rb1 resid bundle (NC95_RESID_T1 / T2 / C3, default off) and the gdp_step read-group measurement build
+(NC95_GDP_READ_ZONES): each switch only adds its define (C3 also its rectangle cores, five writer args and the
+source semaphore); C3's rectangle check; the C3 writer uses no path-reserving multicast; the reader fills the 1.0 tile
+after the inputs' push under T1; the read-group macros compile out; nx1_zones' read-group decode and table."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("ttnn")
+
+from models.demos.blackhole.nc95.tests.test_nx1_zones_no_device import _T, _resid_fakes  # noqa: E402
+from models.demos.blackhole.nc95.tools import nx1_zones as NZ  # noqa: E402
+
+KD = Path(NZ.__file__).resolve().parents[1] / "tt" / "fused"
+RECT_CORES = [SimpleNamespace(x=x, y=y) for y in range(4) for x in range(8)]
+
+
+def _call(RS, form, rows=3):
+    D = 3072
+    if form == "n1":
+        return RS.run(_T("S", (1, 1, rows, D)), reads=[((1.0,), _T("nw", (1, 1, 32, D)))])
+    return RS.run(_T("S", (1, 3, rows, D)), y=_T("y", (1, 1, rows, D)), ret=[1.0] * 3, wr=[1.0] * 3,
+                  reads=[([0.1] * 3, _T("n0", (1, 1, 32, D))), ([0.2] * 3, _T("n1", (1, 1, 32, D)))])
+
+
+def _fakes(monkeypatch, got):
+    RS = _resid_fakes(monkeypatch, got)
+    monkeypatch.setattr(RS.fp, "semaphore_descriptor", lambda i, crs, initial=0: ("sem", i, initial))
+    monkeypatch.setattr(RS, "rect_cores", lambda mesh, n: (RECT_CORES[:n], (1, 2, 9, 5)))
+    for k in ("ZONES", "T1", "T2", "C3"):
+        monkeypatch.setattr(RS, k, False)
+    return RS
+
+
+def test_switches_default_off():
+    import os
+
+    from models.demos.blackhole.nc95.tt.fused import resid as RS
+
+    for k in ("T1", "T2", "C3"):
+        assert getattr(RS, k) is False or os.environ.get(f"NC95_RESID_{k}") == "1"
+
+
+@pytest.mark.parametrize("form", ["w2", "n1"])
+@pytest.mark.parametrize("sw,define", [("T1", "RESID_ONES_LATE"), ("T2", "RESID_ROWS_FAST"), ("C3", "RESID_XC")])
+def test_each_switch_only_adds_its_define(monkeypatch, form, sw, define):
+    got = {}
+    RS = _fakes(monkeypatch, got)
+    _call(RS, form)
+    (r0, w0, c0), cbs0, sems0 = got["desc"]
+    io0 = got["io"]
+    monkeypatch.setattr(RS, sw, True)
+    _call(RS, form)
+    (r, w, c), cbs, sems = got["desc"]
+    d = (define, "1")
+    assert cbs == cbs0 and got["io"] == io0 and r[2] == r0[2] and c[2] == c0[2] and w[2] == w0[2]
+    assert list(r[4]["defines"]) == list(r0[4]["defines"]) + [d] and list(c[4]) == list(c0[4]) + [d]
+    if sw != "C3":
+        assert r[3] == r0[3] and w == w0 and sems == sems0
+        return
+    assert w[4]["defines"] == [d] and "defines" not in w0[4]
+    assert sems == list(sems0) + [("sem", 2, 1)]
+    # rectangle cores in row-major order, me = index; the five trailing writer args
+    assert [c_ for c_, _ in w[3]] == RECT_CORES[: len(w[3])]
+    for (c_, a), (_, a0) in zip(w[3], w0[3]):
+        assert a[4] == a0[4] and a[-5:] == [1, 2, 9, 5, 2] and len(a) == len(a0) + 5
+
+
+class _Mesh:
+    def __init__(self, gx, gy):
+        self.g = SimpleNamespace(x=gx, y=gy)
+
+    def compute_with_storage_grid_size(self):
+        return self.g
+
+
+def _noc(gx, gy, gap_after=7, same=True):
+    out = {}
+    for x in range(gx):
+        for y in range(gy):
+            nx = x + 1 + (2 if x >= gap_after else 0)  # two non-Tensix columns in between (BH DRAM columns)
+            out[(x, y)] = (nx, y + 2, nx, y + 2) if same else (nx, y + 2, 20 - nx, 20 - y)
+    return out
+
+
+def test_rect_cores_widest_rectangle_and_checks(monkeypatch):
+    from models.demos.blackhole.nc95.tt.fused import resid as RS
+
+    mesh = _Mesh(13, 10)
+    monkeypatch.setattr(RS, "noc_coords", lambda m: _noc(13, 10))
+    cs, rect = RS.rect_cores(mesh, 32)
+    assert [(c.x, c.y) for c in cs] == [(x, y) for y in range(4) for x in range(8)]
+    assert rect == (1, 2, 10, 5)  # spans the gap: allowed (masked non-Tensix columns), no other core inside
+    cs, rect = RS.rect_cores(mesh, 24)
+    assert [(c.x, c.y) for c in cs] == [(x, y) for y in range(2) for x in range(12)]
+    monkeypatch.setattr(RS, "noc_coords", lambda m: _noc(13, 10, same=False))
+    with pytest.raises(AssertionError, match="NoC 0 and NoC 1"):
+        RS.rect_cores(mesh, 32)
+    bad = _noc(13, 10)
+    bad[(12, 9)] = (3, 3, 3, 3)  # a foreign core inside the NoC rectangle
+    monkeypatch.setattr(RS, "noc_coords", lambda m: bad)
+    with pytest.raises(AssertionError, match="holds other cores"):
+        RS.rect_cores(mesh, 32)
+
+
+def test_c3_writer_uses_no_path_reserving_multicast():
+    w = (KD / "resid" / "kernels" / "writer.cpp").read_text()
+    code = "\n".join(l.split("//")[0] for l in w.splitlines())
+    for api in ("noc_async_write_multicast", "noc_semaphore_set_multicast", "noc_semaphore_inc_multicast",
+                "noc_async_write_multicast_loopback_src"):
+        assert api not in code, api
+    i = w.index("inline void bcast(")
+    body = w[i: w.index("}", i)]
+    assert "false /*path reserve*/" in body and "true /*mcast*/" in body and "false /*posted*/" in body
+    # the flag broadcast only after the data broadcast's acknowledgements; the senders' increment after theirs
+    j = w.index("bcast(gat_base")
+    assert w.index("noc_async_write_barrier();", j) < w.index("bcast(get_semaphore(one_sem)", j)
+    k = w.index('QZONE("rs-wr-send")  // this core\'s partials to the root')
+    assert w.index("noc_async_write_barrier();", k) < w.index("noc_semaphore_inc(get_noc_addr(rx, ry", k)
+
+
+def test_t1_fills_the_ones_tile_after_the_inputs_push():
+    r = (KD / "resid" / "kernels" / "reader.cpp").read_text()
+    i = r.index("if constexpr (ones_late && reads > 0)")
+    assert r.index("CircularBuffer(cb_nw).push_back(reads * K);") < i
+    assert "if constexpr (!ones_late)" in r
+
+
+def test_gdp_read_groups_compile_out_and_are_only_added_on_request(monkeypatch):
+    h = (KD / "kernels" / "gdp_zone.h").read_text()
+    i = h.index("#if defined(GDP_READ_ZONES) && defined(GDP_ZONES) && !defined(UCK_CHLKC_PACK)")
+    block = h[i: h.index("#endif", i)]
+    for m in ("RZ_TRID(t)", "RZ_WAIT(name, t)", "RZ_INFO(name, v)"):
+        assert f"#define {m}\n" in block
+    src = (KD / "gdp_step" / "kernels" / "reader.cpp").read_text()
+    lines = [l for l in src.splitlines() if "RZ_" in l and not l.lstrip().startswith("//")]
+    assert len(lines) == 10 and all(re.match(r"\s*RZ_(?:TRID|WAIT|INFO)\(.*\)\s*$", l) for l in lines)
+    g = (KD / "gdp_step" / "__init__.py").read_text()
+    assert 'os.environ.get("NC95_GDP_READ_ZONES") == "1"' in g and '("GDP_READ_ZONES", "1")' in g
+
+
+def test_decode_info_round_trip():
+    v = 7 | (1 << 8) | (6 << 12) | (57 << 20) | (4 << 32) | (0 << 40) | (1234 << 44)
+    d = NZ.decode_info(v)
+    assert (d["head"], d["d"], d["row0"], d["state_page0"], d["state_tiles"], d["noc"], d["conv_page0"]) == \
+        (7, 1, 6, 57, 4, 0, 1234)
+    assert d["state_banks"] == [1, 3, 5, 7] and d["conv_bank0"] == 1234 % 8
+
+
+def test_gdp_reads_table():
+    M = NZ.MHZ
+    rows = []
+
+    def z(x, rid, name, t0, t1):
+        rows.append({"point": 0, "step": 0, "chip": 0, "x": x, "y": 2, "risc": "NCRISC", "time": t0, "runid": rid,
+                     "name": name, "type": "ZONE_START", "data": ""})
+        rows.append({"point": 0, "step": 0, "chip": 0, "x": x, "y": 2, "risc": "NCRISC", "time": t1, "runid": rid,
+                     "name": name, "type": "ZONE_END", "data": ""})
+
+    for x, late in ((1, 30), (2, 5)):
+        base = 1000
+        z(x, 5 << 10, "g-rd-all", base, base + 100 * M)
+        for i, g in enumerate(NZ.READ_GROUPS):
+            z(x, 5 << 10, g, base + 2 * M, base + (3 + i + (late if g == "g-rd-t3" else 0)) * M)
+        rows.append({"point": 0, "step": 0, "chip": 0, "x": x, "y": 2, "risc": "NCRISC", "time": base + M,
+                     "runid": 5 << 10, "name": "g-rd-info", "type": "TS_DATA", "data": str(x | (4 << 32))})
+    t = NZ.gdp_reads(rows)["0"]
+    assert [r["x"] for r in t] == [1, 2] and t[0]["state"] == 36.0 and t[1]["state"] == 11.0
+    assert t[0]["gates"] == 3.0 and t[0]["head"] == 1 and t[0]["state_tiles"] == 4

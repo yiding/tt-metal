@@ -111,6 +111,7 @@ void kernel_main() {
     }
 
     // gates first (the compute starts with them)
+    RZ_TRID(1)
     CircularBuffer(cb_db).reserve_back(dbt);
     CircularBuffer(cb_gc).reserve_back(2);
     {
@@ -136,6 +137,7 @@ void kernel_main() {
     for (uint32_t g = 0; g < ct; ++g) {
         col[g] = SP::col(g, q0, k0, v0, d);
     }
+    RZ_TRID(2)
     for (uint32_t g = 0; g < ct; ++g) {
         if (!gdp_qk::owns_tile(g, d)) {  // N47: the other half's q / k tiles
             continue;
@@ -154,6 +156,7 @@ void kernel_main() {
             noc_async_read(T3.get_noc_addr(col[g], off), tb + 3 * bf16_tile_bytes + off, 64);
         }
     }
+    RZ_TRID(3)
     CircularBuffer(cb_state).reserve_back(stl);
     {
         const uint32_t l1 = CircularBuffer(cb_state).get_write_ptr();
@@ -163,6 +166,7 @@ void kernel_main() {
                            l1 + t * fp32_tile_bytes, fp32_tile_bytes);
         }
     }
+    RZ_TRID(4)
     CircularBuffer(cb_z).reserve_back(dvl);
     CircularBuffer(cb_w).reserve_back(dvl);
     {
@@ -190,6 +194,13 @@ void kernel_main() {
     const uint32_t zero_l1 = CircularBuffer(cb_zero).get_write_ptr();
     fill_words(zero_l1, 2 * bf16_face_bytes / 4, 0);
 
+    // rb1 read groups (kernels/gdp_zone.h RZ_*; nothing when off): one word for the core's map, then each group waited
+    RZ_TRID(0)
+    RZ_INFO("g-rd-info", head | (d << 8) | (row0 << 12) | (uint64_t(head * state_tiles + SP::state_tile(0, d)) << 20) | (uint64_t(stl) << 32) | (uint64_t(noc_index) << 40) | (uint64_t(col[0]) << 44))
+    RZ_WAIT("g-rd-t1", 1)
+    RZ_WAIT("g-rd-t4", 4)
+    RZ_WAIT("g-rd-t2", 2)
+    RZ_WAIT("g-rd-t3", 3)
     GZB("g-rd-land") noc_async_read_barrier(); GZE  // its end: every DRAM read of the call landed
     // window / history reads landed: half 0 may overwrite the shared q / k columns (N47 split: none are shared)
     if constexpr (dvs == 2 && !gdp_qk::on) {

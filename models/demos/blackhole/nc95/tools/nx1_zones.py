@@ -58,7 +58,7 @@ ZONED_KERNELS = ["tt/fused/resid/kernels/reader.cpp", "tt/fused/resid/kernels/wr
                  "tt/fused/resid/kernels/compute.cpp", "tt/fused/gdp_step/kernels/reader.cpp",
                  "tt/fused/gdp_step/kernels/writer.cpp", "tt/fused/gdp_step/kernels/compute.cpp",
                  "tt/fused/head_sample/kernels/writer.cpp"]
-MACRO = re.compile(r'\b(?:QZONE|QZB|GZONE|GZB|SZONE|SZB)\("([^"]+)"\)')
+MACRO = re.compile(r'\b(?:QZONE|QZB|GZONE|GZB|SZONE|SZB)\("([^"]+)"\)|\b(?:RZ_WAIT|RZ_INFO)\("([^"]+)",')
 
 
 def family(name: str):
@@ -75,7 +75,7 @@ def extract(prof: dict, csv_path: str, out_path: str) -> dict:
     n = 0
     with open(csv_path, "rb") as f, open(out_path, "w", newline="") as o:
         w = csv.writer(o)
-        w.writerow(["point", "step", "chip", "x", "y", "risc", "time", "runid", "name", "type", "line"])
+        w.writerow(["point", "step", "chip", "x", "y", "risc", "time", "runid", "name", "type", "line", "data"])
         for pi, pt in enumerate(prof["points"]):
             for si, st in enumerate(pt["steps"]):
                 a, b = st.get("csv") or (0, 0)
@@ -84,7 +84,7 @@ def extract(prof: dict, csv_path: str, out_path: str) -> dict:
                 for r in csv.reader(io.StringIO(text)):
                     if len(r) < 13 or not r[10].startswith(PREFIXES):
                         continue
-                    w.writerow([pi, si, r[0], r[1], r[2], r[3], r[5], r[7], r[10], r[11], r[12]])
+                    w.writerow([pi, si, r[0], r[1], r[2], r[3], r[5], r[7], r[10], r[11], r[12], r[6]])
                     n += 1
     return {"rows": n}
 
@@ -252,7 +252,7 @@ def macro_strings(ws: str) -> set:
             if line.lstrip().startswith("#define"):
                 continue
             for m in MACRO.finditer(line):
-                out.add(f"{m.group(1)},{ws.rstrip('/')}/{rel}/{k},{n},KERNEL_PROFILER")
+                out.add(f"{m.group(1) or m.group(2)},{ws.rstrip('/')}/{rel}/{k},{n},KERNEL_PROFILER")
     return out
 
 
@@ -263,7 +263,7 @@ def one_line_violations() -> list:
         for n, line in enumerate((NDIR / k).read_text().splitlines(), 1):
             if line.lstrip().startswith("#define"):
                 continue
-            for mac in ("QZONE(", "QZB(", "GZONE(", "GZB(", "SZONE(", "SZB("):
+            for mac in ("QZONE(", "QZB(", "GZONE(", "GZB(", "SZONE(", "SZB(", "RZ_WAIT(", "RZ_INFO("):
                 i = line.find(mac)
                 if i >= 0 and ")" not in line[i:]:
                     bad.append((k, n, line.strip()))
@@ -287,6 +287,61 @@ def hash_check(ws: str, logs) -> dict:
     return {"strings": len(strs), "new": len(new), "collisions": {f"{h:#06x}": v for h, v in bad.items()}}
 
 
+# ------------------------------------------------------------------------------------------------ rb1 gdp read groups
+
+READ_GROUPS = ("g-rd-t1", "g-rd-t4", "g-rd-t2", "g-rd-t3")  # waited in this order (gdp_zone.h RZ_WAIT)
+GROUP_NAMES = {"g-rd-t1": "gates", "g-rd-t2": "conv", "g-rd-t3": "state", "g-rd-t4": "z/o_norm"}
+
+
+def decode_info(v: int, banks: int = 8) -> dict:
+    """gdp_step reader's RZ_INFO word -> fields (+ the DRAM banks of its state pages: page = first + 2 kt for the dv
+    half's column, kt < 4; and of its first conv page)"""
+    head, d, row0 = v & 0xFF, (v >> 8) & 0xF, (v >> 12) & 0xFF
+    sp0, stl, noc, col0 = (v >> 20) & 0xFFF, (v >> 32) & 0xFF, (v >> 40) & 0xF, (v >> 44) & 0xFFFFF
+    return {"head": head, "d": d, "row0": row0, "state_page0": sp0, "state_tiles": stl, "noc": noc, "conv_page0": col0,
+            "state_banks": sorted({(sp0 + 2 * t) % banks for t in range(stl)}), "conv_bank0": col0 % banks}
+
+
+def gdp_reads(zone_rows) -> dict:
+    """per point: per reader core (chip 0) the median end offset (us from the program's first reader start) of each
+    read group, its decoded info, and summaries by group / lane / NoC row band"""
+    by = collections.defaultdict(lambda: collections.defaultdict(dict))  # (point, step, runid) -> (x, y) -> {...}
+    for r in zone_rows:
+        if r["risc"] != "NCRISC" or str(r["chip"]) != "0" or not r["name"].startswith("g-rd"):
+            continue
+        k = (str(r["point"]), str(r["step"]), int(r["runid"]))
+        c = by[k][(int(r["x"]), int(r["y"]))]
+        t = int(r["time"])
+        if r["name"] == "g-rd-info":
+            c["info"] = int(r.get("data") or 0)
+        elif r["type"] == "ZONE_START":
+            c.setdefault(r["name"] + ">", t)
+        else:
+            c[r["name"] + "<"] = t
+    out = collections.defaultdict(lambda: collections.defaultdict(lambda: collections.defaultdict(list)))
+    infos = {}
+    for (pt, _, _), cores in by.items():
+        t0s = [c["g-rd-all>"] for c in cores.values() if "g-rd-all>" in c]
+        if not t0s or not any(g + "<" in c for c in cores.values() for g in READ_GROUPS):
+            continue
+        t0 = min(t0s)
+        for xy, c in cores.items():
+            for g in READ_GROUPS + ("g-rd-land",):
+                if g + "<" in c:
+                    out[pt][xy][g].append((c[g + "<"] - t0) / MHZ)
+            if "info" in c:
+                infos[(pt, xy)] = decode_info(c["info"])
+    res = {}
+    for pt, cores in out.items():
+        rows = []
+        for xy, gs in cores.items():
+            rows.append({"x": xy[0], "y": xy[1], **{GROUP_NAMES.get(g, "land"): round(statistics.median(v), 2)
+                                                    for g, v in gs.items()}, **infos.get((pt, xy), {})})
+        rows.sort(key=lambda r: -r.get("state", r.get("land", 0)))
+        res[pt] = rows
+    return res
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -299,6 +354,9 @@ def main(argv=None) -> int:
     p.add_argument("--zones", required=True)
     p.add_argument("--out")
     p.add_argument("--gdp-lane-cores", type=int, default=0)
+    rd = sub.add_parser("reads")
+    rd.add_argument("--zones", required=True)
+    rd.add_argument("--out")
     h = sub.add_parser("hash")
     h.add_argument("--ws", required=True)
     h.add_argument("--logs", nargs="*", default=[])
@@ -314,6 +372,17 @@ def main(argv=None) -> int:
         if a.out:
             json.dump(t, open(a.out, "w"), indent=1)
         return 0 if t["complete"] else 2
+    if a.cmd == "reads":
+        with open(a.zones) as f:
+            t = gdp_reads(csv.DictReader(f))
+        for pt, rows in t.items():
+            print(f"== point {pt}: {len(rows)} reader cores; latest 12 (us: gates z/o_norm conv state land)")
+            for r in rows[:12]:
+                print("  ", {k: r.get(k) for k in ("x", "y", "gates", "z/o_norm", "conv", "state", "land", "head", "d",
+                                                     "row0", "noc", "state_banks", "conv_bank0")})
+        if a.out:
+            json.dump(t, open(a.out, "w"), indent=1)
+        return 0 if t else 2
     r = hash_check(a.ws, a.logs)
     lines = one_line_violations()
     print(f"nx1 hash: {r['strings']} strings ({r['new']} from the zoned kernels), {len(r['collisions'])} collisions,"

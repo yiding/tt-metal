@@ -119,8 +119,8 @@ def test_zone_headers_compile_out_and_kernels_use_only_macros():
 def test_every_zone_invocation_is_on_one_line_and_names_are_unique_per_file():
     assert NZ.one_line_violations() == []
     for k in NZ.ZONED_KERNELS:
-        names = NZ.MACRO.findall("\n".join(l for l in (NZ.NDIR / k).read_text().splitlines()
-                                           if not l.lstrip().startswith("#define")))
+        names = [a or b for a, b in NZ.MACRO.findall("\n".join(l for l in (NZ.NDIR / k).read_text().splitlines()
+                                                            if not l.lstrip().startswith("#define")))]
         assert names and all(n.startswith(NZ.PREFIXES) for n in names), k
     strs = NZ.macro_strings("/data/q38fn-ws/wsx")
     assert all(s.endswith(",KERNEL_PROFILER") and "/data/q38fn-ws/wsx/models/demos/blackhole/nc95/tt/fused/" in s
@@ -138,6 +138,7 @@ def test_off_build_token_streams_equal_the_macro_free_source():
     for k in NZ.ZONED_KERNELS:
         s = (NZ.NDIR / k).read_text()
         body = "\n".join(l for l in s.splitlines() if not l.lstrip().startswith(("#define", "#include", "//")))
+        body = "\n".join(l for l in body.splitlines() if not re.match(r"\s*RZ_(?:TRID|WAIT|INFO)\(.*\)\s*$", l))  # rb1
         stripped = pat.sub(" ", body)
         assert not re.search(r"\b(?:QZ|GZ|SZ)[A-Z]*\b", stripped), k
 

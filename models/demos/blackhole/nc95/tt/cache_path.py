@@ -192,6 +192,7 @@ class CachePath:
         self._eager_open = False  # an eager pass passed its boundary (its first cached layer) and is not done
         self._last = max(self.layers) if self.layers else None
         self.manager = None
+        self.used = None  # probe: routed counts per cached layer once count_routed() is on
         self.cpu = None
         self.cpu_calls = self.cpu_pairs = 0
         self.cpu_ns = 0
@@ -206,6 +207,26 @@ class CachePath:
             self.manager = CM.CacheManager(self, images, cpu=self.cpu)
             self.manager.tail_cq = 1 if cqs > 1 else None
             self.replayer.pass_hooks.append(self._replay_boundary)
+
+    def count_routed(self) -> None:
+        """Probe (tools, S3 job 1): count the routed experts of every serviced cut (outside suspend()), so a probe run
+        dumps the forced warm rank (``forced_ranks``) the way the manager does: a K-slot frozen rerun from it has no
+        misses while ``forced_fit`` <= K. No device work; the probe's bits are unchanged."""
+        self.used = {o: np.zeros(EC.ROUTED_EXPERTS, dtype=np.int64) for o in self.policy.order}
+
+    def forced_ranks(self) -> dict:
+        from models.demos.blackhole.nc95.tt import cache_manager as CM
+
+        if self.manager is not None:
+            return self.manager.forced_ranks()
+        return CM.forced_ranks(self.used, self.policy, self.tp)
+
+    def forced_fit(self) -> dict:
+        from models.demos.blackhole.nc95.tt import cache_manager as CM
+
+        if self.manager is not None:
+            return self.manager.forced_fit()
+        return CM.forced_fit(self.used, self.policy, self.tp)
 
     # ------------------------------------------------------------------------------------------- passes
     def _replay_boundary(self, trace) -> None:
@@ -324,6 +345,9 @@ class CachePath:
                 if cut.layer == self._last:
                     replayer.defer(mgr.pass_tail)
             return routed
+        if self.used is not None and self.observing:  # probe + count_routed (S3 job 1: the forced warm dump)
+            ids, _, _ = moe_route.unpack_record(words, cut.rows, self.k, self.latent)
+            np.add.at(self.used[cut.layer], ids.numpy().reshape(-1), 1)
         if self.config.assert_mode:
             ids, _, _ = moe_route.unpack_record(words, cut.rows, self.k, self.latent)
             rows = self.policy.table()[:, self.order.index(cut.layer)]

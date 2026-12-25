@@ -40,6 +40,30 @@ def _hash(t) -> str:
     return hashlib.sha1(x.view(torch.int16 if x.element_size() == 2 else torch.int32).numpy().tobytes()).hexdigest()[:16]
 
 
+def _cpu_snapshot(cp):
+    return (getattr(cp, "cpu_calls", 0), getattr(cp, "cpu_ns", 0), getattr(cp, "cpu_pairs", 0))
+
+
+def _timing(t_loop, steps, cp, c0) -> dict:
+    """Decode-loop wall time per step (host clock, readbacks included) and the CPU MoE's share: calls, pairs, ms per
+    call (a cut with a miss), ms per step. A trace-mode loop's first step includes its capture: use many steps."""
+    wall = (time.perf_counter() - t_loop) * 1e3
+    c1 = _cpu_snapshot(cp)
+    calls, ns, pairs = (c1[i] - c0[i] for i in range(3))
+    return {"steps": steps, "wall_ms": round(wall, 3), "ms_per_step": round(wall / max(1, steps), 3),
+            "cpu_calls": calls, "cpu_pairs": pairs, "cpu_ms_per_call": round(ns / 1e6 / calls, 4) if calls else 0.0,
+            "cpu_ms_per_step": round(ns / 1e6 / max(1, steps), 4), "load": load_avg()}
+
+
+def _first_divergence(a, b) -> dict:
+    """{"n": compared tokens, "first": index of the first differing token (None: equal over n), "same": equal count}"""
+    if a and isinstance(a[0], list):  # lanes: per lane
+        return {"lanes": [_first_divergence(x, y) for x, y in zip(a, b)]}
+    n = min(len(a), len(b))
+    first = next((i for i in range(n) if a[i] != b[i]), None)
+    return {"n": n, "first": first, "same": sum(int(x == y) for x, y in zip(a[:n], b[:n]))}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -54,6 +78,11 @@ def main():
     ap.add_argument("--checks", nargs="*", default=["plain_s", "spec_g", "spec_s"])
     ap.add_argument("--lanes", type=int, default=1)
     ap.add_argument("--depth", type=int, default=2)
+    ap.add_argument("--soft-ref", action="store_true",
+                    help="S4 (real CPU misses): compare with --ref by first divergence per check and mode (not "
+                         "bitwise; does not fail the run)")
+    ap.add_argument("--expect-cpu", action="store_true",
+                    help="S4: fail unless the cache made CPU calls and dropped no misses")
     ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     a = ap.parse_args()
     toks = next(c for c in json.load(open(CORPUS)) if c["id"] == a.prompt_id)["tokens"]
@@ -75,6 +104,8 @@ def main():
         out["cqs"] = getattr(mesh, "nc95_cqs", 1)
         out["dram_open"] = R.dram_view(mesh)
         cp = m.cache_path
+        if a.dump_warm and cp is not None and cp.manager is None:
+            cp.count_routed()  # the probe: count the routed experts for the dump
         st = m.new_state(mtp=True)
         lane_states = {}
         if a.lanes > 1 and not any(c.startswith("lanes") for c in a.checks):
@@ -112,14 +143,18 @@ def main():
                         em, drafts = d.step([g[-1] for g in gens], drafts, ps, params=pv)
                         for l in range(a.lanes):
                             gens[l] += em[l]
-                    rec = {"gen": gens}
+                        if i == 0:  # timing from the second step (the first one captures)
+                            c0, t_loop = _cpu_snapshot(cp), time.perf_counter()
+                    rec = {"gen": gens, "timing": _timing(t_loop, a.steps - 1, cp, c0)}
                 elif kind == "plain":
                     d = Decoder(m, st, use_trace=use)
                     t0, _ = m.prefill(prompt, st, mtp=False, params=params)
                     gen, hs = [t0], []
                     for i in range(a.steps):
                         gen.append(int(d.step([gen[-1]], P + i, params=params)[0]))
-                    rec = {"gen": gen}
+                        if i == 0:  # timing from the second step (the first one captures)
+                            c0, t_loop = _cpu_snapshot(cp), time.perf_counter()
+                    rec = {"gen": gen, "timing": _timing(t_loop, a.steps - 1, cp, c0)}
                 else:
                     d = SpecDecoder(m, st, depth=a.depth, use_trace=use)
                     t0, g_last = m.prefill(prompt, st, mtp=True, params=params)
@@ -130,7 +165,9 @@ def main():
                         acc.append(len(em) - 1)
                         gen += em
                         hs.append(_hash(d.Hv))
-                    rec = {"gen": gen, "acc": acc, "hv": hs}
+                        if len(acc) == 1:  # timing from the second step (the first one captures)
+                            c0, t_loop = _cpu_snapshot(cp), time.perf_counter()
+                    rec = {"gen": gen, "acc": acc, "hv": hs, "timing": _timing(t_loop, len(acc) - 1, cp, c0)}
                 rec["segments"] = segs(d)
                 rec["trace_mb"] = {str(k): v for k, v in d.trace_mb.items()}
                 res[mode] = rec
@@ -138,15 +175,14 @@ def main():
                 m.decoders.remove(d)
             ok = res["eager"]["gen"] == res["trace"]["gen"] and res["eager"].get("hv") == res["trace"].get("hv")
             res["traced_eq_eager"] = ok
-            ok_all &= ok
+            ok_all &= ok or a.soft_ref  # soft (real CPU misses, LRU): eager and trace see different cache states
             out["checks"][chk] = res
             print(chk, json.dumps(res), flush=True)
         out["dram_end"] = R.dram_view(mesh)
         out["cache_path"] = cp.summary() if cp is not None else None
-        mgr = getattr(cp, "manager", None) if cp is not None else None
-        if a.dump_warm and mgr is not None:
-            out["forced_fit"] = {str(o): v for o, v in mgr.forced_fit().items()}
-            json.dump({"rank": {str(o): r for o, r in mgr.forced_ranks().items()}, "source": "n38_probe_check --dump-warm",
+        if a.dump_warm and cp is not None and (cp.manager is not None or cp.used is not None):
+            out["forced_fit"] = {str(o): v for o, v in cp.forced_fit().items()}
+            json.dump({"rank": {str(o): r for o, r in cp.forced_ranks().items()}, "source": "n38_probe_check --dump-warm",
                        "method": "routed experts first (count, id), then the run's warm order",
                        "forced_fit": out["forced_fit"]}, open(a.dump_warm, "w"))
     finally:
@@ -160,11 +196,20 @@ def main():
             r = ref["checks"].get(chk)
             if r is None:
                 continue
+            if a.soft_ref:
+                cmp[chk] = {mode: _first_divergence(res[mode]["gen"], r[mode]["gen"]) for mode in ("eager", "trace")}
+                continue
             cmp[chk] = {mode: res[mode]["gen"] == r[mode]["gen"] and res[mode].get("hv") == r[mode].get("hv")
                         for mode in ("eager", "trace")}
             ok_all &= all(cmp[chk].values())
         out["vs_ref"] = cmp
         print("vs ref", cmp, flush=True)
+    if a.expect_cpu:
+        cpu = ((out.get("cache_path") or {}).get("cpu") or {})
+        dropped = (((out.get("cache_path") or {}).get("cache") or {}).get("dropped_misses"))
+        out["cpu_ok"] = bool(cpu.get("calls", 0) > 0 and dropped == 0)
+        print("cpu", cpu, "dropped", dropped, flush=True)
+        ok_all &= out["cpu_ok"]
     out["ok"] = ok_all
     json.dump(out, open(a.out, "w"), indent=1)
     print("PASS" if ok_all else "FAIL", flush=True)

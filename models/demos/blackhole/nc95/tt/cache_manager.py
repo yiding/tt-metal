@@ -121,6 +121,23 @@ def image_root(m) -> Path:
     return BH.default_dir(C.cache_dir(m.tp))
 
 
+def forced_ranks(used: dict, policy, tp: int) -> dict[int, list[int]]:
+    """``used[o]``: routed counts [512] of cached layer o. Per layer the routed experts first (count desc, then id),
+    then the layer's warm order (``CacheManager.forced_ranks``; also the probe's, ``CachePath.count_routed``)."""
+    out = {}
+    for o in policy.order:
+        u = used[o]
+        hot = sorted(np.flatnonzero(u).tolist(), key=lambda e: (-int(u[e]), e))
+        warm = policy.layers[o].warm or EC.identity_ranks(tp)
+        out[o] = hot + [e for d in range(tp) for e in warm[d] if not u[e]]
+    return out
+
+
+def forced_fit(used: dict, policy, tp: int) -> dict[int, list[int]]:
+    return {o: [int(sum(1 for e in np.flatnonzero(used[o]) if EC.home_card(int(e), tp) == d)) for d in range(tp)]
+            for o in policy.order}
+
+
 # ---------------------------------------------------------------- the stager
 
 
@@ -590,19 +607,11 @@ class CacheManager:
         """Per cached layer, a warm rank (global ids, hottest first) that puts every expert routed so far first (by
         count, then id), then the layer's current warm order: a ``frozen`` run of the same requests from this rank has
         no misses as long as each card's routed experts fit its K slots (``forced_fit``)."""
-        out = {}
-        for o in self.policy.order:
-            used = self.used[o]
-            hot = sorted(np.flatnonzero(used).tolist(), key=lambda e: (-int(used[e]), e))
-            warm = self.policy.layers[o].warm or EC.identity_ranks(self.tp)
-            rest = [e for d in range(self.tp) for e in warm[d] if not used[e]]
-            out[o] = hot + rest
-        return out
+        return forced_ranks(self.used, self.policy, self.tp)
 
     def forced_fit(self) -> dict[int, list[int]]:
         """Per cached layer, the distinct routed experts per card so far (each must be <= K for a miss-free rerun)."""
-        return {o: [int(sum(1 for e in np.flatnonzero(self.used[o]) if EC.home_card(int(e), self.tp) == d))
-                    for d in range(self.tp)] for o in self.policy.order}
+        return forced_fit(self.used, self.policy, self.tp)
 
     def summary(self) -> dict:
         t = self.policy.total

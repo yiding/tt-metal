@@ -606,3 +606,30 @@ def test_forced_ranks_put_every_routed_expert_first():
     frozen = EC.ExpertCachePolicy((3, 7), 4, 2, budget=1.0, mode="frozen", warm=warm)
     for l, used in ((3, (5, 300, 1)), (7, (2,))):
         assert all(e in frozen.layers[l].slot_of for e in used)
+
+
+def test_probe_counts_routed_experts_for_the_forced_dump():
+    """S3 job 1: a probe run with count_routed() counts each serviced cut's routed experts (not inside suspend()) and
+    dumps the manager's forced rank form: routed first (count desc, id), then the warm order; forced_fit per card."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+    from models.demos.blackhole.nc95.tt import segments as SG
+    from models.demos.blackhole.nc95.tt.fused import moe_route
+
+    cfg = EC.config_from_env({"NC95_EXPERT_CACHE": "on", "NC95_EXPERT_CACHE_PROBE": "1"})
+    path = CP.CachePath.__new__(CP.CachePath)
+    path.config, path.manager, path.observing, path.k, path.latent, path.tp = cfg, None, True, 10, 768, 2
+    path.policy = EC.policy_from_config(cfg, 2)
+    path.order = path.policy.order
+    path.count_routed()
+    o = path.order[0]
+    ids = torch.tensor([[5, 300, 5, 7, 8, 9, 10, 11, 12, 13]], dtype=torch.int32)
+    words = torch.zeros(moe_route.record_words(1, 10, 768), dtype=torch.int32)
+    words[:10] = ids.reshape(-1)
+    rp = SG.SegmentReplayer(object())
+    assert path.compute(SimpleNamespace(layer=o, rows=1), words, rp) is None
+    with path.suspend():
+        path.compute(SimpleNamespace(layer=o, rows=1), words, rp)
+    assert int(path.used[o][5]) == 2 and int(path.used[o][300]) == 1 and int(path.used[o].sum()) == 10
+    rank = path.forced_ranks()[o]
+    assert rank[:3] == [5, 7, 8] and set(rank[:9]) == set(ids.reshape(-1).tolist()) and sorted(rank) == list(range(512))
+    assert path.forced_fit()[o] == [8, 1]

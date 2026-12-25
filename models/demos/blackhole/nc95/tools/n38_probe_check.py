@@ -55,6 +55,55 @@ def _timing(t_loop, steps, cp, c0) -> dict:
             "cpu_ms_per_step": round(ns / 1e6 / max(1, steps), 4), "load": load_avg()}
 
 
+def _stream_arms(a, m, st, cp, prompt) -> dict:
+    """S5 job 3 in one open: per arm (async / blocking / break_upload / break_free) set the streamer's issue mode, reset
+    the state, prefill greedy (eager), record the first token, the prefill hidden hash, prefill_s and the host ms in
+    the upload calls per pass. Gates: every non-break arm equals --ref's plain_g eager prefill, and the last async arm
+    equals the first one. Break arms are reported (expected to differ)."""
+    s = cp.streamer
+    ref = json.load(open(a.ref))["checks"]["plain_g"]["eager"] if a.ref else None
+    prompts = [("full", prompt)] + ([("short", prompt[: a.stream_short])] if a.stream_short else [])
+    res, ok = [], True
+    for name in a.stream_arms.split(","):
+        nb = name != "blocking"
+        s.fence()
+        s.nonblocking = nb and s.cq != 0
+        s.breaks = name.split("_", 1)[1] if name.startswith("break_") else None
+        for label, pr in prompts:
+            m.reset_state(st)
+            k0 = len(s.pass_upload_ms)
+            t0p = time.perf_counter()
+            t0, _ = m.prefill(pr, st, mtp=False, params=None)
+            dt = time.perf_counter() - t0p
+            s.fence()
+            r = {"arm": name, "prompt": label, "P": len(pr), "t0": int(t0), "h_prefill": _hash(st["h_last"]),
+                 "prefill_s": round(dt, 4), "pass_upload_host_ms": [round(x, 2) for x in s.pass_upload_ms[k0:]],
+                 "nonblocking": s.nonblocking, "breaks": s.breaks, "load": load_avg()}
+            if label == "full" and ref is not None:
+                r["eq_ref"] = r["t0"] == ref["gen"][0] and r["h_prefill"] == ref.get("h_prefill")
+            res.append(r)
+            print("stream arm", json.dumps(r), flush=True)
+    s.nonblocking, s.breaks = s.cq != 0, None
+    full = [r for r in res if r["prompt"] == "full"]
+    for r in full:
+        if r["breaks"] is None and r.get("eq_ref") is False:
+            ok = False
+    # every prompt: the non-break arms (async, blocking, async again) agree; break arms: differs_from_async reported
+    for lab in {r["prompt"] for r in res}:
+        base = next((r for r in res if r["prompt"] == lab and r["arm"] == "async"), None)
+        if base is None:
+            continue
+        for r in res:
+            if r["prompt"] != lab:
+                continue
+            same = (r["t0"], r["h_prefill"]) == (base["t0"], base["h_prefill"])
+            if r["breaks"] is None:
+                ok &= same
+            else:
+                r["differs_from_async"] = not same
+    return {"arms": res, "ok": bool(ok)}
+
+
 def _first_divergence(a, b) -> dict:
     """{"n": compared tokens, "first": index of the first differing token (None: equal over n), "same": equal count}"""
     if a and isinstance(a[0], list):  # lanes: per lane
@@ -83,6 +132,12 @@ def main():
                          "bitwise; does not fail the run)")
     ap.add_argument("--expect-cpu", action="store_true",
                     help="S4: fail unless the cache made CPU calls and dropped no misses")
+    ap.add_argument("--stream-arms", default=None,
+                    help="S5 job 3: comma list of async|blocking|break_upload|break_free, one greedy prefill each in this "
+                         "process (state reset between), the stream's issue mode switched at run time; compared with "
+                         "--ref's plain_g eager prefill (first token + prefill hidden hash)")
+    ap.add_argument("--stream-short", type=int, default=0,
+                    help="with --stream-arms: also each arm on a prompt of this many tokens (a short pass)")
     ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     a = ap.parse_args()
     corpus = json.load(open(CORPUS))
@@ -188,6 +243,9 @@ def main():
             ok_all &= ok or a.soft_ref  # soft (real CPU misses, LRU): eager and trace see different cache states
             out["checks"][chk] = res
             print(chk, json.dumps(res), flush=True)
+        if a.stream_arms:
+            out["stream_arms"] = _stream_arms(a, m, st, cp, prompt)
+            ok_all &= out["stream_arms"]["ok"]
         out["dram_end"] = R.dram_view(mesh)
         out["cache_path"] = cp.summary() if cp is not None else None
         if a.dump_warm and cp is not None and (cp.manager is not None or cp.used is not None):

@@ -530,7 +530,9 @@ def test_probe_table_rows_reproduce_the_default_route_ids() -> None:
     so the remap build's ids / ws are the default build's (gid - off on the card, else 0)."""
     cfg = EC.config_from_env({"NC95_EXPERT_CACHE": "on", "NC95_EXPERT_CACHE_PROBE": "1"})
     table = EC.policy_from_config(cfg, 2).table()
-    assert table.shape == (2, 20, 512)
+    assert table.shape == (2, 14, 512)  # the default configuration's cached layers (K128: 14)
+    assert EC.config_from_env({"NC95_EXPERT_CACHE": "85", "NC95_EXPERT_CACHE_PROBE": "1"}).cached == \
+        EC.config_from_env({"NC95_EXPERT_CACHE": "85"}).cached  # a probe cuts the probed K's layers
     ids = np.arange(512)
     for card in range(2):
         r, w = EC.remap_reference(table[:, 3], card, ids, np.ones(512))

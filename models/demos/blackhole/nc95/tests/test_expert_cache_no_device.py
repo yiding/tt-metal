@@ -219,12 +219,26 @@ def test_config_default_off():
     assert ec.config_from_env({}) is None
     for off in ("", "0", "off", "none", "OFF"):
         assert ec.config_from_env({ec.CACHE_ENV: off}) is None
+    # "on" = the 2026-12-25 target: K128, 14 full + 14 cached (N36's K128 order: the 14 flattest resident; N54 ledger)
     config = ec.config_from_env({ec.CACHE_ENV: "on"})
-    assert config.slots == 85 and config.mode == "lru" and config.window == 8 and config.budget_mb == 8.0
-    assert config.resident == (0, 1, 2, 3, 4, 5, 8, 27) and config.cached == (6, 7) + tuple(range(9, 27))
-    assert len(config.cached) == 20 and config.warm == ec.WARM_FILE and not config.probe and config.staged == 8
+    assert config.slots == 128 and config.mode == "lru" and config.window == 8 and config.budget_mb == 8.0
+    assert config.resident == (0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 16, 18, 19, 27)
+    assert config.cached == (9, 10, 11, 12, 13, 15, 17, 20, 21, 22, 23, 24, 25, 26)
+    assert config.warm == ec.WARM_FILE and not config.probe and config.staged == 8
+    assert config == ec.ExpertCacheConfig(warm=ec.WARM_FILE)  # the dataclass default is the same configuration
     assert abs(config.budget_experts - 8.0 / 3.538944) < 1e-9
-    assert ec.config_from_env({ec.CACHE_ENV: "128"}).slots == 128
+    # K85 keeps N36's 8 + 20 (the approved stage-0 shape) as its default
+    k85 = ec.config_from_env({ec.CACHE_ENV: "85"})
+    assert k85.slots == 85 and k85.resident == (0, 1, 2, 3, 4, 5, 8, 27) and k85.cached == (6, 7) + tuple(range(9, 27))
+    assert k85.resident == ec.parse_layers(ec.DEFAULT_RESIDENT)
+    # K128 with 8 full + 20 cached (N36's K128 8 + 20 row) and the layer counts the re-price covers
+    k128_20 = ec.config_from_env({ec.CACHE_ENV: "128", ec.LAYERS_ENV: "20"})
+    assert k128_20.resident == (0, 1, 2, 3, 4, 5, 6, 8) and len(k128_20.cached) == 20 and 27 in k128_20.cached
+    for n in (12, 13, 14, 16, 20):
+        c = ec.config_from_env({ec.CACHE_ENV: "128", ec.LAYERS_ENV: str(n)})
+        assert len(c.cached) == n and set(c.resident) == set(ec.FLAT_ORDER[128][: 28 - n])
+    # an explicit resident list wins over the count
+    assert ec.config_from_env({ec.CACHE_ENV: "128", ec.LAYERS_ENV: "20", ec.RESIDENT_ENV: "0-3"}).resident == (0, 1, 2, 3)
     config = ec.config_from_env({ec.CACHE_ENV: "on", ec.MODE_ENV: "frozen", ec.RESIDENT_ENV: "0-3,27"})
     assert config.mode == "frozen" and config.resident == (0, 1, 2, 3, 27) and len(config.cached) == 23
     assert ec.config_from_env({ec.CACHE_ENV: "on", ec.RESIDENT_ENV: "none"}).cached == tuple(range(28))
@@ -232,7 +246,8 @@ def test_config_default_off():
     assert probe.slots == 256 and probe.mode == "frozen" and probe.probe and probe.warm is None
     for bad in ({ec.CACHE_ENV: "257"}, {ec.CACHE_ENV: "x"}, {ec.CACHE_ENV: "on", ec.MODE_ENV: "bogus"},
                 {ec.CACHE_ENV: "on", ec.RESIDENT_ENV: "1,28"}, {ec.CACHE_ENV: "on", ec.RESIDENT_ENV: "5-3"},
-                {ec.CACHE_ENV: "on", ec.STAGED_ENV: "0"}):
+                {ec.CACHE_ENV: "on", ec.STAGED_ENV: "0"}, {ec.CACHE_ENV: "on", ec.LAYERS_ENV: "29"},
+                {ec.CACHE_ENV: "on", ec.LAYERS_ENV: "x"}):
         with pytest.raises(ValueError):
             ec.config_from_env(bad)
 
@@ -246,9 +261,9 @@ def test_layer_grammar():
 
 
 def test_launch_support_allowlist():
-    for tp, lanes in ((2, 1), (2, 2), (2, None)):
+    for tp, lanes in ((2, 1), (2, 2), (2, 3), (2, 4), (2, None)):  # up to 4 streams (2026-12-25 target)
         assert ec.launch_support(tp, lanes) is None
-    for args, part in (((1,), "TP1"), ((1, 1), "TP1"), ((4, None), "TP4"), ((2, 3), "3 lanes"), ((2, 0), "0 lanes")):
+    for args, part in (((1,), "TP1"), ((1, 1), "TP1"), ((4, None), "TP4"), ((2, 5), "5 lanes"), ((2, 0), "0 lanes")):
         why = ec.launch_support(*args)
         assert why is not None and f"with {part} " in why and why.startswith("NC95_EXPERT_CACHE is not supported")
 
@@ -292,7 +307,7 @@ def test_warm_default_is_the_repo_file():
     for l in policy.order:
         state = policy.layers[l]
         for d in range(2):
-            assert state.expert_in[d] == ec.warm_ranks(ec.WARM_FILE, l, 2)[d][:85]
+            assert state.expert_in[d] == ec.warm_ranks(ec.WARM_FILE, l, 2)[d][: policy.slots]
 
 
 def test_dims_agree_with_the_config():
@@ -307,8 +322,12 @@ def test_dims_agree_with_the_config():
     per_expert = sum(bh.matrix_layout(k, 1).U * bh.matrix_layout(k, 1).unit_bytes for k in ("w1", "w2"))
     assert per_expert == ec.EXPERT_BYTES == 2 * d.latent * d.expert_hidden * 9 // 16
     blocks = ec.moe_blocks(d.blocks)
-    resident = ec.config_from_env({ec.CACHE_ENV: "on"}).resident
+    resident = ec.config_from_env({ec.CACHE_ENV: "85"}).resident
     assert [blocks[l] for l in resident] == [3, 4, 5, 7, 8, 9, 13, 37]
+    # the K128 14 + 14 default: resident blocks 3-10, 12, 13, 20, 23, 25, 37; cached 14, 15, 17-19, 22, 24, 28-30, 32-34, 36
+    on = ec.config_from_env({ec.CACHE_ENV: "on"})
+    assert [blocks[l] for l in on.resident] == [3, 4, 5, 7, 8, 9, 10, 12, 13, 20, 23, 25, 27, 37]
+    assert [blocks[l] for l in on.cached] == [14, 15, 17, 18, 19, 22, 24, 28, 29, 30, 32, 33, 34, 36]
 
 
 def test_warm_fit_counts_distinct_experts_per_pass():
@@ -332,3 +351,42 @@ def test_host_modules_import_without_ttnn(module):
     code = (f"import sys; import models.demos.blackhole.nc95.tt.{module}; "
             "assert 'ttnn' not in sys.modules, 'ttnn imported'")
     subprocess.run([sys.executable, "-c", code], check=True, cwd=str(Path(__file__).resolve().parents[5]))
+
+
+def test_flat_orders_are_permutations_and_resident_lists_nest():
+    for K, order in ec.FLAT_ORDER.items():
+        assert sorted(order) == list(range(28)), K
+        prev = None
+        for n in range(28, -1, -1):  # fewer cached layers only add resident ones
+            res = set(ec.resident_for(K, n))
+            assert len(res) == 28 - n and (prev is None or prev <= res)
+            prev = res
+    assert ec.flat_order(100) == ec.FLAT_ORDER[85] and ec.flat_order(256) == ec.FLAT_ORDER[128]
+    assert ec.default_cached_layers(128) == 14 and ec.default_cached_layers(85) == 20 and ec.default_cached_layers(64) == 20
+    with pytest.raises(ValueError):
+        ec.resident_for(128, 29)
+
+
+def test_memory_ledger_k85_and_k128():
+    """Per card, GB: N36 / stage-0 ledger figures (bf4 3.539 MB per expert, 0.906 GB per full layer)."""
+    k85 = ec.ledger(85, 20)
+    assert abs(k85["freed"] - 12.10) < 0.01 and abs(k85["stream"] - 1.812) < 0.001 and abs(k85["net"] - 10.23) < 0.01
+    k128 = {n: ec.ledger(128, n) for n in (12, 14, 16, 20)}
+    for n, freed, net in ((12, 5.436, 3.567), (14, 6.342, 4.473), (16, 7.248, 5.379), (20, 9.060, 7.191)):
+        assert abs(k128[n]["freed"] - freed) < 0.002 and abs(k128[n]["net"] - net) < 0.002, n
+    assert ec.ledger(128, 0)["net"] == 0.0 and ec.ledger(256, 20)["freed"] == 0.0
+    # N52 probe (2026-12-25): 0.865 GB free at 1 x 262k (table resident); a 524,288-token pool adds 262,144 tokens of
+    # KV (11,520 B / token / card) and 3 more lanes (104 MB each): K128 x 14 leaves ~2.0 GB, x 20 ~4.7 GB
+    need = 262144 * 11520e-9 + 3 * 0.104
+    assert abs(0.865 + k128[14]["net"] - need - 2.00) < 0.02 and abs(0.865 + k128[20]["net"] - need - 4.72) < 0.02
+    assert ec.fit_cached_layers(128, need - 0.865) == 10 and ec.fit_cached_layers(128, 100.0) is None
+    assert ec.ledger(128, 14, stream=False)["net"] - k128[14]["net"] == pytest.approx(2 * ec.LAYER_GB)
+
+
+def test_decode_rows_cover_four_lanes():
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    assert CP.decode_rows(1) == (1, 3) and CP.decode_rows(2) == (1, 2, 3, 6)
+    assert CP.decode_rows(4) == (1, 2, 3, 4, 6, 9, 12)
+    with pytest.raises(ValueError):
+        CP.decode_rows(6)

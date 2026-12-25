@@ -44,6 +44,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--ref")
+    ap.add_argument("--dump-warm", help="with the cache manager: write a warm-rank JSON with every routed expert first "
+                    "(a frozen rerun from it has no misses if forced_fit <= K)")
     ap.add_argument("--blocks", type=int, nargs="*", default=None, help="block subset (simulator); default all")
     ap.add_argument("--prompt-id", default="long")
     ap.add_argument("--prompt-len", type=int, default=40)
@@ -141,6 +143,12 @@ def main():
             print(chk, json.dumps(res), flush=True)
         out["dram_end"] = R.dram_view(mesh)
         out["cache_path"] = cp.summary() if cp is not None else None
+        mgr = getattr(cp, "manager", None) if cp is not None else None
+        if a.dump_warm and mgr is not None:
+            out["forced_fit"] = {str(o): v for o, v in mgr.forced_fit().items()}
+            json.dump({"rank": {str(o): r for o, r in mgr.forced_ranks().items()}, "source": "n38_probe_check --dump-warm",
+                       "method": "routed experts first (count, id), then the run's warm order",
+                       "forced_fit": out["forced_fit"]}, open(a.dump_warm, "w"))
     finally:
         R.close_mesh(mesh)
     out["wall_s"] = time.time() - t_start

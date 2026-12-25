@@ -121,7 +121,8 @@ def miss_mask(rows: np.ndarray, ids) -> np.ndarray:
 # ---------------------------------------------------------------- configuration
 
 CACHE_ENV = "NC95_EXPERT_CACHE"  # off (default) | on (K = DEFAULT_SLOTS) | K (slots per card per cached layer, 1..256)
-RESIDENT_ENV = "NC95_EXPERT_CACHE_RESIDENT"  # fully resident MoE ordinals ("0-5,8,27" form; default DEFAULT_RESIDENT)
+RESIDENT_ENV = "NC95_EXPERT_CACHE_RESIDENT"  # fully resident MoE ordinals ("0-5,8,27" form; overrides LAYERS_ENV)
+LAYERS_ENV = "NC95_EXPERT_CACHE_LAYERS"  # cached MoE layers (1..28; default DEFAULT_CACHED_LAYERS[K]); the rest resident
 MODE_ENV = "NC95_EXPERT_CACHE_MODE"  # lru (default) | frozen | reset
 BUDGET_ENV = "NC95_EXPERT_CACHE_BUDGET_MB"  # upload budget per card per pass (default 8)
 WINDOW_ENV = "NC95_EXPERT_CACHE_WINDOW"  # doorkeeper window in passes (default 8; 0 = admit every miss)
@@ -132,11 +133,21 @@ PROBE_ENV = "NC95_EXPERT_CACHE_PROBE"  # 1: K = 256 identity contents, no CPU wo
 STAGE_ENV = "NC95_EXPERT_CACHE_STAGE"  # tail (default) | early | boundary (q38fn M5 C6: where a pass is decided)
 NO_CPU_ENV = "NC95_EXPERT_CACHE_NO_CPU"  # 1 (S3 mechanics checks only): misses are dropped (no CPU MoE before S4)
 STAGES = ("tail", "early", "boundary")
-DEFAULT_SLOTS = 85  # N36 / N37: bf4 33 %
-DEFAULT_RESIDENT = "0-5,8,27"  # N36: the 8 flattest layers fully resident (misses-per-step order 1, 0, 2, 4, 3, 5, 8, 27)
+DEFAULT_SLOTS = 128  # 2026-12-25 target configuration (user): bf4 50 % (K85 = 33 % stays a setting)
+# N36: MoE ordinals by misses per pass at b1v (flattest routing first) for each K; the first 28 - cached ones are made
+# fully resident (validation/nc95-n36/fit.py FLAT). Other K use the nearest K's order.
+FLAT_ORDER = {
+    64: (1, 0, 4, 2, 3, 5, 8, 18, 27, 6, 14, 19, 16, 7, 12, 20, 26, 10, 13, 11, 24, 9, 25, 22, 17, 23, 15, 21),
+    85: (1, 0, 2, 4, 3, 5, 8, 27, 6, 18, 14, 16, 19, 7, 12, 20, 26, 13, 10, 11, 9, 24, 25, 22, 17, 23, 15, 21),
+    128: (1, 0, 2, 4, 3, 5, 8, 6, 27, 18, 16, 19, 14, 7, 20, 12, 13, 10, 9, 26, 11, 25, 22, 17, 24, 23, 15, 21),
+}
+# cached layers by default: K85 20 (N36's 8 + 20); K128 14 (the 524k-pool / 4-stream target fits with ~2 GB spare per
+# card; 2026-12-25 re-price: fewer cuts and less to stream per prompt pass than 20)
+DEFAULT_CACHED_LAYERS = {85: 20, 128: 14}
+DEFAULT_RESIDENT = "0-5,8,27"  # = resident_for(85, 20)
 WARM_FILE = str(Path(__file__).with_name("expert_cache_warm.json"))
 SUPPORTED_TP = 2
-SUPPORTED_MAX_LANES = 2
+SUPPORTED_MAX_LANES = 4  # 4 lanes x (depth 2 + 1) = 12 rows per call: experts_slots' 8-row pieces, moe_route T <= 16
 
 
 def parse_layers(value: str | None, layers: int = MOE_LAYERS, name: str = RESIDENT_ENV) -> tuple[int, ...] | None:
@@ -170,10 +181,56 @@ def parse_layers(value: str | None, layers: int = MOE_LAYERS, name: str = RESIDE
     return tuple(sorted(chosen))
 
 
+def flat_order(slots: int) -> tuple[int, ...]:
+    """N36's resident-first MoE ordinal order for ``slots`` (the nearest fitted K)."""
+
+    return FLAT_ORDER[min(FLAT_ORDER, key=lambda k: (abs(k - int(slots)), k))]
+
+
+def default_cached_layers(slots: int) -> int:
+    return DEFAULT_CACHED_LAYERS.get(int(slots), DEFAULT_CACHED_LAYERS[min(DEFAULT_CACHED_LAYERS,
+                                                                           key=lambda k: abs(k - int(slots)))])
+
+
+def resident_for(slots: int, cached_layers: int) -> tuple[int, ...]:
+    """The fully resident MoE ordinals when ``cached_layers`` of the 28 are cached at ``slots`` (flattest resident)."""
+
+    if not 0 <= int(cached_layers) <= MOE_LAYERS:
+        raise ValueError(f"{LAYERS_ENV}: 0..{MOE_LAYERS} cached layers, got {cached_layers}")
+    return tuple(sorted(flat_order(slots)[: MOE_LAYERS - int(cached_layers)]))
+
+
+# --------------------------------------------------------------------------------------- memory ledger (per card)
+LAYER_GB = MAX_SLOTS * EXPERT_MB / 1e3  # a fully resident layer's routed experts per card: 0.906 GB
+STREAM_BUFFERS = 2  # prefill: two full-layer banked buffers per card (S5)
+MISC_GB = 0.03  # table, records, host_lat, new kernel binaries, the 2nd CQ (S2 measured 0.4-0.6 MB; rounded up)
+
+
+def ledger(slots: int, cached_layers: int, staged: int = 8, stream: bool = True) -> dict:
+    """Device DRAM per card the cache frees and costs, GB: experts freed by K-slot layers, minus the prefill stream
+    buffers, the staging positions and the small buffers. ``net`` adds to today's free DRAM after the state."""
+
+    freed = int(cached_layers) * (MAX_SLOTS - int(slots)) * EXPERT_MB / 1e3
+    stream_gb = STREAM_BUFFERS * LAYER_GB if stream and cached_layers else 0.0
+    staging = int(staged) * EXPERT_MB / 1e3 if cached_layers else 0.0
+    misc = MISC_GB if cached_layers else 0.0
+    return {"slots": int(slots), "cached": int(cached_layers), "freed": freed, "stream": stream_gb,
+            "staging": staging, "misc": misc, "net": freed - stream_gb - staging - misc}
+
+
+def fit_cached_layers(slots: int, need_gb: float, **kw) -> int | None:
+    """The fewest cached layers (flattest resident first) whose ledger ``net`` covers ``need_gb`` per card, or None."""
+
+    for n in range(MOE_LAYERS + 1):
+        if ledger(slots, n, **kw)["net"] >= need_gb:
+            return n
+    return None
+
+
 @dataclass(frozen=True)
 class ExpertCacheConfig:
     slots: int = DEFAULT_SLOTS
-    resident: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 8, 27)
+    resident: tuple[int, ...] = resident_for(DEFAULT_SLOTS, DEFAULT_CACHED_LAYERS[DEFAULT_SLOTS])
     mode: str = "lru"
     budget_mb: float = 8.0
     window: int = 8
@@ -205,9 +262,7 @@ def config_from_env(environ=None) -> ExpertCacheConfig | None:
     if not text or text in ("0", "off", "none"):
         return None
     probe = (environ.get(PROBE_ENV) or "0").strip() == "1"
-    if probe:
-        slots = MAX_SLOTS
-    elif text in ("1", "on"):
+    if text in ("1", "on"):
         slots = DEFAULT_SLOTS
     elif text.isdigit():
         slots = int(text)
@@ -220,9 +275,13 @@ def config_from_env(environ=None) -> ExpertCacheConfig | None:
         raise ValueError(f"{MODE_ENV} must be one of {MODES}, got {mode!r}")
     resident = parse_layers(environ.get(RESIDENT_ENV))
     if resident is None:
-        resident = parse_layers(DEFAULT_RESIDENT)
-    if probe:
-        mode = "frozen"  # identity contents never change
+        text_layers = (environ.get(LAYERS_ENV) or "").strip()
+        if text_layers and not text_layers.isdigit():
+            raise ValueError(f"{LAYERS_ENV} must be a count 0..{MOE_LAYERS}, got {text_layers!r}")
+        cached_layers = int(text_layers) if text_layers else default_cached_layers(slots)
+        resident = resident_for(slots, cached_layers)
+    if probe:  # the configured K's cached layers, every home expert in its slot (K = 256 identity contents)
+        slots, mode = MAX_SLOTS, "frozen"  # identity contents never change
     staged = int(environ.get(STAGED_ENV) or 8)
     if staged < 1:
         raise ValueError(f"{STAGED_ENV} must be >= 1, got {staged}")

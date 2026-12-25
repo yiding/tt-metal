@@ -315,6 +315,7 @@ class CacheManager:
         self.assert_checks = 0
         self.upload_checks = 0
         self.dropped_misses = 0
+        self.used = {o: np.zeros(EC.ROUTED_EXPERTS, dtype=np.int64) for o in self.policy.order}  # routed counts
         self._log_window, self._log_passes = EC.PassStats(), 0
         self._warm_copy_program()
 
@@ -365,6 +366,7 @@ class CacheManager:
         if layer not in self.slots:
             return
         ids = np.asarray(ids)
+        np.add.at(self.used[layer], ids.reshape(-1).astype(np.int64), 1)
         self.policy.observe(layer, ids)
         if self.config.assert_mode:
             self._pass_rows[layer] = ids.reshape(-1).astype(np.int64)
@@ -583,6 +585,24 @@ class CacheManager:
                   flush=True)
             self._log_window, self._log_passes = EC.PassStats(), 0
             self._parts_ms = dict.fromkeys(self._parts_ms, 0.0)
+
+    def forced_ranks(self) -> dict[int, list[int]]:
+        """Per cached layer, a warm rank (global ids, hottest first) that puts every expert routed so far first (by
+        count, then id), then the layer's current warm order: a ``frozen`` run of the same requests from this rank has
+        no misses as long as each card's routed experts fit its K slots (``forced_fit``)."""
+        out = {}
+        for o in self.policy.order:
+            used = self.used[o]
+            hot = sorted(np.flatnonzero(used).tolist(), key=lambda e: (-int(used[e]), e))
+            warm = self.policy.layers[o].warm or EC.identity_ranks(self.tp)
+            rest = [e for d in range(self.tp) for e in warm[d] if not used[e]]
+            out[o] = hot + rest
+        return out
+
+    def forced_fit(self) -> dict[int, list[int]]:
+        """Per cached layer, the distinct routed experts per card so far (each must be <= K for a miss-free rerun)."""
+        return {o: [int(sum(1 for e in np.flatnonzero(self.used[o]) if EC.home_card(int(e), self.tp) == d))
+                    for d in range(self.tp)] for o in self.policy.order}
 
     def summary(self) -> dict:
         t = self.policy.total

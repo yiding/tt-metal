@@ -21,7 +21,7 @@ same values the ungathered form gets by adding r on card 0 before the gather.
 
 In a capture the cuts end segments (tt/segments.SegmentRecorder); eagerly (warm-up, first runs, prefill tails) the
 cut is serviced at once on cq 0. Every buffer a cut touches is persistent: the table, a record and a host_lat per row
-count (allocated at construction for the decode forms ``ROWS``, before any capture; other row counts on their first,
+count (allocated at construction for the decode forms ``decode_rows(lanes)``, before any capture; other row counts on their first,
 eager, use).
 
 Modes:
@@ -43,7 +43,16 @@ from models.demos.blackhole.nc95.tt import expert_cache as EC
 from models.demos.blackhole.nc95.tt import segments as SG
 from models.demos.blackhole.nc95.tt.ops import DRAM
 
-ROWS = (1, 2, 3, 6)  # decode forms: B=1 plain / spec verify (depth 2), B=2 lanes plain / spec verify
+SPEC_DEPTH = 2
+
+
+def decode_rows(lanes: int, depth: int = SPEC_DEPTH) -> tuple[int, ...]:
+    """The cached call's decode row counts for ``lanes`` lanes: b plain rows and b * (depth + 1) verify rows for every
+    active-lane count b <= lanes (4 lanes: 1, 2, 3, 4, 6, 9, 12; at most 16, moe_route's record limit)."""
+    rows = sorted({b for b in range(1, lanes + 1)} | {b * (depth + 1) for b in range(1, lanes + 1)})
+    if rows[-1] > 16:
+        raise ValueError(f"expert cache: {lanes} lanes x {depth + 1} rows = {rows[-1]} rows per call (at most 16)")
+    return tuple(rows)
 
 
 def rows_form(tp: int, T: int) -> bool:
@@ -158,7 +167,7 @@ class CachePath:
         self.replayer = SG.SegmentReplayer(self.mesh, cq_id=0, read_cq_id=1 if cqs > 1 else 0)
         m.tracer = SG.Tracer(self.mesh, self.recorder, self.replayer)
         self.rows = {}
-        for T in ROWS:
+        for T in decode_rows(int(getattr(m, "lanes", 1) or 1)):
             self.buffers(T)
         self.eager_cuts = 0
         self.observing = True  # False inside suspend() (the serving open's warm-up passes)

@@ -137,6 +137,7 @@ def _fake_cache(log, *, stage, tail_cq, mode="lru", layers=(3, 7), slots=8, stag
     cache._write_table = lambda: log.append(("table", cache._table_np.tobytes()))
     cache._log = lambda stats: None
     cache.dropped_misses = 0
+    cache.used = {o: np.zeros(EC.ROUTED_EXPERTS, dtype=np.int64) for o in cache.policy.order}
     return cache
 
 
@@ -534,3 +535,19 @@ def test_cache_path_hands_the_slot_weights_and_the_prompt():
 
 def test_s3_files_import_without_a_device():
     assert os.path.basename(CM.__file__) == "cache_manager.py" and CM.KINDS == ("w1", "w2")
+
+
+def test_forced_ranks_put_every_routed_expert_first():
+    """--dump-warm: the routed experts (by count, then id) lead each cached layer's rank, the rest keep the warm order;
+    a frozen policy warmed from it holds every routed expert when each card's count fits K (no misses)."""
+    cache = _fake_cache([], stage="tail", tail_cq=None, layers=(3, 7), slots=4)
+    cache.observe(3, np.array([[5, 300, 5], [1, 300, 300]]))
+    cache.observe(7, np.array([2]))
+    ranks = cache.forced_ranks()
+    assert ranks[3][:3] == [300, 5, 1] and ranks[7][0] == 2
+    assert all(sorted(r) == list(range(512)) for r in ranks.values())
+    assert cache.forced_fit() == {3: [2, 1], 7: [1, 0]}
+    warm = {l: [[e for e in r if EC.home_card(e, 2) == d] for d in range(2)] for l, r in ranks.items()}
+    frozen = EC.ExpertCachePolicy((3, 7), 4, 2, budget=1.0, mode="frozen", warm=warm)
+    for l, used in ((3, (5, 300, 1)), (7, (2,))):
+        assert all(e in frozen.layers[l].slot_of for e in used)

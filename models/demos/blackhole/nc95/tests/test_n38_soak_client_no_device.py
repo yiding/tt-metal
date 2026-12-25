@@ -1,10 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """N38 served soak client (tools/n38_soak_client): its whole main path against a fake OpenAI-style server that streams
-token chunks, refuses prompts over the per-stream limit with a 400, serves /health and /metrics and writes an
-"nc95 counters" line per request end into a fake server log; the verdict's rules on good and bad runs."""
+token chunks (the reply carries the request's code word: the prompt's, or the chat turn's), refuses prompts over the
+per-stream limit with a 400, serves /health and /metrics and writes an "nc95 prefill" line per prefill (a chat's later
+turn and the reuse prompt not cold) and an "nc95 counters" line per request end into a fake server log; the verdict's
+rules on good and bad runs: drift, a live pool, swapped replies, no reuse, an empty assistant turn, a dead server, a
+recording after the open, hand-back errors, a long pause in a reply, a restore at the wrong row; the chat-turn table
+(an "nc95 request done" line per request)."""
 
 import json
+import os
+import re
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,23 +24,32 @@ LIMIT = 262_080
 
 
 class Fake:
-    def __init__(self, log_path, drift_gb=0.0, live_after=0, chunk_s=0.004):
-        self.log_path, self.drift_gb, self.live_after, self.chunk_s = log_path, drift_gb, live_after, chunk_s
-        self.lock, self.n, self.running = threading.Lock(), 0, 0
+    def __init__(self, log_path, codes, drift_gb=0.0, live_after=0, chunk_s=0.004, swap=False, cold=False,
+                 empty_chat=False, die_after=None, recapture=False, hand_back_errors=0, pause=None, bad_restore=False):
+        self.log_path, self.codes, self.drift_gb, self.live_after = log_path, codes, drift_gb, live_after
+        self.chunk_s, self.swap, self.cold, self.empty_chat, self.die_after = chunk_s, swap, cold, empty_chat, die_after
+        self.recapture, self.hand_back_errors, self.pause, self.bad_restore = recapture, hand_back_errors, pause, \
+            bad_restore
+        self.lock, self.n, self.requests, self.srv = threading.Lock(), 0, 0, None
         open(log_path, "w").close()
+        self.log("nc95: serving open {'seg': 8192, 'record': {'0:SpecDecoder': {'keys': ['a', 'b'], 'captures': 2, "
+                 "'s': 0.6}, '1:SpecDecoder': {'keys': ['a'], 'captures': 1, 's': 0.2}}, 'record_blocks': {'lanes': [0]}}")
+
+    def log(self, line):
+        with self.lock, open(self.log_path, "a") as f:
+            f.write(line + "\n")
 
     def counters_line(self):
         with self.lock:
             self.n += 1
-            c = {"t": time.time(), "lane": 0, "prefix": {"store_mb": 10.0 * self.n},
-                 "pool": {"blocks": 256, "live": self.live_after, "idle": 3, "free": 250, "dry": 0,
-                          "idle_release": 2},
-                 "residency": {"mismatch": 0, "capture_failed": 0}, "expert_cache": {"hits": 9, "misses": 1,
-                                                                                     "dropped": 0, "passes": 1},
-                 "dram": {"free_gb": 1.83 - (self.drift_gb if self.n > 12 else 0.0), "largest_gb": 1.81},
-                 "rss_mb": 50_000 + 10 * self.n}
-            with open(self.log_path, "a") as f:
-                f.write(f"INFO nc95 counters: {json.dumps(c)}\n")
+            n = self.n
+        c = {"t": time.time(), "lane": 0, "prefix": {"store_mb": 10.0 * n, "hand_back_errors": self.hand_back_errors},
+             "pool": {"blocks": 256, "live": self.live_after, "idle": 3, "free": 250, "dry": 0, "idle_release": 2},
+             "residency": {"mismatch": 0, "capture_failed": 0, "captures": 3 + (self.recapture and n > 12)},
+             "expert_cache": {"hits": 9, "misses": 1, "dropped": 0, "passes": 1},
+             "dram": {"free_gb": 1.83 - (self.drift_gb if n > 12 else 0.0), "largest_gb": 1.81},
+             "rss_mb": 50_000 + 10 * n}
+        self.log(f"INFO nc95 counters: {json.dumps(c)}")
 
     def handler(self):
         fake = self
@@ -46,17 +62,37 @@ class Fake:
                 if self.path == "/health":
                     body = b""
                 else:
-                    body = (f'vllm:num_requests_running{{model_name="nc95"}} 4.0\n'
-                            f'vllm:num_requests_waiting{{model_name="nc95"}} 1.0\n').encode()
+                    body = (b'vllm:num_requests_running{model_name="nc95"} 4.0\n'
+                            b'vllm:num_requests_waiting{model_name="nc95"} 1.0\n')
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_POST(self):
+                with fake.lock:
+                    fake.requests += 1
+                    k = fake.requests
+                if fake.die_after is not None and k > fake.die_after:
+                    threading.Thread(target=fake.srv.shutdown, daemon=True).start()
+                    self.connection.close()
+                    return
                 b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 chat = self.path.endswith("/chat/completions")
-                P = len(b["prompt"]) if not chat else sum(len(m["content"]) for m in b["messages"]) // 4
+                if chat:
+                    P = sum(len(m["content"]) for m in b["messages"]) // 4
+                    m = SC.CODE_RE.findall(b["messages"][-1]["content"])
+                    code = f"{m[-1][0]}-{m[-1][1]}" if m else ""
+                    reuse = len(b["messages"]) > 1 and not fake.cold
+                    if any(x["role"] == "assistant" and not x["content"] for x in b["messages"]):
+                        self.send_response(400)  # mistral_common refuses an empty assistant message
+                        self.end_headers()
+                        return
+                else:
+                    P = len(b["prompt"])
+                    code = fake.codes.get(b["prompt"][0], "")
+                    reuse = fake.codes.get(("reuse", b["prompt"][0])) and not fake.cold
+                restore = fake.codes.get(("restore", b["prompt"][0])) if not chat else None
                 if P + 1 > LIMIT:
                     body = b'{"error": "too long"}'
                     self.send_response(400)
@@ -64,74 +100,99 @@ class Fake:
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if fake.swap and code:
+                    code = "AMBER-999"
+                fake.log(f"INFO nc95 prefill: lane 0 slot 0, {P} tokens, spec (greedy), seed 1, 0.1 s, prefix "
+                         f"{{'mode': '{'own' if reuse else 'cold'}', "
+                         f"'start': {(restore - fake.bad_restore) if restore else P // 2 if reuse else 0}}}")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 time.sleep(0.05 + P * 1e-6)
                 mx = b["max_tokens"]
-                n = mx if b.get("ignore_eos") or mx >= 1000 else min(mx, 40)
+                n = mx if b.get("ignore_eos") or mx >= 2000 else min(mx, 40)
                 js = chat and (b.get("response_format") or {}).get("type") == "json_object"
-                pieces = list('{"a": 1}') if js else None
+                words = [] if (chat and fake.empty_chat) else ([code + "\n"] if code else [])
+                if js:
+                    words = list(json.dumps({"code": code, "a": 1}))
                 done = 0
                 try:
                     while done < n:
                         k = min(2, n - done)
+                        piece = "".join(words[:k]) if words else ("" if chat and fake.empty_chat else "ab"[:k])
+                        del words[:k]
                         if chat:
-                            text = "".join(pieces[:k]) if pieces else "ab"[:k]
-                            if pieces:
-                                del pieces[:k]
-                            ch = {"delta": {"content": text}}
+                            ch = {"delta": {"content": piece} if piece else {"reasoning_content": "hm"}}
                         else:
-                            ch = {"text": "x" * k, "token_ids": [7] * k}
+                            ch = {"text": piece, "token_ids": [7] * k}
                             if b.get("logprobs"):
                                 ch["logprobs"] = {"tokens": ["x"] * k}
                         done += k
-                        if done >= n or (js and not pieces):
+                        if done >= n or (js and not words):
                             ch["finish_reason"] = "length" if done >= mx else "stop"
                             n = done
                         self.wfile.write(f"data: {json.dumps({'choices': [ch]})}\n\n".encode())
                         self.wfile.flush()
                         time.sleep(fake.chunk_s)
-                    u = {"choices": [], "usage": {"completion_tokens": n}}
+                        if fake.pause and code == fake.pause[0] and done == 4:
+                            time.sleep(fake.pause[1])
+                    u = {"choices": [], "usage": {"completion_tokens": n, "prompt_tokens": P}}
                     self.wfile.write(f"data: {json.dumps(u)}\n\ndata: [DONE]\n\n".encode())
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 fake.counters_line()
+                fake.log(f"INFO nc95 request done: {{'lane': 0, 'mode': 'spec', 'kind': 'device', 'prompt': {P}, "
+                         f"'emitted': {n}, 'committed': {n}, 'device_steps': {max(1, n // 2)}, 'wall_s': 0.1}}")
 
         return H
 
 
 @pytest.fixture
 def prompts(tmp_path):
-    ids = {e["prompt"] for _, _, e in SC.SCHEDULE} | set(SC.PROBE) | {SC.DRAIN["prompt"]}
+    ids = sorted({e["prompt"] for _, _, e in SC.SCHEDULE} | set(SC.PROBE) | {SC.DRAIN["prompt"]})
     size = {"over": 262_400, "d250k": 249_004, "d200k": 199_533}
-    out = [{"id": i, "tokens": [1] * size.get(i, 3000 if not i.startswith("q") else 60),
-            "doc": "" if i.startswith("q") else "doc " * 50, "question": "Q?"} for i in sorted(ids)]
+    out, codes = [], {}
+    for i, pid in enumerate(ids):
+        code = None if pid == "over" else SC.code_word(pid)
+        toks = [1000 + i] * size.get(pid, 3000 if not pid.startswith("q") else 60)
+        codes[1000 + i] = code or ""
+        if pid in ("d32k_a_q2", "share_ext"):
+            codes[("reuse", 1000 + i)] = True
+        x = {"id": pid, "tokens": toks, "code": code, "doc": "" if pid.startswith("q") else "doc " * 50,
+             "question": f"Q? Begin your answer with the code word {code} on its own line."}
+        if pid == "share_ext":
+            toks += [5] * 40
+            x.update(code_ok=[SC.code_word("share")], restore_at=3000)
+            codes[("restore", 1000 + i)] = 3000
+        out.append(x)
     p = tmp_path / "prompts.json"
     p.write_text(json.dumps(out))
-    return str(p)
+    return str(p), codes
 
 
 def _run(tmp_path, prompts, monkeypatch, **fake_kw):
+    path, codes = prompts
     monkeypatch.setattr(SC, "PROBE_MAX", 64)
     monkeypatch.setattr(SC, "LOG_SLACK_S", 0.02)
+    monkeypatch.setattr(SC, "GAP_LIMIT_S", 1.0)
     log = tmp_path / "serve.log"
-    fake = Fake(str(log), **fake_kw)
+    fake = Fake(str(log), codes, **fake_kw)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), fake.handler())
+    fake.srv = srv
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     out = tmp_path / "soak.json"
     try:
-        rc = SC.main(["--url", f"http://127.0.0.1:{srv.server_address[1]}", "--prompts", prompts, "--out", str(out),
+        rc = SC.main(["--url", f"http://127.0.0.1:{srv.server_address[1]}", "--prompts", path, "--out", str(out),
                       "--server-log", str(log), "--time-scale", "0.004", "--poll-s", "0.05", "--timeout", "60"])
     finally:
         srv.shutdown()
-    return rc, json.load(open(out))
+    return rc, json.load(open(out)), out
 
 
 def test_the_whole_main_path_passes_on_a_good_server(tmp_path, prompts, monkeypatch):
-    rc, d = _run(tmp_path, prompts, monkeypatch)
+    rc, d, out = _run(tmp_path, prompts, monkeypatch)
     v = d["verdict"]
     assert rc == 0, v
     by = {r["id"]: r for r in d["requests"]}
@@ -139,17 +200,92 @@ def test_the_whole_main_path_passes_on_a_good_server(tmp_path, prompts, monkeypa
     assert by["d8k_b_cancel_decode"]["cancelled"] == "after_tokens"
     assert by["d64k_b_cancel_load"]["cancelled"] == "after_s" and by["q2_cancel_queued"]["queued_at_send"]
     assert [r["turn"] for r in d["requests"] if r["id"].startswith("chatA.")] == list(range(1, 10))
-    assert by["chatA.t4"]["expect"] == "json" and json.loads(by["chatA.t4"]["text"]) == {"a": 1}
+    assert by["chatA.t4"]["expect"] == "json"
+    assert json.loads(by["chatA.t4"]["text"]) == {"code": SC.code_word("chatA.t4"), "a": 1}
     assert by["d8k_a_logprobs"]["logprobs"] == 40
     assert by["drain_d250k"]["phase"] == "drain" and v["step_1_live"]["ratio"] and v["step_4_live"]["ratio"]
-    assert d["server"]["counter_lines"] == len(d["requests"]) - 1 and len(d["requests"]) == 57 and d["metrics"]  # (the 400 never ran)
+    assert d["server"]["counter_lines"] == len(d["requests"]) - 1 and len(d["requests"]) == 60  # (the 400 never ran)
+    assert set(v["reuse"]["expected"]) == {"d32k_a_q2_reuse", "share_ext"} | {f"chatA.t{i}" for i in range(2, 10)} | \
+        {"chatB.t2", "chatB.t3", "chatC.t2"}
+    assert v["reuse"]["expected"]["share_ext"]["prefills"] == [["own", 3000]]
+    assert len(v["chat_turns"]) == 14 and all(t["mode"] == "spec" and t["tok_per_step"] for t in v["chat_turns"].values())
+    assert v["captures"] == {"open": 3, "first": 3, "last": 3} and v["longest_gaps_s"][0][1] < 1.0
+    assert by["chatA.t2"]["code"] == SC.code_word("chatA.t2")
+    assert by["chatA.t2"]["text"].startswith(by["chatA.t2"]["code"])
+    part = [json.loads(x) for x in open(str(out) + ".requests.jsonl")]
+    assert len(part) == len(d["requests"]) and all("text" in r for r in part)
 
 
 def test_drift_and_a_live_pool_fail_the_run(tmp_path, prompts, monkeypatch):
-    rc, d = _run(tmp_path, prompts, monkeypatch, drift_gb=0.05, live_after=3)
+    rc, d, _ = _run(tmp_path, prompts, monkeypatch, drift_gb=0.05, live_after=3)
     assert rc == 1
     fails = " ".join(d["verdict"]["fails"])
     assert "DRAM free_gb drift" in fails and "pool live blocks 3" in fails
+
+
+def test_recording_hand_back_errors_a_long_pause_and_a_wrong_restore_fail(tmp_path, prompts, monkeypatch):
+    rc, d, _ = _run(tmp_path, prompts, monkeypatch, recapture=True, hand_back_errors=1,
+                    pause=(SC.code_word("q5"), 1.5), bad_restore=True)
+    assert rc == 1
+    fails = " ".join(d["verdict"]["fails"])
+    assert "trace recordings after the open: 4 captures, 3 at the open" in fails and "hand_back_errors 1" in fails
+    assert "reply paused longer than 1.0 s: [('q5_short'" in fails
+    assert "no prefix reuse where it must happen: ['share_ext']" in fails
+
+
+def test_chat_turns_table():
+    log = "\n".join("INFO nc95 request done: " + str(x) for x in (
+        {"lane": 0, "mode": "plain", "kind": "device", "prompt": 100, "emitted": 40, "device_steps": 40},
+        {"lane": 1, "mode": "plain", "kind": "device", "prompt": 200, "emitted": 30, "device_steps": 30},
+        {"lane": 2, "mode": "spec", "kind": "device", "prompt": 300, "emitted": 60, "device_steps": 25}))
+    recs = [{"id": "c.t1", "kind": "chat", "status": 200, "sent": 0.0, "end": 5.0,
+             "usage": {"prompt_tokens": 100, "completion_tokens": 40}},
+            {"id": "c.t2", "kind": "chat", "status": 200, "sent": 10.0, "end": 15.0,
+             "usage": {"prompt_tokens": 200, "completion_tokens": 30}},
+            {"id": "c.t3", "kind": "chat", "status": 200, "sent": 20.0, "end": 25.0,
+             "usage": {"prompt_tokens": 300, "completion_tokens": 60}},
+            {"id": "lp", "kind": "doc", "status": 200, "sent": 4.0, "end": 8.0, "body_extra": {"logprobs": 5}}]
+    ct = SC.chat_turns(log, recs)
+    assert ct["turns"]["c.t1"]["host_sampled_live"] == ["lp"] and ct["turns"]["c.t3"]["tok_per_step"] == 2.4
+    assert ct["fails"] == ["c.t2: plain without a host-sampled neighbour"]
+
+
+def test_swapped_replies_and_no_reuse_fail_the_run(tmp_path, prompts, monkeypatch):
+    rc, d, _ = _run(tmp_path, prompts, monkeypatch, swap=True, cold=True)
+    assert rc == 1
+    fails = " ".join(d["verdict"]["fails"])
+    assert "no prefix reuse where it must happen" in fails
+    why = " ".join(w for ws in d["verdict"]["unexpected"].values() for w in ws)
+    assert "another request's code word in the reply: ['AMBER-999']" in why
+
+
+def test_an_answer_cut_in_its_reasoning_keeps_the_chat_going(tmp_path, prompts, monkeypatch):
+    rc, d, _ = _run(tmp_path, prompts, monkeypatch, empty_chat=True)
+    by = {r["id"]: r for r in d["requests"]}
+    assert by["chatA.t1"]["history_placeholder"] is True and by["chatA.t2"]["status"] == 200  # (run 1's 400)
+    assert "history placeholder (reply cut in its reasoning)" in d["verdict"]["warnings"]["chatA.t1"]
+
+
+def test_a_dead_server_still_gets_a_verdict(tmp_path, prompts, monkeypatch):
+    rc, d, out = _run(tmp_path, prompts, monkeypatch, die_after=14)
+    assert rc == 1
+    fails = " ".join(d["verdict"]["fails"])
+    assert "the server went down" in fails
+    assert len([json.loads(x) for x in open(str(out) + ".requests.jsonl")]) >= 14
+
+
+def test_sigterm_writes_the_verdict(tmp_path, prompts, monkeypatch):
+    def kill_soon():
+        time.sleep(1.5)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    old = signal.getsignal(signal.SIGTERM)
+    threading.Thread(target=kill_soon, daemon=True).start()
+    try:
+        rc, d, _ = _run(tmp_path, prompts, monkeypatch, chunk_s=0.02)
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    assert rc == 1 and any(f.startswith("client stopped (signal") for f in d["verdict"]["fails"]), d["verdict"]["fails"]
 
 
 def test_check_rules():
@@ -164,3 +300,10 @@ def test_check_rules():
                      "text": "not json"})
     assert SC.check({"expect": "logprobs", "status": 200, "finish": "stop", "usage": {"completion_tokens": 3},
                      "max": 9, "logprobs": 2})
+    c = {**ok, "finish": "stop", "code": "OPAL-123"}
+    assert SC.check({**c, "text": "OPAL-123\nfine"}) == []
+    assert SC.check({**c, "text": "fine"})  # stopped by itself without its code word
+    assert SC.check({**c, "finish": "length", "text": "fine"}) == [] and SC.warnings({**c, "finish": "length"})
+    assert SC.check({**c, "text": "OPAL-123 and PIKE-456"})  # another request's word
+    assert SC.check({**c, "text": "OPAL-123 and PIKE-456", "code_ok": ["PIKE-456"]}) == []  # (share_ext: share's)
+    assert re.fullmatch(r"[A-Z]+-\d{3}", SC.code_word("x"))

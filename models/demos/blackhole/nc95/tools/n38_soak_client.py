@@ -35,16 +35,35 @@ Pass rules (``verdict``):
   and largest free block per card the same after the end probes as after the start probes (within 0.01 GB); engine
   RSS less the prefix store within RSS_TOL_MB of the start; no "Traceback", no program-cache miss, no "PoolDry",
   no "hand-back failed".
-Every reply's text (content + reasoning) is kept in the output for reading.
+- code words (tools/n38_soak_prompts; chat turns: code_word(turn id)): a reply holding another request's code word
+  fails (two streams mixed); a reply that stopped by itself must hold its own; a cut one missing it is a warning;
+- prefix reuse: a chat's later turns and d32k_a_q2 (d32k_a's document, another question) must prefill from a cached
+  prefix: the server's "nc95 prefill: ... N tokens ... prefix {'mode': ...}" line of its prompt length
+  (usage.prompt_tokens) is not cold; share_ext (share's tokens + a second user message) must restore exactly at
+  len(share) (share's "prompt" point). (A repeated prompt shorter than a grid step, 8192 rows, is cold by design: a
+  restore point must lie before the prompt's last token and grid points are multiples of the prefill segment.)
+- chat turns: per turn the server's "nc95 request done" line (matched by prompt length): mode, tokens per device step,
+  and whether a host-sampled request (logprobs / penalties) was live at the same time; a plain turn without one fails;
+- no hand-back errors (counters), no trace recording after the open (residency captures above the open's recorded
+  ones), no program-cache miss (compile);
+- the longest pause between two chunks of a running reply is at most GAP_LIMIT_S (the longest ones are reported).
+Every reply's text (content + reasoning) is kept in the output for reading; each finished request is also appended at
+once to OUT.requests.jsonl. The client stops sending after 3 failed health polls, and on SIGTERM (job_multi.sh, when
+the server exits) it still writes its verdict.
+An assistant reply cut inside its reasoning has no content; the next turn's history carries a placeholder answer
+(the chat template refuses an empty assistant message with a 400: soak run 1's chatA turn 2).
 Standard library only (job_multi.sh's clients run under the system python3).
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
+import hashlib
 import http.client
 import json
 import re
+import signal
 import socket
 import statistics
 import sys
@@ -56,23 +75,25 @@ STEP_TOL = 0.05
 RSS_TOL_MB = 1024
 DRAM_TOL_GB = 0.01
 LOG_SLACK_S = 1.0  # a request's counters line follows its stream's end by up to this
+GAP_LIMIT_S = 10.0  # longest pause between two chunks of a running reply (other streams' prefill chunks, ~1.9 s each)
+HOST_SAMPLED = ("logprobs", "presence_penalty", "frequency_penalty", "repetition_penalty")
 
 # (start s, kind, entry). kind: "doc" = /v1/completions with the prompt's token ids; "chat" = a multi-turn
 # /v1/chat/completions conversation. entry: id (unique), prompt (soak_prompts id), max (max_tokens), expect, and
 # optional fields: body (extra request fields), cancel ({"after_s": x} or {"after_tokens": k}), turns (chats).
 CHAT_A_TURNS = (  # chatA: 9 turns on an 8k legal document; gap_s after the previous reply
-    {"text": None, "max": 400, "gap_s": 0},
-    {"text": "Which obligations in it fall on the weaker party? List them briefly.", "max": 300, "gap_s": 20},
-    {"text": "Rewrite your previous answer as a numbered checklist.", "max": 300, "gap_s": 20},
+    {"text": None, "max": 1200, "gap_s": 0},
+    {"text": "Which obligations in it fall on the weaker party? List them briefly.", "max": 800, "gap_s": 20},
+    {"text": "Rewrite your previous answer as a numbered checklist.", "max": 800, "gap_s": 20},
     {"text": "Return the three most important obligations as a JSON object with keys \"obligations\" (a list of "
-             "strings) and \"party\" (a string).", "max": 300, "gap_s": 20, "expect": "json",
+             "strings) and \"party\" (a string).", "max": 800, "gap_s": 20, "expect": "json",
      "body": {"response_format": {"type": "json_object"}}},
-    {"text": "What would happen if one party ignored the notice clause?", "max": 400, "gap_s": 25},
-    {"text": "Summarise our whole conversation in five sentences.", "max": 250, "gap_s": 25},
-    {"text": "Give one question a lawyer should ask before signing.", "max": 120, "gap_s": 25,
+    {"text": "What would happen if one party ignored the notice clause?", "max": 800, "gap_s": 25},
+    {"text": "Summarise our whole conversation in five sentences.", "max": 800, "gap_s": 25},
+    {"text": "Give one question a lawyer should ask before signing.", "max": 600, "gap_s": 25,
      "body": {"temperature": 0.0}},
-    {"text": "Now write a short plain-language summary for a teenager.", "max": 400, "gap_s": 25},
-    {"text": "Thank you. Reply with a single closing sentence.", "max": 60, "gap_s": 25},
+    {"text": "Now write a short plain-language summary for a teenager.", "max": 800, "gap_s": 25},
+    {"text": "Thank you. Reply with a single closing sentence.", "max": 400, "gap_s": 25},
 )
 SCHEDULE = (
     (0, "chat", {"id": "chatA", "prompt": "chatA", "turns": CHAT_A_TURNS}),
@@ -83,9 +104,9 @@ SCHEDULE = (
     (30, "doc", {"id": "d8k_a_logprobs", "prompt": "d8k_a", "max": 300, "expect": "logprobs",
                  "body": {"logprobs": 5}}),
     (40, "chat", {"id": "chatB", "prompt": "chatB", "turns": (
-        {"text": None, "max": 500, "gap_s": 0},
-        {"text": "Which of the paper's claims is weakest, and why?", "max": 400, "at": 330},
-        {"text": "Suggest one experiment that would settle it, in one paragraph.", "max": 300, "at": 520})}),
+        {"text": None, "max": 1200, "gap_s": 0},
+        {"text": "Which of the paper's claims is weakest, and why?", "max": 800, "at": 330},
+        {"text": "Suggest one experiment that would settle it, in one paragraph.", "max": 800, "at": 520})}),
     (60, "doc", {"id": "d120k_a", "prompt": "d120k_a", "max": 800}),
     (90, "doc", {"id": "d8k_b_cancel_decode", "prompt": "d8k_b", "max": 2000, "expect": "cancel_decode",
                  "cancel": {"after_tokens": 100}}),
@@ -100,11 +121,14 @@ SCHEDULE = (
                   "cancel": {"after_s": 6.0}}),
     (230, "chat", {"id": "chatC", "prompt": "q4", "turns": (
         {"text": "Give a JSON object with keys \"city\" and \"reason\" naming a good city for a winter holiday.",
-         "max": 300, "gap_s": 0, "expect": "json", "body": {"response_format": {"type": "json_object"}}},
-        {"text": "Now name a different city, same JSON format.", "max": 300, "gap_s": 60, "expect": "json",
+         "max": 600, "gap_s": 0, "expect": "json", "body": {"response_format": {"type": "json_object"}}},
+        {"text": "Now name a different city, same JSON format.", "max": 600, "gap_s": 60, "expect": "json",
          "body": {"response_format": {"type": "json_object"}}})}),
     (260, "doc", {"id": "d32k_a_greedy", "prompt": "d32k_a", "max": 300, "body": {"temperature": 0.0}}),
+    (270, "doc", {"id": "share", "prompt": "share", "max": 100}),
+    (290, "doc", {"id": "share_ext", "prompt": "share_ext", "max": 300, "reuse": True}),
     (300, "doc", {"id": "q4_logprobs", "prompt": "q4", "max": 100, "expect": "logprobs", "body": {"logprobs": 5}}),
+    (340, "doc", {"id": "d32k_a_q2_reuse", "prompt": "d32k_a_q2", "max": 400, "reuse": True}),
     (380, "doc", {"id": "d64k_a", "prompt": "d64k_a", "max": 800}),
     (420, "doc", {"id": "d120k_c", "prompt": "d120k_c", "max": 1000}),
     (450, "doc", {"id": "q5_short", "prompt": "q5", "max": 50}),
@@ -116,6 +140,17 @@ SCHEDULE = (
 PROBE = ("p2k_a", "p2k_b", "p2k_c", "p2k_d")
 PROBE_MAX = 256
 DRAIN = {"id": "drain_d250k", "prompt": "d250k", "max": 16}
+
+
+WORDS = ("AMBER", "BISON", "CEDAR", "DELTA", "EMBER", "FJORD", "GECKO", "HERON", "IGLOO", "JUNCO", "KOALA", "LOTUS",
+         "MAPLE", "NUTMEG", "OPAL", "PIKE", "QUARTZ", "RAVEN", "SAFFRON", "TULIP", "UMBER", "VIOLA", "WALRUS", "YARROW")
+CODE_RE = re.compile(r"\b(" + "|".join(WORDS) + r")-(\d{3})\b")
+
+
+def code_word(name: str) -> str:
+    """the code word of a prompt or chat-turn id (deterministic; tools/n38_soak_prompts bakes the prompts' ones in)"""
+    h = int(hashlib.sha256(name.encode()).hexdigest(), 16)
+    return f"{WORDS[h % len(WORDS)]}-{100 + (h // len(WORDS)) % 900}"
 
 
 def seed_for(name: str, base: int) -> int:
@@ -209,6 +244,12 @@ class Server:
             rec["text"], rec["reasoning"] = "".join(rec["text"]), "".join(rec["reasoning"])
 
 
+def max_gap(rec):
+    """the longest pause (s) between two chunks of the reply (None: under two chunks)"""
+    t = rec.get("times") or []
+    return round(max(y - x for x, y in zip(t, t[1:])), 3) if len(t) > 1 else None
+
+
 def _tokens_so_far(rec):
     return len(rec["ids"]) if rec["ids"] else len(rec["times"])
 
@@ -266,7 +307,31 @@ def check(rec) -> list[str]:
             why.append(f"content is not JSON: {(rec.get('text') or '')[:120]!r}")
     if exp == "logprobs" and n and rec.get("logprobs") != n:
         why.append(f"{rec.get('logprobs')} logprob entries for {n} tokens")
+    why += code_problems(rec)[0]
     return why
+
+
+def code_problems(rec):
+    """(fails, warnings) of the reply's code words: another request's code word in it = mixed streams (fail); its own
+    missing from a reply that stopped by itself = fail; missing from a cut reply (length / cancel) = warning"""
+    code = rec.get("code")
+    if not code or rec.get("expect") == "400":
+        return [], []
+    reply = f"{rec.get('reasoning') or ''}\n{rec.get('text') or ''}"
+    found = {f"{w}-{d}" for w, d in CODE_RE.findall(reply)}
+    fails, warns = [], []
+    other = found - {code} - set(rec.get("code_ok") or ())
+    if other:
+        fails.append(f"another request's code word in the reply: {sorted(other)} (own {code})")
+    if code not in found:
+        (fails if rec.get("finish") == "stop" and not rec.get("cancelled") else warns).append(
+            f"own code word {code} missing (finish {rec.get('finish')})")
+    return fails, warns
+
+
+def warnings(rec) -> list[str]:
+    return code_problems(rec)[1] + (["history placeholder (reply cut in its reasoning)"]
+                                    if rec.get("history_placeholder") else [])
 
 
 class Run:
@@ -275,6 +340,17 @@ class Run:
         self.srv = Server(a.url, a.model, a.timeout)
         self.recs, self.lock, self.t0 = [], threading.Lock(), None
         self.metrics, self.health_fail, self.stop = [], [], threading.Event()
+        self.dead, self.t_traffic = None, None
+        self.part = open(a.out + ".requests.jsonl", "w")  # every finished request at once (the server may die)
+
+    def finished(self, rec):
+        r = {k: (round(v - self.t0, 3) if k in ("sent", "first", "end") and v is not None else v)
+             for k, v in rec.items() if k != "times"}
+        r["n_chunks"] = len(rec.get("times") or [])
+        r["max_gap_s"] = max_gap(rec)
+        with self.lock:
+            self.part.write(json.dumps(r) + "\n")
+            self.part.flush()
 
     def new(self, **kw):
         rec = dict(kw)
@@ -293,14 +369,22 @@ class Run:
         return v
 
     def poll(self):
+        fails = 0
         while not self.stop.wait(self.a.poll_s):
             t = round(time.time() - self.t0, 1)
             try:
                 st, _ = self.srv.get("/health")
                 if st != 200:
                     self.health_fail.append((t, st))
+                    fails += 1
+                else:
+                    fails = 0
             except OSError as e:
                 self.health_fail.append((t, str(e)))
+                fails += 1
+            if fails >= 3 and self.dead is None:
+                self.dead = t  # nothing more is sent; the verdict fails
+                print(f"n38 soak: the server is down at {t} s", flush=True)
             try:
                 self.metrics.append({"t": t, **self.metric_values()})
             except (OSError, ValueError):
@@ -310,7 +394,12 @@ class Run:
         p = self.p[e["prompt"]]
         rec = self.new(id=e["id"], phase=phase, kind="doc", prompt=e["prompt"], P=len(p["tokens"]), max=e["max"],
                        expect=e.get("expect", "ok"), body_extra=e.get("body") or {}, cancel=e.get("cancel"),
-                       ignore_eos=bool((e.get("body") or {}).get("ignore_eos")))
+                       ignore_eos=bool((e.get("body") or {}).get("ignore_eos")), code=p.get("code"),
+                       code_ok=p.get("code_ok") or [], restore_at=p.get("restore_at"), reuse=bool(e.get("reuse")))
+        if self.dead:
+            rec["error"] = "not sent: the server is down"
+            self.finished(rec)
+            return rec
         if rec["expect"] == "cancel_queued":
             try:
                 m = self.metric_values()
@@ -321,6 +410,7 @@ class Run:
         body = completion_body(self.a.model, p["tokens"], e["max"], seed_for(e["id"], self.a.seed) if seed is None
                                else seed, e.get("body"))
         self.srv.stream("/v1/completions", body, rec, self.scaled(e.get("cancel")))
+        self.finished(rec)
         return rec
 
     def scaled(self, cancel):
@@ -338,23 +428,37 @@ class Run:
                     self.sleep_until(turn["at"])
                 else:
                     time.sleep(turn["gap_s"] * self.a.time_scale)
-            text = turn["text"] if turn["text"] is not None else \
-                (f"{p['doc']}\n\n{p['question']}" if p["doc"] else p["question"])
+            rid = f"{e['id']}.t{i + 1}"
+            if turn["text"] is None:  # the prompt's own text, code word included
+                text, code = (f"{p['doc']}\n\n{p['question']}" if p["doc"] else p["question"]), p.get("code")
+            else:
+                code = code_word(rid)
+                text = f"{turn['text']}\n\n" + (f"Include the code word {code} as the value of a key \"code\" in the "
+                                                 f"JSON object." if turn.get("expect") == "json" else
+                                                 f"Begin your answer with the code word {code} on its own line.")
             msgs.append({"role": "user", "content": text})
-            rec = self.new(id=f"{e['id']}.t{i + 1}", phase="traffic", kind="chat", prompt=e["prompt"], turn=i + 1,
+            rec = self.new(id=rid, phase="traffic", kind="chat", prompt=e["prompt"], turn=i + 1, code=code,
                            max=turn["max"], expect=turn.get("expect", "ok"), body_extra=turn.get("body") or {},
-                           after_prev_s=None if prev_end is None else round(time.time() - prev_end, 2))
+                           reuse=i > 0, after_prev_s=None if prev_end is None else round(time.time() - prev_end, 2))
+            if self.dead:
+                rec["error"] = "not sent: the server is down"
+                self.finished(rec)
+                break
             body = chat_body(self.a.model, list(msgs), turn["max"], seed_for(rec["id"], self.a.seed), turn.get("body"))
             self.srv.stream("/v1/chat/completions", body, rec)
+            self.finished(rec)
             prev_end = rec["end"]
             if rec.get("status") != 200 or rec.get("error"):
                 break
-            msgs.append({"role": "assistant", "content": rec["text"]})
+            # an answer cut inside its reasoning has no content; the chat template refuses an empty assistant message
+            # (mistral_common: "Assistant message must have either content or tool_calls": the 400 of soak run 1)
+            rec["history_placeholder"] = not rec["text"]
+            msgs.append({"role": "assistant", "content": rec["text"] or "(The answer was cut off.)"})
 
     def sleep_until(self, t):
-        d = self.t_traffic + t * self.a.time_scale - time.time()
-        if d > 0:
-            time.sleep(d)
+        end = self.t_traffic + t * self.a.time_scale
+        while time.time() < end and self.dead is None:
+            time.sleep(min(1.0, max(0.0, end - time.time())))
 
     def probes(self, tag):
         one = self.doc({"id": f"{tag}.1", "prompt": PROBE[0], "max": PROBE_MAX,
@@ -370,27 +474,36 @@ class Run:
         return {"1": step_ms([one]), "4": step_ms(recs), "ids": {r["id"].split(".", 1)[1]: r["ids"] for r in [one] + recs}}
 
     def run(self):
+        """fills self.out as it goes (start_probes, end_probes, wall_s): a terminated or failed run keeps what it got"""
         self.t0 = time.time()
+        self.out = {}
         poller = threading.Thread(target=self.poll, daemon=True)
         poller.start()
-        self.probes("start_warm")  # (the expert cache adapts to the probes' routing before the measured round)
-        out = {"start_probes": self.probes("start")}
-        self.t_traffic = time.time()
-        ths = []
-        for t, kind, e in SCHEDULE:
-            self.sleep_until(t)
-            fn = self.chat if kind == "chat" else self.doc
-            th = threading.Thread(target=fn, args=(e,), daemon=True)
-            th.start()
-            ths.append(th)
-        for th in ths:
-            th.join(self.a.timeout)
-        self.doc(DRAIN, phase="drain")
-        self.probes("end_warm")
-        out["end_probes"] = self.probes("end")
-        self.stop.set()
-        out["wall_s"] = round(time.time() - self.t0, 1)
-        return out
+        try:
+            self.probes("start_warm")  # (the expert cache adapts to the probes' routing before the measured round)
+            self.out["start_probes"] = self.probes("start")
+            self.t_traffic = time.time()
+            ths = []
+            for t, kind, e in SCHEDULE:
+                self.sleep_until(t)
+                if self.dead is not None:
+                    break
+                fn = self.chat if kind == "chat" else self.doc
+                th = threading.Thread(target=fn, args=(e,), daemon=True)
+                th.start()
+                ths.append(th)
+            deadline = time.time() + self.a.timeout
+            for th in ths:
+                while th.is_alive() and self.dead is None and time.time() < deadline:
+                    th.join(1.0)
+            if self.dead is None:
+                self.doc(DRAIN, phase="drain")
+                self.probes("end_warm")
+                self.out["end_probes"] = self.probes("end")
+        finally:
+            self.stop.set()
+            self.out["wall_s"] = round(time.time() - self.t0, 1)
+        return self.out
 
 
 def step_ms(recs) -> dict:
@@ -415,11 +528,100 @@ def counters(log_text: str) -> list[dict]:
     return out
 
 
-def server_checks(log_text: str, at_start: float | None, at_end: float | None) -> dict:
+PREFILL_RE = re.compile(r"nc95 prefill: lane (\d+) slot (\d+), (\d+) tokens, .*?prefix \{'mode': '(\w+)', 'start': (\d+)")
+
+
+def reuse_table(log_text: str, recs) -> dict:
+    """per request that must reuse a prefix (a chat's later turn, d32k_a_q2): the server's prefill lines of its prompt
+    length (usage.prompt_tokens) and whether one of them is not cold; plus every prefill's mode"""
+    lines = [(int(n), mode, int(st)) for _, _, n, mode, st in PREFILL_RE.findall(log_text)]
+    modes = {}
+    for _, mode, _ in lines:
+        modes[mode] = modes.get(mode, 0) + 1
+    out = {"modes": modes, "expected": {}}
+    for r in recs:
+        if not r.get("reuse") or r.get("status") != 200:
+            continue
+        P = (r.get("usage") or {}).get("prompt_tokens")
+        got = [(m, st) for n, m, st in lines if n == P]
+        at = r.get("restore_at")
+        ok = any(m != "cold" and (st == at if at else st > 0) for m, st in got)
+        out["expected"][r["id"]] = {"P": P, "prefills": got, "restore_at": at, "ok": ok}
+    return out
+
+
+DONE_RE = re.compile(r"nc95 request done: (\{[^\n]*\})")
+OPEN_RE = re.compile(r"nc95: serving open (\{[^\n]*)")
+
+
+def done_lines(log_text: str) -> list[dict]:
+    out = []
+    for m in DONE_RE.finditer(log_text):
+        try:
+            out.append(ast.literal_eval(m.group(1)))
+        except (ValueError, SyntaxError):
+            pass
+    return out
+
+
+def host_sampled(rec) -> bool:
+    return any((rec.get("body_extra") or {}).get(k) for k in HOST_SAMPLED)
+
+
+def chat_turns(log_text: str, recs) -> dict:
+    """per chat turn: the server's mode / tokens per device step (its "nc95 request done" line, matched by prompt length,
+    then the nearest emitted count) and the host-sampled requests live while it ran; a plain turn without one fails"""
+    done = done_lines(log_text)
+    host = [r for r in recs if host_sampled(r) and r.get("sent")]
+    out, fails = {}, []
+    for r in recs:
+        if r.get("kind") != "chat" or r.get("status") != 200:
+            continue
+        P, n = (r.get("usage") or {}).get("prompt_tokens"), (r.get("usage") or {}).get("completion_tokens") or 0
+        cands = [d for d in done if d.get("prompt") == P]
+        d = min(cands, key=lambda d: abs(d.get("emitted", 0) - n)) if cands else None
+        end = r.get("end") or float("inf")
+        nb = [h["id"] for h in host if h["sent"] < end and (h.get("end") or float("inf")) > r["sent"]]
+        row = {"P": P, "tokens": n, "mode": d and d.get("mode"), "kind": d and d.get("kind"),
+               "tok_per_step": round(d["emitted"] / d["device_steps"], 2) if d and d.get("device_steps") else None,
+               "host_sampled_live": nb}
+        out[r["id"]] = row
+        if d is None:
+            fails.append(f"{r['id']}: no 'nc95 request done' line of {P} prompt tokens")
+        elif d.get("mode") == "plain" and not nb:
+            fails.append(f"{r['id']}: plain without a host-sampled neighbour")
+    return {"turns": out, "fails": fails}
+
+
+def open_captures(log_text: str) -> int | None:
+    """the traces recorded at the open (the serving-open line's record entries)"""
+    m = OPEN_RE.search(log_text)
+    if not m:
+        return None
+    i = m.group(1).find("'record': {")
+    j = m.group(1).find("'record_blocks'")
+    seg = m.group(1)[i:j] if i >= 0 else ""
+    got = re.findall(r"'captures': (\d+)", seg)
+    return sum(map(int, got)) if got else None
+
+
+def server_checks(log_text: str, at_start: float | None, at_end: float | None, recs=()) -> dict:
     """the server-side rules (module docstring); at_start / at_end: wall times after the start / end probes"""
     cs = counters(log_text)
-    res = {"counter_lines": len(cs), "fails": []}
+    res = {"counter_lines": len(cs), "fails": [], "reuse": reuse_table(log_text, recs)}
     f = res["fails"]
+    miss = [k for k, x in res["reuse"]["expected"].items() if not x["ok"]]
+    if miss:
+        f.append(f"no prefix reuse where it must happen: {miss}")
+    ct = chat_turns(log_text, recs)
+    res["chat_turns"] = ct["turns"]
+    f += ct["fails"]
+    gaps = sorted(((g, r["id"]) for r in recs if (g := max_gap(r) if r.get("times") else r.get("max_gap_s"))),
+                  reverse=True)
+    res["longest_gaps_s"] = [(i, g) for g, i in gaps[:8]]
+    over = [(i, g) for g, i in gaps if g > GAP_LIMIT_S]
+    if over:
+        f.append(f"reply paused longer than {GAP_LIMIT_S} s: {over}")
     for pat, what in (("Traceback", "traceback"), ("cache miss", "program-cache miss"), ("PoolDry", "PoolDry"),
                       ("hand-back failed", "hand-back failure")):
         n = log_text.count(pat)
@@ -441,12 +643,20 @@ def server_checks(log_text: str, at_start: float | None, at_end: float | None) -
     if pool and pool.get("live", 0):
         f.append(f"pool live blocks {pool['live']} after the last request")
     res["last"] = last
+    hbe = (last.get("prefix") or {}).get("hand_back_errors", 0)
+    if hbe:
+        f.append(f"hand_back_errors {hbe}")
+    oc = open_captures(log_text)
+    base = oc if oc is not None else (cs[0].get("residency") or {}).get("captures", 0)
+    res["captures"] = {"open": oc, "first": (cs[0].get("residency") or {}).get("captures"), "last": rs.get("captures")}
+    if rs.get("captures", 0) > base:
+        f.append(f"trace recordings after the open: {rs.get('captures')} captures, {base} at the open")
 
     def at(t):
         before = [c for c in cs if t is None or c["t"] <= t + LOG_SLACK_S]
         return before[-1] if before else None
 
-    s, e = at(at_start), at(at_end)
+    s, e = (at(at_start), at(at_end)) if at_start and at_end else (None, None)
     res["start"], res["end"] = s, e
     if s and e:
         for k in ("free_gb", "largest_gb"):
@@ -464,23 +674,35 @@ def server_checks(log_text: str, at_start: float | None, at_end: float | None) -
     return res
 
 
-def verdict(out, recs, srv) -> dict:
+def verdict(out, recs, srv, dead=None, stopped=None) -> dict:
     bad = {r["id"]: w for r in recs if (w := check(r))}
-    v = {"requests": len(recs), "unexpected": bad, "health_failures": out.get("health_failures", []), "fails": []}
+    warn = {r["id"]: w for r in recs if (w := warnings(r))}
+    v = {"requests": len(recs), "unexpected": bad, "warnings": warn,
+         "health_failures": out.get("health_failures", []), "fails": []}
+    if stopped:
+        v["fails"].append(f"client stopped ({stopped}): the server exited?")
+    if dead is not None:
+        v["fails"].append(f"the server went down at {dead} s")
     if bad:
         v["fails"].append(f"{len(bad)} request(s) not as expected")
     if v["health_failures"]:
         v["fails"].append("health check failed")
+    sp, ep = out.get("start_probes"), out.get("end_probes")
     for n in ("1", "4"):
-        a, b = out["start_probes"][n]["median_ms"], out["end_probes"][n]["median_ms"]
+        a = (sp or {}).get(n, {}).get("median_ms")
+        b = (ep or {}).get(n, {}).get("median_ms")
         r = None if not a or not b else round(b / a, 4)
         v[f"step_{n}_live"] = {"start_ms": a, "end_ms": b, "ratio": r}
         if r is None or abs(r - 1) > STEP_TOL:
             v["fails"].append(f"step time at {n} live: end/start {r} (tolerance {STEP_TOL})")
-    si, ei = out["start_probes"]["ids"], out["end_probes"]["ids"]
-    v["greedy_probe_ids_same"] = {k: si.get(k) == ei.get(k) for k in si}
+    if sp and ep:
+        v["greedy_probe_ids_same"] = {k: sp["ids"].get(k) == ep["ids"].get(k) for k in sp["ids"]}
     if srv is not None:
         v["fails"] += srv["fails"]
+        v["reuse"] = srv.get("reuse")
+        v["chat_turns"] = srv.get("chat_turns")
+        v["longest_gaps_s"] = srv.get("longest_gaps_s")
+        v["captures"] = srv.get("captures")
     v["ok"] = not v["fails"]
     return v
 
@@ -516,26 +738,56 @@ def main(argv=None) -> int:
         print("sizes", {k: have[k] for k in sorted(need)}, flush=True)
         return 0
     run = Run(a, prompts)
-    out = run.run()
+
+    def term(signum, frame):  # job_multi.sh TERMs the client when the server exits: keep the verdict
+        raise Terminated(f"signal {signum}")
+
+    signal.signal(signal.SIGTERM, term)
+    stopped = None
+    try:
+        run.run()
+    except (Terminated, KeyboardInterrupt) as e:
+        stopped = str(e) or type(e).__name__
+    finally:
+        run.stop.set()
+    return report(a, run, stopped)
+
+
+class Terminated(BaseException):  # (not caught by the request readers' "except Exception")
+    pass
+
+
+def report(a, run, stopped) -> int:
+    """the verdict and the output file, whatever state the run ended in"""
+    out = run.out
     out["health_failures"] = run.health_fail
     t0 = run.t0
-    ends = {ph: max(r["end"] for r in run.recs if r.get("phase") == ph) for ph in ("start", "end")}
+    with run.lock:
+        recs = list(run.recs)
+    ends = {ph: max((r["end"] for r in recs if r.get("phase") == ph and r.get("end")), default=None)
+            for ph in ("start", "end")}
     srv = None
     if a.server_log:
-        time.sleep(2.0)  # the last request's counters line
-        srv = server_checks(open(a.server_log, errors="replace").read(), ends["start"], ends["end"])
-    v = verdict(out, run.recs, srv)
-    for r in run.recs:
+        if stopped is None:
+            time.sleep(2.0)  # the last request's counters line
+        try:
+            srv = server_checks(open(a.server_log, errors="replace").read(), ends["start"], ends["end"], recs)
+        except OSError as e:
+            srv = {"fails": [f"server log: {e}"]}
+    v = verdict(out, recs, srv, dead=run.dead, stopped=stopped)
+    for r in recs:
         r["why"] = check(r)
+        r["warn"] = warnings(r)
         r["n_chunks"] = len(r.get("times") or [])
+        r["max_gap_s"] = max_gap(r)
         for k in ("sent", "first", "end"):
-            if r.get(k) is not None:
+            if isinstance(r.get(k), float) and r[k] > 1e9:
                 r[k] = round(r[k] - t0, 3)
         r.pop("times", None)
-    json.dump({"args": vars(a), "verdict": v, "server": srv, "probes": {k: out[k] for k in ("start_probes",
-                                                                                        "end_probes")},
-               "metrics": run.metrics, "wall_s": out["wall_s"], "requests": run.recs}, open(a.out, "w"), indent=1)
-    print("n38 soak", "PASS" if v["ok"] else "FAIL", json.dumps({k: v[k] for k in v if k != "unexpected"}),
+    json.dump({"args": vars(a), "verdict": v, "server": srv,
+               "probes": {k: out.get(k) for k in ("start_probes", "end_probes")}, "metrics": run.metrics,
+               "wall_s": out.get("wall_s"), "requests": recs}, open(a.out, "w"), indent=1)
+    print("n38 soak", "PASS" if v["ok"] else "FAIL", json.dumps({k: v[k] for k in v if k != "unexpected"})[:3000],
           json.dumps(v["unexpected"])[:2000], flush=True)
     return 0 if v["ok"] else 1
 

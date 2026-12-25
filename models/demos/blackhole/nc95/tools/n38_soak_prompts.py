@@ -7,7 +7,12 @@ Real LongBench v2 documents (one per entry, none repeated), cut at a paragraph b
 n38_target_prompts), followed by a question that asks for a written answer. ``tokens`` is the prompt in the model's chat
 template (for /v1/completions); ``doc`` + ``question`` are the same text for /v1/chat/completions (the chats).
 ``over`` is two documents' ids joined to more than the server's per-stream limit (only ever refused: its text is not
-read).
+read). Every other prompt carries a code word (``code``, from its id) that its reply must use: the soak client checks
+it, so two requests' replies swapped between streams fail even without an error. ``d32k_a_q2`` is d32k_a's document
+with another question: it must reuse the document's grid points (prefix cache) when d32k_a ran first. ``share`` (~3k
+tokens) and ``share_ext`` (share's exact tokens, then a second user message without BOS): sent after share alone,
+share_ext must restore share's "prompt" point (a non-cold prefill starting at len(share)); its reply may also carry
+share's code word (``code_ok``).
 
     /data/venvs/nc95-cpu/bin/python -I models/demos/blackhole/nc95/tools/n38_soak_prompts.py --out soak_prompts.json
 """
@@ -20,6 +25,7 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../..")))
 
 from models.demos.blackhole.nc95.tools.common import chat_tokens  # noqa: E402
+from models.demos.blackhole.nc95.tools.n38_soak_client import code_word  # noqa: E402
 from models.demos.blackhole.nc95.tools.n38_target_prompts import DATA, build, pick  # noqa: E402
 
 ASK = ("Explain in detail what the text above is about: its main points, the people or parties involved, and "
@@ -51,7 +57,13 @@ SHORT = (  # ~100-token prompts (chat template included)
     "Write a Python function that returns the longest palindromic substring of a string, explain its time "
     "complexity, and give two test cases with their expected output.",
 )
+SHARE = ("share", 3072, "Multi-news")
+SHARE_ASK = "Now a second question about the same text: in four sentences, what is its single most important point?"
 OVER_ROWS = 262_400  # > the 4-stream launch's max_model_len (262,080)
+ASK2 = ("List the five most important facts or claims in the text above, one line each, and say for each how well the "
+        "text supports it.")
+def with_code(question: str, code: str) -> str:
+    return f"{question}\n\nBegin your answer with the code word {code} on its own line."
 
 
 def main(argv=None):
@@ -64,20 +76,53 @@ def main(argv=None):
     for pid, target, sub in DOCS:
         it = pick(items, sub, target, used)
         used.add(it["_id"])
-        toks, cut, kept = build(it["context"], ASK, target)
+        code = code_word(pid)
+        q = with_code(ASK, code)
+        toks, cut, kept = build(it["context"], q, target)
         doc = it["context"][:kept] + ("\n\n(The document is cut here.)" if cut else "")
         out.append({"id": pid, "target": target, "subject": sub, "source": f"longbench-v2:{it['_id']}",
-                    "cut": cut, "doc": doc, "question": ASK, "tokens": toks})
-        print(pid, sub, it["_id"], "tokens", len(toks), "cut" if cut else "whole", flush=True)
+                    "cut": cut, "doc": doc, "question": q, "code": code, "tokens": toks})
+        print(pid, sub, it["_id"], "tokens", len(toks), "cut" if cut else "whole", code, flush=True)
+        if pid == "d32k_a":  # the same document (the same cut), another question: the grid points are shared
+            code2 = code_word("d32k_a_q2")
+            q2 = with_code(ASK2, code2)
+            toks2 = chat_tokens(f"{doc}\n\n{q2}")
+            out.append({"id": "d32k_a_q2", "target": target, "subject": sub, "source": f"longbench-v2:{it['_id']}",
+                        "cut": cut, "doc": doc, "question": q2, "code": code2, "tokens": toks2})
+            common = next((i for i, (x, y) in enumerate(zip(toks, toks2)) if x != y), min(len(toks), len(toks2)))
+            print("d32k_a_q2 tokens", len(toks2), "common prefix with d32k_a", common, code2, flush=True)
+    pid, target, sub = SHARE
+    it = pick(items, sub, target, used)
+    used.add(it["_id"])
+    code = code_word(pid)
+    q = with_code(ASK, code)
+    toks, cut, kept = build(it["context"], q, target)
+    doc = it["context"][:kept] + ("\n\n(The document is cut here.)" if cut else "")
+    out.append({"id": pid, "target": target, "subject": sub, "source": f"longbench-v2:{it['_id']}",
+                "cut": cut, "doc": doc, "question": q, "code": code, "tokens": toks})
+    code2 = code_word("share_ext")
+    q2 = SHARE_ASK.rstrip() + f" Ignore the earlier code word; begin your answer with the code word {code2} on its " \
+        "own line."
+    more = chat_tokens(q2)
+    assert more[0] == toks[0], "chat_tokens starts with BOS"
+    ext = toks + more[1:]
+    out.append({"id": "share_ext", "target": len(ext), "subject": sub, "source": "share + a second user message",
+                "cut": cut, "doc": "", "question": q2, "code": code2, "code_ok": [code], "tokens": ext,
+                "restore_at": len(toks)})
+    print("share tokens", len(toks), "share_ext tokens", len(ext), "restore at", len(toks), code, code2, flush=True)
     for i, q in enumerate(SHORT):
-        toks = chat_tokens(q)
+        code = code_word(f"q{i}")
+        qq = with_code(q, code)
+        toks = chat_tokens(qq)
         out.append({"id": f"q{i}", "target": len(toks), "subject": "short", "source": "inline", "cut": False,
-                    "doc": "", "question": q, "tokens": toks})
-        print(f"q{i} tokens {len(toks)}", flush=True)
+                    "doc": "", "question": qq, "code": code, "tokens": toks})
+        print(f"q{i} tokens {len(toks)} {code}", flush=True)
     by = {x["id"]: x for x in out}
     over = (by["d250k"]["tokens"] + by["d120k_a"]["tokens"])[:OVER_ROWS]
     out.append({"id": "over", "target": OVER_ROWS, "subject": "over the limit", "source": "d250k + d120k_a ids",
                 "cut": True, "doc": "", "question": "", "tokens": over})
+    codes = [x["code"] for x in out if x.get("code")]
+    assert len(codes) == len(set(codes)), "code words repeat"
     json.dump(out, open(a.out, "w"))
 
 

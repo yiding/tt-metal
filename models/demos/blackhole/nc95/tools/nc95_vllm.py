@@ -167,16 +167,24 @@ class NC95DeviceBackend:
         """the shared pool takes idle `lane`'s blocks: its history to the host (prefix cache) or dropped. The copy
         stalls the stream that needed the blocks (a prefill: its TTFT; a decode step: a pause in a reply): seconds
         logged per event with the phase (coordinator: above ~0.5 s per event during decode, trickle copies come
-        first)."""
+        first). Run 5b (12-25): the seconds split into the host copies and NC95_PREFIX_VERIFY's row checks (the store's
+        timings, as the prefill line's copies): with VERIFY on the total was 2.3-3.7 s at 0.15-0.32 GB/s while the raw
+        copy runs at ~2.3 GB/s."""
+        T = getattr(getattr(self.cache, "ops", None), "T", None)
+        n0 = len(T.timings) if T is not None else 0
         t0 = time.perf_counter()
         rows = 0 if self.cache is None else self.cache.release_idle(lane)
         self._state_changed(lane)
         sec = time.perf_counter() - t0
+        tm = T.timings[n0:] if T is not None else []
+        ver = sum(float(x[2]) for x in tm if x[0] == "kv_rows_verify")
+        cp = sum(float(x[2]) for x in tm if x[0] != "kv_rows_verify")
         self.stats["idle_releases"] = self.stats.get("idle_releases", 0) + 1
         ev = self.stats.setdefault("idle_release_events", [])
-        ev.append({"lane": lane, "rows": rows, "s": round(sec, 3), "during": self._phase})
+        ev.append({"lane": lane, "rows": rows, "s": round(sec, 3), "copy_s": round(cp, 3), "verify_s": round(ver, 3),
+                   "during": self._phase})
         logger.info("nc95 shared KV pool: idle lane %d released for another stream (%d rows to the host) in %.3f s "
-                    "during %s", lane, rows, sec, self._phase)
+                    "during %s (copies %.3f s, verify %.3f s)", lane, rows, sec, self._phase, cp, ver)
         return rows
 
     def _state_changed(self, lane):

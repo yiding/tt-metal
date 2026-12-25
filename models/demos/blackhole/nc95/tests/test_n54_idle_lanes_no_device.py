@@ -336,3 +336,29 @@ def test_backend_logs_each_release_with_its_seconds_and_phase(monkeypatch):
     assert be._release_idle(0) == 805
     (ev,) = be.stats["idle_release_events"]
     assert ev["lane"] == 0 and ev["rows"] == 805 and ev["during"] == "decode" and ev["s"] >= 0
+
+
+def test_backend_release_line_splits_copies_and_verify(monkeypatch, caplog):
+    """run 5b: with NC95_PREFIX_VERIFY the release seconds were mostly row checks (2.3-3.7 s at 0.15-0.32 GB/s; the raw
+    copy ~2.3 GB/s): the event and the log line carry the copy seconds and the verify seconds apart (the store's
+    timings, as the prefill line's copies)"""
+    import logging
+
+    nv = pytest.importorskip("models.demos.blackhole.nc95.tools.nc95_vllm")
+    be = nv.NC95DeviceBackend.__new__(nv.NC95DeviceBackend)
+    be.m, be.laws, be.one, be.multi, be.plain = SimpleNamespace(), None, None, None, [None, None]
+    be.stats, be.loading = {}, {}
+    T = SimpleNamespace(timings=[("kv_rows_h2d", 10, 9.0)])  # an earlier prefill's: not this release's
+
+    def release_idle(lane):
+        T.timings += [("kv_rows_d2h", 1175, 0.5), ("kv_rows_verify", 0, 3.0), ("gdp_d2h", 60, 0.25)]
+        return 100426
+
+    be.cache = SimpleNamespace(release_idle=release_idle, ops=SimpleNamespace(T=T))
+    be._phase = "prefill"
+    with caplog.at_level(logging.INFO):
+        assert be._release_idle(0) == 100426
+    (ev,) = be.stats["idle_release_events"]
+    assert (ev["copy_s"], ev["verify_s"]) == (0.75, 3.0) and ev["during"] == "prefill"
+    line = next(r.getMessage() for r in caplog.records if "released for another stream" in r.getMessage())
+    assert line.endswith("during prefill (copies 0.750 s, verify 3.000 s)"), line

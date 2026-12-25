@@ -47,7 +47,9 @@ def seed_for(base, pid, rep):  # tools/n23_bench.seed_for
     return (zlib.crc32(pid.encode()) ^ (base + rep * 0x9E3779B9)) & ((1 << 63) - 1)
 
 
-def post(url, body, stream=False, timeout=1800):
+def post(url, body, stream=False, timeout=1800, on_event=None):
+    """on_event(seconds since the request, chunk): called per streamed chunk as it arrives (N54 s5c: a client starts
+    its next request once this one has streamed N tokens)"""
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     t0 = time.perf_counter()
     try:
@@ -67,7 +69,9 @@ def post(url, body, stream=False, timeout=1800):
         if data == "[DONE]":
             break
         events.append((time.perf_counter() - t0, json.loads(data)))
-    return {"events": events, "_wall": time.perf_counter() - t0}
+        if on_event is not None:
+            on_event(*events[-1])
+    return {"events": events, "_wall": time.perf_counter() - t0, "_t0": t0}
 
 
 def wait_health(url, timeout):
@@ -85,6 +89,18 @@ def wait_health(url, timeout):
 def strip_eos(ids):
     ids = list(ids)
     return ids[: ids.index(EOS) + 1] if EOS in ids else ids
+
+
+def chunk_tokens(c, key="completion"):
+    """the tokens one streamed chunk carried (0: a chunk without tokens)"""
+    ch = c["choices"][0] if c.get("choices") else None
+    if ch is None:
+        return 0
+    ids = ch.get("token_ids") or []
+    if key == "chat":
+        d = ch.get("delta", {})
+        return len(ids) if ids else int(bool(d.get("content") or d.get("reasoning_content") or d.get("reasoning")))
+    return len(ids) if ids else int(bool(ch.get("text")))
 
 
 def stream_stats(ev, key):
@@ -121,8 +137,12 @@ KNOWN_OPEN_CHAT = "N35 open: vLLM's mistral parser grammar on every chat request
 DEFAULTS = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}  # the view's generation_config.json (model card)
 
 
-def completion(url, model, p, max_new, temperature, seed=None, stream=False, fields=None):
-    """temperature None: no sampling fields at all (the server's defaults apply); fields: extra request fields"""
+def completion(url, model, p, max_new, temperature, seed=None, stream=False, fields=None, on_event=None,
+               times=False):
+    """temperature None: no sampling fields at all (the server's defaults apply); fields: extra request fields.
+    Streamed: on_event(seconds since the request, chunk) per chunk as it arrives; times: the result also carries
+    t_send (time.perf_counter() at the request) and arrivals [[seconds since the request, tokens], ...] per chunk
+    with tokens (N54 s5c: the gaps of a decoding stream while another prompt loads)."""
     body = {"model": model, "prompt": p["tokens"], "max_tokens": max_new, "return_token_ids": True}
     if temperature is not None:
         body.update({"temperature": temperature, "top_p": 1.0})
@@ -131,11 +151,14 @@ def completion(url, model, p, max_new, temperature, seed=None, stream=False, fie
         body["seed"] = seed
     if stream:
         body["stream"] = True
-        r = post(url + "/v1/completions", body, stream=True)
+        r = post(url + "/v1/completions", body, stream=True, on_event=on_event)
         if "error" in r:
             return r
         s = stream_stats(r["events"], "completion")
         s["wall_s"] = r["_wall"]
+        if times:
+            s["t_send"] = r["_t0"]
+            s["arrivals"] = [[round(t, 4), n] for t, n in ((t, chunk_tokens(c)) for t, c in r["events"]) if n]
         return s
     r = post(url + "/v1/completions", body)
     if "error" in r:

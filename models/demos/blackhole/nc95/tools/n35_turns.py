@@ -23,6 +23,11 @@ start > 0 prefilled from 0, or (completions, cache 1) a turn that follows its co
 lane with no request in between did not continue the lane's own state (mode "own"). Also FAIL on any hand-back
 failure in the server log during the run (tools/nc95_vllm.py release catches them; the lane's points are dropped).
 
+--follow-after N (with --concurrency): in each group the later conversations' requests are sent once the first one's
+reply has streamed N tokens (a prompt that loads while another stream decodes; tokens, not seconds, so the overlap
+does not depend on the machine's load); with it, or --times, each turn records t_send (seconds since the run's start)
+and arrivals [[seconds since the request, tokens], ...] per streamed chunk.
+
 --compare OTHER.json (the same conversations against another server, e.g. NC95_VLLM_PREFIX_CACHE=0): per turn
 TTFT ratio, and for greedy runs whether the ids are identical (strict / cold must be; a continuation off the seg grid
 is statistical) or where they first differ.
@@ -39,10 +44,11 @@ import re
 import statistics
 import sys
 import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from n35_serve_gate import completion, hand_back_errors, log_lines, post, seed_for  # noqa: E402
+from n35_serve_gate import chunk_tokens, completion, hand_back_errors, log_lines, post, seed_for  # noqa: E402
 
 # the core's line (tools/nc95_vllm_core.py prefill_forward): "... prefix {dict}" or "prefix None", and after a chunked
 # prompt ", N chunks" (N54 run 5, 12-25: `prefix (.*)$` took "{...}, 13 chunks" whole, parse_prefix gave {} and every
@@ -201,6 +207,12 @@ def main():
     ap.add_argument("--cache", choices=["strict", "1", "0"], default=os.environ.get("NC95_VLLM_PREFIX_CACHE"),
                     help="the server's prefix cache mode (default: NC95_VLLM_PREFIX_CACHE)")
     ap.add_argument("--seg", type=int, default=8192)
+    ap.add_argument("--follow-after", type=int, default=0, metavar="N",
+                    help="with --concurrency: in each group, the later conversations' requests start once the first "
+                         "one's reply has streamed N tokens (N54 s5c: a prompt that loads while another stream "
+                         "decodes; tokens, not seconds, so the overlap does not depend on the load). Implies --times")
+    ap.add_argument("--times", action="store_true",
+                    help="per turn: t_send (seconds since the run's start) and arrivals [[s since the request, tokens]]")
     ap.add_argument("--fields", nargs="*", default=[], metavar="CONV=JSON",
                     help="extra request fields for one conversation's requests, e.g. ctx8k='{\"logprobs\": 1}' "
                          "(logprobs / penalties decode on plain steps on an MTP server)")
@@ -211,6 +223,11 @@ def main():
         fields[c] = json.loads(js)
         if c not in a.convs:
             ap.error(f"--fields {c}: not in --convs")
+    if a.follow_after and a.concurrency < 2:
+        ap.error("--follow-after needs --concurrency >= 2 (a group to follow in)")
+    if a.follow_after and a.api != "completions":
+        ap.error("--follow-after: completions only")
+    times = bool(a.times or a.follow_after)
     if a.cache is None:
         ap.error("--cache (or NC95_VLLM_PREFIX_CACHE) is required: the cache check needs the server's mode")
     if a.cache != "0" and not a.server_log:
@@ -243,23 +260,56 @@ def main():
     ok = True
     ledger = []  # every finished request in order: {"ids", "start", "lane", "mode", "conv", "turn"}
     since_run = len(log_lines(a.server_log))
+    t_run = time.perf_counter()
 
-    def one(c, k):
+    def one(c, k, lead=None, follow=None):
+        """lead: (event, [tokens]) this request sets once it has streamed --follow-after tokens; follow: the event
+        this request waits for before it is sent"""
         seed = seed_for(a.seed, f"{c}.t{k}", 0)
+        if follow is not None and not follow.wait(timeout=3600):
+            return c, k, seed, {"error": "follow-after: the leading request never streamed its tokens"}
         if a.api == "chat":
             r = chat_turn(a.url, a.model, msgs[c], a.max_new, 0.0 if a.greedy else 1.0, None if a.greedy else seed,
                           fields.get(c))
         else:
-            r = completion(a.url, a.model, {"tokens": hist[c]}, a.max_new, 0.0 if a.greedy else 1.0,
-                           seed=None if a.greedy else seed, stream=True, fields=fields.get(c))
+            kw = {}
+            if times:
+                kw["times"] = True
+            if lead is not None:
+                ev, got = lead
+
+                def on_event(t, chunk):
+                    got[0] += chunk_tokens(chunk)
+                    if got[0] >= a.follow_after:
+                        ev.set()
+
+                kw["on_event"] = on_event
+            try:
+                r = completion(a.url, a.model, {"tokens": hist[c]}, a.max_new, 0.0 if a.greedy else 1.0,
+                               seed=None if a.greedy else seed, stream=True, fields=fields.get(c), **kw)
+            finally:
+                if lead is not None:
+                    lead[0].set()  # never leave the others waiting (an error, or a reply shorter than N)
         return c, k, seed, r
+
+    def one_safe(c, k, lead=None, follow=None):
+        """a request that raised (the server went away mid-stream) is that turn's error, not a dead thread"""
+        try:
+            return one(c, k, lead, follow)
+        except Exception as e:  # noqa: BLE001
+            if lead is not None:
+                lead[0].set()
+            return c, k, None, {"error": f"{type(e).__name__}: {e}"}
 
     groups = [a.convs[j : j + a.concurrency] for j in range(0, len(a.convs), a.concurrency)]
     for k in range(a.turns):
         for grp in groups:
             since = len(log_lines(a.server_log))
             res = [None] * len(grp)
-            th = [threading.Thread(target=lambda i=i, c=c: res.__setitem__(i, one(c, k))) for i, c in enumerate(grp)]
+            lead = (threading.Event(), [0]) if a.follow_after and len(grp) > 1 else None
+            th = [threading.Thread(target=lambda i=i, c=c: res.__setitem__(
+                i, one_safe(c, k, lead if i == 0 else None, lead[0] if (lead is not None and i > 0) else None)))
+                for i, c in enumerate(grp)]
             for t in th:
                 t.start()
             for t in th:
@@ -277,6 +327,9 @@ def main():
                     ids = list(r.get("ids") or [])
                     rec.update({"ttft_s": r.get("ttft_s"), "tokens": len(ids), "decode_tok_s": r.get("decode_tok_s"),
                                 "ids": ids})
+                    if times and r.get("t_send") is not None:
+                        rec["t_send"] = round(r["t_send"] - t_run, 4)
+                        rec["arrivals"] = r.get("arrivals")
                     s = pre.get(seed) if not a.greedy else None
                     if s is None and a.greedy:  # greedy requests carry no seed: match the prefill line by length
                         s = next((v for v in pre.values() if v[1] == P_len), None)
@@ -310,7 +363,7 @@ def main():
                                    "lane": rec.get("lane"), "mode": (rec.get("prefix_d") or {}).get("mode"),
                                    "conv": c, "turn": k_, "seq": rec["seq"]})
                 turns[c].append(rec)
-                print("turn", c, {k2: v for k2, v in rec.items() if k2 not in ("ids", "prefix_d")}, flush=True)
+                print("turn", c, {k2: v for k2, v in rec.items() if k2 not in ("ids", "prefix_d", "arrivals")}, flush=True)
 
     hbe = hand_back_errors(a.server_log, since_run)
     out = {"args": vars(a), "turns": turns, "hand_back_errors": hbe if a.server_log else None}

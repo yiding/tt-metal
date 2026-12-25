@@ -88,7 +88,8 @@ class FakeServer:
             f.write(LAUNCH + "\n" + POOL_OPEN + "\n" + FIT + "\n")
 
     def _release(self, f, lane, during):
-        f.write(_line("nc95_vllm.py", "nc95 shared KV pool: idle lane", lane, self.pos.pop(lane), 0.61, during))
+        f.write(_line("nc95_vllm.py", "nc95 shared KV pool: idle lane", lane, self.pos.pop(lane), 0.61, during, 0.2,
+                      0.41))
 
     def completion(self, url, model, p, max_new, temperature, seed=None, stream=False, fields=None):
         toks, k = list(p["tokens"]), self.k

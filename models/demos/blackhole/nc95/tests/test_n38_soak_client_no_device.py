@@ -26,12 +26,13 @@ LIMIT = 262_080
 class Fake:
     def __init__(self, log_path, codes, drift_gb=0.0, live_after=0, chunk_s=0.004, swap=False, cold=False,
                  empty_chat=False, die_after=None, recapture=False, hand_back_errors=0, pause=None, bad_restore=False,
-                 no_press=False):
+                 no_press=False, solo_diff=False, cold_branch=False):
         self.log_path, self.codes, self.drift_gb, self.live_after = log_path, codes, drift_gb, live_after
         self.chunk_s, self.swap, self.cold, self.empty_chat, self.die_after = chunk_s, swap, cold, empty_chat, die_after
         self.recapture, self.hand_back_errors, self.pause, self.bad_restore = recapture, hand_back_errors, pause, \
             bad_restore
-        self.no_press = no_press
+        self.no_press, self.solo_diff, self.cold_branch = no_press, solo_diff, cold_branch
+        self.seen = {}  # first prompt token -> times served (bsy, then bsy_solo)
         self.lock, self.n, self.requests, self.srv = threading.Lock(), 0, 0, None
         open(log_path, "w").close()
         for i, (dec, key) in enumerate((("SpecDecoder#0@[0]", "a"), ("SpecDecoder#0@[0]", "b"),
@@ -107,6 +108,12 @@ class Fake:
                     code = fake.codes.get(b["prompt"][0], "")
                     reuse = fake.codes.get(("reuse", b["prompt"][0])) and not fake.cold
                 restore = fake.codes.get(("restore", b["prompt"][0])) if not chat else None
+                if not chat:
+                    with fake.lock:
+                        nth = fake.seen[b["prompt"][0]] = fake.seen.get(b["prompt"][0], 0) + 1
+                    if fake.cold_branch and fake.codes.get(("branch", b["prompt"][0])) == "bsy_b2":
+                        reuse = False
+                tid = 8 if (not chat and fake.solo_diff and fake.codes.get(("busy", b["prompt"][0])) and nth == 2) else 7
                 if P + 1 > LIMIT:
                     body = b'{"error": "too long"}'
                     self.send_response(400)
@@ -121,9 +128,11 @@ class Fake:
                     fake.recording("SpecDecoder#0@[0]", "a", 5, 2)
                 if fake.swap and code:
                     code = "AMBER-999"
+                mode = (fake.codes.get(('mode', b['prompt'][0])) or 'own') if reuse and not chat else 'own' if reuse else 'cold'
+                cps = ", 'copies': {'kv_rows_d2h': [42.0, 0.012], 'kv_rows_h2d': [42.0, 0.007]}" if mode == "copy" else ""
                 fake.log(f"INFO nc95 prefill: lane 0 slot 0, {P} tokens, spec (greedy), seed 1, 0.1 s, prefix "
-                         f"{{'mode': '{(fake.codes.get(('mode', b['prompt'][0])) or 'own') if reuse and not chat else 'own' if reuse else 'cold'}', "
-                         f"'start': {(restore - fake.bad_restore) if restore else P // 2 if reuse else 0}}}")
+                         f"{{'mode': '{mode}', "
+                         f"'start': {(restore - fake.bad_restore) if restore else P // 2 if reuse else 0}{cps}}}")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -143,7 +152,7 @@ class Fake:
                         if chat:
                             ch = {"delta": {"content": piece} if piece else {"reasoning_content": "hm"}}
                         else:
-                            ch = {"text": piece, "token_ids": [7] * k}
+                            ch = {"text": piece, "token_ids": [tid] * k}
                             if b.get("logprobs"):
                                 ch["logprobs"] = {"tokens": ["x"] * k}
                         done += k
@@ -180,6 +189,13 @@ def prompts(tmp_path):
             codes[("reuse", 1000 + i)] = True
         if pid == "d120k_a":
             codes[("mode", 1000 + i)] = "host"
+        if pid == "bsy":
+            codes[("busy", 1000 + i)] = True
+        if pid.startswith(("brs_b", "bsy_b")):  # run 3/4 branches: one own (brs) / copy then host
+            codes[("reuse", 1000 + i)] = True
+            codes[("branch", 1000 + i)] = pid
+            codes[("mode", 1000 + i)] = {"brs_b1": "own", "bsy_b1": "copy"}.get(pid, "host")
+            toks = toks + [5] * (50 + int(pid[-1]) + (10 if pid.startswith("bsy") else 0))
         x = {"id": pid, "tokens": toks, "code": code, "doc": "" if pid.startswith("q") else "doc " * 50,
              "question": f"Q? Begin your answer with the code word {code} on its own line."}
         if pid == "share_ext":
@@ -225,10 +241,16 @@ def test_the_whole_main_path_passes_on_a_good_server(tmp_path, prompts, monkeypa
     assert json.loads(by["chatA.t4"]["text"]) == {"code": SC.code_word("chatA.t4"), "a": 1}
     assert by["d8k_a_logprobs"]["logprobs"] == 40
     assert by["drain_d250k"]["phase"] == "drain" and v["step_1_live"]["ratio"] and v["step_4_live"]["ratio"]
-    assert d["server"]["counter_lines"] == len(d["requests"]) - 1 and len(d["requests"]) == 70  # (the 400 never ran)
+    assert d["server"]["counter_lines"] == len(d["requests"]) - 1 and len(d["requests"]) == 74  # (the 400 never ran)
     assert set(v["reuse"]["expected"]) == {"d32k_a_q2_reuse", "share_ext", "press_followup_d120k_a"} | \
         {f"chatA.t{i}" for i in range(2, 10)} | {"chatB.t2", "chatB.t3", "chatC.t2"}
-    assert v["reuse"]["expected"]["press_followup_d120k_a"]["ok"] and set(v["branches"]) == {"brs_b1", "brs_b2", "brs_b3"}
+    assert v["reuse"]["expected"]["press_followup_d120k_a"]["ok"] and \
+        set(v["branches"]) == {"brs_b1", "brs_b2", "brs_b3", "bsy_b1", "bsy_b2"}
+    assert v["branches"]["bsy_b1"] == [["copy", 1530]] and v["busy"]["busy_at_send"] and v["busy"]["first_diff"] is None
+    assert v["busy"]["ids"] == [600, 600] and v["busy"]["max_gap_after_send_s"] is not None
+    assert v["copies"] == [{"lane": 0, "P": 3061, "start": 1530, "d2h": [42.0, 0.012], "h2d": [42.0, 0.007],
+                            "d2h_gb_s": 3.5}]
+    assert by["bsy_b1"]["sent"] < by["bsy"]["end"] and by["bsy_solo"]["phase"] == "drain"
     assert v["pool_pressure"]["idle_release_blocks"] == 40 and v["pool_pressure"]["min_free_blocks"] == 250
     assert v["preemptions"] == 0 and by["press_d200k_waits"]["phase"] == "pressure"
     assert by["brs_b2"]["sent"] > by["brs"]["end"]
@@ -362,3 +384,12 @@ def test_a_chat_turn_may_quote_its_own_earlier_turns_code_words():
          "code": "OPAL-123", "code_ok": ["UMBER-251", "DELTA-433"]}
     assert SC.check({**t, "text": "OPAL-123 (as in UMBER-251 and DELTA-433)"}) == []
     assert SC.check({**t, "text": "OPAL-123 and PIKE-456"})  # another conversation's word still fails
+
+
+def test_a_cold_busy_branch_and_a_different_solo_reply_fail(tmp_path, prompts, monkeypatch):
+    """run 4: every branch must restore (bsy_b2 cold here), and bsy's greedy tokens must equal bsy_solo's"""
+    rc, d, _ = _run(tmp_path, prompts, monkeypatch, solo_diff=True, cold_branch=True)
+    assert rc == 1
+    fails = d["verdict"]["fails"]
+    assert any(f.startswith("branch bsy_b2 prefilled cold") for f in fails), fails
+    assert any(f.startswith("bsy greedy tokens differ from bsy_solo at 0 of 600") for f in fails), fails

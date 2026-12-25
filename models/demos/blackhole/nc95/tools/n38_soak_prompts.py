@@ -65,6 +65,11 @@ BRANCH_ASKS = ("Now a second question about the same text: who is the most impor
                "to.",
                "Now a second question about the same text: what is the most likely next step after the events it "
                "describes? Answer in three sentences.")
+BUSY = ("bsy", 6144, "Multi-news")  # run 4: a long reply on it while two branches copy it out of its lane
+BUSY_ASKS = ("Now a second question about the same text: name the two people or organisations it mentions most, and "
+             "say in one sentence each what they did.",
+             "Now a second question about the same text: in exactly three short bullet points, what should a reader "
+             "remember from it?")
 SHARE_ASK = "Now a second question about the same text: in four sentences, what is its single most important point?"
 OVER_ROWS = 262_400  # > the 4-stream launch's max_model_len (262,080)
 ASK2 = ("List the five most important facts or claims in the text above, one line each, and say for each how well the "
@@ -135,6 +140,26 @@ def main(argv=None):
                     "cut": cut, "doc": "", "question": q2, "code": c2, "code_ok": [code], "tokens": toks + more[1:],
                     "restore_at": len(toks)})
     print("brs tokens", len(toks), "branches", [len(x["tokens"]) for x in out[-3:]], flush=True)
+    pid, target, sub = BUSY
+    it = pick(items, sub, target, used)
+    used.add(it["_id"])
+    code = code_word(pid)
+    toks, cut, kept = build(it["context"], with_code(ASK, code), target)
+    out.append({"id": pid, "target": target, "subject": sub, "source": f"longbench-v2:{it['_id']}", "cut": cut,
+                "doc": it["context"][:kept] + ("\n\n(The document is cut here.)" if cut else ""),
+                "question": with_code(ASK, code), "code": code, "tokens": toks})
+    for j, ask in enumerate(BUSY_ASKS):
+        bid = f"bsy_b{j + 1}"
+        c2 = code_word(bid)
+        q2 = ask + f" Ignore the earlier code word; begin your answer with the code word {c2} on its own line."
+        more = chat_tokens(q2)
+        assert more[0] == toks[0], "chat_tokens starts with BOS"
+        out.append({"id": bid, "target": len(toks) + len(more) - 1, "subject": sub, "source": "bsy + a second user message",
+                    "cut": cut, "doc": "", "question": q2, "code": c2, "code_ok": [code], "tokens": toks + more[1:],
+                    "restore_at": len(toks)})
+    lens = [len(x["tokens"]) for x in out[-2:]]
+    assert len(set(lens)) == 2, ("the busy branches must differ in length (prefill lines are matched by it)", lens)
+    print("bsy tokens", len(toks), "branches", lens, flush=True)
     for i, q in enumerate(SHORT):
         code = code_word(f"q{i}")
         qq = with_code(q, code)

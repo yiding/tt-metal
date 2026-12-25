@@ -151,6 +151,11 @@ SCHEDULE = (
                      "branches": tuple({"id": f"brs_b{i}", "prompt": f"brs_b{i}", "max": 200, "branch": True}
                                        for i in (1, 2, 3)), "gap_s": 2}),
     (560, "doc", {"id": "d64k_c_long_reply", "prompt": "d64k_c", "max": 2000}),
+    # run 4: the source lane busy: a long greedy reply on a fresh text, two branches from that text while it decodes
+    (580, "busy", {"id": "bsy_set", "primer": {"id": "bsy", "prompt": "bsy", "max": 600,
+                                               "body": {"temperature": 0.0, "ignore_eos": True}},
+                   "branches": tuple({"id": f"bsy_b{i}", "prompt": f"bsy_b{i}", "max": 150, "branch": True}
+                                     for i in (1, 2)), "after_tokens": 40}),
     (600, "doc", {"id": "q0_again", "prompt": "q0", "max": 100}),
     (640, "doc", {"id": "d8k_a_greedy", "prompt": "d8k_a", "max": 200, "body": {"temperature": 0.0}}),
 )
@@ -163,6 +168,10 @@ DRAIN = {"id": "drain_d250k", "prompt": "d250k", "max": 16}
 PRESS = tuple({"id": f"press_{p}", "prompt": p, "max": 40} for p in ("d120k_a", "d120k_b", "d120k_c", "d100k"))
 PRESS_WAIT = {"id": "press_d200k_waits", "prompt": "d200k", "max": 40, "after_s": 5}
 FOLLOW = {"id": "press_followup_d120k_a", "prompt": "d120k_a", "max": 60, "reuse": True, "reuse_mode": "host"}
+# run 4: bsy's request again, alone (after the drain): its greedy tokens must equal those of bsy (which ran while two
+# branches copied out of its lane). Its prefill restores bsy's prompt point (the state at the prompt end: bitwise).
+BUSY_SOLO = {"id": "bsy_solo", "prompt": "bsy", "max": 600, "body": {"temperature": 0.0, "ignore_eos": True}}
+BUSY_SEED = "bsy"  # both bsy runs use seed_for("bsy") (greedy: unused, kept equal anyway)
 
 
 WORDS = ("AMBER", "BISON", "CEDAR", "DELTA", "EMBER", "FJORD", "GECKO", "HERON", "IGLOO", "JUNCO", "KOALA", "LOTUS",
@@ -457,6 +466,21 @@ class Run:
         time.sleep(e.get("gap_s", 0) * self.a.time_scale)
         self.together(e["branches"])
 
+    def busy(self, e):
+        """run 4: the primer (a long reply); once it has after_tokens tokens, the branches at once while it decodes"""
+        th = threading.Thread(target=self.doc, args=(e["primer"],), daemon=True)
+        th.start()
+        deadline = time.time() + self.a.timeout
+        while time.time() < deadline and self.dead is None:
+            with self.lock:
+                rec = next((r for r in self.recs if r.get("id") == e["primer"]["id"]), None)
+            if rec is not None and (rec.get("end") or _tokens_so_far(rec) >= e["after_tokens"]):
+                break
+            time.sleep(0.05)
+        self.out["busy_branch_sent"] = time.time()
+        self.together(e["branches"])
+        th.join(self.a.timeout)
+
     def seq(self, e):
         """doc entries one after another: each sent gap_s after the previous one's end"""
         for i, step in enumerate(e["steps"]):
@@ -542,7 +566,7 @@ class Run:
                 self.sleep_until(t)
                 if self.dead is not None:
                     break
-                fn = {"chat": self.chat, "seq": self.seq, "branch": self.branch}.get(kind, self.doc)
+                fn = {"chat": self.chat, "seq": self.seq, "branch": self.branch, "busy": self.busy}.get(kind, self.doc)
                 th = threading.Thread(target=fn, args=(e,), daemon=True)
                 th.start()
                 ths.append(th)
@@ -555,6 +579,7 @@ class Run:
             if self.dead is None:
                 self.doc(DRAIN, phase="drain")
                 self.doc(FOLLOW, phase="drain")
+                self.doc(BUSY_SOLO, phase="drain", seed=seed_for(BUSY_SEED, self.a.seed))
                 self.probes("end_warm")
                 self.out["end_probes"] = self.probes("end")
         finally:
@@ -605,8 +630,73 @@ def reuse_table(log_text: str, recs) -> dict:
         ok = any(m != "cold" and (st == at if at else st > 0) and (want is None or m == want) for m, st in got)
         out["expected"][r["id"]] = {"P": P, "prefills": got, "restore_at": at, "mode": want, "ok": ok}
     out["branches"] = {r["id"]: [(m, st) for n, m, st in lines if n == (r.get("usage") or {}).get("prompt_tokens")]
-                       for r in recs if r.get("branch")}  # run 3: reported, not a rule yet
+                       for r in recs if r.get("branch")}
     return out
+
+
+COPY_RE = re.compile(r"nc95 prefill: lane (\d+) slot \d+, (\d+) tokens, .*?prefix (\{'mode': 'copy'.*?\}\}?)(?:, \d+ chunks|$)",
+                     re.M)
+
+
+def copy_events(log_text: str) -> list[dict]:
+    """run 4 (N38 copy mode): per prefill that copied a point out of another lane: its lane, prompt length, start (the
+    point's rows) and the copies the prefill line logged (kv_rows_d2h = the copy out, kv_rows_h2d = the restore:
+    [MB, s]) with the copy-out rate"""
+    out = []
+    for lane, P, d in COPY_RE.findall(log_text):
+        try:
+            x = ast.literal_eval(d)
+        except (ValueError, SyntaxError):
+            continue
+        cp = x.get("copies") or {}
+        d2h = cp.get("kv_rows_d2h")
+        out.append({"lane": int(lane), "P": int(P), "start": x.get("start"), "d2h": d2h, "h2d": cp.get("kv_rows_h2d"),
+                    "d2h_gb_s": round(d2h[0] / 1e3 / d2h[1], 2) if d2h and d2h[1] else None})
+    return out
+
+
+def branch_rules(reuse: dict, recs) -> list[str]:
+    """run 4: every branch's prefill is not cold; the busy-source branches (bsy_b*) include a copy"""
+    f = []
+    br = reuse.get("branches") or {}
+    for rid, got in br.items():
+        if not got or all(m == "cold" for m, _ in got):
+            f.append(f"branch {rid} prefilled cold ({got})")
+    busy = [m for rid, got in br.items() if rid.startswith("bsy_b") for m, _ in got]
+    if any(r.get("id", "").startswith("bsy_b") for r in recs) and "copy" not in busy:
+        f.append(f"no copy among the busy-source branches ({busy})")
+    return f
+
+
+def busy_case(recs, sent: float | None) -> dict:
+    """run 4: bsy decoded while its branches were sent (else the case was not exercised); its greedy ids equal those of
+    bsy_solo (the same request alone); its longest pause, and the one around the branches' send"""
+    by = {r.get("id"): r for r in recs}
+    a, b = by.get("bsy"), by.get("bsy_solo")
+    res, f = {"fails": []}, None
+    f = res["fails"]
+    if a is None:
+        return res
+    ts = a.get("times") or []
+    res["busy_at_send"] = bool(sent and ts and ts[0] <= sent < ts[-1])
+    if not res["busy_at_send"]:
+        f.append("busy case not exercised: bsy was not decoding when its branches were sent")
+    res["max_gap_s"] = max_gap(a) if ts else a.get("max_gap_s")
+    if ts and sent:
+        later = [y - x for x, y in zip(ts, ts[1:]) if y >= sent]
+        res["max_gap_after_send_s"] = round(max(later), 3) if later else None
+    if b is None:
+        f.append("bsy_solo missing")
+        return res
+    ia, ib = a.get("ids") or [], b.get("ids") or []
+    res["ids"] = [len(ia), len(ib)]
+    diff = next((i for i, (x, y) in enumerate(zip(ia, ib)) if x != y), None)
+    if diff is None and len(ia) != len(ib):
+        diff = min(len(ia), len(ib))
+    res["first_diff"] = diff
+    if not ia or diff is not None:
+        f.append(f"bsy greedy tokens differ from bsy_solo at {diff} of {len(ia)} (expert-cache rounding? see analysis)")
+    return res
 
 
 DONE_RE = re.compile(r"nc95 request done: (\{[^\n]*\})")
@@ -718,7 +808,7 @@ def open_captures(log_text: str) -> int | None:
     return sum(map(int, got)) if got else None
 
 
-def server_checks(log_text: str, at_start: float | None, at_end: float | None, recs=()) -> dict:
+def server_checks(log_text: str, at_start: float | None, at_end: float | None, recs=(), busy_sent=None) -> dict:
     """the server-side rules (module docstring); at_start / at_end: wall times after the start / end probes"""
     cs = counters(log_text)
     res = {"counter_lines": len(cs), "fails": [], "reuse": reuse_table(log_text, recs)}
@@ -726,6 +816,8 @@ def server_checks(log_text: str, at_start: float | None, at_end: float | None, r
     miss = [k for k, x in res["reuse"]["expected"].items() if not x["ok"]]
     if miss:
         f.append(f"no prefix reuse where it must happen: {miss}")
+    f += branch_rules(res["reuse"], recs)
+    res["copies"] = copy_events(log_text)
     ct = chat_turns(log_text, recs)
     res["chat_turns"] = ct["turns"]
     f += ct["fails"]
@@ -763,6 +855,9 @@ def server_checks(log_text: str, at_start: float | None, at_end: float | None, r
         f.append(f"hand_back_errors {hbe}")
     oc = open_captures(log_text)
     base = oc if oc is not None else (cs[0].get("residency") or {}).get("captures", 0)
+    bc = busy_case(recs, busy_sent)
+    res["busy"] = {k: v for k, v in bc.items() if k != "fails"}
+    f += bc["fails"]
     res["captures"] = {"open": oc, "first": (cs[0].get("residency") or {}).get("captures"), "last": rs.get("captures")}
     res["captures"]["after_open"] = rs.get("captures", 0) - base
     rec = recordings(log_text, recs)
@@ -834,6 +929,8 @@ def verdict(out, recs, srv, dead=None, stopped=None) -> dict:
         v["chat_turns"] = srv.get("chat_turns")
         v["pool_pressure"] = srv.get("pool_pressure")
         v["branches"] = (srv.get("reuse") or {}).get("branches")
+        v["busy"] = srv.get("busy")
+        v["copies"] = srv.get("copies")
         v["longest_gaps_s"] = srv.get("longest_gaps_s")
         v["captures"] = srv.get("captures")
         rr = srv.get("recordings") or {}
@@ -849,10 +946,11 @@ def plan() -> list:
 def entries():
     """every doc / chat entry of SCHEDULE (seq / branch steps flattened) and the pressure phase's"""
     for t, kind, e in SCHEDULE:
-        xs = e["steps"] if kind == "seq" else ((e["primer"],) + tuple(e["branches"]) if kind == "branch" else (e,))
+        xs = e["steps"] if kind == "seq" else ((e["primer"],) + tuple(e["branches"]) if kind in ("branch", "busy")
+                                               else (e,))
         for x in xs:
             yield t, ("chat" if kind == "chat" else "doc"), x
-    for x in PRESS + (PRESS_WAIT, FOLLOW):
+    for x in PRESS + (PRESS_WAIT, FOLLOW, BUSY_SOLO):
         yield None, "doc", x
 
 
@@ -917,7 +1015,8 @@ def report(a, run, stopped) -> int:
         if stopped is None:
             time.sleep(2.0)  # the last request's counters line
         try:
-            srv = server_checks(open(a.server_log, errors="replace").read(), ends["start"], ends["end"], recs)
+            srv = server_checks(open(a.server_log, errors="replace").read(), ends["start"], ends["end"], recs,
+                                busy_sent=out.get("busy_branch_sent"))
         except OSError as e:
             srv = {"fails": [f"server log: {e}"]}
     v = verdict(out, recs, srv, dead=run.dead, stopped=stopped)

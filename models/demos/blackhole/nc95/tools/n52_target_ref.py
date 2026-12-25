@@ -6,12 +6,13 @@ the 524,288-row shared paged pool, 4 packed lanes, trace residency (192 MB) with
 (NC95_DSA_RT_WIDTH=2), N53's mask table, the prefix cache. One open (n38_target_run.open_target: the server's
 NC95DeviceBackend as initialize_vllm_model opens it), then, on that backend, in a fixed order:
 
-  tf       teacher-forced rows at 1, 2, 3 and 4 live lanes: each lane's prompt prefilled (all but the last --tf-tokens
+  tf       (run last, see Order) teacher-forced rows at 1, 2, 3 and 4 live lanes: each lane's prompt prefilled (all but the last --tf-tokens
            tokens), then those tokens forced --tf-rows (3, the verify's) rows per pass through the lanes path
            (decode.StepInputs at 1 lane, lanes.LaneInputs at 2-4, the decoders' key class step_bucket), the device
            head's top --top ids and logits per row (as lanes.json's rows, values kept exactly). Misses are allowed
            inside this part only (eager passes the open's warm does not run: the head at 3K rows); the new program
-           count is recorded. The lanes are reset after it (an empty pool and prefix cache for the replies).
+           count is recorded. Each lane it uses is forgotten by the prefix cache and reset first (it may hold an
+           idle history from append) and reset after.
   replies  served replies through n38_target_run.Run (the server's chunked schedule: one 8192-row chunk, then one
            decode step of the live lanes; the next prompt --gap-steps steps after the previous is in; finished lanes
            packed by lane swaps), greedy and sampled lanes mixed, 1 to 4 live streams, one prompt above 33k tokens
@@ -35,7 +36,16 @@ logits); the queue compares them with cmp.py and keeps the pair only if identica
 the outputs without the cache counters (result_view), so a later change of cache policy or slot count, which changes
 hits / misses / admissions by design, can be compared on its outputs alone: cmp.py REF.json NEW.json result.
 
-Exit 0 when every part ran (no exception, no dropped misses, no residency mismatch), 3 otherwise.
+Order (coordinator 12-25, after r1): replies, append, then tf last, so the replies run on the recordings made at open,
+as in the server. tf's forced-row passes at 3K rows compile programs the server never runs (r1: 4 programs, 4 DRAM
+blocks of 8192 B, top of the bank); tt-metal keeps each new program's kernel binaries in a DRAM buffer as long as the
+program-cache entry, so the residency section check sees new blocks and releases every trace. That is the check doing
+its job; tf records, per lane count, the new programs and the new blocks, and its mismatch is allowed only if every
+block is explained as one kernel-binary buffer per new program (tf_explained). The cache state entering tf is the one
+after append: still a fixed schedule.
+
+Exit 0 when every part ran (no exception, no dropped misses, zero residency mismatches in replies and append, tf's
+explained), 3 otherwise.
 """
 
 from __future__ import annotations
@@ -89,10 +99,13 @@ def tf_rows(m, be, prompts, ids, n_tok: int, rows: int, top: int) -> list:
     st = be.states[:K]
     smax = be.one[0].smax
     key_ar = m.key_arange(smax)
+    cache = getattr(be, "cache", None)
     seqs = []
     for l, i in enumerate(ids):
         toks = prompts[i]["tokens"]
         P = len(toks) - n_tok
+        if cache is not None:  # (tf runs last: the lane may hold an idle history; a prefill without the cache)
+            cache.forget(l)
         m.reset_state(st[l])
         be._state_changed(l)
         m.prefill(toks[:P], st[l], seg=be.seg, mtp=False)
@@ -128,16 +141,55 @@ def run_tf(m, be, prompts, a) -> dict:
 
     out, c0 = [], TR.counters(m, be)
     e0 = int(m.mesh.num_program_cache_entries())
+    on = RS.active(m)
+    per_k = []
     m.mesh.set_program_cache_misses_allowed(True)
     try:
         with RS.section(m, "tf"):
             for K in range(1, a.lanes + 1):
+                b0, p0 = (RS.snapshot(m.mesh) if on else None), int(m.mesh.num_program_cache_entries())
                 out += tf_rows(m, be, prompts, TF_IDS[:K], a.tf_tokens, a.tf_rows, a.top)
-                print("n52 ref tf", K, "lanes", flush=True)
+                new = RS.extra(b0, RS.snapshot(m.mesh)) if on else {}
+                per_k.append({"lanes": K, "new_programs": int(m.mesh.num_program_cache_entries()) - p0,
+                              "new_blocks": {bt: [list(b) for b in bs] for bt, bs in new.items()}})
+                print("n52 ref tf", K, "lanes", per_k[-1], flush=True)
     finally:
         m.mesh.set_program_cache_misses_allowed(False)
-    return {"rows": out, "new_programs": int(m.mesh.num_program_cache_entries()) - e0,
-            "d": TR.delta(c0, TR.counters(m, be))}
+    d = TR.delta(c0, TR.counters(m, be))
+    sec = [r for r in RS.state(m).stats.get("last", []) if r["section"] == "tf"] if on and d.get("mismatch") else []
+    return {"rows": out, "new_programs": int(m.mesh.num_program_cache_entries()) - e0, "per_lanes": per_k,
+            "section_blocks": sec[-1]["blocks"] if sec else {}, "explained": tf_explained(per_k, d, sec, on), "d": d}
+
+
+PROGRAM_PAGE = 2048  # tt-metal HostMemDeviceCommand::PROGRAM_PAGE_SIZE: a kernel-binary buffer's page
+
+
+def tf_explained(per_k, d, sec, on: bool = True) -> dict:
+    """tf's residency mismatch allowed only as program binaries: tt-metal gives every new program (mesh workload) one
+    replicated DRAM kernel-binary buffer at its first enqueue (mesh_workload.cpp: MeshBuffer, DRAM, bottom_up=false,
+    PROGRAM_PAGE_SIZE pages), kept as long as the program-cache entry. So at each lane count: no L1 / L1_SMALL block,
+    exactly one DRAM block per new program, sizes whole pages; and the section's own record (its blocks against the entry
+    table) holds no block outside those."""
+    why = []
+    ok_blocks = set()
+    for r in per_k if on else ():  # (residency off: no tables, no section check)
+        nb = r["new_blocks"]
+        if any(bt != "DRAM" and bs for bt, bs in nb.items()):
+            why.append(f"lanes {r['lanes']}: non-DRAM blocks {nb}")
+        dram = [tuple(b) for b in nb.get("DRAM", [])]
+        if len(dram) != r["new_programs"]:
+            why.append(f"lanes {r['lanes']}: {len(dram)} DRAM block(s) for {r['new_programs']} new program(s)")
+        if any(s % PROGRAM_PAGE for _, s in dram):
+            why.append(f"lanes {r['lanes']}: a block not in {PROGRAM_PAGE} B pages {dram}")
+        ok_blocks |= set(dram)
+    if sec:
+        rec = sec[-1]
+        out = {bt: [b for b in bs if bt != "DRAM" or tuple(b) not in ok_blocks] for bt, bs in rec["blocks"].items()}
+        out = {bt: bs for bt, bs in out.items() if bs}
+        if out or rec.get("freed"):
+            why.append(f"section blocks not from tf's programs {out}, freed {rec.get('freed')}")
+    return {"ok": not why, "mismatch": int(d.get("mismatch") or 0), "programs": sum(r["new_programs"] for r in per_k),
+            "blocks": len(ok_blocks), "why": why}
 
 
 # --------------------------------------------------------------------------------------------- served replies
@@ -304,12 +356,14 @@ def main(argv=None) -> int:
         out["open_total_s"] = round(time.time() - t0, 2)
         out["prefix_cache"] = be.cache_mode
         c0 = TR.counters(m, be)
-        if "tf" in a.parts:
-            out["tf"] = run_tf(m, be, prompts, a)
+        # replies and append first, on the recordings made at open (as the server); tf last: its eager passes
+        # compile programs the server never runs, whose kernel binaries stay in DRAM (residency releases the traces)
         if "replies" in a.parts:
             out["replies"], done = run_replies(m, be, prompts, a, REPLIES, "replies")
             if "append" in a.parts:
                 out["append"] = run_append(m, be, prompts, a, done)
+        if "tf" in a.parts:
+            out["tf"] = run_tf(m, be, prompts, a)
         out["result"] = result_view(out)
         out["totals"] = TR.delta(c0, TR.counters(m, be))
         from models.demos.blackhole.nc95.tt import residency as RS
@@ -330,8 +384,12 @@ def main(argv=None) -> int:
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
     tot = out.get("totals") or {}
+    served = [out[p]["d"].get("mismatch") for p in ("replies", "append") if p in out]
+    tf = out.get("tf") or {}
     out["verdict"] = {"no_error": out["error"] is None, "no_dropped": not tot.get("dropped"),
-                      "no_mismatch": not tot.get("mismatch"), "parts": all(p in out for p in a.parts),
+                      "no_mismatch": not any(served),  # replies + append: zero residency mismatches
+                      "tf_explained": "tf" not in out or bool(tf["explained"]["ok"]),  # only program binaries
+                      "parts": all(p in out for p in a.parts),
                       "result": all(p in out.get("result", {}) for p in a.parts)}
     out["ok"] = all(out["verdict"].values())
     json.dump(out, open(a.out, "w"), indent=1, default=str)

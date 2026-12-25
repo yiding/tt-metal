@@ -56,8 +56,12 @@ class _M:
             replayer=SimpleNamespace(counters=SimpleNamespace(cuts=0, enqueue_ns=0, read_ns=0, routed_ns=0, write_ns=0)),
             streamer=SimpleNamespace(uploads=0, upload_host_ns=0))
         self.entries, self.allowed, self.evict_log = 100, False, []
+        # residency on (tt/residency.section runs for real on a fake DRAM / L1 block table): a TF shape not run by the
+        # open compiles a program, which leaves its kernel-binary buffer (one DRAM block, top down) as on the cards
+        self.serving, self.shapes, self.released, self.stray = {"fake": True}, set(), 0, None
         self.mesh = SimpleNamespace(num_program_cache_entries=lambda: self.entries,
-                                    set_program_cache_misses_allowed=lambda b: setattr(self, "allowed", b))
+                                    set_program_cache_misses_allowed=lambda b: setattr(self, "allowed", b),
+                                    table={"DRAM": [(1 << 20, 4096)], "L1": [], "L1_SMALL": []})
         self.emb = torch.arange(200_000, dtype=torch.float32).view(-1, 1).repeat(1, 4)
         self.grown, self.passes = [], []
 
@@ -74,8 +78,22 @@ class _M:
     def kv_grow(self, st, end):
         self.grown.append((st["lane"], end))
 
+    def release_traces(self, force=False):
+        self.released += 1
+
+    def _program(self, key):
+        if key not in self.shapes:
+            self.shapes.add(key)
+            self.entries += 1
+            top = 4_236_935_168 - 8192 * len(self.shapes)
+            self.mesh.table["DRAM"] = sorted(self.mesh.table["DRAM"] + [(top, 8192)])
+            if self.stray == len(self.shapes):  # a persistent block that is not a program's binaries
+                self.mesh.table["DRAM"] = sorted(self.mesh.table["DRAM"] + [(2 << 20, 4096)])
+
     def forward_x(self, x, st, pos):
         assert self.allowed  # misses allowed only inside the TF part
+        self._program(("tf", x.shape[0]))
+        self.calls.append(("tf", x.shape[0]))
         self.cache_path.manager.policy.total.hits += 1
         self.passes.append((len(st) if isinstance(st, list) else 1, pos))
         return x
@@ -110,6 +128,13 @@ class _Backend:
         self.stats = {"spec_multi": 0, "spec_b1": 0, "swap_events": [], "hand_back": {}}
         self.last_prefix, self.calls, self.changed = None, [], []
         m._pools = SimpleNamespace(pool=_Pool(self), sync=lambda: None)
+        m.calls = self.calls
+        self.leak = False  # a served prefill that leaves a persistent block (a real residency mismatch)
+        self.cache = SimpleNamespace(forget=self._forget)
+
+    def _forget(self, lane):
+        self.hist[lane] = None
+        self.calls.append(("forget", lane))
 
     def _state_changed(self, lane):
         self.changed.append(lane)
@@ -133,6 +158,11 @@ class _Backend:
         self.calls.append(("chunk", lane, stop))
 
     def prefill(self, lane, prompt, params, spec, logits):
+        from models.demos.blackhole.nc95.tt import residency as RS
+
+        with RS.section(self.m, "prefill"):
+            if self.leak:
+                self.m.mesh.table["DRAM"] = sorted(self.m.mesh.table["DRAM"] + [((3 << 20) + 4096 * lane, 4096)])
         start, mode = self._start(lane, prompt)
         self.last_prefix = {"mode": mode, "start": start, "drafter": True, "copies": {"kv": [1.5, 0.25]}}
         self.loading.pop(lane, None)
@@ -196,7 +226,7 @@ def _prompts(tmp_path):
     return str(f)
 
 
-def _run(tmp_path, monkeypatch, name):
+def _run(tmp_path, monkeypatch, name, stray=None, leak=False):
     import ttnn
 
     from models.demos.blackhole.nc95.tt import decode as D
@@ -207,7 +237,9 @@ def _run(tmp_path, monkeypatch, name):
     def open_target(a):
         assert a.lanes == 4 and a.pool == 524_288 and a.trace_mb == 192 and a.fit_check and a.grammar
         m = _M()
+        m.stray = stray
         be = _Backend(m, a.lanes)
+        be.leak = leak
         box.append(be)
         return "mesh", m, be, {"seg": SEG, "load": "x"}
 
@@ -217,6 +249,10 @@ def _run(tmp_path, monkeypatch, name):
     monkeypatch.setattr(D, "StepInputs", _Inputs)
     monkeypatch.setattr(LN, "LaneInputs", _Inputs)
     monkeypatch.setattr(ttnn, "deallocate", lambda *a, **k: None)
+    from models.demos.blackhole.nc95.tt import residency as RS
+
+    monkeypatch.setattr(RS, "RESIDENT", True)
+    monkeypatch.setattr(RS, "snapshot", lambda mesh: {k: list(v) for k, v in mesh.table.items()})
     out = tmp_path / f"{name}.json"
     rc = RF.main(["--prompts", _prompts(tmp_path), "--out", str(out)])
     return rc, json.loads(out.read_text()), box[0]
@@ -225,6 +261,18 @@ def _run(tmp_path, monkeypatch, name):
 def test_main_runs_every_part_and_two_runs_compare_equal(tmp_path, monkeypatch):
     rc, r, be = _run(tmp_path, monkeypatch, "a")
     assert rc == 0 and r["ok"], (r.get("error"), r.get("verdict"))
+    # order: replies, append, then tf (the replies run on the open's recordings); tf's lanes forgotten first
+    kinds = [c[0] for c in be.calls]
+    first_tf = kinds.index("tf")
+    assert "step" in kinds[:first_tf] and "step" not in kinds[first_tf:] and "prefill" not in kinds[first_tf:]
+    assert [c for c in be.calls if c[0] == "forget"] == [("forget", l) for K in range(1, 5) for l in range(K)]
+    # tf's new programs leave one kernel-binary block each: a residency mismatch in tf only, explained
+    t = r["tf"]
+    assert [x["new_programs"] for x in t["per_lanes"]] == [1, 1, 1, 1]
+    assert all(len(x["new_blocks"]["DRAM"]) == 1 and x["new_blocks"]["DRAM"][0][1] == 8192 for x in t["per_lanes"])
+    assert t["explained"] == {"ok": True, "mismatch": 1, "programs": 4, "blocks": 4, "why": []}
+    assert len(t["section_blocks"]["DRAM"]) == 4 and be.m.released == 1
+    assert r["replies"]["d"]["mismatch"] == 0 and r["append"]["d"]["mismatch"] == 0 and r["totals"]["mismatch"] == 1
     # tf: 1 + 2 + 3 + 4 lanes, 48 tokens in 3-row passes; prompts' tails forced; the head's top 5 per row
     tf = r["tf"]["rows"]
     assert [x["lanes"] for x in tf] == [1, 2, 2, 3, 3, 3, 4, 4, 4, 4]
@@ -271,3 +319,16 @@ def test_main_runs_every_part_and_two_runs_compare_equal(tmp_path, monkeypatch):
 def test_args_are_refused_without_their_parts(tmp_path):
     with pytest.raises(SystemExit):
         RF.main(["--prompts", _prompts(tmp_path), "--out", str(tmp_path / "x.json"), "--parts", "append"])
+
+
+def test_tf_block_not_from_a_program_fails(tmp_path, monkeypatch):
+    """a persistent block in tf beside the programs' binaries: not explained, the verdict fails"""
+    rc, r, _ = _run(tmp_path, monkeypatch, "s", stray=2)
+    assert rc == 3 and not r["verdict"]["tf_explained"] and r["verdict"]["no_mismatch"]
+    assert r["tf"]["explained"]["why"] and "lanes 2" in r["tf"]["explained"]["why"][0]
+
+
+def test_served_mismatch_fails(tmp_path, monkeypatch):
+    """a residency mismatch in the replies (a served prefill leaving a block) fails the verdict"""
+    rc, r, _ = _run(tmp_path, monkeypatch, "l", leak=True)
+    assert rc == 3 and not r["verdict"]["no_mismatch"] and r["replies"]["d"]["mismatch"] > 0

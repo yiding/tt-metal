@@ -3,8 +3,9 @@
 //
 // nc95 dsa_gather v2 (N30, data movement only): the selected keys' rows of the packed row-major cache
 // kvp [1, 1, Smax, 512] = [V | K] (one 1 KB page per key) into dense tiles vg / kg [1, R, 2048, 256] -- unit (r, j) =
-// selected slots 32 j .. 32 j + 31 of row r (indices uint32 [1, 1, R, 2048] row-major; 0xFFFFFFFF = sentinel -> cache
-// row 0, masked). One 1 KB read per key (the tile-layout gather needs 32 reads of 64 B), then the 32 B face-row pieces
+// selected slots 32 j .. 32 j + 31 of row r (indices uint32 [1, 1, R, 2048] row-major; 0xFFFFFFFF = sentinel -> a
+// zero row, masked: padding audit 12-25, it used to read cache row 0, which in the paged pool is the null block and
+// in any form is not this row's key, so a non-finite value there became NaN scores through q . k + (-inf)). One 1 KB read per key (the tile-layout gather needs 32 reads of 64 B), then the 32 B face-row pieces
 // are copied into the 16 tiles on the RISC (an exact copy, like `gather.cpp`: the unpacker / packer tilize flushes
 // denormals and -0 and quiets NaNs). Both data-movement RISCs of a core run this kernel on different units, each also
 // writing its units' additive mask tiles of mask [1, R, 1, 2048] fp32 (row 0: 0, or -inf for a sentinel).
@@ -67,7 +68,14 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1[b]);
         for (uint32_t c = 0; c < 32; ++c) {
             const uint32_t id = ids[c];
-            noc_async_read(kvp.get_noc_addr(id == 0xFFFFFFFFu ? 0 : id, col0), scratch[b] + c * row_bytes, row_bytes);
+            if (id == 0xFFFFFFFFu) {  // padding audit 12-25: a sentinel's row is zeros, not cache row 0 (see header)
+                volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch[b] + c * row_bytes);
+                for (uint32_t w = 0; w < row_bytes / 4; ++w) {
+                    z[w] = 0;
+                }
+            } else {
+                noc_async_read(kvp.get_noc_addr(id, col0), scratch[b] + c * row_bytes, row_bytes);
+            }
         }
     };
 

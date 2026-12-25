@@ -172,6 +172,18 @@ def mask_needed(topk: int, Sp: int) -> bool:
     return DEVPOS_MASK == "always" or not _dsa.SELECT or Sp <= topk
 
 
+def pick_row(g, onehot):
+    """The drafter's accepted row: sum over rows of g * onehot, g [1, 1, rows, D] bf16, onehot [1, 1, rows, 1] (1 at
+    the accepted row, 0 elsewhere; fp32 as spec_ctl / the host write it). Returns bf16 [1, 1, 1, D].
+    Padding audit (12-25): the product is taken in bf16 (FPU, or the 16-bit-dest SFPU rule): 0 * NaN / inf = 0, so a
+    non-finite value in another row (another lane's row, a rejected draft's row) cannot reach the picked one. The
+    former fp32 product was the IEEE SFPU one (0 * NaN = NaN) and the sum over rows carried it into every lane's pick.
+    One nonzero term per column: exact either way, so finite inputs give the former bits."""
+    oh = onehot if onehot.dtype == ttnn.bfloat16 else ttnn.typecast(onehot, ttnn.bfloat16)
+    gb = g if g.dtype == ttnn.bfloat16 else ttnn.typecast(g, ttnn.bfloat16)
+    return ttnn.sum(ttnn.multiply(gb, oh), dim=2, keepdim=True)
+
+
 def causal_mask(key_ar, pos_f, Sp: int):
     """the 0 / -inf mask [1, 1, rows, Sp] of rows at pos_f over keys 0..Sp-1 (key <= the row's position)"""
     ar = key_ar if Sp == int(tuple(key_ar.shape)[-1]) else ttnn.slice(key_ar, [0, 0, 0, 0], [1, 1, 1, Sp])
@@ -429,8 +441,7 @@ class SpecDecoder:
 
     def _draft(self, Sp):
         g = self.m.mtp_x(self.din.x, self.Hv, self.st, self.din.devpos(self.key_ar, Sp))  # [1, 1, R, D] bf16
-        sel = ttnn.sum(ttnn.multiply(ttnn.typecast(g, ttnn.float32), self.onehot), dim=2, keepdim=True)  # row a (one nonzero term: exact)
-        sel = ttnn.typecast(sel, ttnn.bfloat16)
+        sel = pick_row(g, self.onehot)  # row a (one nonzero term: exact)
         ttnn.copy(sel, self.Hc)
         return self.m.head_top1(sel, self.m.vocab_ar)
 
@@ -471,8 +482,7 @@ class SpecDecoder:
 
     def _draft_s(self, Sp):
         g = self.m.mtp_x(self.din.x, self.Hv, self.st, self.din.devpos(self.key_ar, Sp))
-        sel = ttnn.sum(ttnn.multiply(ttnn.typecast(g, ttnn.float32), self.onehot), dim=2, keepdim=True)
-        sel = ttnn.typecast(sel, ttnn.bfloat16)
+        sel = pick_row(g, self.onehot)
         ttnn.copy(sel, self.Hc)
         return self._pick_s(sel, False)
 

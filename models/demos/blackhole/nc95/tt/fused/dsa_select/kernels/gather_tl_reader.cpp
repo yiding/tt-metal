@@ -48,7 +48,14 @@ void kernel_main() {
         const uint32_t dst = get_write_ptr(cb_in);
         for (uint32_t c = 0; c < 32; ++c) {
             const uint32_t id = ids[c];
-            noc_async_read(kvp.get_noc_addr(id == 0xFFFFFFFFu ? 0 : id), dst + c * 1024, 1024);
+            if (id == 0xFFFFFFFFu) {  // padding audit 12-25: a sentinel's row is zeros, not cache row 0
+                volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + c * 1024);
+                for (uint32_t w = 0; w < 256; ++w) {
+                    z[w] = 0;
+                }
+            } else {
+                noc_async_read(kvp.get_noc_addr(id), dst + c * 1024, 1024);
+            }
         }
         for (uint32_t c = 0; c < 32; ++c) {
             m[(c >> 4) * 256 + (c & 15)] = ids[c] == 0xFFFFFFFFu ? 0xFF800000u : 0u;

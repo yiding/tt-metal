@@ -192,7 +192,15 @@ void kernel_main() {
 
     CircularBuffer(cb_zero).reserve_back(1);
     const uint32_t zero_l1 = CircularBuffer(cb_zero).get_write_ptr();
+#ifndef GDP_LEAK_TEST
     fill_words(zero_l1, 2 * bf16_face_bytes / 4, 0);
+#elif GDP_LEAK_TEST == 2
+    {  // check build (NC95_GDP_LEAK_TEST=2): the zero line read from a fresh DRAM tile nothing writes (a planted leak)
+        const InterleavedAddrGen<true> LZ = {.bank_base_address = get_arg_val<uint32_t>(a), .page_size = bf16_tile_bytes};
+        noc_async_read(LZ.get_noc_addr(0), zero_l1, 2 * bf16_face_bytes);
+        noc_async_read_barrier();
+    }
+#endif  // GDP_LEAK_TEST 1 (NC95_GDP_LEAK_TEST=1): the zero line keeps L1 leftovers, a planted padding leak
 
     // rb1 read groups (kernels/gdp_zone.h RZ_*; nothing when off): one word for the core's map, then each group waited
     RZ_TRID(0)

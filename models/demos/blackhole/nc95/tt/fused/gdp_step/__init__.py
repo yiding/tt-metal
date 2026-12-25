@@ -205,6 +205,14 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         defines.append(("GDP_READ_ZONES", "1"))
     if os.environ.get("NC95_GDP_POISON_GALL") == "1":  # N44 check build only: the gate tiles no core reads -> NaN
         defines.append(("GDP_POISON_GALL", "1"))
+    leak = os.environ.get("NC95_GDP_LEAK_TEST", "0")  # padding audit check builds only: a planted leak (reader.cpp)
+    leak_buf = None
+    if leak in ("1", "2"):  # 1: the zero line keeps L1 leftovers; 2: it is read from a fresh DRAM tile nothing writes
+        defines.append(("GDP_LEAK_TEST", leak))
+        if leak == "2":
+            leak_buf = fp.allocate([1, 1, 32, 32], BF16, ttnn.TILE_LAYOUT, mesh)
+    elif leak != "0":
+        raise ValueError(f"NC95_GDP_LEAK_TEST={leak!r}: 0, 1 or 2")
     split = qk_split() and dvs == 2  # N47
     if split:
         defines.append(("GDP_QK_SPLIT", "1"))
@@ -225,7 +233,9 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         return f + [snaps[l].buffer_address(), hists[l].buffer_address(), *(xy(l, h, 1 - d) if dvs > 1 else zero4)]
 
     reader = fp.reader_kernel(READER, crs, r_cta,
-                              [(c, [*r_addr(l), h, *cols(h), l * rows, d, *fold_rt(l, h, d)]) for (l, h, d), c in zip(lhd, cores)],
+                              [(c, [*r_addr(l), h, *cols(h), l * rows, d, *fold_rt(l, h, d),
+                                    *([leak_buf.buffer_address()] if leak_buf is not None else [])])
+                               for (l, h, d), c in zip(lhd, cores)],
                               defines)
     writer = fp.writer_kernel(
         WRITER, crs, w_cta,

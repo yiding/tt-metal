@@ -108,6 +108,9 @@ BASE_CAPABILITIES = {
     # a device-sampled verify answers with the device's rejection-sampling decision (accepted drafts, then the
     # residual / bonus draw), which the plugin's id walk commits exactly
     "spec_ids_are_sampled": True,
+    # N53: vLLM's grammar masks are applied to the logits on the device (tt/grammar.MaskTable), on ordinary decodes and
+    # (plugin q38fn/nc95-n53-plugin) on the MTP verifies, which wait for them (sample_deferred_decode)
+    "supports_device_grammar": True,
 }
 
 

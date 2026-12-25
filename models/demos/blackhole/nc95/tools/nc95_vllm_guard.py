@@ -11,12 +11,12 @@ runs before the HTTP response starts (D27's eager validation), with the request'
 this architecture is affected (:func:`launch_is_served_here`). ``tools/nc95_vllm.py`` installs it at import; the API
 server process imports that module when the plugin reads the model class (its config checks), as the engine does.
 
-What every nc95 launch refuses (:func:`frontend_request_refusal`):
+What this refuses (:func:`frontend_request_refusal`):
 
-* **structured outputs** (json, json_object, regex, choice, grammar, structural_tag) while the port does not declare
-  ``supports_device_grammar`` (:func:`grammar_is_served`; the model side of N53 is in tt/grammar.py).
-  On an MTP launch the plugin's speculative admission refuses them first (argmax_ids serves no grammar); with MTP off
-  they would reach the adapter as deferred device sampling, which it does not declare (an engine stop).
+* **structured outputs** (json, json_object, regex, choice, grammar, structural_tag) only while the port does
+  not declare ``supports_device_grammar`` (:func:`grammar_is_served`). It does since N53: grammars are served on the
+  device (tt/grammar.py), so nothing here refuses them. With a plugin older than q38fn/nc95-n53-plugin an MTP launch
+  still answers 400 (the plugin's speculative admission).
 * **non-text input** (images, audio: a multimodal engine input): the port is text only (no vision tower is loaded);
   the adapter's prefill raises on multimodal kwargs.
 * **media placeholder tokens in the prompt** (``[IMG]``, ``[IMG_BREAK]``, ``[IMG_END]``, ``[AUDIO]``,

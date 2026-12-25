@@ -3,8 +3,7 @@
 
 """N35: the nc95 frontend request guard (tools/nc95_vllm_guard; a port of q38fn's W15 guard + D27 matrix + SO1).
 
-Every nc95 launch (s1 MTP, s2 MTP, s1 MTP off) refuses structured outputs, non-text input and media placeholder ids
-in the prompt as a 400 for that request (VLLMValidationError from the platform's validate_request, which the plugin
+Every nc95 launch (s1 MTP, s2 MTP, s1 MTP off) refuses non-text input and media placeholder ids in the prompt as a 400 for that request (VLLMValidationError from the platform's validate_request, which the plugin
 runs before the response starts); nothing else changes, and another architecture's launch is never touched.
 
 The first group runs anywhere (stand-in params); the second needs the vLLM venv (real SamplingParams /
@@ -22,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from models.demos.blackhole.nc95.tools import nc95_vllm_core
 from models.demos.blackhole.nc95.tools import nc95_vllm_guard as guard
 
 VIEW = Path(os.environ.get("NC95_VLLM_VIEW", "/data/models/nc95-cache/vllm-view/"
@@ -37,7 +37,8 @@ LAUNCHES = {  # name: (max_num_seqs, speculative)
 def config(seqs: int = 1, spec: bool = True, arch: str = "NemoChonkForCausalLM", hf_arch: str | None = None):
     return SimpleNamespace(
         model_config=SimpleNamespace(architectures=[arch], hf_config=SimpleNamespace(architectures=[hf_arch or arch])),
-        scheduler_config=SimpleNamespace(max_num_seqs=seqs),
+        scheduler_config=SimpleNamespace(max_num_seqs=seqs, async_scheduling=False),
+        additional_config={"_tt_supports_device_grammar": nc95_vllm_core.BASE_CAPABILITIES["supports_device_grammar"]},
         speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=2) if spec else None,
     )
 
@@ -78,9 +79,13 @@ def test_text_requests_are_served_on_every_launch(launch) -> None:
 
 @pytest.mark.parametrize("launch", LAUNCHES)
 @pytest.mark.parametrize("kind", ["json", "json_object", "regex", "choice", "grammar", "structural_tag"])
-def test_structured_outputs_are_refused_on_every_launch(launch, kind) -> None:
+def test_structured_outputs_are_served_on_every_launch(launch, kind, monkeypatch) -> None:
+    """N53: the port declares supports_device_grammar, so the guard admits every kind; without the declaration it
+    refuses each of them by name, as before N53"""
     seqs, spec = LAUNCHES[launch]
     so = SimpleNamespace(**{kind: {"type": "object"} if kind == "json" else (True if kind == "json_object" else "x")})
+    assert guard.frontend_request_refusal(config(seqs, spec), text(), params(so)) is None
+    monkeypatch.setitem(nc95_vllm_core.BASE_CAPABILITIES, "supports_device_grammar", False)
     why = guard.frontend_request_refusal(config(seqs, spec), text(), params(so))
     assert why is not None and "structured outputs" in why and kind in why
 
@@ -177,26 +182,24 @@ EXPECTED = {
     "bad_words": {"s1_mtp": "plugin spec", "s2_mtp": "plugin spec"},
     "allowed_token_ids": {"s1_mtp": "plugin spec", "s2_mtp": "plugin spec"},
     "min_tokens 8": {"s1_mtp": "plugin spec", "s2_mtp": "plugin spec"},
-    "json_object": {"s1_mtp": "plugin spec", "s2_mtp": "plugin spec", "s1_off": "guard"},
     "prompt_logprobs": {"s1_mtp": "plugin", "s2_mtp": "plugin", "s1_off": "plugin"},
 }
 
 
 @pytest.mark.parametrize("launch", LAUNCHES)
 def test_the_d27_matrix_guard_column(launch) -> None:
-    """The guard's verdict on every D27 control: it refuses json_object only (on an MTP launch the plugin's
-    speculative admission refuses it first; the guard then never runs)."""
+    """The guard refuses none of the D27 controls (json_object is served since N53)."""
     _vllm()
     seqs, spec = LAUNCHES[launch]
     for name, sp in d27_controls().items():
         why = guard.frontend_request_refusal(config(seqs, spec), text(), sp)
-        assert (why is not None) == (name == "json_object"), name
+        assert why is None, name
 
 
 @pytest.mark.parametrize("launch", ["s1_mtp", "s2_mtp"])
 def test_the_d27_matrix_plugin_spec_column(launch, monkeypatch) -> None:
     """On the MTP launches the plugin's speculative admission (nc95's plan: argmax_ids, narrow decode) refuses exactly
-    the cells EXPECTED gives it; penalties, n, logprobs, seed, greedy and min_p are admitted."""
+    the cells EXPECTED gives it; penalties, n, logprobs, seed, greedy, min_p and (N53, plugin q38fn/nc95-n53-plugin) json_object are admitted."""
     _vllm()
     import vllm_tt_plugin.platform as P
     from vllm.exceptions import VLLMValidationError
@@ -222,11 +225,14 @@ def test_the_d27_matrix_plugin_spec_column(launch, monkeypatch) -> None:
     ("json", {"type": "object"}), ("json_object", True), ("regex", "[a-z]+"), ("choice", ["a", "b"]),
     ("grammar", 'root ::= "a"'),
 ])
-def test_real_structured_outputs_params_are_refused(field, value) -> None:
+def test_real_structured_outputs_params(field, value, monkeypatch) -> None:
+    """vLLM's own params object: served (N53); named in the refusal without the capability"""
     _vllm()
     from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
     sp = SamplingParams(structured_outputs=StructuredOutputsParams(**{field: value}))
+    assert guard.frontend_request_refusal(config(1, False), text(), sp) is None
+    monkeypatch.setitem(nc95_vllm_core.BASE_CAPABILITIES, "supports_device_grammar", False)
     why = guard.frontend_request_refusal(config(1, False), text(), sp)
     assert why is not None and field in why
 
@@ -253,7 +259,7 @@ def stub_platform(monkeypatch):
     return P, Stub, calls
 
 
-def test_the_guard_wraps_validate_request_and_raises_a_400(stub_platform) -> None:
+def test_the_guard_wraps_validate_request_and_raises_a_400(stub_platform, monkeypatch) -> None:
     from vllm.exceptions import VLLMClientError, VLLMValidationError
     from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
@@ -264,8 +270,10 @@ def test_the_guard_wraps_validate_request_and_raises_a_400(stub_platform) -> Non
     token = P._tt_request_vllm_config.set(config(2, True))
     try:
         Stub.validate_request(text(), SamplingParams())  # served: the original ran, nothing raised
-        with pytest.raises(VLLMValidationError, match="structured outputs"):
-            Stub.validate_request(text(), SamplingParams(structured_outputs=StructuredOutputsParams(json_object=True)))
+        with monkeypatch.context() as off:  # a refusal on the params (structured outputs without N53's capability)
+            off.setitem(nc95_vllm_core.BASE_CAPABILITIES, "supports_device_grammar", False)
+            with pytest.raises(VLLMValidationError, match="structured outputs"):
+                Stub.validate_request(text(), SamplingParams(structured_outputs=StructuredOutputsParams(json_object=True)))
         with pytest.raises(VLLMValidationError, match=r"\[IMG_BREAK\]"):
             Stub.validate_request(text((1, 12, 4)), SamplingParams())
         assert issubclass(VLLMValidationError, VLLMClientError)  # vLLM's handlers answer it with a 400

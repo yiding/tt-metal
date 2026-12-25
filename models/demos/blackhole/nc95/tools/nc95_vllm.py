@@ -400,7 +400,7 @@ def _install_request_guard() -> None:
 
     if nc95_vllm_guard.install_request_guard():
         logger.info("nc95: the request guard is installed on the platform's validate_request "
-                    "(structured outputs, non-text input, media placeholder ids -> 400)")
+                    "(non-text input, media placeholder ids -> 400)")
 
 
 _install_request_guard()

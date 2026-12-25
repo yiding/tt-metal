@@ -377,16 +377,17 @@ def test_failed_deferred_decode_is_terminal():
 
 # ------------------------------------------------------------------------------------------------ admission, first token
 def test_undeclared_capability_and_guard(monkeypatch):
-    """N53 stays off until the capability is approved: no table, no deferral, the guard refuses; declared, it admits"""
+    """the class declares the plugin's capability and the guard admits; without it, or on a backend that opened no mask
+    table, nothing is deferred"""
     so = SimpleNamespace(structured_outputs=SimpleNamespace(json="{}"))
-    if not core.BASE_CAPABILITIES.get("supports_device_grammar", False):
-        assert guard.structured_output_refusal(so) is not None
-        m, _ = base.make()
-        assert not m.device_grammar_enabled
-        with pytest.raises(core.NC95VLLMError, match="not declared"):
-            m.decode_forward(tokens=torch.tensor([[5]]), start_pos=[3], defer_device_sampling=True)
-    monkeypatch.setitem(core.BASE_CAPABILITIES, "supports_device_grammar", True)
+    assert core.NC95VLLMAdapter.model_capabilities["supports_device_grammar"] is True
     assert guard.structured_output_refusal(so) is None
+    m, _ = base.make()  # the fake device has no table
+    assert not m.device_grammar_enabled
+    with pytest.raises(core.NC95VLLMError, match="not declared"):
+        m.decode_forward(tokens=torch.tensor([[5]]), start_pos=[3], defer_device_sampling=True)
+    monkeypatch.setitem(core.BASE_CAPABILITIES, "supports_device_grammar", False)
+    assert guard.structured_output_refusal(so) is not None
 
 
 def test_first_token_logits_cover_the_full_vocabulary():

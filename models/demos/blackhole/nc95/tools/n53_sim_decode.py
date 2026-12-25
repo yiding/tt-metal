@@ -8,7 +8,9 @@ subset under a synthetic grammar (the allowed set is a function of the token his
   sampled  every emitted token is in its row's set; traced == eager; every eager step == the host mirror
            (sampling.spec_mirror) on the masked logits and draft laws read back from the device;
   lanes    (--lanes 2) a structured lane next to a plain one: both == the same requests run alone / without masks;
-  cuts     rows whose set is unknown are never reached (at most j tokens before the first unknown row j).
+  cuts     rows whose set is unknown are never reached (at most j tokens before the first unknown row j);
+  warm     after one plain sampled run and MaskTable.warm, every masked run (greedy too) runs with program-cache misses
+           forbidden: a serving open that warms the plain steps and the mask program covers the masked ones.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh_x2.so NC95_MIN_BUCKET=32 python .../n53_sim_decode.py --out f.json
 """
@@ -51,9 +53,9 @@ def main():
     ap.add_argument("--tp", type=int, default=2)
     ap.add_argument("--blocks", type=int, nargs="*", default=[0])
     ap.add_argument("--prompt-len", type=int, default=40)
-    ap.add_argument("--steps", type=int, default=5)
+    ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--max-ctx", type=int, default=1024)
-    ap.add_argument("--checks", nargs="*", default=["greedy", "sampled"])
+    ap.add_argument("--checks", nargs="*", default=["sampled", "greedy"])
     ap.add_argument("--lanes", type=int, default=1)
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--trace-mb", type=int, default=256)
@@ -129,6 +131,10 @@ def main():
                 t = S.sample_mirror(Rw, params.seed, p + acc + 1, 0, m.tp, 64, "res")[0]
             return ds[:acc] + [t], clean
 
+        def warm(T):
+            m.mask_table.warm(T)
+            mesh.set_program_cache_misses_allowed(False)
+
         def run_spec(params, mode, knowns, check=None):
             d = SpecDecoder(m, st, depth=k, use_trace=(mode == "trace"))
             m.reset_state(st)
@@ -139,13 +145,13 @@ def main():
             for i in range(a.steps):
                 hist = prompt + gen
                 kn = knowns[i % len(knowns)]
-                rows = rows_of(hist, drafts, kn)
+                rows = None if kn is None else rows_of(hist, drafts, kn)
                 p = P + len(gen) - 1
                 em, nd = d.step(gen[-1], drafts, p, params=params, masks=rows)
                 if check is not None:
                     e2, clean = mirror(p, params, rows)
                     mir.append([em, e2, clean])
-                for j, t in enumerate(em):
+                for j, t in enumerate(em if kn is not None else []):
                     legal &= j < kn and GR.allows(synth(hist + em[:j]), t)
                 acc.append(len(em) - 1)
                 gen, drafts = gen + em, nd
@@ -155,9 +161,19 @@ def main():
             m.decoders.remove(d)
             return {"gen": gen, "acc": acc, "legal": legal, "mirror": mir, "traces": kinds}
 
+        if "sampled" in a.checks:
+            run_spec(prm, "trace", [None])  # the plain sampled step's programs, as a serving open warms them
+            warm(k + 1)
+            note("warm", True)
+            r = {mode: run_spec(prm, mode, [k + 1, k + 1, 1, 2], check=True if mode == "eager" else None)
+                 for mode in ("eager", "trace")}
+            ok = (r["eager"]["gen"] == r["trace"]["gen"] and all(x["legal"] for x in r.values())
+                  and all(e == e2 and c for e, e2, c in r["eager"]["mirror"]))
+            note("sampled", ok, **r)
         if "greedy" in a.checks:
             r = {mode: run_spec(S.GREEDY, mode, [k + 1, k + 1, 1]) for mode in ("eager", "trace")}
             n = max(len(x["gen"]) for x in r.values())
+            mesh.set_program_cache_misses_allowed(True)  # (the host reference's own programs)
             dec = Decoder(m, st, use_trace=False)
             m.reset_state(st)
             ref = [m.prefill(prompt, st, mtp=False)[0]]
@@ -173,12 +189,6 @@ def main():
             m.decoders.remove(dec)
             ok = all(x["gen"] == ref[: len(x["gen"])] and x["legal"] for x in r.values())
             note("greedy", ok, ref=ref, **r)
-        if "sampled" in a.checks:
-            r = {mode: run_spec(prm, mode, [k + 1, k + 1, 1, 2], check=True if mode == "eager" else None)
-                 for mode in ("eager", "trace")}
-            ok = (r["eager"]["gen"] == r["trace"]["gen"] and all(x["legal"] for x in r.values())
-                  and all(e == e2 and c for e, e2, c in r["eager"]["mirror"]))
-            note("sampled", ok, **r)
         if a.lanes > 1:
             from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder
 
@@ -186,7 +196,9 @@ def main():
             p2 = S.SamplingParams(temperature=0.8, min_p=0.02, seed=99)
             res = {}
             # lane 1 structured, lane 0 plain; "none": the same without any mask (lane 0's reference)
-            for name, mode, masked in (("mask_eager", "eager", 1), ("mask_trace", "trace", 1), ("none", "trace", 0)):
+            for name, mode, masked in (("none", "trace", 0), ("mask_eager", "eager", 1), ("mask_trace", "trace", 1)):
+                if name == "mask_eager":
+                    warm(a.lanes * (k + 1))
                 d = LaneSpecDecoder(m, states, depth=k, use_trace=mode == "trace")
                 gens, drafts, legal = [], [], True
                 for l, s in enumerate(states):

@@ -7,10 +7,9 @@ error, no 5xx), with the verdict this launch expects (tools/nc95_vllm_guard + th
 /v1/completions request on the same server shows the engine is still alive (liveness), and one normal chat request is
 reported as its own check (chat_alive).
 
-Known open item (2026-12-22): on the launcher's default MTP launch every chat request is a 400, because vLLM 0.31's
-mistral parser (reasoning or tool) attaches a lark grammar (structured_outputs) to every chat request and the plugin's
-spec admission refuses it. Such cells stay BAD (the exit is 1) and are labelled known_open; NC95_VLLM_PARSERS=0
-launches (no parsers, no grammar) serve them.
+vLLM 0.31's mistral parser (reasoning or tool) attaches a lark grammar (structured_outputs) to every chat request.
+Structured outputs are served since N53 (masks on the device), MTP launches included; with a plugin older than
+q38fn/nc95-n53-plugin such a chat is a 400, which is BAD here and labelled known_open.
 
     python n35_refusals.py --url http://127.0.0.1:8251 --model nc95 --launch s1_mtp --out matrix.json
 
@@ -54,13 +53,12 @@ SERVED = "served"
 # expected verdicts on the MTP launches (an unlisted control is served); the refusal's owner is for the report only
 REFUSED_MTP = {
     "logit_bias": "vLLM spec decode", "bad_words": "plugin spec admission", "allowed_token_ids": "plugin spec admission",
-    "min_tokens 8": "plugin spec admission", "json_object": "plugin spec admission / guard",
-    "prompt_logprobs": "plugin", "json_schema": "plugin spec admission / guard", "regex": "plugin spec admission / guard",
+    "min_tokens 8": "plugin spec admission", "prompt_logprobs": "plugin",
 }
 EXPECTED = {
     "s1_mtp": REFUSED_MTP,
     "s2_mtp": REFUSED_MTP,
-    "s1_off": {"json_object": "guard", "json_schema": "guard", "regex": "guard", "prompt_logprobs": "plugin"},
+    "s1_off": {"prompt_logprobs": "plugin"},
 }
 # requests outside the control x endpoint grid: name -> (endpoint, body, expected refusal owner or SERVED)
 EXTRA = {
@@ -131,7 +129,7 @@ def send(url, endpoint, body, timeout):
     return out
 
 
-KNOWN_OPEN_CHAT = "N35 open: vLLM's mistral parser grammar on every chat request vs MTP spec admission"
+KNOWN_OPEN_CHAT = "the plugin predates N53: vLLM's mistral parser grammar on every chat request vs MTP spec admission"
 
 
 def known_open(endpoint, res):

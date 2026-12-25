@@ -40,7 +40,7 @@ def test_default_keeps_the_parsers(value):
     line, summary = _serve_line(_env_mode(value))
     assert all(f in line for f in FLAGS)
     assert "--reasoning-parser mistral" in line and "--tool-call-parser mistral" in line
-    assert "N35 open item" in summary
+    assert "automatic chat grammar" in summary and "N53" in summary  # (N35's open item, the 400, is closed)
 
 
 def test_zero_drops_all_three():

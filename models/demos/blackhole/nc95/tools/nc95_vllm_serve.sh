@@ -212,13 +212,13 @@ gen_args=(--generation-config auto)
 ((user_gen)) && gen_args=()
 # NC95_VLLM_PARSERS* (1: default; 0: test launches only): 0 drops --reasoning-parser / --tool-call-parser /
 #   --enable-auto-tool-choice. With vLLM 0.31.0 either mistral parser attaches a lark grammar (structured_outputs) to
-#   every chat request, which MTP's spec admission refuses (a 400 on every chat request, N35 open item 2026-12-22;
-#   tools/n35_chat_grammar_check.py). 0 serves chat on MTP with no reasoning split (the thinking is in content) and
-#   no tool calls.
+#   every chat request (tools/n35_chat_grammar_check.py); N53 applies it on the device, with MTP. A plugin older than
+#   q38fn/nc95-n53-plugin answers those chats with a 400 on MTP launches. 0 serves chat with no reasoning split (the
+#   thinking is in content), no tool calls and no automatic grammar.
 parsers="${NC95_VLLM_PARSERS:-1}"
 case "$parsers" in
     1) parser_args=(--reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice)
-       parser_note="parsers: reasoning + tools (mistral; chat on MTP is a 400: N35 open item)" ;;
+       parser_note="parsers: reasoning + tools (mistral; the automatic chat grammar needs plugin q38fn/nc95-n53-plugin on MTP: N53)" ;;
     0) parser_args=()
        parser_note="parsers OFF (NC95_VLLM_PARSERS=0, test launch: thinking in content, no tool calls)" ;;
     *) echo "nc95_vllm_serve.sh: NC95_VLLM_PARSERS must be 0 or 1, got '$parsers'" >&2; exit 2 ;;

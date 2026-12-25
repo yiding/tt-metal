@@ -338,6 +338,26 @@ class RowStaging:
         self.pairs = []
 
 
+def state_runs(s, lo: int, n: int) -> list[tuple[int, int, int]]:
+    """N54: logical rows [lo, lo + n) of one DSA state as (logical row, cache row, rows) runs: one run on a flat cache,
+    split at the block ends of the lane's table on a paged pool (tt/paged.PageView)."""
+    pv = s.get("pv") if isinstance(s, dict) else None
+    if pv is None:
+        return [(lo, lo, n)]
+    return pv.pool.runs(pv.lane, lo, n)
+
+
+def lane_rows(s, x):
+    """N54: a host copy x [..., cache rows, w] of a state's kvp / ik as the lane's logical rows (a paged pool is
+    gathered through the lane's table; a flat cache is returned as is)."""
+    pv = s.get("pv") if isinstance(s, dict) else None
+    if pv is None:
+        return x
+    import torch
+
+    return x[..., torch.tensor([pv.pool.row(pv.lane, g) for g in range(pv.rows)]), :]
+
+
 def rows_ok(states, staging) -> bool:
     """the row path applies: a staging pair of this lane's state count and every state packed (kvp + ik)"""
     return (staging is not None and KV_ROWS and len(states) == staging.n
@@ -398,6 +418,7 @@ class Transfers:
         chunks below `valid` are shared by the new image instead of copied."""
         if host is None and rows_ok(states, self.staging):
             return self._save_rows(states, rows, base)
+        assert not any("pv" in s for s in states), "N54: paged pools are saved through the row path only"
         ts = [t for s in states for t in dsa_tensors(s)]
         h = self.to_host(ts, host, "kv_d2h")
         return KVImage(h, rows, self.nbytes(ts))
@@ -407,6 +428,7 @@ class Transfers:
         if isinstance(image.tensors, RowsPayload):
             assert rows_ok(states, self.staging), "a row-range image needs the staging pair"
             return self._restore_rows(image, states)
+        assert not any("pv" in s for s in states), "N54: paged pools are restored through the row path only"
         self.to_device(image.tensors, [t for s in states for t in dsa_tensors(s)], "kv_h2d")
 
     # -------------------------------------------------------------------------------------------- KV rows (N48)
@@ -443,7 +465,7 @@ class Transfers:
         """NC95_PREFIX_VERIFY: every card's packed KV / IK caches of `states` on the host (bits), read once per save"""
         import ttnn
 
-        return {nm: [[self._bits(ttnn.to_torch(d)) for d in ttnn.get_device_tensors(s[key])] for s in states]
+        return {nm: [[self._bits(lane_rows(s, ttnn.to_torch(d))) for d in ttnn.get_device_tensors(s[key])] for s in states]
                 for nm, key in (("kv", "kvp"), ("ik", "ik"))}
 
     @staticmethod
@@ -536,11 +558,13 @@ class Transfers:
                 if VERIFY:  # the assembled image against the live rows: the shared chunk must equal both cards' rows
                     t1 = time.perf_counter()
                     ttnn.synchronize_device(self.mesh)
-                    kv_rows.run([kv_rows.Job(p, lo, b, j * sg.chunk, n) for j, p in enumerate(pairs)])
+                    kv_rows.run([kv_rows.Job(p, r, b, j * sg.chunk + g - lo, k)
+                                 for j, (p, s) in enumerate(zip(pairs, states)) for g, r, k in state_runs(s, lo, n)])
                     self._verify("save_shared", b, min(n, rows - lo), lo, reuse[i][:2], src)
                     tv += time.perf_counter() - t1
                 continue
-            kv_rows.run([kv_rows.Job(p, lo, b, j * sg.chunk, n) for j, p in enumerate(pairs)])
+            kv_rows.run([kv_rows.Job(p, r, b, j * sg.chunk + g - lo, k)
+                         for j, (p, s) in enumerate(zip(pairs, states)) for g, r, k in state_runs(s, lo, n)])
             if VERIFY:  # both cards' live rows (gathered per card) equal: one stored replica is valid
                 t1 = time.perf_counter()
                 self._verify("save", b, min(n, rows - lo), lo, src=src)
@@ -578,7 +602,8 @@ class Transfers:
                 t1 = time.perf_counter()
                 self._verify("restore", b, min(n, image.rows - lo), lo, (hk, hi))
                 tv += time.perf_counter() - t1
-            kv_rows.run([kv_rows.Job(b, j * sg.chunk, p, lo, n) for j, p in enumerate(pairs)])
+            kv_rows.run([kv_rows.Job(b, j * sg.chunk + g - lo, p, r, k)
+                         for j, (p, s) in enumerate(zip(pairs, states)) for g, r, k in state_runs(s, lo, n)])
         for h, t in zip(pl.small, [t for s in states for t in (s["k"], s["v"])], strict=True):
             self._h2d_all(h, t)
         ttnn.synchronize_device(self.mesh)

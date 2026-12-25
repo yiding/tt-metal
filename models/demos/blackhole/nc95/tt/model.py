@@ -327,10 +327,54 @@ class NC95Device:
         )
 
     # ------------------------------------------------------------------------------------------------ state
-    def new_state(self, mtp: bool = True):
-        st = {"pos": 0, "layers": {bi: L["mixer"].new_state() for bi, L in self.layers.items()}}
+    # N54 paged pools (nc95-internal; tt/paged.py). The class attributes let tests pick the block size and order.
+    paged_bs = None  # None = paged.BLOCK_ROWS
+    paged_order = "ascending"  # contiguous extents per lane (sparse_sdpa's L1 staging covers them)
+    _pools = None
+
+    def _paged_lane(self, lane):
+        """S1: chain-owned fixed blocks, max_ctx rows per lane (self.lanes lanes); allocated on the first state."""
+        from models.demos.blackhole.nc95.tt import paged
+
+        if self._pools is None:
+            bs = self.paged_bs or paged.BLOCK_ROWS
+            per = -(-self.max_ctx // bs)
+            pool = paged.BlockPool(1 + per * self.lanes, bs, self.paged_order)
+            dsa = [L["mixer"] for L in self.layers.values() if L["kind"] != "gdp"]
+            self._dsa_slot = {id(x): i for i, x in enumerate(dsa + ([self.mtp["dsa"]] if self.mtp is not None else []))}
+            self._pools = paged.Pools(self.mesh, len(self._dsa_slot), 2 * dsa[0].hd, dsa[0].ihd, pool, self.max_ctx)
+        P = self._pools
+        if lane is None:
+            lane = next((l for l in range(self.lanes) if l not in P.pool.lanes), None)
+            if lane is None:
+                raise ValueError(f"nc95 paged: every one of the {self.lanes} lanes holds a state (release_state first)")
+        P.pool.assign(lane, self.max_ctx)
+        P.sync()
+        return P.view(lane)
+
+    def release_state(self, st):
+        """N54: give a paged state's lane back (its blocks return to the pool). No-op for flat states."""
+        lane = st.pop("lane", None)
+        if lane is not None:
+            P = self._pools
+            P.pool.free = P.pool.lanes.pop(lane) + P.pool.free
+            P.sync()
+
+    def new_state(self, mtp: bool = True, lane: int | None = None):
+        from models.demos.blackhole.nc95.tt import paged
+
+        if not paged.PAGED:
+            st = {"pos": 0, "layers": {bi: L["mixer"].new_state() for bi, L in self.layers.items()}}
+            if mtp and self.mtp is not None:
+                st["mtp"] = self.mtp["dsa"].new_state()
+            return st
+        pv = self._paged_lane(lane)
+        pg = lambda x: (self._pools, self._dsa_slot[id(x)], pv)  # noqa: E731
+        st = {"pos": 0, "lane": pv.lane,
+              "layers": {bi: (L["mixer"].new_state() if L["kind"] == "gdp" else L["mixer"].new_state(paged=pg(L["mixer"])))
+                         for bi, L in self.layers.items()}}
         if mtp and self.mtp is not None:
-            st["mtp"] = self.mtp["dsa"].new_state()
+            st["mtp"] = self.mtp["dsa"].new_state(paged=pg(self.mtp["dsa"]))
         return st
 
     def reset_state(self, st):

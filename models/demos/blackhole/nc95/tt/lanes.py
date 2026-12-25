@@ -53,7 +53,7 @@ from models.demos.blackhole.nc95.tt.decode import (
     mask_needed,
     step_bucket,
 )
-from models.demos.blackhole.nc95.tt.dsa import DevPos, LanePos
+from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, LanePos
 from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.nc95.tt.runtime import trace_mb
 
@@ -119,8 +119,8 @@ class LaneInputs:
 def _smax(st):
     for v in st["layers"].values():
         if "ik" in v:
-            return int(tuple(v["ik"].shape)[-2])
-    return int(tuple(st["mtp"]["ik"].shape)[-2])
+            return DSALayer.smax(v)
+    return DSALayer.smax(st["mtp"])
 
 
 class _Traced:
@@ -248,7 +248,7 @@ class LaneSpecDecoder(_Traced):
                 if "snap" not in ls or int(tuple(ls["snap"].shape)[0]) != R:
                     m.layers[bi]["mixer"].alloc_verify(ls, R)
         self.gdp = [[s["layers"][bi] for bi in self.gdp_bi] for s in self.states]  # per lane
-        self.smax = int(tuple(states[0]["mtp"]["ik"].shape)[-2])
+        self.smax = DSALayer.smax(states[0]["mtp"])
         self.vin, self.din, self.cin = LaneInputs(m, B, R), LaneInputs(m, B, R), LaneInputs(m, B, 1)
         rep = ttnn.ReplicateTensorToMesh(m.mesh)
 

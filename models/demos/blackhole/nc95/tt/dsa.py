@@ -96,7 +96,9 @@ class DSALayer:
             self.ik_wr, self.ik_br = (resid.replicate_rows(ck.f32(a + n), mesh) for n in ("k_norm.weight", "k_norm.bias"))
         self.w_scale = d.idx_head_dim**-0.5 * d.idx_heads**-0.5
 
-    def new_state(self):
+    def new_state(self, paged=None):
+        """paged (N54): (Pools, state index, PageView): the lane's caches are views of the shared pools (kvp, ik) and the
+        lane's table row; the small dense K / V stay per lane."""
         mesh = self.ops.mesh
 
         def z(w, rows=None):
@@ -108,6 +110,11 @@ class DSALayer:
         if not KVP:
             return {"k": z(self.hd), "v": z(self.hd), "ik": z(self.ihd)}
         small = min(self.max_ctx, self.topk)
+        if paged is not None:
+            pools, i, pv = paged
+            assert pv.rows == self.max_ctx, (pv.rows, self.max_ctx)
+            return {"kvp": pools.kvp[i], "ik": pools.ik[i], "k": z(self.hd, small), "v": z(self.hd, small),
+                    "pv": pv, "ikb": pools.ik_blocks(i)}
         # kvp: allocated in place, then zeroed by a host write into it. from_torch(..., device=) of a row-major
         # tensor stages it through a device buffer of the same size that is freed afterwards, which left a hole of
         # the cache's size below each kvp (262k: -0.37 GB largest free block after state).
@@ -198,6 +205,9 @@ class DSALayer:
         below their length only; the kernel skips the rest) + both halves of the packed row."""
         if "kvp" not in st:
             return [(k, st["k"]), (v, st["v"]), (ki, st["ik"])]
+        pv = st.get("pv")
+        if pv is not None:  # N54: the pools through the lane's table row; the small K / V stay flat
+            return [(k, st["k"]), (v, st["v"]), (ki, st["ik"], None, pv), (v, st["kvp"], 0, pv), (k, st["kvp"], 2 * self.hd, pv)]
         return [(k, st["k"]), (v, st["v"]), (ki, st["ik"]), (v, st["kvp"], 0), (k, st["kvp"], 2 * self.hd)]
 
     def _write_rows_kvp(self, st, pos, k, v, ki):
@@ -211,6 +221,9 @@ class DSALayer:
         rmask = getattr(pos, "rowmask", None)  # N32: a fixed row form's pad rows (see write_cache)
         front = getattr(pos, "front", 0)  # N34: a continuation's front rows (history: kept)
         assert not front or (rmask is not None and T > 1), front
+        pv = st.get("pv")  # N54: ik / kvp are the lane's pool views
+        if pv is not None and T == 1:
+            raise ValueError("nc95 paged: prefill rows come in fixed forms (>= 32 rows); a 1-row prefill is not paged")
         if T == 1:
             ttnn.update_cache(st["ik"], ki, pos)
             if pos < small:
@@ -223,8 +236,13 @@ class DSALayer:
                 xm = ttnn.multiply(x, rmask) if rmask is not None else None  # N32: pad rows -> zero rows
                 x = x if xm is None else xm
                 if front:
-                    kv_write.keep_front(x, st[name], pos, front)
-                if name != "ik" and pos + T > small:
+                    kv_write.keep_front(x, st[name], pos, front, **({"pv": pv} if pv is not None and name == "ik" else {}))
+                if name == "ik" and pv is not None:
+                    # N54: the fill's whole tiles through the lane's table (tile_rows = fill_cache's tiles)
+                    if int(tuple(x.shape)[-2]) % 32 and PAD_ZERO:
+                        ttnn.fill_implicit_tile_padding(x, 0.0)  # N25 (see write_cache)
+                    kv_write.tile_rows(x, st["ik"], pos, int(tuple(x.padded_shape)[-2]), pv=pv)
+                elif name != "ik" and pos + T > small:
                     # the rows below the small cache's end, whole tiles (small - pos: a multiple of 32). N35: a row
                     # writer with runtime position and row count; slice + fill_cache was one program per start
                     kv_write.tile_rows(x, st[name], pos, small - pos)
@@ -235,12 +253,14 @@ class DSALayer:
                 if xm is not None:
                     ttnn.deallocate(xm)
         # N32: only a fixed form's real rows go to the packed cache (T is a runtime arg: one program per form)
-        kv_write.chunk_rows(k, v, st["kvp"], pos, T if rmask is None else pos.nreal, lo=front)
+        kv_write.chunk_rows(k, v, st["kvp"], pos, T if rmask is None else pos.nreal, lo=front, **({"pv": pv} if pv is not None else {}))
 
     @staticmethod
     def smax(st) -> int:
-        """Cache length of a DSA layer state (the index-key cache has every row in both layouts)."""
-        return int(tuple(st["ik"].shape)[-2])
+        """Cache length of a DSA layer state (the index-key cache has every row in both layouts; N54: a paged state's
+        lane rows)."""
+        pv = st.get("pv")
+        return pv.rows if pv is not None else int(tuple(st["ik"].shape)[-2])
 
     # ------------------------------------------------------------------------------------------------ attention
     def attend(self, q, qi, wts, st, Sp, mask, use_index, dev=False):
@@ -262,6 +282,7 @@ class DSALayer:
                          program_config=None if dev else mmcfg.score_config(qh, Sp))
         sc = ttnn.multiply(sc, self.hd**-0.5)
         if use_index:  # indexer selection
+            assert "pv" not in st, "nc95 paged: the masked dense indexer form reads the flat index-key cache"
             IK = st["ik"] if Sp == int(tuple(st["ik"].shape)[-2]) else _key_rows(st["ik"], Sp)
             qih = ttnn.permute(ttnn.reshape(qi, (1, c, self.ih, self.ihd)), (0, 2, 1, 3))  # [1, 4, c, 128]
             isc = ttnn.matmul(qih, IK, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck,
@@ -297,9 +318,15 @@ class DSALayer:
 
         ops = self.ops
         c = int(tuple(q.shape)[-2])
+        if "pv" in st:
+            raise NotImplementedError("nc95 N54: the paged dsa_select.score form lands on top of N52's score kernel")
         scores, bound = DS.score(ops.bf16(qi), ops.f32(wts), st["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None)
         idx = DS.topk(scores, bound)
         ttnn.deallocate(scores)
+        if "pv" in st:  # N54: logical ids -> pool rows (order and sentinels kept)
+            from models.demos.blackhole.nc95.tt.fused import page_rows
+
+            page_rows.translate(idx, st["pv"])
         if fused_attn_applies(st, c):  # N43: q_rows + sparse_sdpa (key splits) + o_rows (not bitwise the chain below)
             from models.demos.blackhole.nc95.tt.fused import sparse_attend
 
@@ -435,7 +462,10 @@ class DSALayer:
             pad = lambda t: ttnn.pad(t, [(0, 0), (0, 0), (0, Tp - T), (0, 0)], 0.0)  # noqa: E731
             q, qi, wts = pad(q), pad(qi), pad(wts)
         sl = lambda t, w: t if int(tuple(t.shape)[-2]) == w else ttnn.slice(t, [0, 0, 0, 0], [1, 1, w, int(tuple(t.shape)[-1])])  # noqa: E731
-        IK = sl(st["ik"], W)
+        pv = st.get("pv")
+        IK = sl(st["ik"], W) if pv is None else st["ikb"]  # N54: the pool's block view (indexer page-table mode)
+        pg = {} if pv is None else dict(page_table=pv.table, paged_block_rows=pv.bs, paged_user_rows=W,
+                                        cache_batch_idx=pv.lane)
         kv = qh = None
         if PREFILL_SELECT != 3:
             kv, qh = self._sparse_inputs(q, st, W, Tp)
@@ -446,6 +476,8 @@ class DSALayer:
                      "kv_valid_rows": kv_end}
             if "kvp" in st:  # the op stages min(rows, kv length): cap at the old W-row copy's length -> the same program
                 stage["kv_l1_stage_rows"] = min(stage["kv_l1_stage_rows"], W)
+            if pv is not None:  # N54: the window ends at the pool row after the last valid key (a hint: bitwise either way)
+                stage["kv_valid_rows"] = pv.pool.row(pv.lane, kv_end - 1) + 1
         rb = max(32, min(Tp, (PREFILL_SCORE_MB << 20) // (2 * W) // 32 * 32))
         if gran:  # N32: power-of-two row blocks (they divide the row forms: few block shapes per width)
             rw = max(32, (PREFILL_SCORE_MB << 20) // (2 * W))
@@ -464,11 +496,15 @@ class DSALayer:
             qib = ttnn.permute(ttnn.reshape(qib, (1, n, self.ih, self.ihd)), (0, 2, 1, 3))  # [1, 4, n, 128]
             wb = ttnn.slice(wts, [0, 0, r0, 0], [1, 1, r1, self.ih]) if (r0, r1) != (0, Tp) else wts
             sc = ttnn.experimental.indexer_score_dsa(qib, IK, ops.bf16(wb), chunk_start_idx=pos + r0,
-                                                     compute_kernel_config=ick, seq_shard_axes=[0])  # [1, 1, n, W]
+                                                     compute_kernel_config=ick, seq_shard_axes=[0], **pg)  # [1, 1, n, W]
             vl = max(self.topk, ceil32(min(kv_end, pos + r1)))
             kw = {"num_row_splits": PREFILL_TOPK_SPLITS} if PREFILL_TOPK_SPLITS > 1 else {}
             idx = ttnn.experimental.topk_large_indices(sc, k=self.topk, valid_length=vl if vl < W else None, **kw)
             ttnn.deallocate(sc)
+            if pv is not None:  # N54: logical ids -> pool rows
+                from models.demos.blackhole.nc95.tt.fused import page_rows
+
+                page_rows.translate(idx, pv)
             if PREFILL_SELECT == 3:
                 outs.append(self._gather_attend(q, idx, st, r0, r1))
                 ttnn.deallocate(idx)

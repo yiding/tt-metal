@@ -622,6 +622,41 @@ class NC95Device:
             rd.append((L["short_read_h"], L["short_norm_r"]))
         return rd
 
+    def rows_norms(self):
+        """every norm weight the fused-resid rows form (tt/fused/resid.run_rows, prefill passes) reads: the block reads,
+        the ffn reads, the final readout and the drafter's"""
+        out = [nw for _, nw in self._reads_of(None)]
+        for bi in sorted(self.layers):
+            L = self.layers[bi]
+            out += [nw for _, nw in self._reads_of(bi)]
+            if L["ffn"] != "none":
+                out.append(L["ffn_norm_r"])
+        if self.mtp is not None and MTP_NORM_FUSED:
+            out += [self.mtp[k] for k in ("attn_norm_r", "short_norm_r", "ffn_norm_r", "norm_r")]
+        return out
+
+    def make_constants(self) -> dict:
+        """N52: allocate the lazily made device constants up front: the rows form's bf16 norm copies (resid._nw_bf16,
+        one per norm read; the serving warm runs the block cover only, so the first long prompt made the rest: 84 x
+        196,608 B/card at 6951871c) and the fused experts' owner masks (one per MoE layer). Called by
+        serving.open_serving before the prefill warm, so the fit check counts them and nothing the first served
+        prompt allocates outlives it (they used to land in the gaps the prefill peak left: largest free 0.699 ->
+        0.397 GB/card). Idempotent. Returns the counts and the DRAM MB/card they took."""
+        v0 = R.dram_view(self.mesh)
+        n_nw = 0
+        if RESID_FUSED and RESID_PREFILL:
+            for nw in self.rows_norms():
+                resid._nw_bf16(nw)
+                n_nw += 1
+        mods = [L["ffn_mod"] for L in self.layers.values() if L["ffn"] == "moe"]
+        if self.mtp is not None:
+            mods.append(self.mtp["moe"])
+        for mod in mods:
+            mod.owner()
+        v1 = R.dram_view(self.mesh)
+        return {"norm_reads": n_nw, "moe_owners": len(mods),
+                "mb_per_card": round((v1["allocated_gb"] - v0["allocated_gb"]) * 1e3, 3)}
+
     def _forward_fused_resid(self, S, st, pos, trace=None, free=False):
         """forward_x's blocks with each stream write fused with the reads after it (tt/fused/resid); the same math as
         block() + ops.read up to the RMS statistic's summation order. free (N33, prefill): S (the caller's fan-out

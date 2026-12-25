@@ -424,17 +424,22 @@ class MoELayer:
         output (fp32 [1, 1, T, 768], this card's experts)."""
         from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG
 
-        ops = self.ops
+        rl = self.ops.partition(routing, dim=-1)  # [1, 1, T, E_local] fp32
+        return MG.routed(lat, idx, rl, self.owner(), self.w1, self.w2, clamp=self.d.relu2_clamp, real=real)
+
+    def owner(self):
+        """the fused experts' owner mask, uint16 [1, 512] per card (1 on the card's experts); made once (N52: at serving
+        open via NC95Device.make_constants, so the first prompt allocates nothing that outlives it)"""
         owner = getattr(self, "_mg_owner", None)
-        if owner is None:  # uint16 [1, 512] per card: 1 on the card's experts
+        if owner is None:
+            ops = self.ops
             own = torch.zeros(ops.tp, self.d.n_experts, dtype=torch.int32)
             for c in range(ops.tp):
                 own[c, c * self.E : (c + 1) * self.E] = 1
             owner = ttnn.from_torch(own, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=ops.mesh,
                                     mesh_mapper=ttnn.ShardTensorToMesh(ops.mesh, dim=0) if ops.tp > 1 else None)
             self._mg_owner = owner
-        rl = ops.partition(routing, dim=-1)  # [1, 1, T, E_local] fp32
-        return MG.routed(lat, idx, rl, owner, self.w1, self.w2, clamp=self.d.relu2_clamp, real=real)
+        return owner
 
     def __call__(self, xs, xf, return_routing=False, parts=False, real=None):
         """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced).

@@ -409,6 +409,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     for F in serve_forms(m, seg):  # the per-form row masks and the host-draw buffers: allocated before any capture
         m.row_mask(F, 0)
     m.samp_host()
+    consts = m.make_constants()  # N52: before the warm and the fit check (and while the embedding table is resident)
     for d in decoders:  # the plain decoders' host-draw logits tiles (fixed buffers, not trace outputs)
         for x in ([d.one[0], d.multi] if isinstance(d, LaneDriver) else [d]):
             if hasattr(x, "host_logits_buf") and x.samp is not None:
@@ -418,7 +419,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
         emb.release()
     if rollback:  # N48: the prefix cache's row-range staging pair, before the warm (the prefill fit and budgets see it)
         info_kv = open_kv_staging(m, states)
-    info = {"seg": seg, "max_ctx": m.max_ctx, "lanes": m.lanes, "before": snap(m.mesh)}
+    info = {"seg": seg, "max_ctx": m.max_ctx, "lanes": m.lanes, "before": snap(m.mesh), "constants": consts}
     if rollback:
         info["kv_staging"] = info_kv
     try:  # N33: the form-seg warm with the table released is the fit proof of the fixed segment

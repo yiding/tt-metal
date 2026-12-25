@@ -136,7 +136,7 @@ class MoELayer:
         self.E = d.n_experts // ops.tp
         self.k = d.topk_experts
         self.scale = d.routed_scale
-        g = (W[name + s] for s in (".gate", ".down", ".up", ".sw1", ".sw2", ".w1", ".w2"))
+        g = (W.get(name + s) for s in (".gate", ".down", ".up", ".sw1", ".sw2", ".w1", ".w2"))
         self.gate, self.down, self.up, self.sw1, self.sw2, self.w1, self.w2 = g
         self.bias = _vec(ops.mesh, ck.f32(prefix + "router_biases"))
         self.lnorm = _vec(ops.mesh, ck.f32(prefix + "routed_expert_norm.weight"))
@@ -165,7 +165,11 @@ class MoELayer:
         # N38 expert cache (tt/cache_path.CachePath sets them on the cached layers; None: the cache off / resident)
         self.cache, self.cache_row, self.cache_layer = None, None, None
         self.banked = BANKED and EXPERTS_FUSED and FUSED_GROUPED and ROUTE_FUSED
-        if self.banked:
+        # N38 S5: a streamed cached layer has no full weights on the device (tt/stream: the prefill's bank buffers)
+        self.streamed = self.w1 is None
+        if self.streamed and not self.banked:
+            raise ValueError(f"{name}: streamed expert weights need the banked fused paths")
+        if self.banked and not self.streamed:
             from models.demos.blackhole.nc95.tt.fused import experts_idx, xlayout
 
             b1 = xlayout.Banked(*xlayout.relayout(self.w1, 1, 1, 0))
@@ -445,7 +449,12 @@ class MoELayer:
         from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG
 
         rl = self.ops.partition(routing, dim=-1)  # [1, 1, T, E_local] fp32
-        return MG.routed(lat, idx, rl, self.owner(), self.w1, self.w2, clamp=self.d.relu2_clamp, real=real)
+        if not self.streamed:
+            return MG.routed(lat, idx, rl, self.owner(), self.w1, self.w2, clamp=self.d.relu2_clamp, real=real)
+        w1, w2 = self.cache.stream_weights(self)  # N38 S5: queue 0 waits for this layer's upload
+        out = MG.routed(lat, idx, rl, self.owner(), w1, w2, clamp=self.d.relu2_clamp, real=real)
+        self.cache.stream_done(self)  # the buffer is free behind this layer's experts: the next upload into it
+        return out
 
     def owner(self):
         """the fused experts' owner mask, uint16 [1, 512] per card (1 on the card's experts); made once (N52: at serving

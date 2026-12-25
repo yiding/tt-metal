@@ -85,7 +85,12 @@ def main():
                     help="S4: fail unless the cache made CPU calls and dropped no misses")
     ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     a = ap.parse_args()
-    toks = next(c for c in json.load(open(CORPUS)) if c["id"] == a.prompt_id)["tokens"]
+    corpus = json.load(open(CORPUS))
+    if a.prompt_id == "all":  # S5: long prompts (every corpus prompt in order, repeated to --prompt-len)
+        toks = [t for c in corpus for t in c["tokens"]]
+        toks = (toks * (a.prompt_len // max(1, len(toks)) + 1))[: a.prompt_len]
+    else:
+        toks = next(c for c in corpus if c["id"] == a.prompt_id)["tokens"]
     prompt = toks[: a.prompt_len]
     P = len(prompt)
     env = {k: v for k, v in os.environ.items() if k.startswith("NC95_EXPERT_CACHE")}
@@ -148,13 +153,18 @@ def main():
                     rec = {"gen": gens, "timing": _timing(t_loop, a.steps - 1, cp, c0)}
                 elif kind == "plain":
                     d = Decoder(m, st, use_trace=use)
+                    tp0 = time.perf_counter()
                     t0, _ = m.prefill(prompt, st, mtp=False, params=params)
+                    prefill_s = time.perf_counter() - tp0
+                    h_prefill = _hash(st["h_last"]) if st.get("h_last") is not None else None
                     gen, hs = [t0], []
+                    t_loop = None
                     for i in range(a.steps):
                         gen.append(int(d.step([gen[-1]], P + i, params=params)[0]))
                         if i == 0:  # timing from the second step (the first one captures)
                             c0, t_loop = _cpu_snapshot(cp), time.perf_counter()
-                    rec = {"gen": gen, "timing": _timing(t_loop, a.steps - 1, cp, c0)}
+                    rec = {"gen": gen, "h_prefill": h_prefill, "prefill_s": round(prefill_s, 4), "load": load_avg(),
+                           "timing": _timing(t_loop, a.steps - 1, cp, c0) if t_loop else None}
                 else:
                     d = SpecDecoder(m, st, depth=a.depth, use_trace=use)
                     t0, g_last = m.prefill(prompt, st, mtp=True, params=params)
@@ -200,7 +210,7 @@ def main():
                 cmp[chk] = {mode: _first_divergence(res[mode]["gen"], r[mode]["gen"]) for mode in ("eager", "trace")}
                 continue
             cmp[chk] = {mode: res[mode]["gen"] == r[mode]["gen"] and res[mode].get("hv") == r[mode].get("hv")
-                        for mode in ("eager", "trace")}
+                        and res[mode].get("h_prefill") == r[mode].get("h_prefill") for mode in ("eager", "trace")}
             ok_all &= all(cmp[chk].values())
         out["vs_ref"] = cmp
         print("vs ref", cmp, flush=True)

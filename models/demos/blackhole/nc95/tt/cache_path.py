@@ -304,6 +304,7 @@ class CachePath:
         self._eager_open = False  # an eager pass passed its boundary (its first cached layer) and is not done
         self._last = max(self.layers) if self.layers else None
         self.manager = None
+        self.streamer = None
         self.used = None  # probe: routed counts per cached layer once count_routed() is on
         self.cpu = None
         self.cpu_calls = self.cpu_pairs = 0
@@ -325,6 +326,13 @@ class CachePath:
             self.manager = CM.CacheManager(self, images, cpu=self.cpu)
             self.manager.boundary_nb = CM.boundary_nb_from_env()
             self.manager.defer = self.replayer.defer
+            if config.stream:  # S5: the streamed layers' bank buffers and host images, made now (the open)
+                from models.demos.blackhole.nc95.tt import stream as ST
+
+                missing = [o for o, moe in self.layers.items() if not moe.streamed]
+                if missing:
+                    raise ValueError(f"expert cache: cached layers {missing} hold full weights with streaming on")
+                self.streamer = ST.Streamer(self.mesh, self.tp, images, sorted(self.layers), 1 if cqs > 1 else 0)
             self.manager.tail_cq = 1 if cqs > 1 else None
             self.replayer.pass_hooks.append(self._replay_boundary)
         self.set_cut_host(cut_host_from_env())
@@ -339,6 +347,21 @@ class CachePath:
         if self.manager is not None:
             self.manager.count_used = self._counting or "used" not in parts
             self.manager.mask_arrays = "mask" in parts
+
+    # ------------------------------------------------------------------------------------------- S5 streaming
+    def stream_begin(self) -> None:
+        """A prefill pass (> 16 rows) starts: the first two streamed layers' uploads go in now."""
+        if self.streamer is not None:
+            self.streamer.begin()
+
+    def stream_weights(self, moe):
+        """The streamed layer's full (w1, w2) for its grouped experts (queue 0 waits for its upload)."""
+        if self.streamer is None:
+            raise RuntimeError(f"expert cache: layer {moe.cache_layer} is streamed but the cache does not stream")
+        return self.streamer.weights(moe.cache_layer)
+
+    def stream_done(self, moe) -> None:
+        self.streamer.done(moe.cache_layer)
 
     def count_routed(self) -> None:
         """Count the routed experts of every serviced cut (outside suspend()) for a forced warm dump (``forced_ranks``):
@@ -571,10 +594,14 @@ class CachePath:
                 "boundary_nb": bool(self.manager is not None and self.manager.boundary_nb),
                 "replay": self.replayer.counters.snapshot(),
                 "cache": None if self.manager is None else self.manager.summary(),
+                "stream": None if self.streamer is None else self.streamer.summary(),
                 "cpu": None if self.cpu is None else {"threads": self.cpu.threads, "calls": self.cpu_calls,
                                                       "pairs": self.cpu_pairs, "ms": round(self.cpu_ns / 1e6, 3)}}
 
     def close(self) -> None:
+        if self.streamer is not None:
+            self.streamer.close()
+            self.streamer = None
         if self.manager is not None:
             self.manager.close()
             self.manager = None

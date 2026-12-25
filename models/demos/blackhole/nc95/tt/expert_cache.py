@@ -131,6 +131,7 @@ ASSERT_ENV = "NC95_EXPERT_CACHE_ASSERT"  # 1: per pass, compare the host's hit/m
 STAGED_ENV = "NC95_EXPERT_CACHE_STAGED"  # staging positions (experts per card per upload batch, default 8)
 PROBE_ENV = "NC95_EXPERT_CACHE_PROBE"  # 1: K = 256 identity contents, no CPU work (the segmentation bitwise gate)
 STAGE_ENV = "NC95_EXPERT_CACHE_STAGE"  # tail (default) | early | boundary (q38fn M5 C6: where a pass is decided)
+STREAM_ENV = "NC95_EXPERT_CACHE_STREAM"  # 1 (default): cached layers' full weights not loaded, streamed for prefill (S5)
 NO_CPU_ENV = "NC95_EXPERT_CACHE_NO_CPU"  # 1 (S3 mechanics checks only): misses are dropped (no CPU MoE before S4)
 STAGES = ("tail", "early", "boundary")
 DEFAULT_SLOTS = 128  # 2026-12-25 target configuration (user): bf4 50 % (K85 = 33 % stays a setting)
@@ -240,6 +241,7 @@ class ExpertCacheConfig:
     probe: bool = False
     stage: str = "tail"
     no_cpu: bool = False
+    stream: bool = True  # S5: the cached layers' full weights live on the host and stream for prefill (not the probe)
 
     @property
     def cached(self) -> tuple[int, ...]:
@@ -300,7 +302,18 @@ def config_from_env(environ=None) -> ExpertCacheConfig | None:
         probe=probe,
         stage=stage,
         no_cpu=(environ.get(NO_CPU_ENV) or "0").strip() == "1",
+        stream=not probe and (environ.get(STREAM_ENV) or "1").strip() != "0",
     )
+
+
+def streamed_blocks(config: ExpertCacheConfig | None, blocks) -> set[int]:
+    """The block indices whose MoE full weights are not loaded (S5: streamed for prefill): the cached layers' when the
+    cache streams, else none."""
+
+    if config is None or config.probe or not config.stream:
+        return set()
+    mb = moe_blocks(blocks)
+    return {mb[o] for o in config.cached if o < len(mb)}
 
 
 def launch_support(tp: int, lanes: int | None = None) -> str | None:

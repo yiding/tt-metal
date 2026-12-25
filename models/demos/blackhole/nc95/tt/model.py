@@ -250,6 +250,11 @@ class NC95Device:
         # N31: the head is loaded and relaid first (chunks above it, then the interleaved head freed), so the other
         # weights fill its old place: relaid last it leaves a ~428 MB hole below the free block (q2b: 262k largest
         # free block 0.940 -> 0.748 GB, B=2 prefill segment 8192 -> 4096)
+        # N38 S5: the streamed (cached) MoE layers' full expert weights stay on the host (tt/stream); never loaded
+        self._xcfg = expert_cache.config_from_env()
+        skip = {f"L{d.blocks[bi]['mixer_idx']}.moe{s}" for bi in expert_cache.streamed_blocks(self._xcfg, d.blocks)
+                if bi in sel for s in (".w1", ".w2")}
+        names = [n for n in names if n not in skip]
         head_first = "head" in names and head_mod.enabled()
         W = Wt.load(mesh, self.tp, ["head"], cache) if head_first else {}
         self.head_ds = head_mod.relayout(W) if head_first else False
@@ -317,7 +322,7 @@ class NC95Device:
         self._key_ar = {}
         # N38 expert cache (NC95_EXPERT_CACHE; off: None, the decoders' traces are plain ttnn traces)
         self.cache_path = None
-        cfg = expert_cache.config_from_env()
+        cfg = self._xcfg
         if cfg is not None:
             from models.demos.blackhole.nc95.tt.cache_path import CachePath
 
@@ -679,6 +684,8 @@ class NC95Device:
         own_x: x is this call's own temporary (forward's embedding), freed once fanned out (N33, prefill rows)."""
         S = ttnn.multiply(x, self.ones3)  # [1, 3, T, D]
         rows = int(tuple(x.shape)[-2])
+        if rows > 16 and self.cache_path is not None:
+            self.cache_path.stream_begin()  # N38 S5: the pass's first streamed uploads, ahead of its first cached layer
         free = PREFILL_FREE and rows > resid.MAX_ROWS and trace is None
         if free and own_x:
             ttnn.deallocate(x)

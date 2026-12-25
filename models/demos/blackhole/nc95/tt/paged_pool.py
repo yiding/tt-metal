@@ -1,0 +1,536 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""nc95 N54 stage 2, host part: one block pool shared by two streams (design: note "2026-12-25 - nc95 n54 paged pool
+and four streams" §10). Imports no ttnn: the no-device tests drive all of it.
+
+What differs from q38fn W16: there vLLM's KVCacheManager owns the block ids and the model only checks and mirrors them
+(qwen38_vllm_batch.sync_blocks, qwen38_chain_mtp_lanes.check_lane_blocks). Here the model owns them, because a
+finished stream's rows stay on the cards as a restore point (N34 / N48) that vLLM knows nothing about. vLLM only keeps
+a token account (`get_max_tokens_all_users`); `vllm_budget` is the most that account may hold so that `ensure` never
+runs dry (§10.6).
+
+Holders. A block is held by live lanes (a stream on a table row) and by points (a finished stream's rows [0, rows), kept
+for its own follow-up or a chat sharing its prefix). ref[b] counts the holders. A block with no holder is free; one held
+only by points is idle. Rows of a block that a point covers are never written while the point holds it: a lane that
+attaches a point at h shares the blocks below h's block, and copies h's block (rows below h) into a fresh one when
+another holder covers rows past h in it (copy on write: `take_copies`, run by the caller before the next pass).
+
+Clean / unclean. A point is clean when a host image holds all its rows (clean_rows == rows). `ensure` frees idle blocks
+by evicting points, oldest first, clean ones first: a clean point's blocks are dropped (the point stays, on the host).
+An unclean point is only evicted when nothing else is left; its rows are copied first (`spill`, synchronous, counted in
+stats["sync_spill"] with its rows and seconds). Copies of unclean points are meant to happen off the hot path, in
+pieces between steps (`spill_plan` / `mark_clean`), so the gates show sync_spill 0 in normal scenarios.
+
+Step order (§10.4). All block changes for a step happen on the host between the previous step's read-back and the
+next enqueue; one table flush (`TableMirror.flush`) then precedes the enqueue. `enqueue` refuses a dirty table, pending
+copies or a lane whose blocks do not cover the rows the step writes; `ensure` / `admit` / `finish` refuse while a step
+is in flight.
+"""
+
+from __future__ import annotations
+
+import bisect
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from models.demos.blackhole.nc95.tt.paged import NULL, TABLE_ROWS, BlockPool, lbs_of
+
+MAX_LANES = 2  # N54 S2: two streams; more wait for the user
+
+
+class PoolError(ValueError):
+    pass
+
+
+class PoolDry(RuntimeError):
+    """ensure found no block to hand out even after evicting every point it may: the §10.6 budget was broken"""
+
+
+# ---------------------------------------------------------------------------------------------- rows past vLLM
+
+
+def spec_rows_ahead(k: int) -> int:
+    """Rows past device_pos (exclusive) a speculative step at device_pos writes (tt/decode.SpecDecoder): target rows
+    p..p+k, drafter rows p..p+k, then k-1 chain rows at p+a+1.. (a <= k accepted): up to p+2k-1."""
+    return max(k + 1, 2 * k)
+
+
+def decode_rows_past_vllm(k: int) -> int:
+    """Rows a decode step may write past vLLM's allocation for the request.
+
+    vLLM, at a step whose input token sits at vpos with nd <= k drafts, allocates rows < vpos + 1 + nd + (k + 1) (the
+    plugin's spec_lookahead_tokens: K + 1 for a model-owned drafter). The device's lane runs ahead of vpos by its commit
+    queue: device_pos = vpos + len(queue), len(queue) <= k at a step (needs_step: nd >= len(queue); ride-along:
+    len(queue) < R = k + 1), and the step verifies k drafts whatever nd is (device_drafts completes them). Worst case
+    nd = 0 with a riding-along queue of k: rows < vpos + k + 2k against vLLM's vpos + k + 2."""
+    return max(0, (k + spec_rows_ahead(k)) - (k + 2))
+
+
+def max_pad(forms) -> int:
+    """The most pad rows a prefill pass writes past the prompt: a tail of n rows runs as the smallest form >= n, and its
+    ik tiles (pad rows zeroed) go through the table (dsa._write_rows_kvp)."""
+    forms = sorted(int(f) for f in forms)
+    gaps = [forms[0] - 1] + [b - a - 1 for a, b in zip(forms, forms[1:])]
+    return max(gaps)
+
+
+def stream_slack(bs: int, k: int, forms) -> int:
+    """Rows one live stream may hold beyond vLLM's tokens for it: its last block's unused rows (< bs) plus the rows it
+    writes past vLLM's allocation (prefill pad or decode lookahead, whichever is larger)."""
+    return bs - 1 + max(max_pad(forms), decode_rows_past_vllm(k))
+
+
+def vllm_budget(nblocks: int, bs: int, streams: int, k: int, forms) -> int:
+    """The largest vLLM token account (get_max_tokens_all_users) for which ensure never runs dry: the usable pool
+    (block 0 is the null block) less each stream's slack. Soft reservations, shared prefixes and points (clean or
+    not) need nothing here: reservations are free blocks, a shared prefix is counted by vLLM once per request, and a
+    point's blocks are always reclaimable (unclean ones at the price of a synchronous copy)."""
+    return (nblocks - 1) * bs - streams * stream_slack(bs, k, forms)
+
+
+# ---------------------------------------------------------------------------------------------- pool
+
+
+@dataclass(eq=False)
+class PoolPoint:
+    """A finished stream's rows [0, rows). ids: its blocks while resident on the cards (None once evicted: the host
+    image holds it). clean_rows: rows a host image holds (N48: the image the lane came from, then the copies made since)."""
+
+    pid: int
+    ids: list | None
+    rows: int
+    clean_rows: int = 0
+    last_use: int = 0
+    pins: int = 0
+
+    @property
+    def clean(self) -> bool:
+        return self.clean_rows >= self.rows
+
+    @property
+    def resident(self) -> bool:
+        return self.ids is not None
+
+
+class SharedBlockPool:
+    """Block ids for up to MAX_LANES lanes on one pool, plus idle points (module docstring).
+
+    nblocks: pool blocks including the null block 0. lane_rows: the most rows one lane may cover (its table width).
+    reserve: blocks after each live lane's last one that other lanes avoid while anything else is free (soft
+    reservation). spill(point, lo, hi) -> None: copy rows [lo, hi) of an unclean point to the host now (the sync path)."""
+
+    row = BlockPool.row
+    runs = BlockPool.runs
+
+    def __init__(self, nblocks: int, bs: int, lane_rows: int, *, lanes: int = MAX_LANES, reserve: int = 4,
+                 spill: Callable | None = None, clock: Callable[[], float] = time.perf_counter):
+        lbs_of(bs)
+        if not 1 <= lanes <= MAX_LANES:
+            raise PoolError(f"nc95 paged: {lanes} lanes on one pool (N54 S2 builds up to {MAX_LANES})")
+        if nblocks < 2:
+            raise PoolError("nc95 paged: a pool needs the null block and one more")
+        self.nblocks, self.bs, self.lane_rows, self.max_lanes = int(nblocks), int(bs), int(lane_rows), int(lanes)
+        self.reserve, self.spill, self.clock = int(reserve), spill, clock
+        self.free: list[int] = list(range(1, self.nblocks))
+        self.ref = [0] * self.nblocks
+        self.lanes: dict[int, list[int]] = {}
+        self.base: dict[int, int] = {}  # a lane writes rows >= base (its attach row)
+        self.gen: dict[int, int] = {}  # bumped at every admit / finish of the lane (TableMirror's moved-block check)
+        self.points: dict[int, PoolPoint] = {}
+        self.copies: list[tuple[int, int, int]] = []  # (src block, dst block, rows): copy on write, before the next pass
+        self.in_flight = False
+        self.dirty = True
+        self._tick = 0
+        self._pid = 0
+        self.stats = {"ensure": 0, "grown": 0, "admits": 0, "finishes": 0, "cow": 0, "evict_clean": 0,
+                      "sync_spill": 0, "sync_spill_rows": 0, "sync_spill_s": 0.0, "dropped_unclean": 0, "dry": 0,
+                      "soft_taken": 0, "extent_breaks": 0, "trickle_rows": 0}
+
+    # -- views
+    @property
+    def width_blocks(self) -> int:
+        return -(-self.lane_rows // self.bs)
+
+    def table_rows(self, width: int) -> list[list[int]]:
+        return BlockPool.table_rows(self, width)
+
+    def live_blocks(self) -> set:
+        return {b for ids in self.lanes.values() for b in ids}
+
+    def idle_blocks(self, clean: bool | None = None) -> set:
+        """blocks held by points only (clean=True: only by clean unpinned points, i.e. droppable now; False: held by
+        at least one unclean or pinned point)"""
+        live = self.live_blocks()
+        held: dict[int, bool] = {}
+        for p in self.points.values():
+            if p.ids is None:
+                continue
+            ok = p.clean and p.pins == 0
+            for b in p.ids:
+                if b not in live:
+                    held[b] = held.get(b, True) and ok
+        if clean is None:
+            return set(held)
+        return {b for b, ok in held.items() if ok == clean}
+
+    def available(self, clean_only: bool = True) -> int:
+        """blocks ensure can hand out without a synchronous copy (clean_only) or at all"""
+        idle = self.idle_blocks(True if clean_only else None)
+        if not clean_only:
+            pinned = {b for p in self.points.values() if p.ids is not None and p.pins for b in p.ids}
+            idle -= pinned
+        return len(self.free) + len(idle)
+
+    def admission(self, rows: int, attach: tuple | None = None) -> dict:
+        """What a request of `rows` rows (attached at (point, h) or cold) needs against what is there: free blocks,
+        clean idle blocks (droppable), unclean idle blocks (a synchronous copy each), and the shortfall that would
+        need such a copy."""
+        have = 0
+        if attach is not None:
+            have = attach[1] // self.bs  # full blocks shared with the point
+        need = max(0, -(-rows // self.bs) - have)
+        free, clean = len(self.free), len(self.idle_blocks(True))
+        unclean = len(self.idle_blocks(False))
+        return {"need": need, "free": free, "clean": clean, "unclean": unclean,
+                "sync_short": max(0, need - free - clean)}
+
+    # -- placement
+    def _reserved_by_other(self, b: int, lane: int | None) -> bool:
+        for m, ids in self.lanes.items():
+            if m != lane and ids and ids[-1] < b <= ids[-1] + self.reserve:
+                return True
+        return False
+
+    def _free_runs(self, lane: int | None) -> list[tuple[int, int]]:
+        """(start, length) of free runs, other lanes' reservations cut out"""
+        runs, start, n = [], None, 0
+        for b in self.free + [None]:
+            ok = b is not None and not self._reserved_by_other(b, lane)
+            if ok and start is not None and b == start + n:
+                n += 1
+                continue
+            if start is not None:
+                runs.append((start, n))
+            start, n = (b, 1) if ok else (None, 0)
+        return runs
+
+    def _is_free(self, b: int) -> bool:
+        i = bisect.bisect_left(self.free, b)
+        return i < len(self.free) and self.free[i] == b
+
+    def _choose(self, lane: int) -> int:
+        ids = self.lanes.get(lane, [])
+        if ids and self._is_free(ids[-1] + 1):
+            return ids[-1] + 1  # the lane's own extent (its reservation)
+        runs = self._free_runs(lane)
+        if runs:
+            start, n = max(runs, key=lambda r: (r[1], -r[0]))
+            ends = [m_ids[-1] for m, m_ids in self.lanes.items() if m != lane and m_ids]
+            if n > 1 and any(e < start <= e + self.reserve + 1 for e in ends):
+                start += n // 2  # the run is another lane's growth room: start half-way into it
+            if ids:
+                self.stats["extent_breaks"] += 1
+            return start
+        self.stats["soft_taken"] += 1
+        return self.free[0]
+
+    def _take(self, lane: int) -> int:
+        if not self.free:
+            raise PoolDry("nc95 paged: no free block")
+        b = self._choose(lane)
+        self.free.remove(b)
+        self.ref[b] += 1
+        return b
+
+    def _put(self, b: int):
+        self.ref[b] -= 1
+        assert self.ref[b] >= 0, b
+        if self.ref[b] == 0:
+            bisect.insort(self.free, b)
+
+    # -- reclaim
+    def _gain(self, p: PoolPoint) -> int:
+        return sum(1 for b in p.ids if self.ref[b] == 1)
+
+    def evict(self, p: PoolPoint):
+        """the point's blocks off the cards (it must be clean, or the caller accepts losing it)"""
+        assert p.pins == 0 and p.ids is not None
+        for b in p.ids:
+            self._put(b)
+        p.ids = None
+        self.dirty = True
+
+    def drop(self, p: PoolPoint):
+        """forget the point (host image too: the caller's store drops its entry)"""
+        if p.ids is not None:
+            self.evict(p)
+        self.points.pop(p.pid, None)
+
+    def _reclaim(self, n: int):
+        """make len(free) >= n: evict points, oldest first; clean ones before unclean ones; points that free a block
+        before those that do not"""
+        while len(self.free) < n:
+            cands = [p for p in self.points.values() if p.ids is not None and p.pins == 0]
+            if not cands:
+                self.stats["dry"] += 1
+                raise PoolDry(f"nc95 paged: {n} blocks needed, {len(self.free)} free and no point left to evict "
+                              f"(lanes hold {len(self.live_blocks())} of {self.nblocks - 1})")
+            cands.sort(key=lambda p: (not p.clean, self._gain(p) == 0, p.last_use))
+            p = cands[0]
+            if not p.clean:
+                if self.spill is None:
+                    self.stats["dropped_unclean"] += 1
+                    self.drop(p)
+                    continue
+                t0 = self.clock()
+                self.spill(p, p.clean_rows, p.rows)
+                self.stats["sync_spill"] += 1
+                self.stats["sync_spill_rows"] += p.rows - p.clean_rows
+                self.stats["sync_spill_s"] += self.clock() - t0
+                p.clean_rows = p.rows
+            else:
+                self.stats["evict_clean"] += 1
+            self.evict(p)
+
+    # -- lanes
+    def _idle(self, what: str):
+        if self.in_flight:
+            raise PoolError(f"nc95 paged: {what} while a step is in flight (block changes go between read-back and "
+                            "the next enqueue)")
+
+    def _others_cover_past(self, b: int, h: int) -> bool:
+        if any(b in ids for ids in self.lanes.values()):
+            return True
+        return any(p.ids is not None and b in p.ids and p.rows > h for p in self.points.values())
+
+    def admit(self, lane: int, attach: tuple | None = None) -> list[int]:
+        """A stream takes `lane`, cold or attached at (point, h): it shares the point's blocks below h's block and owns
+        the rest; h's block is shared when no other holder covers rows past h in it, else copied (rows below h)."""
+        self._idle("admit")
+        if not 0 <= lane < self.max_lanes or lane >= TABLE_ROWS:
+            raise PoolError(f"nc95 paged: lane {lane} outside the pool's {self.max_lanes} lanes")
+        if lane in self.lanes:
+            raise PoolError(f"nc95 paged: lane {lane} is live")
+        ids: list[int] = []
+        h = 0
+        if attach is not None:
+            p, h = attach
+            h = int(h)
+            if p.ids is None:
+                raise PoolError(f"nc95 paged: point {p.pid} is not on the cards")
+            if not 0 <= h <= p.rows:
+                raise PoolError(f"nc95 paged: attach at {h} outside point {p.pid}'s {p.rows} rows")
+            self._tick += 1
+            p.last_use = self._tick
+            p.pins += 1
+            try:
+                full = h // self.bs
+                for b in p.ids[:full]:
+                    self.ref[b] += 1
+                    ids.append(b)
+                if h % self.bs:
+                    src = p.ids[full]
+                    if self._others_cover_past(src, h):
+                        self.lanes[lane] = ids  # placement next to the shared run
+                        if not self.free:
+                            self._reclaim(1)
+                        dst = self._take(lane)
+                        self.copies.append((src, dst, h - full * self.bs))
+                        self.stats["cow"] += 1
+                        ids.append(dst)
+                    else:
+                        self.ref[src] += 1
+                        ids.append(src)
+            except Exception:
+                for b in ids:
+                    self._put(b)
+                self.lanes.pop(lane, None)
+                raise
+            finally:
+                p.pins -= 1
+        self.lanes[lane] = ids
+        self.base[lane] = h
+        self.gen[lane] = self.gen.get(lane, 0) + 1
+        self.dirty = True
+        self.stats["admits"] += 1
+        return list(ids)
+
+    def _holders(self, b: int) -> list:
+        return [p for p in self.points.values() if p.ids is not None and b in p.ids]
+
+    def ensure(self, lane: int, end: int) -> list[int]:
+        """the lane's blocks cover logical rows < end (before the pass / step that writes them is enqueued)"""
+        self._idle("ensure")
+        if lane not in self.lanes:
+            raise PoolError(f"nc95 paged: ensure on lane {lane} with no stream")
+        if end > self.lane_rows:
+            raise PoolError(f"nc95 paged: lane {lane} rows {end} past its {self.lane_rows}")
+        self.stats["ensure"] += 1
+        ids = self.lanes[lane]
+        n = -(-int(end) // self.bs) - len(ids)
+        new = []
+        if n > 0:
+            if len(self.free) < n:
+                self._reclaim(n)
+            for _ in range(n):
+                b = self._take(lane)
+                ids.append(b)
+                new.append(b)
+            self.stats["grown"] += n
+            self.dirty = True
+        return new
+
+    def covers(self, lane: int, p: int, rows: int) -> bool:
+        """q38fn check_lane_blocks: rows [p, p + rows) of the lane have blocks"""
+        return -(-(int(p) + int(rows)) // self.bs) <= len(self.lanes.get(lane, ()))
+
+    def finish(self, lane: int, rows: int | None = None, clean_rows: int = 0) -> PoolPoint | None:
+        """The lane's stream ended. rows None: nothing kept (release). Else its rows [0, rows) become a point (an idle
+        holder of the blocks below rows); the lane's other blocks go back to the free list. clean_rows: rows a host
+        image already holds (N48's kv_mark)."""
+        self._idle("finish")
+        if lane not in self.lanes:
+            raise PoolError(f"nc95 paged: finish on lane {lane} with no stream")
+        if any(d in self.lanes[lane] for _, d, _ in self.copies):
+            raise PoolError(f"nc95 paged: lane {lane} finished with its copy on write not run")
+        if rows is not None and -(-int(rows) // self.bs) > len(self.lanes[lane]):
+            raise PoolError(f"nc95 paged: lane {lane} keeps {rows} rows on {len(self.lanes[lane])} blocks")
+        ids = self.lanes.pop(lane)
+        self.base.pop(lane, None)
+        self.gen[lane] = self.gen.get(lane, 0) + 1
+        point = None
+        if rows is not None and rows > 0:
+            nb = -(-int(rows) // self.bs)
+            self._pid += 1
+            self._tick += 1
+            point = PoolPoint(self._pid, list(ids[:nb]), int(rows), min(int(clean_rows), int(rows)), self._tick)
+            for b in point.ids:
+                self.ref[b] += 1
+            self.points[point.pid] = point
+        for b in ids:
+            self._put(b)
+        self.dirty = True
+        self.stats["finishes"] += 1
+        return point
+
+    def take_copies(self) -> list[tuple[int, int, int]]:
+        """the pending copy-on-write jobs (src block, dst block, rows from the block start): the caller runs them
+        on CQ 0 before the next pass"""
+        out, self.copies = self.copies, []
+        return out
+
+    # -- trickle copies of unclean points (off the hot path)
+    def spill_plan(self, max_rows: int) -> tuple | None:
+        """the next piece to copy to the host: (point, lo, hi) of the oldest unclean resident point, or None"""
+        cands = [p for p in self.points.values() if p.ids is not None and not p.clean]
+        if not cands:
+            return None
+        p = min(cands, key=lambda q: q.last_use)
+        return p, p.clean_rows, min(p.rows, p.clean_rows + int(max_rows))
+
+    def mark_clean(self, p: PoolPoint, rows: int):
+        if rows < p.clean_rows or rows > p.rows:
+            raise PoolError(f"nc95 paged: point {p.pid} clean rows {p.clean_rows} -> {rows} (of {p.rows})")
+        self.stats["trickle_rows"] += rows - p.clean_rows
+        p.clean_rows = int(rows)
+
+    # -- step order
+    def enqueue(self, mirror: "TableMirror", writes: dict | None = None):
+        """a step / pass is about to be enqueued: the table must be flushed, copies run, and every lane in `writes`
+        ({lane: end row exclusive}) covered (q38fn sync_blocks' "has N blocks")"""
+        if self.in_flight:
+            raise PoolError("nc95 paged: a step enqueued before the previous one was read back")
+        if self.copies:
+            raise PoolError(f"nc95 paged: {len(self.copies)} copies on write not run before the step")
+        if self.dirty or mirror.stale(self):
+            raise PoolError("nc95 paged: the table was not flushed before the step")
+        for lane, end in (writes or {}).items():
+            have = len(self.lanes.get(lane, ()))
+            if -(-int(end) // self.bs) > have:
+                raise PoolError(f"nc95 paged: lane {lane} has {have} blocks, the step writes rows < {end}")
+        self.in_flight = True
+
+    def read_back(self):
+        if not self.in_flight:
+            raise PoolError("nc95 paged: read-back with no step in flight")
+        self.in_flight = False
+
+    # -- invariants
+    def extents(self, lane: int) -> int:
+        """runs of consecutive block ids in the lane's list"""
+        ids = self.lanes.get(lane, [])
+        return sum(1 for i, b in enumerate(ids) if i == 0 or b != ids[i - 1] + 1)
+
+    def check(self):
+        """every structural invariant (raises AssertionError): refcounts, free list, the null block, the lanes' limits,
+        and W50's (no block a live lane writes is held by another lane or by a point covering rows the lane writes)"""
+        count = [0] * self.nblocks
+        for ids in self.lanes.values():
+            for b in ids:
+                count[b] += 1
+        for p in self.points.values():
+            assert 0 <= p.clean_rows <= p.rows, p
+            if p.ids is not None:
+                assert len(p.ids) == -(-p.rows // self.bs), p
+                for b in p.ids:
+                    count[b] += 1
+        assert count == self.ref, "refcounts"
+        assert count[NULL] == 0 and NULL not in self.free, "null block"
+        assert self.free == sorted(set(self.free)), "free list"
+        held = {b for b in range(1, self.nblocks) if count[b]}
+        assert not held & set(self.free) and held | set(self.free) == set(range(1, self.nblocks)), "free / held"
+        assert len(self.lanes) <= self.max_lanes
+        for lane, ids in self.lanes.items():
+            assert len(ids) <= self.width_blocks, (lane, len(ids))
+            assert len(set(ids)) == len(ids), lane
+            h = self.base[lane]
+            for j in range(h // self.bs, len(ids)):
+                b = ids[j]
+                for m, other in self.lanes.items():
+                    assert m == lane or b not in other, f"lanes {lane} and {m} share writable block {b}"
+                for p in self._holders(b):
+                    assert p.rows <= h, f"lane {lane} writes block {b} under point {p.pid} (rows {p.rows} > {h})"
+
+
+# ---------------------------------------------------------------------------------------------- table
+
+
+class TableMirror:
+    """The table's host mirror: one write per flush, only when a row changed (q38fn Qwen38QSALaneTable). A live lane's
+    entries never change between two flushes of the same stream (q38fn sync_blocks: "moved lane N's blocks").
+    write(rows): the device upload (Pools: copy_host_to_device_tensor on CQ 0)."""
+
+    def __init__(self, width: int, write: Callable[[list], None]):
+        self.width, self.write = int(width), write
+        self.rows: list | None = None
+        self.gens: dict = {}
+        self.uploads = 0
+
+    def stale(self, pool) -> bool:
+        return self.rows != pool.table_rows(self.width)
+
+    def flush(self, pool) -> bool:
+        if getattr(pool, "in_flight", False):
+            raise PoolError("nc95 paged: table flush while a step is in flight")
+        rows = pool.table_rows(self.width)
+        gens = dict(getattr(pool, "gen", {}))
+        if rows == self.rows:
+            if hasattr(pool, "dirty"):
+                pool.dirty = False
+            self.gens = gens
+            return False
+        if self.rows is not None:
+            for lane in getattr(pool, "lanes", {}):
+                if lane in self.gens and gens.get(lane) == self.gens[lane]:
+                    old = [b for b in self.rows[lane] if b != NULL]
+                    if rows[lane][: len(old)] != old:
+                        raise PoolError(f"nc95 paged: moved lane {lane}'s blocks {old} -> "
+                                        f"{[b for b in rows[lane] if b != NULL]}")
+        self.write(rows)
+        self.rows, self.gens = rows, gens
+        self.uploads += 1
+        if hasattr(pool, "dirty"):
+            pool.dirty = False
+        return True

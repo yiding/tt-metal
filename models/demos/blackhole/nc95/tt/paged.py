@@ -154,25 +154,26 @@ class Pools:
             self.ik.append(ik)
         self.table = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, TABLE_ROWS, self.width]), ttnn.int32,
                                                     ttnn.ROW_MAJOR_LAYOUT, mesh, dram)
-        self._mirror = None
+        from models.demos.blackhole.nc95.tt.paged_pool import TableMirror
+
+        self.mirror = TableMirror(self.width, self._upload)
         self.sync()
 
     def view(self, lane: int) -> PageView:
         return PageView(self.table, lane, self.bs, self.lane_rows, self.width, self.pool)
 
     def sync(self) -> bool:
-        """Write the table if the host mirror changed (before any replay that reads it). Returns True if written."""
+        """Write the table if the host mirror changed (before any replay that reads it). Returns True if written.
+        N54 S2: through paged_pool.TableMirror (one upload per change; a live lane's blocks never move)."""
+        return self.mirror.flush(self.pool)
+
+    def _upload(self, rows):
         import torch
         import ttnn
 
-        rows = self.pool.table_rows(self.width)
-        if rows == self._mirror:
-            return False
         t = torch.tensor(rows, dtype=torch.int32).view(1, 1, TABLE_ROWS, self.width)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)), self.table)
-        self._mirror = rows
-        return True
 
     def ik_blocks(self, i: int):
         """State i's ik pool as indexer_score_dsa's block pool [NB, 1, bs, 128] (a view: same tiles)."""

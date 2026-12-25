@@ -50,6 +50,48 @@ def rows_of(hist, drafts, known, narrow=False):
     return [synth(hist + list(drafts[:j]), narrow) if j < known else GR.UNKNOWN for j in range(len(drafts) + 1)]
 
 
+def host_step(got, k, tp, p, params, rows, lane=0):
+    """one lane's emitted tokens of a sampled step on the host, from what the device read back (got: lg the masked
+    logits, q / qbuf the draft laws, dr the compared drafts); and whether exactly the disallowed columns are -inf"""
+    lg, q, qb, dr = got["lg"], got["q"], got["qbuf"], got["dr"]
+    Wp, Wq, ds, clean = [], [], [], True
+    for r in range(k + 1):
+        x = lg[lane * (k + 1) + r]
+        row = None if rows[r] is None or rows[r] is GR.UNKNOWN else rows[r]
+        ban = (torch.zeros(V, dtype=torch.bool) if row is None else
+               torch.from_numpy(np.unpackbits(row.view(np.uint8), bitorder="little") == 0))
+        clean &= bool((torch.isneginf(x) == ban).all())
+        Wp.append(x if params.greedy else S.weights_t(x, params))
+    if params.greedy:
+        em = []
+        for r in range(k + 1):
+            em.append(int(Wp[r].argmax()))
+            if r == k or dr[lane * k + r] != em[-1]:
+                return em, clean
+    for j in range(lane * k, lane * k + k):
+        ok = qb[8 * j] != 0 and dr[j] < V
+        Wq.append(S.weights(S.f32_bits(q[j].numpy()), qb[8 * j + 4], params) if ok else None)
+        ds.append(dr[j])
+    Wp2 = [np.append(w, 0) for w in Wp]  # NO_TOKEN: a column of weight 0
+    ds2 = [min(d, V) for d in ds]
+    acc = 0
+    while acc < k:
+        d, w, qq = ds2[acc], Wp2[acc], Wq[acc]
+        if not S.accept_test(S.hash32(params.seed, p + acc + 1, S.tag(S.DOM_ACC, acc)), int(w[d]), int(w.sum()),
+                             None if qq is None else int(qq[d]), None if qq is None else int(qq.sum())):
+            break
+        acc += 1
+    if acc == k:
+        return ds[:k] + [S.sample_mirror(Wp[k], params.seed, p + k + 1, k, tp, 64, "tgt")[0]], clean
+    Rw = S.residual_weights(Wp2[acc], None if Wq[acc] is None else np.append(Wq[acc], 0), int(Wp[acc].sum()),
+                            0 if Wq[acc] is None else int(Wq[acc].sum()), ds2[acc])[:V]
+    if Rw.sum() == 0:
+        t = S.sample_mirror(Wp[acc], params.seed, p + acc + 1, acc, tp, 64, "tgt")[0]
+    else:
+        t = S.sample_mirror(Rw, params.seed, p + acc + 1, 0, tp, 64, "res")[0]
+    return ds[:acc] + [t], clean
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -100,45 +142,7 @@ def main():
         head_sample.residual = spy
 
         def mirror(p, params, rows, lane=0):
-            """the step's (emitted, accepted) from the read-back masked logits and draft laws; and whether every
-            disallowed column of a constrained row is -inf and no other is"""
-            lg, q, qb, dr = grabbed["lg"], grabbed["q"], grabbed["qbuf"], grabbed["dr"]
-            Wp, Wq, ds, clean = [], [], [], True
-            for r in range(k + 1):
-                x = lg[lane * (k + 1) + r]
-                row = None if rows[r] is None or rows[r] is GR.UNKNOWN else rows[r]
-                ban = (torch.zeros(V, dtype=torch.bool) if row is None else
-                       torch.from_numpy(np.unpackbits(row.view(np.uint8), bitorder="little") == 0))
-                clean &= bool((torch.isneginf(x) == ban).all())
-                Wp.append(x if params.greedy else S.weights_t(x, params))
-            if params.greedy:
-                em = []
-                for r in range(k + 1):
-                    em.append(int(Wp[r].argmax()))
-                    if r == k or dr[lane * k + r] != em[-1]:
-                        return em, clean
-            for j in range(lane * k, lane * k + k):
-                ok = qb[8 * j] != 0 and dr[j] < V
-                Wq.append(S.weights(S.f32_bits(q[j].numpy()), qb[8 * j + 4], params) if ok else None)
-                ds.append(dr[j])
-            Wp2 = [np.append(w, 0) for w in Wp]  # NO_TOKEN: a column of weight 0
-            ds2 = [min(d, V) for d in ds]
-            acc = 0
-            while acc < k:
-                d, w, qq = ds2[acc], Wp2[acc], Wq[acc]
-                if not S.accept_test(S.hash32(params.seed, p + acc + 1, S.tag(S.DOM_ACC, acc)), int(w[d]), int(w.sum()),
-                                     None if qq is None else int(qq[d]), None if qq is None else int(qq.sum())):
-                    break
-                acc += 1
-            if acc == k:
-                return ds[:k] + [S.sample_mirror(Wp[k], params.seed, p + k + 1, k, m.tp, 64, "tgt")[0]], clean
-            Rw = S.residual_weights(Wp2[acc], None if Wq[acc] is None else np.append(Wq[acc], 0), int(Wp[acc].sum()),
-                                    0 if Wq[acc] is None else int(Wq[acc].sum()), ds2[acc])[:V]
-            if Rw.sum() == 0:
-                t = S.sample_mirror(Wp[acc], params.seed, p + acc + 1, acc, m.tp, 64, "tgt")[0]
-            else:
-                t = S.sample_mirror(Rw, params.seed, p + acc + 1, 0, m.tp, 64, "res")[0]
-            return ds[:acc] + [t], clean
+            return host_step(grabbed, k, m.tp, p, params, rows, lane)
 
         def warm(T, states):
             m.mask_table.warm(T)

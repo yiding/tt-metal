@@ -126,8 +126,59 @@ def dsa_combos(m, st, seg: int, continuation: bool | None = None) -> dict:
     return out
 
 
-def warm_prefill(m, st, seg: int, info: dict):
-    """every row form at 0 (block cover + drafter + picks + heads), then every (form, width) of the DSA layers"""
+WARM_BLOCKS = 1  # N52 targeted warm: row blocks of a (form, width) pass run per combo (tests: the program set)
+
+
+def warm_dsa_widths(m, st, seg: int, combos, mtp: bool, full: bool = False):
+    """every (form F, key width W) of the select path (dsa_combos). Targeted (default; q38fn W25's design): per form,
+    the DSA layers' projections once, then per width only the width-dependent part, `prefill_select(..., blocks=
+    WARM_BLOCKS)`: the IK slice (non-paged), the row-block slices of qi / wts / qh at the width's block rows,
+    indexer_score_dsa, topk_large_indices, sparse_sdpa (its stage rows follow W) and o_unpack, for one row block.
+    Every other program of the pass (cache write, q_pack, wo, all-reduce) does not depend on W: each form's whole layer
+    runs once, at its first width. full=True: today's warm (the whole layer per combo), kept
+    for the program-set test."""
+    bi, layer = _dsa_layer(m)
+    gran = M.dsa_gran(seg)
+    pp = M.RESID_FOLD
+
+    def whole(F, W, a):
+        pos = PrefillPos(a, F, gran)
+        x = ttnn.from_torch(torch.zeros(1, 1, F, m.d.dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                            device=m.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
+        ttnn.deallocate(layer(x, st["layers"][bi], pos, m.masks, parts=pp))
+        if mtp:
+            ttnn.deallocate(m.mtp["dsa"](x, st["mtp"], pos, m.masks))
+        m.masks.clear()
+        ttnn.deallocate(x)
+
+    if full:
+        for (F, W), a in sorted(combos.items()):
+            whole(F, W, a)
+        return
+    targets = [(layer, st["layers"][bi])] + ([(m.mtp["dsa"], st["mtp"])] if mtp else [])
+    forms = {}
+    for (F, W), a in sorted(combos.items()):
+        forms.setdefault(F, []).append((W, a))
+    for F, widths in sorted(forms.items()):
+        whole(F, *widths[0])  # the form's whole layer once, at its first width
+        if len(widths) == 1:
+            continue
+        x = ttnn.from_torch(torch.zeros(1, 1, F, m.d.dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
+        for L, ls in targets:
+            q, k, v, qi, ki, wts = L.project(x)
+            for t in (k, v, ki):
+                ttnn.deallocate(t)
+            for W, a in widths[1:]:
+                L.prefill_select(q, qi, wts, ls, PrefillPos(a, F, gran), blocks=WARM_BLOCKS)
+            for t in (q, qi, wts):
+                ttnn.deallocate(t)
+        ttnn.deallocate(x)
+
+
+def warm_prefill(m, st, seg: int, info: dict, full_widths: bool = False):
+    """every row form at 0 (block cover + drafter + picks + heads), then every (form, width) of the DSA layers
+    (warm_dsa_widths: targeted, or the whole layer per combo with full_widths)"""
     from models.demos.blackhole.nc95.tt.fused import row_pick
 
     mtp = "mtp" in st and m.mtp is not None
@@ -158,15 +209,7 @@ def warm_prefill(m, st, seg: int, info: dict):
     combos = dsa_combos(m, st, seg)
     bi, layer = _dsa_layer(m)
     pp = M.RESID_FOLD
-    for (F, W), a in sorted(combos.items()):
-        pos = PrefillPos(a, F, M.dsa_gran(seg))
-        x = ttnn.from_torch(torch.zeros(1, 1, F, m.d.dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh,
-                            mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
-        ttnn.deallocate(layer(x, st["layers"][bi], pos, m.masks, parts=pp))
-        if mtp:
-            ttnn.deallocate(m.mtp["dsa"](x, st["mtp"], pos, m.masks))
-        m.masks.clear()
-        ttnn.deallocate(x)
+    warm_dsa_widths(m, st, seg, combos, mtp, full=full_widths)
     ttnn.synchronize_device(m.mesh)
     info["dsa_widths"] = sorted({W for _, W in combos})
     info["dsa_combos"] = len(combos)

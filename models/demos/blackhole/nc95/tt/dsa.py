@@ -434,7 +434,7 @@ class DSALayer:
             outs.append(ttnn.reshape(o, (1, 1, c, Hq * hd)))
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 
-    def prefill_select(self, q, qi, wts, st, pos):
+    def prefill_select(self, q, qi, wts, st, pos, blocks=None):
         """Prefill rows pos..pos+T-1 (host positions; their K / V / IK rows already written) through core ops:
         `indexer_score_dsa` (sum_h relu(qi_h . ik) w_h, bf16 out, -inf past each row's position),
         `topk_large_indices` (the 2048 largest bf16 scores per row; -inf -> sentinel, so rows with <= 2048 causal keys
@@ -442,7 +442,9 @@ class DSALayer:
         qk_start_dim 256, the card's heads padded to 16). Replaces the masked-dense attention whose fp32 [Hq, c, Sp]
         chains and `ttnn.sort` grow with the context. Same selection rule as decode's N5b path (bf16 top-2048), but the
         scores come from the indexer LLK (bf16 DEST) instead of the fp32 score: ties / near-threshold keys may differ.
-        PREFILL_SELECT == 3 replaces sparse_sdpa with the decode form (`_gather_attend`). Returns bf16 [1, 1, T, Hq*256]."""
+        PREFILL_SELECT == 3 replaces sparse_sdpa with the decode form (`_gather_attend`). Returns bf16 [1, 1, T, Hq*256].
+        blocks (N52 targeted warm, serving.warm_prefill): run only the first `blocks` row blocks and return None (the
+        width-dependent programs of a pass; the rest of the pass's programs do not depend on the width)."""
         ops = self.ops
         T = int(tuple(q.shape)[-2])
         Tp = ceil32(T)
@@ -488,7 +490,7 @@ class DSALayer:
             from models.demos.blackhole.nc95.tt.fused import dsa_glue
 
             glue_out = F.allocate((1, 1, Tp, Hq * hd), ttnn.bfloat16, ttnn.TILE_LAYOUT, ops.mesh)
-        for r0 in range(0, Tp, rb):
+        for r0 in range(0, Tp, rb)[:blocks]:
             r1 = min(Tp, r0 + rb)
             n = r1 - r0
             qib = ttnn.slice(qi, [0, 0, r0, 0], [1, 1, r1, self.ih * self.ihd]) if (r0, r1) != (0, Tp) else qi
@@ -522,6 +524,12 @@ class DSALayer:
             outs.append(o)
         if kv is not None and "kvp" not in st:
             ttnn.deallocate(kv)
+        if blocks is not None:  # (warm) the outputs are not read
+            own_ik = IK is not st.get("ik") and IK is not st.get("ikb")  # a slice made here (never a cache / pool view)
+            for t in [glue_out, qh if glue_out is not None else None, IK if own_ik else None] + outs:
+                if t is not None:
+                    ttnn.deallocate(t)
+            return None
         if glue_out is not None:
             ttnn.deallocate(qh)
             glue_out.update_tensor_topology(q.tensor_topology())

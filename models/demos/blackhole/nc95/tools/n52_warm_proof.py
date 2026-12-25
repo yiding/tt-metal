@@ -1,0 +1,142 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N52 option C card proof: the targeted prefill width warm (serving.warm_dsa_widths, the default) leaves the program
+cache able to run every prefill the open promises (q38fn W25's proof: same program count, no miss at real lengths).
+
+One open per configuration (lanes x max_ctx, NC95_KV_PAGED, NC95_DSA_RT_WIDTH as set by the caller):
+  1. the serving open with the targeted warm (misses forbidden after it): its width-warm wall and program counts
+     (entries before / after the targeted width warm, and at the open's end);
+  2. today's full width warm (the whole DSA layer per (form, width)) on lane 0's state, misses still forbidden: a
+     program the targeted warm did not make raises here. Pass: no miss and 0 new entries;
+  3. real prefills with misses forbidden: per lane a cold prefill then continuations at the given lengths, off the
+     8192-row grid (every pass of plan_continue: forms, widths, the paged pool's rows when on). Pass: no miss and the
+     entry count unchanged after every prefill.
+--full: the reference arm (the open runs today's full warm). The open's total ("programs") is printed for comparison with a logged full-warm open of the same configuration
+(e.g. int_gate's 262k open); since 2 proves targeted >= full on the width programs, an equal total proves the sets
+are equal.
+
+    python n52_warm_proof.py --max-ctx 262144 --lanes 1 --out f.json
+"""
+
+import argparse
+import json
+import time
+
+from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
+
+TOKENS = "/data/q38fn-ws/validation/nc95-n43/tokens_262k.json"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--max-ctx", type=int, default=262144)
+    ap.add_argument("--lanes", type=int, default=1)
+    ap.add_argument("--tokens", default=TOKENS)
+    ap.add_argument("--full", action="store_true", help="reference arm: the open runs today's full width warm (its "
+                    "program total is the one the targeted open must equal); steps 2 and 3 run the same")
+    ap.add_argument("--seqs", nargs="+", default=["4088,249991", "1016,32760,131063"],
+                    help="prompt sequences, each comma-separated cumulative lengths (a cold prefill, then continuations "
+                         "on the same state); the state is reset between sequences. Lane l > 0: each length minus "
+                         "37 * l from the corpus offset 1000 * l, capped by the lane's context. Default: the longest "
+                         "jump first (every width early), then W25's other lengths")
+    a = ap.parse_args()
+    import os
+
+    out = {"args": vars(a), "load_start": load_avg(), "env": {k: v for k, v in os.environ.items() if k.startswith("NC95_")},
+           "ok": False}
+    t_all = time.time()
+    from models.demos.blackhole.nc95.tt import runtime as R
+
+    mesh = R.open_mesh(2, trace_region_size=R.TRACE_MB << 20)
+    from models.demos.blackhole.nc95.tt import serving as S
+    from models.demos.blackhole.nc95.tt.lanes import LaneDriver
+    from models.demos.blackhole.nc95.tt.model import NC95Device
+
+    ent = lambda: int(mesh.num_program_cache_entries())  # noqa: E731
+    toks = json.load(open(a.tokens))[0]["tokens"]
+    wd = S.warm_dsa_widths
+    seen = {}
+
+    def spy(m, st, seg, combos, mtp, full=False):
+        e0, t0 = ent(), time.time()
+        r = wd(m, st, seg, combos, mtp, full=full or a.full)
+        import ttnn
+
+        ttnn.synchronize_device(mesh)
+        seen.update({"combos": len(combos), "forms": len({F for F, _ in combos}), "widths": len({W for _, W in combos}),
+                     "entries_before": e0, "entries_after": ent(), "s": round(time.time() - t0, 2), "full": full or a.full})
+        return r
+
+    try:
+        m = NC95Device(mesh, max_ctx=a.max_ctx, lanes=a.lanes)
+        drv = LaneDriver(m, spec=True)
+        S.warm_dsa_widths = spy
+        try:
+            info = serve_open(m, drv.states, [drv], out=out)
+        finally:
+            S.warm_dsa_widths = wd
+        out["open"] = {k: info.get(k) for k in ("open_s", "forms_s", "dsa_s", "dsa_combos", "dsa_widths", "programs",
+                                                "decode_s", "record_s", "rollback_warm_s", "keep_front_warm", "seg",
+                                                "forbidden", "rt_width", "trace_resident", "max_ctx", "lanes")}
+        out["open"]["dsa_widths"] = len(info.get("dsa_widths") or [])
+        out["targeted"] = dict(seen)
+        out["entries_open"] = ent()
+        print("open", json.dumps(out["open"]), "targeted", json.dumps(out["targeted"]), flush=True)
+        assert info.get("forbidden"), "the proof needs misses forbidden after the open"
+        assert bool(seen.get("full")) == a.full, ("the open's width warm is not the arm's", seen)
+        # 2. today's full width warm, misses forbidden
+        st0, seg = drv.states[0], info["seg"]
+        mtp = "mtp" in st0 and m.mtp is not None
+        e0, t0, err = ent(), time.time(), None
+        try:
+            wd(m, st0, seg, S.dsa_combos(m, st0, seg), mtp, full=True)
+            import ttnn
+
+            ttnn.synchronize_device(mesh)
+        except Exception as e:  # noqa: BLE001  (a forbidden miss)
+            err = repr(e)[:400]
+        m.reset_state(st0)
+        out["full_after"] = {"new_entries": ent() - e0, "error": err, "s": round(time.time() - t0, 2)}
+        print("full warm after targeted", json.dumps(out["full_after"]), flush=True)
+        # 3. real prefills (cold + continuations), misses forbidden
+        cap = m.cache_rows()
+        out["prefills"] = []
+        for seq in a.seqs:
+            for l, st in enumerate(drv.states):
+                m.reset_state(st)
+                base = 1000 * l
+                lens = [min(int(n) - 37 * l, cap - 64) for n in seq.split(",")]
+                lens = [n for i, n in enumerate(lens) if n > 0 and (i == 0 or n > lens[i - 1])]
+                for n in lens:
+                    e0, t0, err = ent(), time.time(), None
+                    p0 = st["pos"]
+                    try:
+                        m.prefill(toks[base: base + n], st, mtp=True)
+                    except Exception as e:  # noqa: BLE001
+                        err = repr(e)[:400]
+                    rec = {"lane": l, "from": p0, "to": n, "new_entries": ent() - e0, "error": err,
+                           "s": round(time.time() - t0, 2)}
+                    out["prefills"].append(rec)
+                    print("prefill", json.dumps(rec), flush=True)
+                    if err:
+                        break
+                m.reset_state(st)
+        fa = out["full_after"]
+        out["proof"] = {"no_miss_full_warm": fa["error"] is None and fa["new_entries"] == 0,
+                        "no_miss_prefills": all(r["error"] is None and r["new_entries"] == 0 for r in out["prefills"]),
+                        "prefills_ran": len(out["prefills"]) >= len(drv.states)}
+        out["ok"] = all(out["proof"].values())
+    finally:
+        R.close_mesh(mesh)
+    out["wall_s"] = round(time.time() - t_all, 1)
+    out["load_end"] = load_avg()
+    json.dump(out, open(a.out, "w"), indent=1)
+    print("N52 warm proof", "PASS" if out["ok"] else "FAIL", json.dumps(out.get("proof")), "programs",
+          out.get("open", {}).get("programs"), "width warm", json.dumps(out.get("targeted")), flush=True)
+    return 0 if out["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

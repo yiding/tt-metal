@@ -13,6 +13,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "cbs.h"
+#include "resid_zone.h"  // NX1 measurement zones (off by default)
 
 using namespace resid;
 
@@ -31,6 +32,7 @@ constexpr uint32_t G = (N + 3) / 4;
 }  // namespace
 
 void kernel_main() {
+    QZONE("rs-wr-all")
     uint32_t a = 0;
     const uint32_t sn_addr = get_arg_val<uint32_t>(a++);
     const uint32_t out_addr[2] = {get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1)};
@@ -52,7 +54,8 @@ void kernel_main() {
     const uint32_t gat_base = CircularBuffer(cb_gat).get_write_ptr();
     const uint32_t slot = (me / 4) * fp32_tile_bytes + (me % 4) * face_bytes_fp32;
     for (uint32_t r = 0; r < reads; ++r) {
-        CircularBuffer(cb_part).wait_front(1);
+        QZB("rs-wr-pwait") CircularBuffer(cb_part).wait_front(1); QZE
+        QZONE("rs-wr-send")  // this core's partial to every core + their semaphores
         const uint32_t src = CircularBuffer(cb_part).get_read_ptr();
         const uint32_t dst = gat_base + r * G * fp32_tile_bytes + slot;
         for (uint32_t j = 0; j < N; ++j) {
@@ -69,7 +72,7 @@ void kernel_main() {
         CircularBuffer(cb_part).pop_front(1);
     }
     if constexpr (do_write) {
-        CircularBuffer(cb_sn).wait_front(sn_streams * K);
+        QZB("rs-wr-snwait") CircularBuffer(cb_sn).wait_front(sn_streams * K); QZE
         const uint32_t l = CircularBuffer(cb_sn).get_read_ptr();
         for (uint32_t s = 0; s < sn_streams; ++s) {
             for (uint32_t k = 0; k < K; ++k) {
@@ -78,7 +81,8 @@ void kernel_main() {
         }
     }
     for (uint32_t r = 0; r < reads; ++r) {
-        CircularBuffer(cb_out).wait_front(K);
+        QZB("rs-wr-owait") CircularBuffer(cb_out).wait_front(K); QZE
+        QZONE("rs-wr-out")  // read r's output tiles (and shard copies) written
         const uint32_t l = CircularBuffer(cb_out).get_read_ptr();
         for (uint32_t k = 0; k < K; ++k) {
             const uint64_t d = r == 0 ? O0.get_noc_addr(k0 + k) : O1.get_noc_addr(k0 + k);
@@ -97,6 +101,8 @@ void kernel_main() {
         noc_async_write_barrier();
         CircularBuffer(cb_out).pop_front(K);
     }
+    QZB("rs-wr-fin")
     noc_async_write_barrier();
     noc_async_atomic_barrier();
+    QZE
 }

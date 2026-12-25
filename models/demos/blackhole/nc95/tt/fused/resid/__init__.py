@@ -31,6 +31,9 @@ CORES = int(os.environ.get("NC95_RESID_CORES", "32"))  # card: 32 fastest of 12/
 # N41: the element-wise SFPU ops over the live rows only (kernels/live_rows.h; the decode / verify forms here and the
 # fused LayerNorm, tt/fused/ln). Live rows bitwise the whole-tile ops; tile padding rows keep their inputs. 0 = whole tiles.
 LIVE_ROWS = os.environ.get("NC95_RESID_LIVE_ROWS", "1") != "0"
+# NX1 measurement only: profiler zones in the decode / verify program's three kernels (kernels/resid_zone.h); off = the
+# zone-free build (the writer then gets no defines, as before)
+ZONES = os.environ.get("NC95_RESID_ZONES", "0") == "1"
 _NOC = {}
 
 
@@ -214,8 +217,11 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         defs += [("RESID_Z", "1"), ("RESID_ZS", f"{f32bits(zs):#x}u")]
     if fold:
         defs.append(("RESID_A", "1"))
+    if ZONES:
+        defs.append(("RESID_ZONES", "1"))
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
-    writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
+    writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=[("RESID_ZONES", "1")]) if ZONES else \
+        fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     copy = [0, 2, 4, 5, 6, 7, 11] + ([1] if y_dtype == FP32 else []) + ([13] if z is not None else [])
     compute = fp.compute_kernel(COMPUTE, crs, [K, N, int(write), nr, DT], [(c, c_rt) for c in cs], defs, fp32_dest=True,
                                 unpack_to_dest_fp32=tuple(copy))

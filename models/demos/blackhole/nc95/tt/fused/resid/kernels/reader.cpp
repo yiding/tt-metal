@@ -12,6 +12,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "cbs.h"
+#include "resid_zone.h"  // NX1 measurement zones (off by default)
 
 using namespace resid;
 
@@ -90,6 +91,7 @@ inline void read_rows_tile(const Acc& A, uint32_t part, uint32_t col, uint32_t d
 }  // namespace
 
 void kernel_main() {
+    QZONE("rs-rd-all")
     uint32_t a = 0;
     const uint32_t s_addr = get_arg_val<uint32_t>(a++);
     const uint32_t y_addr = get_arg_val<uint32_t>(a++);
@@ -111,6 +113,7 @@ void kernel_main() {
     constexpr auto z_args = TensorAccessorArgs<n1_args.next_compile_time_args_offset()>();
     const auto Z = TensorAccessor(z_args, z_addr);
 
+    QZB("rs-rd-in")
     CircularBuffer(cb_s).reserve_back(NS * SP * K);
     const uint32_t ls = CircularBuffer(cb_s).get_write_ptr();
     for (uint32_t s = 0; s < NS * SP; ++s) {
@@ -153,9 +156,11 @@ void kernel_main() {
         }
         CircularBuffer(cb_one).reserve_back(1);
         CoreLocalMem<volatile uint32_t> one(CircularBuffer(cb_one).get_write_ptr());
+        QZB("rs-rd-one")
         for (uint32_t i = 0; i < fp32_tile_bytes / 4; ++i) {
             one[i] = 0x3F800000u;
         }
+        QZE
         CircularBuffer(cb_one).push_back(1);
     }
     noc_async_read_barrier();
@@ -169,7 +174,9 @@ void kernel_main() {
     if constexpr (reads > 0) {
         CircularBuffer(cb_nw).push_back(reads * K);
     }
+    QZE
     for (uint32_t r = 0; r < reads; ++r) {
+        QZONE("rs-rd-gwait")  // every core's partial of read r landed (the exchange)
         CircularBuffer(cb_gat).reserve_back(G);
         volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem[r]));
         noc_semaphore_wait(sp, N);

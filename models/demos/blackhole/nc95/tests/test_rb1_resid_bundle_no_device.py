@@ -212,3 +212,22 @@ def test_gdp_reads_table():
     t = NZ.gdp_reads(rows)["0"]
     assert [r["x"] for r in t] == [1, 2] and t[0]["state"] == 36.0 and t[1]["state"] == 11.0
     assert t[0]["gates"] == 3.0 and t[0]["head"] == 1 and t[0]["state_tiles"] == 4
+
+
+def _us(off, **st):
+    keys = ["w1pr_r3", "w1pr_r12", "w1z_r12", "f1_r12", "w2pr_r12"]
+    return {k: {"off": {"median": off}, **{s: {"median": off + d[i]} for s, d in st.items()}} for i, k in enumerate(keys)}
+
+
+def test_rb1_place_choice():
+    from models.demos.blackhole.nc95.tools.rb1_place import choose
+
+    # (0,0) misses w2pr; the right edge passes clearly
+    p, lines = choose(_us(30, c3_00=[-4.5, -2.2, -2.1, -2.2, 0.4], c3_r0=[-4.6, -3.8, -3.6, -3.9, -1.5]))
+    assert p == "-1,0" and lines[-1].startswith("choice: c3_r0")
+    # both pass, the other place by less than the margin: keep (0,0)
+    p, _ = choose(_us(30, c3_00=[-4.5, -2.5, -2.5, -2.5, -0.5], c3_0b=[-4.5, -2.9, -2.9, -2.9, -0.9]))
+    assert p == "0,0"
+    # none passes
+    p, lines = choose(_us(30, c3_00=[-3.0, -2.5, -2.5, -2.5, -0.5]))
+    assert p == "none" and "no C3 place passes" in lines[-1]

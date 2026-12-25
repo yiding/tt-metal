@@ -132,12 +132,22 @@ def _vec(mesh, x):
 class MoELayer:
     _pre = None  # N38 A: an open pre() (route before the mixer) awaiting its post()
 
-    def __init__(self, ops: Ops, W: dict, name: str, ck, prefix: str, d, expert_ck="hifi4"):
+    WEIGHTS = (".gate", ".down", ".up", ".sw1", ".sw2", ".w1", ".w2")
+
+    def __init__(self, ops: Ops, W: dict, name: str, ck, prefix: str, d, expert_ck="hifi4", streamed: bool = False):
         self.ops, self.d = ops, d
         self.E = d.n_experts // ops.tp
         self.k = d.topk_experts
         self.scale = d.routed_scale
-        g = (W.get(name + s) for s in (".gate", ".down", ".up", ".sw1", ".sw2", ".w1", ".w2"))
+        # every weight must be loaded, except a streamed cached layer's full experts (N38 S5: model.py leaves exactly
+        # those out, expert_cache.streamed_blocks); checked here so a missing weight fails at load, naming the layer
+        need = [s for s in self.WEIGHTS if not (streamed and s in (".w1", ".w2"))]
+        missing = [name + s for s in need if W.get(name + s) is None]
+        if missing:
+            raise ValueError(f"{name}: weights not loaded: {missing}" + (" (a streamed cached layer)" if streamed else ""))
+        if streamed and any(W.get(name + s) is not None for s in (".w1", ".w2")):
+            raise ValueError(f"{name}: a streamed cached layer must not hold its full expert weights on the device")
+        g = (W.get(name + s) for s in self.WEIGHTS)
         self.gate, self.down, self.up, self.sw1, self.sw2, self.w1, self.w2 = g
         self.bias = _vec(ops.mesh, ck.f32(prefix + "router_biases"))
         self.lnorm = _vec(ops.mesh, ck.f32(prefix + "routed_expert_norm.weight"))

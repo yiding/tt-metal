@@ -252,8 +252,8 @@ class NC95Device:
         # free block 0.940 -> 0.748 GB, B=2 prefill segment 8192 -> 4096)
         # N38 S5: the streamed (cached) MoE layers' full expert weights stay on the host (tt/stream); never loaded
         self._xcfg = expert_cache.config_from_env()
-        skip = {f"L{d.blocks[bi]['mixer_idx']}.moe{s}" for bi in expert_cache.streamed_blocks(self._xcfg, d.blocks)
-                if bi in sel for s in (".w1", ".w2")}
+        streamed = expert_cache.streamed_blocks(self._xcfg, d.blocks)
+        skip = {f"L{d.blocks[bi]['mixer_idx']}.moe{s}" for bi in streamed if bi in sel for s in (".w1", ".w2")}
         names = [n for n in names if n not in skip]
         head_first = "head" in names and head_mod.enabled()
         W = Wt.load(mesh, self.tp, ["head"], cache) if head_first else {}
@@ -294,7 +294,7 @@ class NC95Device:
                 L["short_read"] = ops.factors(L["short_read_h"])
                 L["short_norm"] = self._vec(pre + "shortcut_moe_pre_norm.weight")
                 L["short_norm_r"] = self._vec_r(pre + "shortcut_moe_pre_norm.weight")
-                L["ffn_mod"] = MoELayer(ops, W, f"L{mi}.moe", ck, pre, d, expert_ck)
+                L["ffn_mod"] = MoELayer(ops, W, f"L{mi}.moe", ck, pre, d, expert_ck, streamed=bi in streamed)
             self.layers[bi] = L
         self.readout_h = torch.sigmoid(ck.f32("wide_residual_readout.read_logit")).tolist()
         self.readout = ops.factors(self.readout_h)

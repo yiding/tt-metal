@@ -406,6 +406,40 @@ def record_resident(m, decoders) -> dict:
     return out
 
 
+# N38 (12-25): the open allocates ~0.222 GB per card from the free space (program binaries, constants, staging, the
+# decode warm; target-configuration probe run 3); the table stays in place only if the largest block keeps the pass
+# need above this reserve
+KEEP_TABLE_RESERVE_GB = 0.3
+
+
+def keep_table(m, seg: int, emb) -> dict:
+    """N38 (12-25): keep the device embedding table where it is through the open (no release before the warm, no
+    place_embedding, no released-budget measure) when trace residency is on (a prefill never evicts it then) and the
+    largest free block with the table resident holds the pass need + KEEP_TABLE_RESERVE_GB. Moving it otherwise leaves
+    its old spot as a second hole that the warm's allocations partly fill (probe run 3: 1.059 + 0.71 GB, largest
+    1.059 with the table resident). Returns the decision record (open_serving's info["table_kept"])."""
+    from models.demos.blackhole.nc95.tt import residency as RS
+
+    rec = {"kept": False, "resident": bool(RS.RESIDENT), "reserve_gb": KEEP_TABLE_RESERVE_GB}
+    if emb is None or not emb.resident:
+        rec["why"] = "no resident table"
+        return rec
+    if not RS.RESIDENT:
+        rec["why"] = "trace residency off (a prefill may evict the table: keep the merging placement)"
+    need_gb = M.prefill_need_mb(min(seg, m.cache_rows())) / 1e3
+    largest = R.dram_view(m.mesh)["largest_free_gb"]
+    rec.update(largest_before_gb=round(largest, 4), need_gb=round(need_gb, 4))
+    if "why" in rec:
+        pass
+    elif largest < need_gb + KEEP_TABLE_RESERVE_GB:
+        rec["why"] = "largest block below need + reserve"
+    else:
+        rec["kept"], rec["why"] = True, "residency on and room"
+    print(f"nc95: embedding table {'kept in place' if rec['kept'] else 'moved'} through the open ({rec['why']}): "
+          f"largest {rec['largest_before_gb']} GB, need {rec['need_gb']} + reserve {KEEP_TABLE_RESERVE_GB} GB", flush=True)
+    return rec
+
+
 def place_embedding(m, info: dict | None = None):
     """(N32 / N33) allocate the device embedding table as the last large buffer: after the states, decoder / lane
     buffers and every persistent tensor and program of the first prefills (the prefill warm), so an eviction of the
@@ -514,11 +548,15 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             if hasattr(x, "host_logits_buf") and x.samp is not None:
                 x.host_logits_buf()
     emb = getattr(m, "emb_dev", None)  # the 0.8 GB device embedding table (spec decoders): placed after the prefill warm
-    if emb is not None:
+    keep = keep_table(m, seg, emb)  # N38 (12-25): with residency and room, the table stays where it is
+    if emb is not None and not keep["kept"]:
         emb.release()
+    elif keep["kept"]:  # the warm's prefills see a resident budget (model._budgets would release the table to measure)
+        m._budget_mb = (M.PREFILL_SEG_FRAC * keep["largest_before_gb"] * 1e3,) * 2
     if rollback:  # N48: the prefix cache's row-range staging pair, before the warm (the prefill fit and budgets see it)
         info_kv = open_kv_staging(m, states)
-    info = {"seg": seg, "max_ctx": m.max_ctx, "lanes": m.lanes, "before": snap(m.mesh), "constants": consts}
+    info = {"seg": seg, "max_ctx": m.max_ctx, "lanes": m.lanes, "before": snap(m.mesh), "constants": consts,
+            "table_kept": keep}
     if rollback:
         info["kv_staging"] = info_kv
     try:  # N33: the form-seg warm with the table released is the fit proof of the fixed segment
@@ -526,12 +564,13 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     except RuntimeError as e:
         if "Out of Memory" not in str(e):
             raise
+        how = "resident (kept in place)" if keep["kept"] else "released"
         raise RuntimeError(f"nc95: prefill segment {seg} does not fit at max_ctx {m.max_ctx} x {m.lanes} lane(s): the "
-                           f"serving warm ran out of DRAM with the embedding table released ({snap(m.mesh)}). "
+                           f"serving warm ran out of DRAM with the embedding table {how} ({snap(m.mesh)}). "
                            "Override: NC95_PREFILL_SEG=<rows> / auto") from e
     info["after_prefill"] = snap(m.mesh)
     info["dram_after_prefill_warm"] = R.dram_view(m.mesh)
-    if emb is not None:
+    if emb is not None and not keep["kept"]:
         place_embedding(m, info)
     t1 = time.time()
     flat = []
@@ -561,12 +600,18 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     info["after"] = snap(m.mesh)
     b, e = info["before"], info["after"]
     info["programs"] = e["entries"] - b["entries"]
-    tbl = info.get("emb_table_gb", 0.0) * 1e9  # (the table was released before "before" and placed after the warm)
+    # (the table was released before "before" and placed after the warm; kept: it was in both)
+    tbl = 0.0 if keep["kept"] else info.get("emb_table_gb", 0.0) * 1e9
     info["program_dram_mb"] = round((e["dram_bytes"] - b["dram_bytes"] - tbl) / 1e6, 2)
     info["program_l1_small_kb"] = round((e["l1_small_bytes"] - b["l1_small_bytes"]) / 1e3, 2)
     dv = R.dram_view(m.mesh)
     info["dram_free_gb"], info["dram_largest_free_gb"] = round(dv["free_gb"], 4), round(dv["largest_free_gb"], 4)
-    if emb is not None:  # the decode warm's binaries: still merging?
+    v1 = None
+    if emb is not None and keep["kept"]:  # N38: no move, no released view; both budgets are the resident one
+        info["emb_moved_end"] = False
+        m._budget_mb = (M.PREFILL_SEG_FRAC * dv["largest_free_gb"] * 1e3,) * 2
+        info["budget_mb"] = [round(x, 1) for x in m._budget_mb]
+    elif emb is not None:  # the decode warm's binaries: still merging?
         emb.release()
         v1 = R.dram_view(m.mesh)
         emb.upload()
@@ -590,7 +635,8 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             m.serving = None
         info["record_s"] = round(time.time() - t3, 2)
         info["record_trace_mb"] = round(RS.region_mb(m.mesh)[0], 2)
-    prefill_margin(m, seg, info, v1 if emb is not None else None)
+    keep["largest_after_gb"] = round(R.dram_view(m.mesh)["largest_free_gb"], 4)
+    prefill_margin(m, seg, info, v1)
     if forbid:
         m.mesh.set_program_cache_misses_allowed(False)
     info["forbidden"] = bool(forbid)

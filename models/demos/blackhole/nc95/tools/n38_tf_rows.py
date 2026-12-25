@@ -123,6 +123,60 @@ def timing(a, m, st, cp, toks, a0, out):
         out["blocks"][f"rows{r}"]["per_step"] = per_step  # the drawn (rows 1) / greedy (rows 3) tokens: arm comparisons
 
 
+def profile(a, m, st, cp, toks, a0, out):
+    """--mode prof (TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1
+    TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000): the same token path as timing; per block (rows 1 sampled, rows 3
+    greedy) --prof-warm traced steps, then --prof-steps measured steps, each one replay read back alone: raw per-program
+    rows [chip, start, end, kernel ns, cores, label id] with dp11_profile's labels (op, component, site, layer,
+    kind, unit) -> n38_prof_analyze.py."""
+    from models.demos.blackhole.nc95.tools.dp11_profile import Labeler, by_exec, pack
+    from models.demos.blackhole.nc95.tools.n4_profile import read_programs
+    from models.demos.blackhole.nc95.tt import expert_cache as EC
+    from models.demos.blackhole.nc95.tt.decode import Decoder
+    from models.demos.blackhole.nc95.tt.sampling import SamplingParams
+
+    mesh = m.mesh
+    kinds = {bi: f"{L['kind']}+{L['ffn']}" for bi, L in m.layers.items()}
+    out["layers"] = {str(k): v for k, v in kinds.items()}
+    if cp is not None:
+        blocks = EC.moe_blocks(m.d.blocks)
+        out["cached_blocks"] = sorted(blocks[o] for o in cp.layers)
+    for bi, L in m.layers.items():
+        if L["kind"] == "gdp":
+            L["mixer"].alloc_verify(st["layers"][bi], 3)
+    dec = {r: Decoder(m, st, rows=r) for r in (1, 3)}
+    prm = SamplingParams(**SAMPLED)
+    m.prefill(toks[:a0], st)
+    pos, labels = a0, {}
+    out["prof"] = {}
+    with Labeler(kinds) as lab:
+        for r in (1, 3):
+            d = dec[r]
+            lab.active = True
+            read_programs(mesh)
+            stable, n = 0, 0
+            while stable < a.prof_warm:  # captures labelled; until a.prof_warm replays in a row with no new trace
+                had = len(d.traces)
+                d.step(toks[pos:pos + r], pos, params=prm if r == 1 else None)
+                pos += r
+                n += 1
+                read_programs(mesh)
+                stable = stable + 1 if len(d.traces) == had else 0
+                assert n < a.prof_warm + 40, "no steady traced step"
+            lab.active = False
+            res = []
+            for _ in range(a.prof_steps):
+                had = len(d.traces)
+                d.step(toks[pos:pos + r], pos, params=prm if r == 1 else None)
+                pos += r
+                rows = read_programs(mesh)
+                res.append({"pos": pos - r, "replay": len(d.traces) == had, "execs": len(by_exec(rows)),
+                            "programs": pack(rows, lab, labels)})
+                print(f"rows{r} step", res[-1]["pos"], res[-1]["replay"], res[-1]["execs"], len(rows), flush=True)
+            out["prof"][f"rows{r}"] = {"warm": n, "steps": res}
+    out["labels"] = [list(k) for k, _ in sorted(labels.items(), key=lambda kv: kv[1])]
+
+
 def logits(a, m, st, cp, C, P, out):
     from models.demos.blackhole.nc95.tt import runtime as RT
     from models.demos.blackhole.nc95.tt.decode import Decoder
@@ -202,12 +256,14 @@ def score(a, C):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["timing", "logits", "score"], required=True)
+    ap.add_argument("--mode", choices=["timing", "prof", "logits", "score"], required=True)
     ap.add_argument("--dir", required=True, help="n43_oracle.py's output directory (corpus.json, hiddens)")
     ap.add_argument("--seq", default="ifb195", help="timing: the sequence (prefill to its first reply row)")
     ap.add_argument("--steps1", type=int, default=320)
     ap.add_argument("--steps3", type=int, default=320)
     ap.add_argument("--passes", nargs="+", default=[])
+    ap.add_argument("--prof-warm", type=int, default=4, help="prof: replays in a row before measuring")
+    ap.add_argument("--prof-steps", type=int, default=3, help="prof: measured steps per block")
     ap.add_argument("--max-ctx", type=int, default=0)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--blocks", type=int, nargs="*", help="block subset (simulator check of the tool only)")
@@ -247,10 +303,10 @@ def main():
         out["dram_open"] = RT.dram_view(mesh)
         st = m.new_state(mtp=False)
         e0 = int(mesh.num_program_cache_entries())
-        if a.mode == "timing":
+        if a.mode in ("timing", "prof"):
             toks = C[a.seq]["tokens"]
             a0 = C[a.seq]["rows"][0][0]
-            timing(a, m, st, cp, toks, a0, out)
+            (timing if a.mode == "timing" else profile)(a, m, st, cp, toks, a0, out)
         else:
             logits(a, m, st, cp, C, P, out)
         out["programs_compiled_after_open"] = int(mesh.num_program_cache_entries()) - e0

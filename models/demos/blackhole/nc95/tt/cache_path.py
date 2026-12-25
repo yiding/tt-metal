@@ -333,6 +333,9 @@ class CachePath:
                 if missing:
                     raise ValueError(f"expert cache: cached layers {missing} hold full weights with streaming on")
                 self.streamer = ST.Streamer(self.mesh, self.tp, images, sorted(self.layers), 1 if cqs > 1 else 0)
+                from models.demos.blackhole.nc95.tt import runtime as RT
+
+                RT.on_close(self.mesh, self.close)  # fence + release the pinned host tensors before the mesh closes
             self.manager.tail_cq = 1 if cqs > 1 else None
             self.replayer.pass_hooks.append(self._replay_boundary)
         self.set_cut_host(cut_host_from_env())

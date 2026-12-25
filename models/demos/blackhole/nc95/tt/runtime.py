@@ -139,9 +139,23 @@ def open_mesh(tp_size: int, l1_small_size: int = 24576, trace_region_size: int =
     return mesh
 
 
+_PRE_CLOSE: dict[int, list] = {}
+
+
+def on_close(mesh, fn) -> None:
+    """Run ``fn()`` in :func:`close_mesh` before the mesh closes (N38 S5: the expert cache's stream fences its cq 1
+    uploads and releases their pinned host tensors while the queues are alive)."""
+    _PRE_CLOSE.setdefault(id(mesh), []).append(fn)
+
+
 def close_mesh(mesh) -> None:
     import ttnn
 
+    for fn in _PRE_CLOSE.pop(id(mesh), []):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 -- closing anyway
+            print(f"close_mesh: pre-close hook failed: {e!r}", flush=True)
     ttnn.close_mesh_device(mesh)
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 

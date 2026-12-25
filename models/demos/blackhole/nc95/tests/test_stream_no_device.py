@@ -95,3 +95,93 @@ def test_buffer_bytes_match_the_ledger():
     per_card = ST.STREAM_BUFFERS * sum(BH.matrix_layout(k).image_bytes for k in ST.KINDS)
     assert ST.STREAM_BUFFERS == EC.STREAM_BUFFERS
     assert per_card / 1e9 == pytest.approx(EC.STREAM_BUFFERS * EC.LAYER_GB, rel=1e-3)
+
+
+class _Ev:
+    def __init__(self, n):
+        self.n = n
+
+
+def _fake_streamer(monkeypatch, nonblocking, order=(9, 10, 11, 12), breaks=None):
+    """A Streamer without a device: buffers / host tensors are names, ttnn's queue calls are logged."""
+    import ttnn
+
+    log, n = [], [0]
+
+    def copy(host, dev, cq_id=None, blocking=True):
+        log.append(("copy", host, dev, cq_id, blocking))
+
+    def record(mesh, cq_id=0):
+        n[0] += 1
+        log.append(("record", cq_id, n[0]))
+        return _Ev(n[0])
+
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", copy)
+    monkeypatch.setattr(ttnn, "record_event", record)
+    monkeypatch.setattr(ttnn, "wait_for_event", lambda cq, ev: log.append(("wait", cq, ev.n)))
+    monkeypatch.setattr(ttnn, "event_synchronize", lambda ev: log.append(("sync", ev.n)))
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: log.append(("free_t", t)))
+    monkeypatch.setattr(ST, "nonblocking_upload_supported", lambda: True)
+    monkeypatch.setenv(ST.BREAK_ENV, breaks or "")
+    s = ST.Streamer.__new__(ST.Streamer)
+    s.mesh, s.tp, s.cq = object(), 2, 1
+    s.plan = ST.Plan(order)
+    s.buffers = [{k: type("B", (), {"t": f"buf{b}.{k}"})() for k in ST.KINDS} for b in range(2)]
+    s.host = {o: {k: f"host{o}.{k}" for k in ST.KINDS} for o in order}
+    s._init_state(nonblocking)
+    return s, log
+
+
+def _walk(s, order, passes=2):
+    s.prepin()
+    for _ in range(passes):
+        s.begin()
+        for o in order:
+            s.weights(o)
+            s.done(o)
+
+
+def test_nonblocking_walk_equals_the_blocking_one(monkeypatch):
+    """q38fn PU1b: the same records, waits, copies and fences in the same order; only the copies' blocking differs."""
+    order = (9, 10, 11, 12, 13)
+    a, la = _fake_streamer(monkeypatch, False, order)
+    _walk(a, order)
+    b, lb = _fake_streamer(monkeypatch, True, order)
+    _walk(b, order)
+    assert a.nonblocking is False and b.nonblocking is True
+    strip = lambda log: [e[:4] if e[0] == "copy" else e for e in log]  # noqa: E731
+    assert strip(la) == strip(lb)
+    assert all(e[4] is True for e in la if e[0] == "copy") and all(e[4] is False for e in lb if e[0] == "copy")
+
+
+def test_each_pass_ends_with_a_fence_and_close_fences_then_releases(monkeypatch):
+    order = (9, 10, 11)
+    s, log = _fake_streamer(monkeypatch, True, order)
+    _walk(s, order, passes=1)
+    assert log[-1][0] == "sync" and s.fences == 2  # prepin + the pass
+    # every upload's event is waited on by queue 0 before its layer, and each upload into a used buffer waits on cq 1
+    waits0 = [e for e in log if e[0] == "wait" and e[1] == 0]
+    waits1 = [e for e in log if e[0] == "wait" and e[1] == 1]
+    assert len(waits0) == s.uploads and len(waits1) == 1  # pass: 3 uploads (layer 1 stayed), 1 into a used buffer
+    log.clear()
+    s._last_up = _Ev(99)
+    s.close()
+    assert log[0] == ("sync", 99) and s.host == {} and [e[0] for e in log[1:]] == ["free_t"] * 4
+
+
+def test_break_controls_drop_exactly_one_wait(monkeypatch):
+    order = (9, 10, 11, 12)
+    base, lb = _fake_streamer(monkeypatch, True, order)
+    _walk(base, order)
+    up, lu = _fake_streamer(monkeypatch, True, order, breaks="upload")
+    _walk(up, order)
+    fr, lf = _fake_streamer(monkeypatch, True, order, breaks="free")
+    _walk(fr, order)
+    w = lambda log, cq: [e for e in log if e[0] == "wait" and e[1] == cq]  # noqa: E731
+    assert w(lu, 0) == [] and len(w(lu, 1)) == len(w(lb, 1)) > 0
+    assert w(lf, 1) == [] and len(w(lf, 0)) == len(w(lb, 0)) > 0
+
+
+def test_pinned_cache_covers_the_streamed_layers():
+    b = ST.pinned_cache_bytes(14)
+    assert b == 27 << 30 == 16 * 4 * 452_984_832  # 14 layers + 2 margin, both cards, w1 + w2

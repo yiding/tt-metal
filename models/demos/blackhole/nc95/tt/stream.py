@@ -17,6 +17,20 @@ every layer, so the cached layers' full weights stream through two full-layer ba
 - A buffer that already holds the layer (<= 2 cached layers, or a repeat) is not uploaded again.
 
 Bitwise: the buffers hold the resident layout's bytes, so the grouped experts compute what the resident layer does.
+
+Uploads (q38fn PU1b, ``qwen38_flash_next/ttnn/stream_upload.py``; note ``2026-12-09 - q38fn prefill upload overlap``):
+a > 32 MB ``copy_host_to_device_tensor`` pins the host shard and, blocking, holds the host (and the mesh lock both
+queues share) for the whole transfer; so the cq 1 writes are ``blocking=False`` (``NC95_EXPERT_CACHE_STREAM_ASYNC``,
+default on; a ttnn without ``blocking=`` keeps blocking writes, one log line). The events order the device exactly as
+with blocking writes (the same calls in the same order, tests). The host tensors are this object's for the process
+(pinned once: the open pre-pins every layer, ~80 ms each, so the first prompt does not pay it; the pinned cache limit
+``TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES`` must cover ``host_bytes()``, see :func:`pinned_cache_bytes`). A cq 1
+fence (host waits for the last upload) ends each pass and :meth:`close`, which then releases the host tensors while
+the queues are alive (q38fn: a pin's barrier event drained after the mesh closed aborts with ``cq_id 1 is out of
+range``); ``runtime.close_mesh`` runs the cache's close first.
+
+``NC95_EXPERT_CACHE_STREAM_BREAK`` (sensitivity control only, q38fn PU1_BREAK): ``upload`` drops queue 0's wait for a
+layer's upload, ``free`` drops an upload's wait for the buffer's last reader; a check must see the output change.
 """
 
 from __future__ import annotations
@@ -29,6 +43,52 @@ import numpy as np
 
 KINDS = ("w1", "w2")
 STREAM_BUFFERS = 2
+ASYNC_ENV = "NC95_EXPERT_CACHE_STREAM_ASYNC"  # 1 (default): cq 1 uploads blocking=False; 0: blocking writes
+BREAK_ENV = "NC95_EXPERT_CACHE_STREAM_BREAK"  # sensitivity control: "upload" | "free" (drops that wait)
+_LOGGED: list = []
+
+
+def async_from_env(environ=None) -> bool:
+    v = (os.environ if environ is None else environ).get(ASYNC_ENV, "1").strip().lower()
+    if v in ("1", "on", "true", ""):
+        return True
+    if v in ("0", "off", "false"):
+        return False
+    raise ValueError(f"{ASYNC_ENV} must be 0 or 1, got {v!r}")
+
+
+def break_from_env(environ=None) -> str | None:
+    v = (os.environ if environ is None else environ).get(BREAK_ENV, "").strip().lower()
+    if v in ("", "0", "none"):
+        return None
+    if v not in ("upload", "free"):
+        raise ValueError(f"{BREAK_ENV} must be upload or free, got {v!r}")
+    return v
+
+
+def nonblocking_upload_supported() -> bool:
+    """q38fn ``nonblocking_upload_supported``: the loaded ttnn's ``copy_host_to_device_tensor`` takes ``blocking=``."""
+    import ttnn
+
+    fn = getattr(getattr(getattr(ttnn, "_ttnn", None), "operations", None), "core", None)
+    fn = getattr(fn, "copy_host_to_device_tensor", None)
+    ok = "blocking" in (getattr(fn, "__doc__", None) or "").split("\n", 1)[0]
+    if not ok and not _LOGGED:
+        _LOGGED.append(True)
+        from loguru import logger
+
+        logger.info("nc95: this ttnn's copy_host_to_device_tensor has no blocking= argument; streamed uploads block")
+    return ok
+
+
+def pinned_cache_bytes(cached_layers: int, margin_layers: int = 2) -> int:
+    """TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES for ``cached_layers`` streamed layers (both cards' host images of w1
+    and w2) plus a margin, rounded up to a GiB (q38fn qwen38_pinned_cache.sh's rule). 14 layers: 27 GiB."""
+    from models.demos.blackhole.nc95.tt import banked_host as BH
+
+    per_layer = 2 * sum(BH.matrix_layout(k).image_bytes for k in KINDS)
+    n = (cached_layers + margin_layers) * per_layer
+    return -(-n // (1 << 30)) << 30
 
 
 def host_image(tp: int, lay):
@@ -99,7 +159,8 @@ class Streamer:
     """The device side of :class:`Plan` (see the module docstring). ``images``: ``cache_manager.Images`` of the cached
     layers; ``order``: their ordinals in forward order; ``upload_cq``: 1 with two CQs, else 0."""
 
-    def __init__(self, mesh, tp: int, images, order, upload_cq: int, threads: int = 8) -> None:
+    def __init__(self, mesh, tp: int, images, order, upload_cq: int, threads: int = 8, *, nonblocking=None,
+                 prepin: bool = True) -> None:
         from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
         self.mesh, self.tp, self.images, self.cq = mesh, int(tp), images, int(upload_cq)
@@ -121,10 +182,55 @@ class Streamer:
                     jobs.append((o, k, d, views[d]))
         with ThreadPoolExecutor(threads) as pool:
             list(pool.map(self._read, jobs))
+        self._init_state(nonblocking)
+        if prepin:
+            self.prepin()
+
+    def _init_state(self, nonblocking=None) -> None:
         self._up_ev: dict[int, object] = {}
         self._free_ev: list = [None] * STREAM_BUFFERS
+        self._last_up = None  # the last cq 1 upload event not yet fenced
         self.uploads = 0
         self.passes = 0
+        self.fences = 0
+        self.upload_host_ns = 0  # host time inside the upload calls (all passes)
+        self.pass_upload_ms: list[float] = []  # per pass
+        self._pass_ns = 0
+        self.breaks = break_from_env()
+        if nonblocking is None:
+            nonblocking = async_from_env()
+        self.nonblocking = bool(nonblocking) and self.cq != 0 and nonblocking_upload_supported()
+
+    def _copy(self, host, dev) -> None:
+        import time
+
+        import ttnn
+
+        t0 = time.perf_counter_ns()
+        if self.nonblocking:
+            ttnn.copy_host_to_device_tensor(host, dev, cq_id=self.cq, blocking=False)
+        else:
+            ttnn.copy_host_to_device_tensor(host, dev, cq_id=self.cq)
+        dt = time.perf_counter_ns() - t0
+        self.upload_host_ns += dt
+        self._pass_ns += dt
+
+    def prepin(self) -> None:
+        """Upload every streamed layer once at the open (pins its host tensors: ~80 ms each the first time), in order
+        into buffer j % 2 on the upload queue (nothing reads the buffers yet), then fence. The buffers end up holding
+        the last two layers (the plan knows)."""
+        import ttnn
+
+        p = self.plan
+        for j, o in enumerate(p.order):
+            for k in KINDS:
+                self._copy(self.host[o][k], self.buffers[j % STREAM_BUFFERS][k].t)
+            p.owner[j % STREAM_BUFFERS], p.used[j % STREAM_BUFFERS] = o, False
+        if p.order and self.cq != 0:
+            self._last_up = ttnn.record_event(self.mesh, cq_id=self.cq)
+        self.fence()
+        self.prepin_ms = self.upload_host_ns / 1e6
+        self.upload_host_ns, self._pass_ns = 0, 0
 
     def _read(self, job) -> None:
         o, k, d, view = job
@@ -154,23 +260,35 @@ class Streamer:
         for act in self.plan.log[start:]:
             if act[0] == "upload":
                 _, j, b, wait_free = act
-                if two and wait_free and self._free_ev[b] is not None:
+                if two and wait_free and self._free_ev[b] is not None and self.breaks != "free":
                     ttnn.wait_for_event(self.cq, self._free_ev[b])
                 o = self.plan.order[j]
                 for k in KINDS:
-                    ttnn.copy_host_to_device_tensor(self.host[o][k], self.buffers[b][k].t, cq_id=self.cq)
+                    self._copy(self.host[o][k], self.buffers[b][k].t)
                 self._up_ev[j] = ttnn.record_event(self.mesh, cq_id=self.cq) if two else None
+                self._last_up = self._up_ev[j] if two else self._last_up
                 self.uploads += 1
             elif act[0] == "wait_upload":
                 ev = self._up_ev.pop(act[1], None)
-                if ev is not None:
+                if ev is not None and self.breaks != "upload":
                     ttnn.wait_for_event(0, ev)
             elif act[0] == "free":
                 self._free_ev[act[1]] = ttnn.record_event(self.mesh, cq_id=0) if two else None
         del self.plan.log[:]
 
+    def fence(self) -> None:
+        """Host waits until the upload queue has passed every upload so far (a failed transfer surfaces here)."""
+        import ttnn
+
+        ev, self._last_up = self._last_up, None
+        if ev is not None:
+            ttnn.event_synchronize(ev)
+            self.fences += 1
+
     def begin(self) -> None:
+        self.fence()  # a pass that ended by an exception may have left uploads unfenced
         self.passes += 1
+        self._pass_ns = 0
         self.plan.begin()
         self._apply(0)
 
@@ -182,16 +300,28 @@ class Streamer:
     def done(self, ordinal: int) -> None:
         self.plan.done(ordinal)
         self._apply(0)
+        if self.plan.pos[ordinal] == len(self.plan.order) - 1:  # the pass's last streamed layer: the cq 1 fence
+            self.fence()
+            self.pass_upload_ms.append(self._pass_ns / 1e6)
 
     def summary(self) -> dict:
+        last = self.pass_upload_ms[-8:]
         return {"buffers_gb_per_card": round(self.bytes_per_card() / 1e9, 3), "host_gb": round(self.host_bytes() / 1e9, 2),
-                "uploads": self.uploads, "passes": self.passes, "upload_cq": self.cq}
+                "uploads": self.uploads, "passes": self.passes, "upload_cq": self.cq, "nonblocking": self.nonblocking,
+                "fences": self.fences, "prepin_ms": round(getattr(self, "prepin_ms", 0.0), 1),
+                "upload_host_ms": round(self.upload_host_ns / 1e6, 2), "pass_upload_host_ms": [round(x, 2) for x in last],
+                "breaks": self.breaks}
 
     def close(self) -> None:
+        """Fence, release the host tensors (their pins drain completed events while the queues are alive), then the
+        buffers; even if the fence raises."""
         import ttnn
 
-        for pair in self.buffers:
-            for k in KINDS:
-                ttnn.deallocate(pair[k].t)
-        self.buffers = []
-        self.host = {}
+        try:
+            self.fence()
+        finally:
+            self.host = {}
+            for pair in self.buffers:
+                for k in KINDS:
+                    ttnn.deallocate(pair[k].t)
+            self.buffers = []

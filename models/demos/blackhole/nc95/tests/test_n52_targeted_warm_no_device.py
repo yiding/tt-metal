@@ -109,3 +109,64 @@ def test_blocks_none_is_the_served_path():
     sig = inspect.signature(DS.DSALayer.prefill_select)
     assert sig.parameters["blocks"].default is None
     assert range(0, 4096, 1024)[:None] == range(0, 4096, 1024)  # the served loop is unchanged
+
+
+# ------------------------------------------------------------------------------------------- the card tool's main()
+@pytest.mark.parametrize("lanes", [1, 2])
+def test_warm_proof_main_runs_for_one_and_two_lanes(lanes, tmp_path, monkeypatch):
+    """tools/n52_warm_proof.main() itself (not a copy of its steps; wp job A died in a LaneDriver at 1 lane): the open
+    goes through the server's backend with the tool's lane count, the targeted warm runs in the open, today's full
+    warm after it, then the prefill sequences on every lane's state; PASS with no new entries"""
+    import json
+    import sys
+
+    from models.demos.blackhole.nc95.tools import n52_warm_proof as WP
+    from models.demos.blackhole.nc95.tools import nc95_vllm as NV
+    from models.demos.blackhole.nc95.tt import model as MD
+    from models.demos.blackhole.nc95.tt import runtime as R
+
+    calls = []
+    mesh = SimpleNamespace(num_program_cache_entries=lambda: 100)
+    monkeypatch.setattr(R, "open_mesh", lambda n, trace_region_size=0: mesh)
+    monkeypatch.setattr(R, "close_mesh", lambda m: calls.append("close"))
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(synchronize_device=lambda m: None))
+
+    class FakeM:
+        def __init__(self, mesh_, max_ctx, load_mtp, load_head, lanes):
+            assert mesh_ is mesh
+            self.max_ctx, self.lanes, self.mtp = max_ctx, lanes, None
+
+        def cache_rows(self):
+            return self.max_ctx
+
+        def reset_state(self, st):
+            st["pos"] = 0
+
+        def prefill(self, toks, st, mtp=False):
+            calls.append(("prefill", st["i"], st["pos"], len(toks)))
+            st["pos"] = len(toks)
+
+    class FakeBackend:
+        def __init__(self, m, lanes_, depth, spec, seg=None, open_serving=True):
+            assert lanes_ == lanes and spec and open_serving
+            self.states = [{"i": i, "pos": 0} for i in range(lanes_)]
+            self.one, self.multi, self.plain = ["spec"] * lanes_, ("multi" if lanes_ > 1 else None), ["plain"]
+            S.warm_dsa_widths(m, self.states[0], 8192, {(32, 2048): 0}, False)  # the open's warm (the tool's spy)
+            self.serving = {"seg": 8192, "forbidden": True, "programs": 7}
+
+    monkeypatch.setattr(MD, "NC95Device", FakeM)
+    monkeypatch.setattr(NV, "NC95DeviceBackend", FakeBackend)
+    monkeypatch.setattr(S, "dsa_combos", lambda m, st, seg: {(32, 2048): 0})
+    monkeypatch.setattr(S, "warm_dsa_widths", lambda m, st, seg, combos, mtp, full=False: calls.append(("warm", full)))
+    tok = tmp_path / "t.json"
+    tok.write_text(json.dumps([{"id": "x", "tokens": list(range(9000))}]))
+    out = tmp_path / "o.json"
+    monkeypatch.setattr(sys, "argv", ["n52_warm_proof", "--max-ctx", "8192", "--lanes", str(lanes), "--tokens",
+                                      str(tok), "--seqs", "1000,4000", "300", "--out", str(out)])
+    assert WP.main() == 0
+    r = json.loads(out.read_text())
+    assert r["ok"] and r["targeted"]["full"] is False
+    assert [c for c in calls if c[0] == "warm"] == [("warm", False), ("warm", True)]  # targeted in the open, then full
+    pf = [c for c in calls if c[0] == "prefill"]
+    assert {c[1] for c in pf} == set(range(lanes)) and pf[0][1:] == (0, 0, 1000) and pf[1][1:] == (0, 1000, 4000)
+    assert calls[-1] == "close"

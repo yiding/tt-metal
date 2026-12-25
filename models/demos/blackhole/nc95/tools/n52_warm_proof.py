@@ -4,7 +4,10 @@
 """N52 option C card proof: the targeted prefill width warm (serving.warm_dsa_widths, the default) leaves the program
 cache able to run every prefill the open promises (q38fn W25's proof: same program count, no miss at real lengths).
 
-One open per configuration (lanes x max_ctx, NC95_KV_PAGED, NC95_DSA_RT_WIDTH as set by the caller):
+One open per configuration (lanes x max_ctx, NC95_KV_PAGED, NC95_DSA_RT_WIDTH as set by the caller), through the
+server's own device backend (tools/nc95_vllm.NC95DeviceBackend: 1 lane = SpecDecoder + Decoder, 2+ lanes = each
+lane's SpecDecoder + the LaneSpecDecoder + Decoder; prefix cache per NC95_VLLM_PREFIX_CACHE, default on, so the
+rollback warm too), so the decode forms warmed are the served ones:
   1. the serving open with the targeted warm (misses forbidden after it): its width-warm wall and program counts
      (entries before / after the targeted width warm, and at the open's end);
   2. today's full width warm (the whole DSA layer per (form, width)) on lane 0's state, misses still forbidden: a
@@ -23,7 +26,7 @@ import argparse
 import json
 import time
 
-from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
+from models.demos.blackhole.nc95.tools.common import load_avg
 
 TOKENS = "/data/q38fn-ws/validation/nc95-n43/tokens_262k.json"
 
@@ -34,6 +37,7 @@ def main():
     ap.add_argument("--max-ctx", type=int, default=262144)
     ap.add_argument("--lanes", type=int, default=1)
     ap.add_argument("--tokens", default=TOKENS)
+    ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--full", action="store_true", help="reference arm: the open runs today's full width warm (its "
                     "program total is the one the targeted open must equal); steps 2 and 3 run the same")
     ap.add_argument("--seqs", nargs="+", default=["4088,249991", "1016,32760,131063"],
@@ -50,9 +54,9 @@ def main():
     from models.demos.blackhole.nc95.tt import runtime as R
 
     mesh = R.open_mesh(2, trace_region_size=R.TRACE_MB << 20)
+    from models.demos.blackhole.nc95.tools import nc95_vllm as NV
+    from models.demos.blackhole.nc95.tt import model as MD
     from models.demos.blackhole.nc95.tt import serving as S
-    from models.demos.blackhole.nc95.tt.lanes import LaneDriver
-    from models.demos.blackhole.nc95.tt.model import NC95Device
 
     ent = lambda: int(mesh.num_program_cache_entries())  # noqa: E731
     toks = json.load(open(a.tokens))[0]["tokens"]
@@ -70,13 +74,15 @@ def main():
         return r
 
     try:
-        m = NC95Device(mesh, max_ctx=a.max_ctx, lanes=a.lanes)
-        drv = LaneDriver(m, spec=True)
+        m = MD.NC95Device(mesh, max_ctx=a.max_ctx, load_mtp=True, load_head=True, lanes=a.lanes)
         S.warm_dsa_widths = spy
         try:
-            info = serve_open(m, drv.states, [drv], out=out)
+            be = NV.NC95DeviceBackend(m, a.lanes, a.depth, True, seg=None, open_serving=True)
         finally:
             S.warm_dsa_widths = wd
+        info = be.serving
+        out["serving"] = info
+        out["decoders"] = sorted({type(d).__name__ for d in list(be.one or []) + [be.multi] + list(be.plain) if d})
         out["open"] = {k: info.get(k) for k in ("open_s", "forms_s", "dsa_s", "dsa_combos", "dsa_widths", "programs",
                                                 "decode_s", "record_s", "rollback_warm_s", "keep_front_warm", "seg",
                                                 "forbidden", "rt_width", "trace_resident", "max_ctx", "lanes")}
@@ -87,7 +93,8 @@ def main():
         assert info.get("forbidden"), "the proof needs misses forbidden after the open"
         assert bool(seen.get("full")) == a.full, ("the open's width warm is not the arm's", seen)
         # 2. today's full width warm, misses forbidden
-        st0, seg = drv.states[0], info["seg"]
+        states = be.states
+        st0, seg = states[0], info["seg"]
         mtp = "mtp" in st0 and m.mtp is not None
         e0, t0, err = ent(), time.time(), None
         try:
@@ -104,7 +111,7 @@ def main():
         cap = m.cache_rows()
         out["prefills"] = []
         for seq in a.seqs:
-            for l, st in enumerate(drv.states):
+            for l, st in enumerate(states):
                 m.reset_state(st)
                 base = 1000 * l
                 lens = [min(int(n) - 37 * l, cap - 64) for n in seq.split(",")]
@@ -126,7 +133,7 @@ def main():
         fa = out["full_after"]
         out["proof"] = {"no_miss_full_warm": fa["error"] is None and fa["new_entries"] == 0,
                         "no_miss_prefills": all(r["error"] is None and r["new_entries"] == 0 for r in out["prefills"]),
-                        "prefills_ran": len(out["prefills"]) >= len(drv.states)}
+                        "prefills_ran": len(out["prefills"]) >= len(states)}
         out["ok"] = all(out["proof"].values())
     finally:
         R.close_mesh(mesh)

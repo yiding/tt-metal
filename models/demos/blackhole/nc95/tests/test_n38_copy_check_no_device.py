@@ -20,8 +20,9 @@ def _arm(arm, ids=(1, 2, 3), kv=("a",), gdp=(("g",),), mode=None, start=0, bids=
     out = {"arm": arm, "source": src}
     if arm != "none":
         out["branch"] = {"ids": list(bids), "steps": [1], "prefix": {"mode": mode or arm, "start": start, "drafter": drafter},
-                         "rows_at": 8192, "kv": {"kv": [["r"]], "drafter_last": ["d1"]},
-                         "src_kv": {"kv": [["r" if rows_same else "x"]], "drafter_last": ["d0" if drafter_differs else "d1"]}}
+                         "rows_at": 8192, "kv": {"kv": [[0, 0, "r", "r"]], "drafter_last": ["d1"], "small": ["s"]},
+                         "src_kv": {"kv": [[0, 0, "r" if rows_same else "x", "r"]],
+                                    "drafter_last": ["d0" if drafter_differs else "d1"]}}
     return out
 
 
@@ -106,3 +107,44 @@ def test_the_drafter_row_may_differ_only_when_rewritten():
     assert not bad["ok"]
     bad = CC.compare(_res(drafter_differs=True, drafter="rewrite", rows_same=False), "on")["copy_rows_equal_source"]
     assert not bad["ok"]
+
+
+def _saved():
+    import json
+    import pathlib
+
+    return json.load(open(pathlib.Path(__file__).with_name("n38_copy_check_r1.json")))
+
+
+def test_saved_run1_copy_branch_rows_equal_the_cold_branch():
+    """the cards' run 1 digests (c_off_strict: copy at the 8192 grid, cold read to S's end; c_off_on: both at S's end):
+    the copy branch's rows below its start equal the cold branch's"""
+    for job, want_rows, want_n in (("c_off_strict", 8192, 72), ("c_off_on", 8392, 81)):
+        r = _saved()[job]
+        chk = CC.branch_rows_check(r["copy"], r["cold"])
+        assert chk == {"ok": True, "rows": want_rows, "digests": want_n}, (job, chk)
+        assert r["copy"]["ids"] == r["cold"]["ids"]
+
+
+def test_saved_run1_copy_differs_from_the_source_only_in_the_rewritten_drafter_chunk():
+    """c_off_on (drafter "rewrite"): vs the source, the one differing digest is the drafter state's (the last) chunk
+    holding row start-1 (run 1 digested that chunk whole); c_off_strict (drafter "ok"): none differs"""
+    r = _saved()
+    on = r["c_off_on"]["copy"]
+    assert on["prefix"]["drafter"] == "rewrite"
+    diff = [x[:2] for x, y in zip(on["kv"]["kv"], on["src_kv"]["kv"]) if x != y]
+    nst = max(x[1] for x in on["kv"]["kv"]) + 1
+    assert diff == [[8192, nst - 1]], diff
+    st = r["c_off_strict"]["copy"]
+    assert st["prefix"]["drafter"] == "ok" and st["kv"]["kv"] == st["src_kv"]["kv"]
+
+
+def test_a_copy_branch_unlike_the_cold_one_fails():
+    r = _saved()["c_off_on"]
+    bad = copy.deepcopy(r["copy"])
+    bad["kv"]["kv"][3][2] = "0" * 16
+    assert not CC.branch_rows_check(bad, r["cold"])["ok"]
+    r = _saved()["c_off_strict"]
+    bad = copy.deepcopy(r["copy"])
+    bad["kv"]["kv"][-1][3] = "0" * 16
+    assert not CC.branch_rows_check(bad, r["cold"])["ok"]

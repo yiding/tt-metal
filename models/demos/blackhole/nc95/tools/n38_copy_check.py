@@ -28,6 +28,7 @@ Checked (bitwise; ids and every lane-0 row the decode wrote):
            cold: the same tokens prefilled cold: equal where prefill is row-exact, reported). The MTP drafter's row
            start-1 is compared apart: a copy with drafter "rewrite" rewrites it for the branch's own next token (N34),
            so it must differ only there (c_off_on, 12-25: the one differing chunk / state was exactly this row's).
+  cold     copy vs cold branch rows below the copy's start: equal (gated in both modes; coordinator 12-25)
   branch   copy vs cold: the branch's ids (gate under strict, where a restored prefill is bitwise the cold one; under
            "on" reported: the drafter row rewrite is held to N34's tolerance, as every host / lane restore).
   decision the copy arm's prefill decision is "copy" (start = 8192 under strict, S's end under on); cold's is "cold".
@@ -85,7 +86,8 @@ def kv_digest(ops, lane: int, rows: int) -> dict:
 
     img = ops.save_kv(lane, rows)
     pl = img.tensors
-    out = {"rows": int(img.rows), "kv": [], "small": [_digest(t) for t in pl.small], "drafter_last": None}
+    out = {"rows": int(img.rows), "chunk": int(pl.chunk), "kv": [], "small": [_digest(t) for t in pl.small],
+           "drafter_last": None}
     for kv_h, ik_h, lo, n in pl.chunks:
         live = min(int(n), rows - int(lo))
         kv, ik = ttnn.to_torch(kv_h), ttnn.to_torch(ik_h)
@@ -191,6 +193,28 @@ def run_arm(be, m, a, arm, S, B) -> dict:
     return out
 
 
+def rows_below(d: dict, start: int) -> list:
+    """the digests of the whole chunks of rows below `start` (entries [first row, state, kv, ik])"""
+    c = int(d.get("chunk") or 1024)
+    return [x for x in d["kv"] if x[0] + c <= start]
+
+
+def branch_rows_check(cp: dict, cd: dict) -> dict:
+    """the copy branch's rows below its start == the cold branch's (gated in both modes): read at the same rows, every
+    digest (the drafter's row start-1 included: both hold the branch's own next token) and the small K / V; read at
+    different rows (strict: the copy's start is the 8192 grid, the cold branch is read to S's end), the whole chunks
+    below the start"""
+    st = int(cp["rows_at"])
+    if int(cd["rows_at"]) == st:
+        ok = (cp["kv"]["kv"] == cd["kv"]["kv"] and cp["kv"].get("drafter_last") == cd["kv"].get("drafter_last")
+              and cp["kv"]["small"] == cd["kv"]["small"])
+        n = len(cp["kv"]["kv"])
+    else:
+        a, b = rows_below(cp["kv"], st), rows_below(cd["kv"], st)
+        ok, n = bool(a) and a == b, len(a)
+    return {"ok": ok, "rows": st, "digests": n}
+
+
 def compare(res: dict, mode: str) -> dict:
     """the checks of the module doc; mode: the prefix cache's (strict gates the branch ids)"""
     by = {r["arm"]: r for r in res}
@@ -214,6 +238,7 @@ def compare(res: dict, mode: str) -> dict:
                                      and (dr_same or cp["prefix"].get("drafter") == "rewrite"),
                                      "rows": cp["rows_at"], "drafter_last_same": dr_same,
                                      "drafter": cp["prefix"].get("drafter")}
+    chk["copy_rows_equal_cold"] = branch_rows_check(cp, cd)
     first = next((i for i, (x, y) in enumerate(zip(cp["ids"], cd["ids"])) if x != y), None)
     chk["branch_ids"] = {"ok": cp["ids"] == cd["ids"] or mode != "strict", "same": cp["ids"] == cd["ids"],
                          "first_diff": first, "gated": mode == "strict"}

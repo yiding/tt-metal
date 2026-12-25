@@ -132,8 +132,11 @@ WARM_BLOCKS = 1  # N52 targeted warm: row blocks of a (form, width) pass run per
 def warm_dsa_widths(m, st, seg: int, combos, mtp: bool, full: bool = False):
     """every (form F, key width W) of the select path (dsa_combos). Targeted (default; q38fn W25's design): per form,
     the DSA layers' projections once, then per width only the width-dependent part, `prefill_select(..., blocks=
-    WARM_BLOCKS)`: the IK slice (non-paged), the row-block slices of qi / wts / qh at the width's block rows,
-    indexer_score_dsa, topk_large_indices, sparse_sdpa (its stage rows follow W) and o_unpack, for one row block.
+    WARM_BLOCKS, warm_rb=...)`: the IK slice (non-paged), indexer_score_dsa, topk_large_indices, sparse_sdpa (its
+    stage rows follow W) and o_unpack for one row block, plus the qi / wts / qh row slices of every row block once per
+    (form, block size) (slice keys on its start / end: wp D, 12-25). Ops in the block loop whose key does not hold r0:
+    indexer_score_dsa (chunk_start_idx excluded), topk_large_indices (valid_length value excluded), sparse_sdpa
+    (kv_valid_rows excluded), o_unpack / page_rows.translate (r0 / ids in runtime args; generic_op hashes no values).
     Every other program of the pass (cache write, q_pack, wo, all-reduce) does not depend on W: each form's whole layer
     runs once, at its first width. full=True: today's warm (the whole layer per combo), kept
     for the program-set test."""
@@ -169,8 +172,9 @@ def warm_dsa_widths(m, st, seg: int, combos, mtp: bool, full: bool = False):
             q, k, v, qi, ki, wts = L.project(x)
             for t in (k, v, ki):
                 ttnn.deallocate(t)
+            done = set()  # the block sizes whose row slices ran (the whole layer at widths[0] ran its own)
             for W, a in widths[1:]:
-                L.prefill_select(q, qi, wts, ls, PrefillPos(a, F, gran), blocks=WARM_BLOCKS)
+                L.prefill_select(q, qi, wts, ls, PrefillPos(a, F, gran), blocks=WARM_BLOCKS, warm_rb=done)
             for t in (q, qi, wts):
                 ttnn.deallocate(t)
         ttnn.deallocate(x)

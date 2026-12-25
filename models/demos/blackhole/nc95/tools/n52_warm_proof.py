@@ -15,6 +15,9 @@ rollback warm too), so the decode forms warmed are the served ones:
   3. real prefills with misses forbidden: per lane a cold prefill then continuations at the given lengths, off the
      8192-row grid (every pass of plan_continue: forms, widths, the paged pool's rows when on). Pass: no miss and the
      entry count unchanged after every prefill.
+  2b. (only when 2 failed) the gap list: the full warm per (form, width) with misses forbidden; each combo that
+     misses records its first missing op, then runs with misses allowed (its new entries), so one run lists every
+     combo with a gap; 3 then runs on the filled cache (prefills beyond the full warm).
 --full: the reference arm (the open runs today's full warm). The open's total ("programs") is printed for comparison with a logged full-warm open of the same configuration
 (e.g. int_gate's 262k open); since 2 proves targeted >= full on the width programs, an equal total proves the sets
 are equal.
@@ -24,11 +27,57 @@ are equal.
 
 import argparse
 import json
+import re
 import time
 
 from models.demos.blackhole.nc95.tools.common import load_avg
 
 TOKENS = "/data/q38fn-ws/validation/nc95-n43/tokens_262k.json"
+
+
+def op_name(err: str) -> str:
+    """the op of a forbidden-miss error ('Device operation "SliceDeviceOperation": program cache miss ...')"""
+    m = re.search(r'Device operation \\?"([A-Za-z0-9_:]+)\\?"', err)
+    return m.group(1) if m else err[:120]
+
+
+def gaps(m, mesh, wd, st, seg, combos, mtp, ent):
+    """every (form, width) of today's full warm one at a time, misses forbidden: a miss records its op (the first
+    one of that combo), then the combo runs again with misses allowed (its new entries: every program it lacked) and
+    misses are forbidden again. Then the whole full warm once more, misses forbidden (0 new entries expected)."""
+    import ttnn
+
+    rows, t0 = [], time.time()
+    for (F, W), a in sorted(combos.items()):
+        e0 = ent()
+        try:
+            wd(m, st, seg, {(F, W): a}, mtp, full=True)
+            ttnn.synchronize_device(mesh)
+            continue
+        except Exception as e:  # noqa: BLE001  (a forbidden miss)
+            op = op_name(repr(e))
+        m.masks.clear()
+        mesh.set_program_cache_misses_allowed(True)
+        try:
+            wd(m, st, seg, {(F, W): a}, mtp, full=True)
+            ttnn.synchronize_device(mesh)
+        finally:
+            mesh.set_program_cache_misses_allowed(False)
+        rows.append({"F": F, "W": W, "a": a, "op": op, "new_entries": ent() - e0})
+    m.reset_state(st)
+    e0, err = ent(), None
+    try:
+        wd(m, st, seg, combos, mtp, full=True)
+        ttnn.synchronize_device(mesh)
+    except Exception as e:  # noqa: BLE001
+        err = repr(e)[:400]
+    m.reset_state(st)
+    ops = {}
+    for r in rows:
+        ops[r["op"]] = ops.get(r["op"], 0) + 1
+    return {"rows": rows, "summary": {"combos_missing": len(rows), "combos": len(combos), "first_miss_ops": ops,
+                                      "new_entries": sum(r["new_entries"] for r in rows), "s": round(time.time() - t0, 2),
+                                      "full_again_new_entries": ent() - e0, "full_again_error": err}}
 
 
 def main():
@@ -107,6 +156,9 @@ def main():
         m.reset_state(st0)
         out["full_after"] = {"new_entries": ent() - e0, "error": err, "s": round(time.time() - t0, 2)}
         print("full warm after targeted", json.dumps(out["full_after"]), flush=True)
+        if err:  # 2b. list every gap: per (form, width), misses forbidden; a miss -> its op, then the combo with misses
+            out["gaps"] = gaps(m, mesh, wd, st0, seg, S.dsa_combos(m, st0, seg), mtp, ent)  # allowed (filled)
+            print("gaps", json.dumps(out["gaps"]["summary"]), flush=True)
         # 3. real prefills (cold + continuations), misses forbidden
         cap = m.cache_rows()
         out["prefills"] = []

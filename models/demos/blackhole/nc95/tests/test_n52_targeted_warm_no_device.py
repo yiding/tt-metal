@@ -34,7 +34,7 @@ class FakeLayer:
         self.log.append((self.name, "project", x.F))
         return ("q", "k", "v", "qi", "ki", "wts")
 
-    def prefill_select(self, q, qi, wts, st, pos, blocks=None):
+    def prefill_select(self, q, qi, wts, st, pos, blocks=None, warm_rb=None):
         self.log.append((self.name, "select", int(pos), blocks))
 
 
@@ -170,3 +170,170 @@ def test_warm_proof_main_runs_for_one_and_two_lanes(lanes, tmp_path, monkeypatch
     pf = [c for c in calls if c[0] == "prefill"]
     assert {c[1] for c in pf} == set(range(lanes)) and pf[0][1:] == (0, 0, 1000) and pf[1][1:] == (0, 1000, 4000)
     assert calls[-1] == "close"
+
+
+# ------------------------------------------------------------- the program set: targeted vs full (wp D, 12-25)
+class _T:
+    """a fake device tensor: shape, layout, dtype (what the op keys below read)"""
+
+    def __init__(self, shape, layout="TILE", dtype="bf16"):
+        self.shape, self.padded_shape, self.layout, self.dtype = tuple(shape), tuple(shape), layout, dtype
+
+    def update_tensor_topology(self, t):
+        pass
+
+    def tensor_topology(self):
+        return None
+
+
+def _keyed_ttnn(progs):
+    """ttnn for tt/dsa.py whose ops add their program-cache key (as the op's compute_program_hash) to `progs`:
+    slice keys on start / end + the input's shape / layout / dtype (slice_device_operation.cpp); indexer_score_dsa
+    without chunk_start_idx; topk_large_indices without the valid_length value; sparse_sdpa without kv_valid_rows"""
+    sh = lambda t: (t.shape, t.layout, t.dtype)  # noqa: E731
+
+    def slice_(t, s, e):
+        progs.add(("slice", tuple(s), tuple(e)) + sh(t))
+        return _T([b - a for a, b in zip(s, e)], t.layout, t.dtype)
+
+    def permute(t, p):
+        progs.add(("permute", tuple(p)) + sh(t))
+        return _T([t.shape[i] for i in p], t.layout, t.dtype)
+
+    def reshape(t, s):
+        progs.add(("reshape", tuple(s)) + sh(t))
+        return _T(s, t.layout, t.dtype)
+
+    def pad(t, p, v):
+        progs.add(("pad", tuple(map(tuple, p))) + sh(t))
+        return _T([d + a + b for d, (a, b) in zip(t.shape, p)], t.layout, t.dtype)
+
+    def score(qib, IK, wb, chunk_start_idx, compute_kernel_config=None, seq_shard_axes=None, **pg):
+        progs.add(("score", sh(qib), sh(IK), sh(wb), "page_table" in pg))
+        W = pg.get("paged_user_rows") or IK.shape[-2]
+        return _T((1, 1, qib.shape[-2], W))
+
+    def topk(sc, k, valid_length=None, **kw):
+        progs.add(("topk", sh(sc), k, tuple(sorted(kw.items()))))
+        return _T((1, 1, sc.shape[-2], k), "RM", "u32")
+
+    def sdpa(qb, kv, idx, hd, kv_l1_stage_rows=None, kv_valid_rows=None, **kw):
+        progs.add(("sdpa", sh(qb), sh(idx), kv_l1_stage_rows))
+        return _T((1, 16, qb.shape[-2], 256), "RM")
+
+    return SimpleNamespace(
+        slice=slice_, permute=permute, reshape=reshape, pad=pad, deallocate=lambda t: None,
+        ROW_MAJOR_LAYOUT="RM", TILE_LAYOUT="TILE", bfloat16="bf16", uint32="u32",
+        experimental=SimpleNamespace(indexer_score_dsa=score, topk_large_indices=topk),
+        transformer=SimpleNamespace(sparse_sdpa=sdpa, SparseKVFormat=SimpleNamespace(BF16="bf16")),
+        to_layout=lambda t, layout: _T(t.shape, layout, t.dtype), concat=lambda ts, dim: ts[0],
+        from_torch=lambda t, **kw: _T(tuple(t.shape)), ReplicateTensorToMesh=lambda mesh: None)
+
+
+def _real_layer(progs, pool):
+    """DSALayer with nc95's per-card dims; prefill_select is the real one, project / _sparse_inputs are keyed fakes"""
+    L = DS.DSALayer.__new__(DS.DSALayer)
+    L.Hq, L.hd, L.ihd, L.ih, L.topk = 8, 256, 128, 4, 2048
+    L.ops = SimpleNamespace(bf16=lambda t: t, mesh=SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=13, y=10)))
+    L._prefill_cks = lambda: (None, None)
+
+    def project(x):
+        F = x.shape[-2]
+        progs.add(("project", F))
+        return (_T((1, 1, F, 8 * 256)), _T((1, 1, F, 256)), _T((1, 1, F, 256)), _T((1, 1, F, 512)),
+                _T((1, 1, F, 128)), _T((1, 1, F, 4)))
+
+    def sparse_inputs(q, st, W, Tp):
+        progs.add(("kv_pack", None if "kvp" in st else W))  # the persistent packed cache when kvp (no W)
+        progs.add(("q_pack", Tp))
+        return _T((1, 1, W, 512), "RM"), _T((1, 16, Tp, 512), "RM")
+
+    def call(x, st, pos, masks, parts=False):  # the int-position select path of DSALayer.__call__ (PREFILL_SELECT 2)
+        q, k, v, qi, ki, wts = project(x)
+        progs.add(("write_cache", x.shape[-2]))
+        o = L.prefill_select(q, qi, wts, st, pos)
+        progs.add(("wo", x.shape[-2]))
+        return o
+
+    L.project, L._sparse_inputs = project, sparse_inputs
+    return L, call
+
+
+def _program_set(monkeypatch, max_ctx, pool, full):
+    from models.demos.blackhole.nc95.tt import fused as FU
+    from models.demos.blackhole.nc95.tt.fused import dsa_glue, page_rows
+
+    progs = set()
+    fk = _keyed_ttnn(progs)
+    monkeypatch.setattr(DS, "ttnn", fk)
+    monkeypatch.setattr(S, "ttnn", SimpleNamespace(from_torch=fk.from_torch, deallocate=fk.deallocate,
+                                                   bfloat16="bf16", TILE_LAYOUT="TILE",
+                                                   ReplicateTensorToMesh=fk.ReplicateTensorToMesh))
+    monkeypatch.setattr(DS, "PREFILL_SELECT", 2)
+    monkeypatch.setattr(DS, "GLUE", True)
+    monkeypatch.setattr(FU, "allocate", lambda shape, dtype, layout, mesh: _T(shape, "TILE"))
+    monkeypatch.setattr(dsa_glue, "o_unpack", lambda o, out, r0, hq: progs.add(("o_unpack", o.shape, hq)))  # r0: rt arg
+    monkeypatch.setattr(page_rows, "translate", lambda idx, pv: progs.add(("translate", idx.shape)) or idx)
+    L, call = _real_layer(progs, pool)
+    if pool:
+        pv = SimpleNamespace(rows=max_ctx, table=_T((1, 64), "RM", "u32"), bs=2048, lane=0,
+                             pool=SimpleNamespace(row=lambda lane, r: r))
+        ls = {"pv": pv, "ikb": _T((1, 1, 2048, 128)), "kvp": _T((1, 1, max_ctx, 512), "RM")}
+    else:
+        ls = {"ik": _T((1, 1, max_ctx, 128)), "kvp": _T((1, 1, max_ctx, 512), "RM")}
+    layer = SimpleNamespace(smax=L.smax, topk=2048)
+    m = SimpleNamespace(layers={3: {"kind": "dsa", "mixer": layer}}, d=SimpleNamespace(dim=8), mesh=None,
+                        masks=SimpleNamespace(clear=lambda: None), mtp=None, cache_rows=lambda: max_ctx)
+    st = {"layers": {3: ls}}
+    combos = S.dsa_combos(m, st, 8192)
+    m.layers[3]["mixer"] = type("Mixer", (), {"__call__": staticmethod(call), "project": staticmethod(L.project),
+                                              "prefill_select": staticmethod(L.prefill_select)})()
+    S.warm_dsa_widths(m, st, 8192, combos, False, full=full)
+    return progs, combos
+
+
+@pytest.mark.parametrize("pool", [False, True])
+@pytest.mark.parametrize("max_ctx", [262144, 131072])  # 262k x 1, 131k x 2 (a lane's rows)
+def test_targeted_warm_makes_the_full_warms_program_set(monkeypatch, max_ctx, pool):
+    """wp D (12-25): the targeted warm ran prefill_select's first row block only, but SliceDeviceOperation keys on
+    slice_start / slice_end (slice_device_operation.cpp:466-468), so the qi / wts / qh row slices of the other blocks
+    were never built. Here the real prefill_select runs under ops that key as the device ops do; the targeted warm's
+    program set must equal the full warm's (every width of every form, the paged pool on and off)."""
+    full, combos = _program_set(monkeypatch, max_ctx, pool, True)
+    targeted, _ = _program_set(monkeypatch, max_ctx, pool, False)
+    assert len(combos) > 20 and any(k[0] == "slice" and k[1][2] > 0 for k in full)  # row blocks past r0 = 0 exist
+    assert full - targeted == set(), sorted(full - targeted)[:5]
+    assert targeted == full
+
+
+def test_warm_proof_gaps_lists_every_combo_with_a_miss(monkeypatch):
+    """tools/n52_warm_proof.gaps: per (form, width) with misses forbidden; each missing combo records its op and is
+    filled with misses allowed; the whole full warm again then has no miss"""
+    import sys
+
+    from models.demos.blackhole.nc95.tools import n52_warm_proof as WP
+
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(synchronize_device=lambda m: None))
+    cache, allowed = {"n": 0, "have": set()}, [False]
+    lack = {(128, 4096): "SliceDeviceOperation", (256, 8192): "SliceDeviceOperation", (512, 8192): "PadDeviceOperation"}
+    mesh = SimpleNamespace(set_program_cache_misses_allowed=lambda v: allowed.__setitem__(0, v))
+
+    def wd(m, st, seg, combos, mtp, full=False):
+        assert full
+        for c in combos:
+            if c in lack and c not in cache["have"]:
+                if not allowed[0]:
+                    raise RuntimeError(f'TT_THROW\ninfo:\nDevice operation "{lack[c]}": program cache miss occurred')
+                cache["have"].add(c)
+                cache["n"] += 3
+
+    m = SimpleNamespace(masks=SimpleNamespace(clear=lambda: None), reset_state=lambda st: None)
+    combos = {(32, 2048): 0, (128, 4096): 2048, (256, 8192): 6144, (512, 8192): 6144, (512, 2048): 0}
+    g = WP.gaps(m, mesh, wd, {}, 8192, combos, False, lambda: cache["n"])
+    assert [(r["F"], r["W"], r["op"], r["new_entries"]) for r in g["rows"]] == [
+        (128, 4096, "SliceDeviceOperation", 3), (256, 8192, "SliceDeviceOperation", 3), (512, 8192, "PadDeviceOperation", 3)]
+    s = g["summary"]
+    assert s["combos_missing"] == 3 and s["new_entries"] == 9 and s["first_miss_ops"] == {"SliceDeviceOperation": 2,
+                                                                                         "PadDeviceOperation": 1}
+    assert s["full_again_new_entries"] == 0 and s["full_again_error"] is None and allowed[0] is False

@@ -57,9 +57,94 @@ def linear_seq(kind, unit):
     return _ORIG_SEQ(kind, unit)
 
 
+_ORIG_FAM = F.family
+_ORIG_GROUP = G.group_of
+# programs DP13 never saw (merged after it): N49's fused AR transport, N43's fused sparse attention per lane and the
+# lane slices / concats around it. Everything DP13 classified keeps DP13's family.
+NEW_SITES = {"line_gather.launch": "ar_gather", "sparse_attend.attend": "dsa_sparse_attend"}
+
+
+def family(op, comp, site, kind):
+    if comp == XIDX_COMP:
+        return "experts_idx"
+    if comp == QO_COMP:
+        return "dsa_qo_rows"
+    if site in NEW_SITES:
+        return NEW_SITES[site]
+    if site == "dsa.<lambda>" and op.endswith("slice"):
+        return "dsa_lane_slice"
+    if site == "dsa.lanes_attend" and op.endswith("concat"):
+        return "dsa_lane_concat"
+    return _ORIG_FAM(op, comp, site, kind)
+
+
+def group_of(fm, name, unit):
+    if fm == "ar_gather":
+        return "AR / CCL" if unit not in G.MTP_UNITS else "MTP layer"
+    return _ORIG_GROUP(fm, name, unit)
+
+
 def install():
-    """dp13_families / groups / gaps look linear_seq up at call time: route weight-named labels through it"""
+    """dp13_families / groups / gaps look linear_seq, family and group_of up at call time: route weight-named labels
+    and the new sites through them"""
     F.linear_seq = linear_seq
+    F.family = family
+    G.group_of = group_of
+
+
+DSA_COMP, AR_COMP, XIDX_COMP, QO_COMP = "dsa.fused", "ar_rows.unshard", "experts_idx.gather", "sparse_attend.rows"
+
+
+def recover_comp(labels, steps, chip_seq=True):
+    """The component field of a label is the outermost nc95 frame outside the drivers (dp11_profile._label); the DP14
+    profile ran with dp14_profile itself outside dp11's driver set, so every label's component reads
+    "dp14_profile.<module>". Second, N49 B1 runs both the AR unshards and the indexed experts (experts_idx with the
+    gather inside, XIDX) through line_gather.launch, so they share one site and one label: per (step, chip, label) a
+    MoE unit's 3 line_gather programs are unshard, experts, unshard; the experts one (the middle, which is also the
+    longest at every point) gets component experts_idx.gather and DP13's experts_idx family. DP13's classifier reads it for one decision only that the site does not settle: a
+    fused.run program is the DSA's score / gather (component dsa.*) or an N39 AR unshard (else). Recovered here from
+    the program order: a fused.run next to a dsa_select.topk program (the score before it, the gather after it) is the
+    DSA's, any other is an unshard. Other labels get component = site (head_sample / samp_ctl / spec_ctl prefixes,
+    the only other component tests, are the same on the site). Returns (labels', steps' programs with label ids
+    remapped)."""
+    ext = []
+    for op, comp, site, layer, kind, path in labels:
+        c = site if str(comp).startswith("dp14_profile") else comp
+        ext.append([op, c, site, layer, kind, path])
+    var = {}
+
+    def variant(li, comp):
+        k = (li, comp)
+        if k not in var:
+            op, _, site, layer, kind, path = ext[li]
+            var[k] = len(ext)
+            ext.append([op, comp, site, layer, kind, path])
+        return var[k]
+
+    out = []
+    for progs in steps:
+        new = [list(p) for p in progs]
+        for chip in {p[0] for p in progs}:
+            idx = sorted((i for i, p in enumerate(progs) if p[0] == chip), key=lambda i: progs[i][1])
+            for j, i in enumerate(idx):
+                li = progs[i][5]
+                if labels[li][2] != "fused.run" or not str(labels[li][1]).startswith("dp14_profile"):
+                    continue
+                nb = [labels[progs[idx[x]][5]][2] for x in (j - 1, j + 1) if 0 <= x < len(idx)]
+                comp = (QO_COMP if "sparse_attend.attend" in nb else DSA_COMP if "dsa_select.topk" in nb
+                        else AR_COMP)
+                new[i][5] = variant(li, comp)
+            by = {}
+            for i in idx:
+                if labels[progs[i][5]][2] == "line_gather.launch":
+                    by.setdefault(progs[i][5], []).append(i)
+            for li, ii in by.items():
+                if len(ii) % 3 == 0 and (labels[li][4] == "-" or "moe" in str(labels[li][4])):
+                    for g in range(0, len(ii), 3):
+                        x = max(ii[g:g + 3], key=lambda i: progs[i][2] - progs[i][1])
+                        new[x][5] = variant(li, XIDX_COMP)
+        out.append(new)
+    return ext, out
 
 
 def named_labels(labels, label_w):
@@ -142,7 +227,10 @@ def point_rows(pt):
 
 
 def analyze_point(pt, labels, label_w, chip, cached):
-    steps = pt["steps"]
+    labels, progs = recover_comp(labels, [st["programs"] for st in pt["steps"]])
+    label_w = list(label_w or [])
+    label_w += [None] * (len(labels) - len(label_w))  # the recovered variants are fused.run programs: no weight
+    steps = [dict(st, programs=p) for st, p in zip(pt["steps"], progs)]
     progs_all = [p for st in steps for p in st["programs"]]
     f = F.clock_scale(progs_all)
     W = int(statistics.mean(statistics.mean(st["pos"]) for st in steps))

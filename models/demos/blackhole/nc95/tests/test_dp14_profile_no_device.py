@@ -259,3 +259,25 @@ def test_arguments_are_checked():
         DP.plan_points(["ctx:5"])
     assert DP.plan_points(["near8k:3", "ctx:1"]) == [("ctx", 1), ("near8k", 3)]
     assert DP.profiler_dram_mb(6000) == pytest.approx(230.4)
+
+
+def test_recover_comp_rules():
+    """run 1's labels carry comp "dp14_profile.<module>": the DSA / AR / experts split is recovered from program order"""
+    DA.install()
+    P = "dp14_profile.<module>"
+    labels = [["ttnn.generic_op", P, "fused.run", 3, "dsa+moe", "-"],  # 0 score / translate / q_rows / o_rows / unshard
+              ["ttnn.experimental.topk_large_indices", P, "dsa_select.topk", 3, "dsa+moe", "-"],  # 1
+              ["ttnn.transformer.sparse_sdpa", P, "sparse_attend.attend", 3, "dsa+moe", "-"],  # 2
+              ["ttnn.generic_op", P, "line_gather.launch", 4, "gdp+moe", "-"],  # 3 unshard, experts, unshard
+              ["ttnn.generic_op", P, "resid.run", 3, "dsa+moe", "-"]]  # 4
+    seq = [(0, 50), (1, 25), (0, 10), (0, 7), (2, 45), (0, 15), (4, 30), (0, 9), (4, 30),
+           (3, 5), (4, 30), (3, 160), (4, 30), (3, 6)]
+    t, progs = 0, []
+    for li, dur in seq:
+        progs.append([0, t, t + dur, dur, 0, li])
+        t += dur + 1
+    lab, out = DA.recover_comp(labels, [progs])
+    fam = [DA.family(*[lab[p[5]][i] for i in (0, 1, 2, 4)]) for p in out[0]]
+    assert fam == ["dsa_scoregather", "dsa_topk", "dsa_scoregather", "dsa_qo_rows", "dsa_sparse_attend", "dsa_qo_rows",
+                   "resid", "ar_unshard", "resid", "ar_gather", "resid", "experts_idx", "resid", "ar_gather"]
+    assert all(not str(lab[p[5]][1]).startswith("dp14_profile") for p in out[0])

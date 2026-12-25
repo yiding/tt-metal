@@ -139,7 +139,12 @@ class Labeler:
         import ttnn
         from ttnn import decorators
 
+        from models.demos.blackhole.nc95.tools import dp11_profile as DP11
         from models.demos.blackhole.nc95.tools.dp11_profile import _label
+
+        # this tool is a driver too: without it the component of every label was "dp14_profile.<module>" (DP14 run 1,
+        # recovered in dp14_analyze.recover_comp)
+        DP11.DRIVERS.add("dp14_profile")
 
         orig, lab, get_id = decorators.FastOperation.__call__, self, ttnn._ttnn.get_device_operation_id
         self._orig = orig

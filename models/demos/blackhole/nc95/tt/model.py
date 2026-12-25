@@ -344,6 +344,8 @@ class NC95Device:
             dsa = [L["mixer"] for L in self.layers.values() if L["kind"] != "gdp"]
             self._dsa_slot = {id(x): i for i, x in enumerate(dsa + ([self.mtp["dsa"]] if self.mtp is not None else []))}
             self._pools = paged.Pools(self.mesh, len(self._dsa_slot), 2 * dsa[0].hd, dsa[0].ihd, pool, self.max_ctx)
+            print(f"nc95 paged: pool open lanes {self.paged_lanes or self.lanes} rows {self.max_ctx} blocks {pool.nblocks} "
+                  f"bs {bs} states {len(self._dsa_slot)} order {self.paged_order}", flush=True)
         P = self._pools
         nl = self.paged_lanes or self.lanes
         if lane is None:

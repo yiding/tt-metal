@@ -29,6 +29,7 @@
 #include "../../kernels/gdp_dm.h"
 #include "cbs.h"
 #include "topk_scan.h"
+#include "route_zone.h"
 
 using namespace mroute;
 
@@ -58,7 +59,10 @@ inline uint64_t core_addr(uint32_t c, uint32_t l1) {
 
 // this core's wu rows 0..T-1 (faces 0-1) to the merge core's cb_wall at tiles [c * G, (c + 1) * G)
 inline void send_wu(uint32_t c) {
+    RZB("r-wr-wuwait")
     CircularBuffer(cb_wu).wait_front(G);
+    RZE
+    RZONE("r-wr-wusend")
     const uint32_t src = CircularBuffer(cb_wu).get_read_ptr();
     const uint32_t dst = CircularBuffer(cb_wall).get_write_ptr() + c * G * fp32_tile_bytes;
     for (uint32_t i = 0; i < G; ++i) {
@@ -73,13 +77,17 @@ inline void send_wu(uint32_t c) {
 }  // namespace
 
 void kernel_main() {
+    RZONE("r-wr-all")
     const uint32_t c = get_arg_val<uint32_t>(4);
     const uint32_t lists = CircularBuffer(cb_lists).get_write_ptr();
     const uint32_t mine = lists + c * list_page_bytes;  // core c's page (the same address on every core)
 
     // local top-k of this core's experts into its page, then (other cores) to the merge core's page c
+    RZB("r-wr-kwait")
     CircularBuffer(cb_keys).wait_front(G);
+    RZE
     {
+        RZONE("r-wr-scan")
         uint32_t* p = reinterpret_cast<uint32_t*>(mine);
         topk_scan<T, KK>(reinterpret_cast<const uint32_t*>(CircularBuffer(cb_keys).get_read_ptr()), 0, G, p,
                          p + T * KK, c * G * 32);
@@ -87,9 +95,11 @@ void kernel_main() {
     }
     CircularBuffer(cb_keys).pop_front(G);
     if (c != 0) {
+        RZB("r-wr-lsend")
         noc_async_write(mine, core_addr(0, mine), 2 * T * KK * 4);
         noc_async_write_barrier();
         noc_semaphore_inc(core_addr(0, get_semaphore(0)), 1);
+        RZE
         send_wu(c);
         noc_semaphore_inc(core_addr(0, get_semaphore(1)), 1);
         noc_async_atomic_barrier();
@@ -143,15 +153,19 @@ void kernel_main() {
     uint32_t top_key[T][KK];
     {
         volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+        RZB("r-wr-lwait")
         noc_semaphore_wait(sp, C - 1);
+        RZE
         noc_semaphore_set(sp, 0);
         asm volatile("" ::: "memory");
+        RZONE("r-wr-merge")
         topk_merge<T, KK>(reinterpret_cast<const uint32_t*>(lists), page_words, C, &top_key[0][0], &top_id[0][0]);
     }
     // row t's k-th key (fp32 bits) to every core (the compute masks keys - thr >= 0: an exact sign)
     {
         const uint32_t thr_l1 = CircularBuffer(cb_thr).get_write_ptr();
         uint32_t* th = reinterpret_cast<uint32_t*>(thr_l1);
+        RZB("r-wr-thr")
         for (uint32_t t = 0; t < T; ++t) {
             th[t] = unsortable(top_key[t][KK - 1]);
         }
@@ -163,6 +177,8 @@ void kernel_main() {
         for (uint32_t d = 1; d < C; ++d) {
             noc_semaphore_inc(core_addr(d, get_semaphore(2)), 1);
         }
+        RZE
+        RZONE("r-wr-mask")
         CircularBuffer(cb_mask).reserve_back(1);
         uint32_t* m = reinterpret_cast<uint32_t*>(CircularBuffer(cb_mask).get_write_ptr());
         for (uint32_t t = 0; t < T; ++t) {
@@ -180,20 +196,25 @@ void kernel_main() {
     CircularBuffer(cb_ids).reserve_back(1);
     const uint32_t ws_l1 = CircularBuffer(cb_ws).get_write_ptr();
     const uint32_t ids_l1 = CircularBuffer(cb_ids).get_write_ptr();
+    RZB("r-wr-fill")
     gdp_dm::fill_words(ws_l1, WST * 1024, 0);
 #if defined(ROUTE_REMAP)
     gdp_dm::fill_words(rec_l1, rec_bytes / 4, 0);
 #endif
+    RZE
 
     // every core's wu rows (this core's by a NoC write to itself), then the gathered tile of the selected experts
     send_wu(0);
     {
         volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+        RZB("r-wr-wallwait")
         noc_semaphore_wait(sp, C - 1);
+        RZE
         noc_semaphore_set(sp, 0);
     }
     CircularBuffer(cb_wall).push_back(ET);
     {
+        RZONE("r-wr-gather")
         CircularBuffer(cb_g).reserve_back(1);
         CoreLocalMem<volatile uint32_t> wall(CircularBuffer(cb_wall).get_read_ptr());
         CoreLocalMem<volatile uint32_t> g(CircularBuffer(cb_g).get_write_ptr());
@@ -205,10 +226,14 @@ void kernel_main() {
         }
         CircularBuffer(cb_g).push_back(1);
     }
+    RZB("r-wr-rdbar")
     noc_async_read_barrier();
+    RZE
     const uint32_t off = CoreLocalMem<volatile uint32_t>(off_l1)[0];
 
+    RZB("r-wr-gwwait")
     CircularBuffer(cb_gw).wait_front(1);
+    RZE
     {
         CoreLocalMem<volatile uint32_t> gw(CircularBuffer(cb_gw).get_read_ptr());
         CoreLocalMem<volatile uint32_t> ws(ws_l1);
@@ -218,6 +243,7 @@ void kernel_main() {
         CoreLocalMem<volatile uint32_t> rec(rec_l1);
         CoreLocalMem<volatile uint32_t> lat(lat_l1);
 #endif
+        RZB("r-wr-glue")
         for (uint32_t t = 0; t < T; ++t) {
             for (uint32_t j = 0; j < KK; ++j) {
                 const uint32_t s = t * KK + j;
@@ -237,7 +263,9 @@ void kernel_main() {
 #endif
             }
         }
+        RZE
 #if defined(ROUTE_REMAP) && !defined(ROUTE_REMAP_NO_LAT)
+        RZONE("r-wr-lat")
         // lat rows: word (t, i, c) <- tile i, face c / 8, row t, word c % 8 (8 words = 16 bf16 of one face row)
         for (uint32_t t = 0; t < T; ++t) {
             for (uint32_t i = 0; i < LT; ++i) {
@@ -251,6 +279,7 @@ void kernel_main() {
         }
 #endif
     }
+    RZB("r-wr-out")
     noc_async_write(ids_l1, IDS.get_noc_addr(0), ids_bytes);
     for (uint32_t i = 0; i < WST; ++i) {
         noc_async_write(ws_l1 + i * fp32_tile_bytes, WS.get_noc_addr(i), fp32_tile_bytes);
@@ -275,4 +304,5 @@ void kernel_main() {
     noc_async_write_barrier();
     noc_async_atomic_barrier();
     CircularBuffer(cb_gw).pop_front(1);
+    RZE
 }

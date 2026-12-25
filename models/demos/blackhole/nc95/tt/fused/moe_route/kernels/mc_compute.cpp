@@ -30,6 +30,7 @@
 #include "../../kernels/gdp_split.h"
 #include "../../kernels/row_sum.h"
 #include "cbs.h"
+#include "route_zone.h"
 
 using namespace ckernel;
 using namespace mroute;
@@ -66,11 +67,15 @@ void kernel_main() {
     const uint32_t scale_bits = get_arg_val<uint32_t>(0);
     const uint32_t merge = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup(cb_lg, cb_lg, cb_sc);
+    RZONE("r-cp-all")
+    RZB("r-cp-inwait")
     CircularBuffer(cb_lg).wait_front(G);
     CircularBuffer(cb_bias).wait_front(G);
     CircularBuffer(cb_sc).reserve_back(G);
     CircularBuffer(cb_keys).reserve_back(G);
     CircularBuffer(cb_keys2).reserve_back(G);
+    RZE
+    RZB("r-cp-keys")
     for (uint32_t i = 0; i < G; ++i) {
         tile_regs_acquire();
         copy_in(cb_lg, i, 0);
@@ -92,9 +97,13 @@ void kernel_main() {
     CircularBuffer(cb_keys2).push_back(G);
     CircularBuffer(cb_lg).pop_front(G);
     CircularBuffer(cb_bias).pop_front(G);
+    RZE
 
     // wu = scores * mask, mask = gez(keys - thr) (exact sign of the fp32 difference)
+    RZB("r-cp-mwait")
     CircularBuffer(cb_mask).wait_front(1);
+    RZE
+    RZB("r-cp-wu")
     CircularBuffer(cb_sc).wait_front(G);
     CircularBuffer(cb_keys2).wait_front(G);
     CircularBuffer(cb_wu).reserve_back(G);
@@ -119,12 +128,16 @@ void kernel_main() {
     CircularBuffer(cb_mask).pop_front(1);
     CircularBuffer(cb_sc).pop_front(G);
     CircularBuffer(cb_keys2).pop_front(G);
+    RZE
     if (!merge) {
         return;
     }
 
     // 1 / sum_row(wu) over all ET tiles (the merge core's writer gathered every core's rows), broadcast
+    RZB("r-cp-wallwait")
     CircularBuffer(cb_wall).wait_front(ET);
+    RZE
+    RZB("r-cp-chain")
     CircularBuffer(cb_rh).reserve_back(1);
     CircularBuffer(cb_rl).reserve_back(1);
     tile_regs_acquire();
@@ -148,7 +161,9 @@ void kernel_main() {
     tile_regs_release();
     CircularBuffer(cb_rh).push_back(1);
     CircularBuffer(cb_rl).push_back(1);
+    RZE
 
+    RZB("r-cp-rsf")
     CircularBuffer(cb_rh).wait_front(1);
     CircularBuffer(cb_rl).wait_front(1);
     CircularBuffer(cb_one).wait_front(1);
@@ -166,13 +181,16 @@ void kernel_main() {
     CircularBuffer(cb_rsf).push_back(1);
     CircularBuffer(cb_rh).pop_front(1);
     CircularBuffer(cb_rl).pop_front(1);
+    RZE
 
+    RZB("r-cp-gw")
     CircularBuffer(cb_rsf).wait_front(1);
     CircularBuffer(cb_g).wait_front(1);
     CircularBuffer(cb_gw).reserve_back(1);
     scaled(cb_g, 0, cb_gw, scale_bits);
     CircularBuffer(cb_gw).push_back(1);
     CircularBuffer(cb_g).pop_front(1);
+    RZE
 #ifdef ROUTE_DENSE
     CircularBuffer(cb_w).reserve_back(ET);
     for (uint32_t i = 0; i < ET; ++i) {

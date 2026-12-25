@@ -279,16 +279,18 @@ def _overlap(iv, lo, hi):
 
 def xi1_zones(path: str, plan: dict) -> dict:
     """Per call (the plan's blocks in order, each block's first call = warm, dropped) and core role:
-      A = reader has x-rd-w1 zones (cores 0..63: w1 columns + a w2 unit), B = the other 32 (w2 only), owner = writer
-      has x-wr-out (q = 0). Per (arm/streams/card, role, RISC, zone): the per-call sum over the zone's occurrences, median
+      A = reader has x-rd-w1 zones (cores 0..63: w1 columns + w2 units), B = the other 32 (w2 only), owner = writer
+      has x-wr-out (q = 0). Per-unit w1 zones are column 0's only (kernels/xidx_zone.h), x-rd-w1c = one column.
+    A call is complete when every reader has nu x-rd-w2 zones and every A reader nu x-rd-w1 (plan's nu): a full
+    profiler buffer drops zones without a pairing error, so the marker count alone does not show it. Per (arm/streams/card, role, RISC, zone): the per-call sum over the zone's occurrences, median
       over cores and calls (us), and its count per call.
     Derived per call (one card's global timer; per-core offsets are < 0.3 us):
       wall           first x-*-all start to last x-*-all end over every core and RISC
-      w1 / w2 phase  first unit start to last unit end over every core; their bytes / span = GB/s; overlap of the two
+      w1 / w2 phase  first unit (w1: column) start to last end over every core; their bytes / span = GB/s
       h_ready        the last A core's exchange end (x-wr-xchg) - call start: the end of the A phase
       b_wait_both    B compute's wait for h (x-cp-hw): the part while its core's first w2 unit had not landed either
                      ("waiting for both inputs"), and the part with that w2 unit already in L1 (h only)
-      rd_gaps        per A core reader: time between consecutive w1 units (cb_w1 full: compute behind) summed
+      rd_gaps        per A core reader: time between consecutive column-0 w1 units (cb_w1 full: compute behind) summed
       tail           the last B compute's h wait end to call end (B phase + sums + output)"""
     calls, unpaired, markers = _calls_per_risc(path)
     order = []
@@ -307,6 +309,7 @@ def xi1_zones(path: str, plan: dict) -> dict:
     table = collections.defaultdict(list)
     count = collections.defaultdict(list)
     derived = collections.defaultdict(lambda: collections.defaultdict(list))
+    incomplete = set()
     for i, (key, j, nu, nv) in enumerate(order):
         if j == 0:
             continue
@@ -323,13 +326,17 @@ def xi1_zones(path: str, plan: dict) -> dict:
         d = derived[key]
         d["wall_us"].append((t_end - t_start) / MHZ)
         d["groups"].append(nu)
-        for z, unit in (("x-rd-w1", W1_UNIT), ("x-rd-w2", W2_UNIT)):
+        for k, c in per.items():  # every unit's zone present (a full profiler buffer drops zones silently)
+            if k[3] == "NCRISC" and (len(c.get("x-rd-w2", [])) != nu
+                                     or ("x-rd-w1c" in c and len(c.get("x-rd-w1", [])) != nu)):
+                incomplete.add((key, j))
+        for tag, z, unit in (("w1", "x-rd-w1c", W1_UNIT * nu), ("w2", "x-rd-w2", W2_UNIT)):
             iv = [x for k, c in per.items() if k[3] == "NCRISC" for x in c.get(z, [])]
-            if iv:
+            if iv:  # w1: one zone per (A core, column) = nu units
                 lo, hi = min(x[0] for x in iv), max(x[1] for x in iv)
-                d[f"{z[-2:]}_start_us"].append((lo - t_start) / MHZ)
-                d[f"{z[-2:]}_end_us"].append((hi - t_start) / MHZ)
-                d[f"{z[-2:]}_gbs"].append(len(iv) * unit / ((hi - lo) / MHZ * 1e3) if hi > lo else 0.0)
+                d[f"{tag}_start_us"].append((lo - t_start) / MHZ)
+                d[f"{tag}_end_us"].append((hi - t_start) / MHZ)
+                d[f"{tag}_gbs"].append(len(iv) * unit / ((hi - lo) / MHZ * 1e3) if hi > lo else 0.0)
         xch = [x[1] for k, c in per.items() if k[3] == "BRISC" for x in c.get("x-wr-xchg", [])]
         if xch:
             d["h_ready_us"].append((max(xch) - t_start) / MHZ)
@@ -361,8 +368,8 @@ def xi1_zones(path: str, plan: dict) -> dict:
     out = {"unpaired": unpaired, "cores": len(cores), "roles": dict(collections.Counter(role.values())),
            "calls_per_risc": sorted({len(cs) for cs in calls.values()}), "expected_calls": len(order),
            "max_markers_per_risc_call": max(markers.values()) if markers else 0, "marker_limit": MARKERS_PER_RISC,
-           "blocks_ok": ok, "zones": {}, "derived": {}}
-    out["blocks_ok"] = ok and out["max_markers_per_risc_call"] <= MARKERS_PER_RISC
+           "incomplete_calls": sorted(f"{k}#{j}" for k, j in incomplete), "blocks_ok": ok, "zones": {}, "derived": {}}
+    out["blocks_ok"] = ok and out["max_markers_per_risc_call"] <= MARKERS_PER_RISC and not incomplete
     for (key, r, risc, z), v in sorted(table.items()):
         v = sorted(v)
         out["zones"].setdefault(key, {}).setdefault(f"{r}/{risc}", {})[z] = {

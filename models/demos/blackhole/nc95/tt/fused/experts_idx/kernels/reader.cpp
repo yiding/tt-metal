@@ -171,10 +171,11 @@ void kernel_main() {
         CircularBuffer(cb_lat).push_back(LT);
         for (uint32_t c = 0; c < nA; ++c) {
             const uint32_t n = n0 + c;
+            XZB("x-rd-w1c")
             for (uint32_t v = 0; v < nu; ++v) {
                 CircularBuffer(cb_w1).reserve_back(LT);
                 const uint32_t wl = CircularBuffer(cb_w1).get_write_ptr();
-                XZB("x-rd-w1")
+                XZ_IF_BEGIN
                 if constexpr (banked) {
                     const auto u = xlayout::unit_of<LT, HT, 1, 1>(ge[v], n, 0, bfp4_tile_bytes);
                     noc_async_read(get_noc_addr_from_bank_id<true>(u.bank, w1_addr + u.offset), wl, LT * bfp4_tile_bytes);
@@ -185,9 +186,10 @@ void kernel_main() {
                     }
                 }
                 noc_async_read_barrier();
-                XZE
+                XZ_IF_END(c == 0, "x-rd-w1")
                 CircularBuffer(cb_w1).push_back(LT);
             }
+            XZE
         }
     }
 

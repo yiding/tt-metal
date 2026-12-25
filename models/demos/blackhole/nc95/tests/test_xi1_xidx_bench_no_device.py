@@ -99,6 +99,9 @@ def test_zone_markers_compile_out_and_gather_carries_the_define():
     for f in ("reader.cpp", "writer.cpp", "compute.cpp"):
         s = (kd / f).read_text()
         assert '#include "xidx_zone.h"' in s and "DeviceZoneScopedN" not in s, f
+        for n, line in enumerate(s.splitlines(), 1):  # one line per invocation: a split one loses its zone (hash vs name)
+            if any(m in line for m in ("XZONE(", "XZB(", "XZ_IF(", "XZ_IF_END(")):
+                assert line.count("(") == line.count(")"), (f, n, line)
     src = Path(XI.__file__).read_text()
     assert '("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))] + zd' in src
 
@@ -173,14 +176,16 @@ def _ev(rows, x, y, risc, name, t0, t1):
     rows.append([0, x, y, risc, 0, int(t1), 0, 0, 0, 0, name, "ZONE_END"])
 
 
-def _write_csv(path, blocks, drop_end=None):
-    """Per call: 2 A cores (x 1..2) each reading 2 w1 units then 1 w2 unit and exchanging h; 2 B cores (x 3..4) reading
-    1 w2 unit; owner = x 1 and x 3. Times in us from the call start t (calls 1 ms apart), warm calls 2x slower."""
+def _write_csv(path, blocks, drop_end=None, drop_unit=False):
+    """Per call (nu = the plan's groups): 2 A cores (x 1..2) each reading 2 w1 columns (x-rd-w1c; column 0's nu units
+    zoned) then nu w2 units and exchanging h; 2 B cores (x 3..4) reading nu w2 units; owners x 1 and x 3. Times in us
+    from the call start t (calls 1 ms apart), warm calls 2x slower."""
     rows = []
     t = 1000 * US
     for b in blocks:
         for i in range(b["calls"]):
             f = 2.0 if i == 0 else 1.0
+            nu = b["nu"][i]
             for x in (1, 2, 3, 4):
                 a, own = x <= 2, x in (1, 3)
                 T = lambda us: t + us * f * US  # noqa: E731
@@ -188,10 +193,13 @@ def _write_csv(path, blocks, drop_end=None):
                 rd = []
                 _ev(rd, x, 1, "NCRISC", "x-rd-ids", T(0.1), T(0.5))
                 if a:
-                    _ev(rd, x, 1, "NCRISC", "x-rd-w1", T(1), T(5))
-                    _ev(rd, x, 1, "NCRISC", "x-rd-w1", T(6), T(10))
-                w2_0 = T(12) if a else T(2)
-                _ev(rd, x, 1, "NCRISC", "x-rd-w2", w2_0, w2_0 + 4 * f * US)
+                    _ev(rd, x, 1, "NCRISC", "x-rd-w1c", T(0.9), T(5 * nu + 0.1))
+                    for v in range(nu):
+                        _ev(rd, x, 1, "NCRISC", "x-rd-w1", T(1 + 5 * v), T(5 + 5 * v))
+                    _ev(rd, x, 1, "NCRISC", "x-rd-w1c", T(5 * nu + 0.2), T(5 * nu + 1))
+                w2_0 = 5 * nu + 2 if a else 2
+                for v in range(nu):
+                    _ev(rd, x, 1, "NCRISC", "x-rd-w2", T(w2_0 + 4.5 * v), T(w2_0 + 4 + 4.5 * v))
                 rows += [[0, x, 1, "NCRISC", 0, int(T(0)), 0, 0, 0, 0, "x-rd-all", "ZONE_START"]] + rd
                 rows.append([0, x, 1, "NCRISC", 0, int(T(40)), 0, 0, 0, 0, "x-rd-all", "ZONE_END"])
                 # writer
@@ -209,6 +217,9 @@ def _write_csv(path, blocks, drop_end=None):
                 rows += [[0, x, 1, "TRISC_0", 0, int(T(0.5)), 0, 0, 0, 0, "x-cp-all", "ZONE_START"]] + cp
                 rows.append([0, x, 1, "TRISC_0", 0, int(T(42)), 0, 0, 0, 0, "x-cp-all", "ZONE_END"])
             t += 1000 * US
+    if drop_unit:  # a full profiler buffer: the last w2 unit's zone (both markers) never written on one core
+        idx = [j for j, r in enumerate(rows) if r[10] == "x-rd-w2" and r[1] == 3]
+        del rows[idx[-1]], rows[idx[-2]]
     if drop_end is not None:  # the simulator's tied END / START markers: one END lost
         idx = [j for j, r in enumerate(rows) if r[10] == drop_end and r[11] == "ZONE_END"]
         del rows[idx[len(idx) // 2]]
@@ -217,8 +228,8 @@ def _write_csv(path, blocks, drop_end=None):
 
 
 def test_zone_table_roles_and_derived(tmp_path):
-    plan = {"blocks": [{"arm": "cached", "streams": 1, "card": 0, "calls": 3, "nu": [9, 9, 9], "nv": [20] * 3},
-                       {"arm": "cached", "streams": 4, "card": 0, "calls": 2, "nu": [30, 30], "nv": [80] * 2}]}
+    plan = {"blocks": [{"arm": "cached", "streams": 1, "card": 0, "calls": 3, "nu": [2, 2, 2], "nv": [20] * 3},
+                       {"arm": "cached", "streams": 4, "card": 0, "calls": 2, "nu": [3, 3], "nv": [80] * 2}]}
     p = tmp_path / "z.csv"
     _write_csv(p, plan["blocks"])
     out = XB.xi1_zones(str(p), plan)
@@ -229,38 +240,49 @@ def test_zone_table_roles_and_derived(tmp_path):
     assert z["A/NCRISC"]["x-rd-w1"]["per_call"] == 2 and "x-rd-w1" not in z["B/NCRISC"]
     d = out["derived"]["cached/1/0"]
     assert d["wall_us"] == pytest.approx(42.0, abs=1e-3)
-    assert d["w1_start_us"] == pytest.approx(1.0, abs=1e-3) and d["w1_end_us"] == pytest.approx(10.0, abs=1e-3)
-    assert d["w1_gbs"] == pytest.approx(4 * XB.W1_UNIT / (9.0 * 1e3), rel=1e-3)
+    assert d["w1_start_us"] == pytest.approx(0.9, abs=1e-3) and d["w1_end_us"] == pytest.approx(11.0, abs=1e-3)
+    assert d["w1_gbs"] == pytest.approx(2 * 2 * 2 * XB.W1_UNIT / (10.1 * 1e3), rel=1e-3)  # cores x columns x nu
+    assert d["w2_start_us"] == pytest.approx(2.0, abs=1e-3) and d["w2_end_us"] == pytest.approx(20.5, abs=1e-3)
     assert d["h_ready_us"] == pytest.approx(22.0, abs=1e-3)
     assert d["b_hwait_end_us"] == pytest.approx(24.0, abs=1e-3) and d["tail_us"] == pytest.approx(18.0, abs=1e-3)
     # A cores: first w2 lands at 16 -> both 3..16 (13), h only 16..24 (8); B cores: lands at 6 -> 3, 18: median 8 / 13
     assert d["b_wait_both_us"] == pytest.approx(8.0, abs=1e-3) and d["b_wait_h_only_us"] == pytest.approx(13.0, abs=1e-3)
     assert d["rd_w1_gaps_us"] == pytest.approx(1.0, abs=1e-3)
-    assert d["groups"] == 9 and out["derived"]["cached/4/0"]["groups"] == 30
+    assert d["groups"] == 2 and out["derived"]["cached/4/0"]["groups"] == 3
+    assert out["derived"]["cached/4/0"]["rd_w1_gaps_us"] == pytest.approx(2.0, abs=1e-3) and not out["incomplete_calls"]
 
 
 def test_zone_table_flags_a_lost_end_and_a_missing_call(tmp_path):
-    plan = {"blocks": [{"arm": "cached", "streams": 1, "card": 0, "calls": 3, "nu": [9] * 3, "nv": [20] * 3}]}
+    plan = {"blocks": [{"arm": "cached", "streams": 1, "card": 0, "calls": 3, "nu": [2] * 3, "nv": [20] * 3}]}
     p = tmp_path / "z.csv"
     _write_csv(p, plan["blocks"], drop_end="x-rd-w1")
     out = XB.xi1_zones(str(p), plan)
     assert out["unpaired"] > 0 and not out["blocks_ok"]
-    _write_csv(p, [dict(plan["blocks"][0], calls=2)])
+    _write_csv(p, [dict(plan["blocks"][0], calls=2, nu=[2] * 2)])
     assert not XB.xi1_zones(str(p), plan)["blocks_ok"]
 
 
+def test_zone_table_flags_a_dropped_unit(tmp_path):
+    """A full profiler buffer drops whole zones: pairing and the marker count stay clean, the unit count does not."""
+    plan = {"blocks": [{"arm": "cached", "streams": 1, "card": 0, "calls": 2, "nu": [2] * 2, "nv": [20] * 2}]}
+    p = tmp_path / "z.csv"
+    _write_csv(p, plan["blocks"], drop_unit=True)
+    out = XB.xi1_zones(str(p), plan)
+    assert out["unpaired"] == 0 and out["incomplete_calls"] == ["cached/1/0#1"] and not out["blocks_ok"]
+
+
 def test_zone_table_flags_the_marker_limit(tmp_path, monkeypatch):
-    plan = {"blocks": [{"arm": "cached", "streams": 1, "card": 0, "calls": 2, "nu": [9] * 2, "nv": [20] * 2}]}
+    plan = {"blocks": [{"arm": "cached", "streams": 1, "card": 0, "calls": 2, "nu": [2] * 2, "nv": [20] * 2}]}
     p = tmp_path / "z.csv"
     _write_csv(p, plan["blocks"])
     out = XB.xi1_zones(str(p), plan)
-    assert out["blocks_ok"] and out["max_markers_per_risc_call"] == 10  # A reader: all, ids, 2 w1, w2: 2 each
-    monkeypatch.setattr(XB, "MARKERS_PER_RISC", 9)
+    assert out["blocks_ok"] and out["max_markers_per_risc_call"] == 16  # A reader: all, ids, 2 w1c, 2 w1, 2 w2: 2 each
+    monkeypatch.setattr(XB, "MARKERS_PER_RISC", 15)
     assert not XB.xi1_zones(str(p), plan)["blocks_ok"]
 
 
 def test_parse_cli(tmp_path):
-    plan = {"blocks": [{"arm": "resident", "streams": 2, "card": 1, "calls": 2, "nu": [5, 5], "nv": [9, 9]}]}
+    plan = {"blocks": [{"arm": "resident", "streams": 2, "card": 1, "calls": 2, "nu": [4, 4], "nv": [9, 9]}]}
     p, pl, o = tmp_path / "z.csv", tmp_path / "plan.json", tmp_path / "o.json"
     _write_csv(p, plan["blocks"])
     pl.write_text(json.dumps(plan))

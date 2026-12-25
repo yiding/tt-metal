@@ -63,9 +63,7 @@ void kernel_main() {
         CircularBuffer(cb_lat).wait_front(LT);
         for (uint32_t c = 0; c < nA; ++c) {
             for (uint32_t v = 0; v < nu; ++v) {  // one h tile per group: row t = lat row t @ w1[e]
-                XZB("x-cp-w1w")
-                CircularBuffer(cb_w1).wait_front(LT);
-                XZE
+                XZ_IF(c == 0, "x-cp-w1w", CircularBuffer(cb_w1).wait_front(LT);)
                 CircularBuffer(cb_hs).reserve_back(1);
                 tile_regs_acquire();
                 reconfig_data_format<SrcOrder::Reverse>(cb_lat, cb_w1);

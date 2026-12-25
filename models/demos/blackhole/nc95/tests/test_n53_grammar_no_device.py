@@ -55,6 +55,15 @@ def test_cap():
 
 
 # ------------------------------------------------------------------------------------------------ slot cache
+def test_four_lanes_fit():
+    """4 lanes x (1 + 2 drafts) rows, all sets different: the index, the op's row limit and the table hold them"""
+    from models.demos.blackhole.nc95.tt.fused import logit_mask
+
+    assert 4 * (K + 1) <= logit_mask.MAX_ROWS <= GR.INDEX_WORDS and 4 * (K + 1) <= GR.SLOTS
+    c = GR.SlotCache(GR.SLOTS, lambda s, r: None)
+    assert len(set(c.assign([pack([i]) for i in range(4 * (K + 1))]))) == 4 * (K + 1)
+
+
 def test_slot_cache_lru_and_pins():
     wrote = {}
     c = GR.SlotCache(3, lambda s, r: wrote.__setitem__(s, r.copy()))
@@ -219,6 +228,7 @@ class Front:
         # free: the plugin's rule for a request still thinking (no token of the step can be constrained): its step is not
         # deferred. Without it (vLLM grammars that hold from the first token) every step of a structured request is
         self.free, self.freed = free, 0
+        self.host_first = set()  # requests whose first token vLLM drew: prefilled in one call with a structured one
 
     def __getattr__(self, name):
         return getattr(self.m, name)
@@ -232,6 +242,7 @@ class Front:
             return self.m.prefill_forward(sampling_params=sampling_params, empty_slots=empty_slots, **kw)
         lg = self.m.prefill_forward(sampling_params=None, empty_slots=empty_slots, **kw)
         ids = []
+        self.host_first |= {self.run.slots[s].rid for s in empty_slots}
         for i, s in enumerate(empty_slots):
             mk = rule(self.run.slots[s].rid, []) if self._is(s) else None
             ids.append(int((lg[i, 0] if mk is None else GR.mask_logits(lg[i, 0], mk)).argmax()))
@@ -288,11 +299,11 @@ def serve(reqs, structured, lanes, spec=True, corrupt=0.0, accept=0.8, eos_every
     return run.run(), m, dev, f
 
 
-def want(req, structured, eos_every=0):
+def want(req, structured, eos_every=0, host_first=()):
     s, hist, out = (req.seed if req.sampled else 0), list(req.prompt), []
     while True:
-        # (the fake's first token of a structured request is drawn by vLLM from seed-0 logits)
-        t = gtruth(hist, s if out or req.rid not in structured else 0,
+        # (the fake's first token of a structured request, or of one prefilled with it, is drawn by vLLM from seed-0 logits)
+        t = gtruth(hist, s if out or req.rid not in {*structured, *host_first} else 0,
                    rule(req.rid, out) if req.rid in structured else None, eos_every)
         out.append(t)
         hist.append(t)
@@ -300,18 +311,19 @@ def want(req, structured, eos_every=0):
             return out
 
 
-@pytest.mark.parametrize("lanes", [1, 2])
+@pytest.mark.parametrize("lanes", [1, 2, 4])  # (4: the mask path has no two-lane limit; the adapter serves up to 2 today)
 @pytest.mark.parametrize("corrupt", [0.0, 0.3])
 @pytest.mark.parametrize("eos_every", [0, 23])
 @pytest.mark.parametrize("free", [False, True])
-def test_structured_and_plain_requests(lanes, corrupt, eos_every, free):
+def test_structured_and_plain_requests(monkeypatch, lanes, corrupt, eos_every, free):
+    monkeypatch.setattr(core, "MAX_LANES", 4)
     reqs = [Req(f"r{i}", base.prompt(i, 9 + i), temperature=[0.0, 1.0][i % 3 > 0], seed=100 + i, max_tokens=25 + 5 * i)
             for i in range(10)]
     st = {f"r{i}" for i in range(10) if i % 2 or i > 6}
     out, m, dev, f = serve(reqs, st, lanes, corrupt=corrupt, eos_every=eos_every, free=free)
     assert bool(f.freed) == free  # thinking steps that were not held for masks
     for r in reqs:
-        assert out[r.rid] == want(r, st, eos_every), r.rid
+        assert out[r.rid] == want(r, st, eos_every, f.host_first), r.rid
     assert m.counters["masked_steps"] > 20 and (lanes == 1 or f.mixed > 5)
     assert m.counters["plain_id_steps"] == m.counters["plain_logits_steps"] == 0  # every structured decode speculates
     assert sum(len(v) for v in out.values()) > 1.2 * sum(x[0] == "spec" for x in dev.log)  # and accepts drafts

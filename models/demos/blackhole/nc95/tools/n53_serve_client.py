@@ -262,8 +262,10 @@ def main():
                  **({"temperature": 0.0} if j == 2 else {})}
             alone = send(a, b, chat=False, name=f"alone-{j}")
             keep("mixed", alone, plain(alone), arm="alone")
+            # (the structured one a little later: requests prefilled in one call with a structured one get their first
+            # token from vLLM's host sampler, a different draw)
             pl, st = together([lambda: send(a, b, chat=False, name=f"beside-{j}"),
-                               lambda: send(a, ask(k, "low", 80 + j, a.max_new), name=f"{k}-beside")])
+                               lambda: time.sleep(1.0) or send(a, ask(k, "low", 80 + j, a.max_new), name=f"{k}-beside")])
             v = plain(pl)
             keep("mixed", pl, v if v[0] == "BAD" or pl["ids"] == alone["ids"] else ("BAD", "ids differ from the run alone"),
                  arm="beside")

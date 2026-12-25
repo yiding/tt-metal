@@ -52,6 +52,11 @@ ZONES = os.environ.get("NC95_XIDX_ZONES", "0") == "1"
 # time (columns 2i, then 2i + 1); this order puts 8 A cores on every bank (tools/xi1_bank_sweep). Reader and writer
 # only; bitwise by construction (every column's tiles and its h destination are the same, only the time order moves).
 SWEEP = int(os.environ.get("NC95_XIDX_SWEEP", "1"))
+# XI1 (default 1 since q3 stage 1 12-25: -5.8 / -17.0 / -13.6 / -11.4 us per call at 1-4 streams, outputs identical;
+# 0 = the old order, for A/B only): the A cores issue the latent-row reads right behind the route reads (own NoC
+# transaction id) instead of after the slot grouping with their own barrier; the first w1 unit's barrier covers them.
+# Reader only; the same bytes (kernels: reader.cpp).
+LAT_EARLY = int(os.environ.get("NC95_XIDX_LAT_EARLY", "1"))
 
 
 def f32bits(v: float) -> int:
@@ -60,7 +65,7 @@ def f32bits(v: float) -> int:
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
         fidelity: str | None = None, dedup: int | None = None, rows_out: bool = False, gather: bool = False,
-        sweep: int | None = None):
+        sweep: int | None = None, lat_early: int | None = None):
     """rows_out (N39): the output as row-major fp32 [1, 1, T, L] live rows (an all-reduce input, tt/fused/ar_rows).
     gather (N49 / B1 stage 2, TP2, with rows_out): the TP2 all-gather rides in this program (tt/fused/line_gather):
     returns the gathered [2, 1, T, L] row-major, byte for byte ttnn.all_gather(dim 0)'s of the rows_out output."""
@@ -130,9 +135,10 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     assert NA <= NB
     zd = [("XIDX_ZONES", "1")] if ZONES else []
     xd = zd + ([("XIDX_SWEEP", "1")] if (SWEEP if sweep is None else sweep) else [])  # reader + writer defines
+    le = [("XIDX_LAT_EARLY", "1")] if (LAT_EARLY if lat_early is None else lat_early) else []  # reader only
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, named=[("banked", int(banked)),
                                                               ("dedup", int(DEDUP if dedup is None else dedup))],
-                              **({"defines": xd} if xd else {}))
+                              **({"defines": xd + le} if xd or le else {}))
     fid = getattr(ttnn.MathFidelity, fidelity or FIDELITY)
     compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid,
                                 **({"defines": zd} if zd else {}))

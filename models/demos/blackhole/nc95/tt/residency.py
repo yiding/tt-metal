@@ -87,6 +87,7 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import json
 import logging
 import os
 import re
@@ -160,6 +161,7 @@ class State:
         self.leak_mb = 0.0  # trace-size counter tt-metal keeps for failed placements (module docstring)
         self.stats = {"sections": 0, "mismatch": 0, "evicted": 0, "captures": 0, "checked_replays": 0,
                       "capture_failed": 0, "last": []}
+        self.open_captures = None  # captures when serving.open_serving finished (recording lines: since_open)
 
     def allowed_all(self) -> dict:
         out = {}
@@ -314,11 +316,23 @@ def fits(m, need: float) -> bool:
     return used + need + s.leak_mb <= size and need <= largest_mb(m.mesh)
 
 
-def make_room(m, dec, key):
+def who(m, dec) -> str:
+    """a decoder's name in the recording lines: class #index in m.decoders (stable for the server's life), lane(s)"""
+    ds = getattr(m, "decoders", None) or []
+    i = next((j for j, d in enumerate(ds) if d is dec), None)
+    st = getattr(dec, "st", None)
+    lanes = [st.get("lane")] if isinstance(st, dict) else [x.get("lane") for x in getattr(dec, "states", None) or []
+                                                            if isinstance(x, dict)]
+    lanes = [x for x in lanes if x is not None]
+    return f"{type(dec).__name__}#{i if i is not None else hex(id(dec))}" + (f"@{lanes}" if lanes else "")
+
+
+def make_room(m, dec, key) -> list:
     """release least recently used keys (not dec's `key`) until the key's size fits the opened region: in total and
-    in one contiguous range"""
+    in one contiguous range; returns the released [decoder name, key]"""
     s = state(m)
     need = _need(s, dec, key)
+    out = []
     while not fits(m, need) and s.lru:
         (did, k), d = next(iter(s.lru.items()))
         if d is dec and k == key:
@@ -328,6 +342,8 @@ def make_room(m, dec, key):
             continue
         d.release_key(k)
         s.stats["evicted"] += 1
+        out.append([who(m, d), str(k)])
+    return out
 
 
 class Capture:
@@ -377,11 +393,12 @@ def capturing(dec, key):
         yield cap
         return
     s = state(m)
-    make_room(m, dec, key)
+    evicted = make_room(m, dec, key)
     need = _need(s, dec, key)
     others = len(s.lru) - ((id(dec), key) in s.lru)
     before = snapshot(m.mesh)
     r0, _ = region_mb(m.mesh)
+    t0 = time.perf_counter()
     try:
         yield cap
     except Exception as err:  # noqa: BLE001
@@ -395,6 +412,22 @@ def capturing(dec, key):
     s.lru[(id(dec), key)] = dec
     s.stats["captures"] += 1
     s.ref = after
+    # N38 soak: one line per recording (the soak client fails a key recorded twice without an eviction for room)
+    print("nc95 recording: " + json.dumps(
+        {"t": round(time.time(), 3), "dec": who(m, dec), "key": str(key), "s": round(time.perf_counter() - t0, 3),
+         "trace_mb": round(r1 - r0, 2), "region_mb": round(r1, 2), "n": s.stats["captures"],
+         "since_open": None if s.open_captures is None else s.stats["captures"] - s.open_captures,
+         "evicted": evicted}), flush=True)
+
+
+def opened(m) -> None:
+    """serving.open_serving finished: later recordings count from here (`since_open`)"""
+    s = state(m)
+    stats = getattr(s, "stats", None)  # test fakes stand a bare namespace in for State
+    if stats is None:
+        return
+    s.open_captures = stats["captures"]
+    print(f"nc95 recording: open done, {s.open_captures} recorded at the open", flush=True)
 
 
 def replayed(dec, key):

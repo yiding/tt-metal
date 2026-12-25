@@ -153,15 +153,17 @@ class _Traced:
         if DEBUG:
             print("lanes eager+capture", key, flush=True)
         out = fn()
-        if out is not None:
+        got = out is not None
+        if got:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
+        del out  # N38 soak: not alive at the capture (decode.Decoder.step)
         t0 = time.time()
         with RS.capturing(self, key) as cap:
             tid, tout = SG.tracer(self.m).capture(fn, label=str(key), on_begin=lambda t: setattr(cap, "tid", t))
             self.traces[key] = (tid, tout)
         self.capture_s[str(key)] = time.time() - t0
         self.trace_mb[str(key)] = trace_mb(self.m.mesh)
-        return _Host(out_host) if out is not None else None
+        return _Host(out_host) if got else None
 
     def _tokens(self, out):
         h = out.t if isinstance(out, _Host) else ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()

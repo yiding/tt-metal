@@ -836,6 +836,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     if RS.RESIDENT:  # N52: the table offset (freeable blocks) found now; the first section's entry is the opened layout
         RS.table_offset(m.mesh)
         RS.state(m).ref = RS.snapshot(m.mesh)
+        RS.opened(m)
     print("nc95: serving open", {k: v for k, v in info.items() if k not in ("before", "after", "after_prefill")}, flush=True)
     return info
 

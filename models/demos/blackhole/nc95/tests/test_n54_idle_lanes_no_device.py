@@ -362,3 +362,31 @@ def test_backend_release_line_splits_copies_and_verify(monkeypatch, caplog):
     assert (ev["copy_s"], ev["verify_s"]) == (0.75, 3.0) and ev["during"] == "prefill"
     line = next(r.getMessage() for r in caplog.records if "released for another stream" in r.getMessage())
     assert line.endswith("during prefill (copies 0.750 s, verify 3.000 s)"), line
+
+
+def test_four_finished_120k_chats_then_a_250k_prompt_at_the_target_pool():
+    """N38 soak run 2 (coordinator): the target pool (524,288 rows, 4 lanes). Four 120k chats finish and their lanes
+    keep their histories (blocks counted as lane blocks: the soak's "live" counter). Then a 250k prompt goes onto one
+    of those lanes: the cache releases that lane's own history (a cold prefill spills the lane first), and the
+    prompt's ensures take back as many of the other idle lanes as the prompt needs, oldest first, without running dry.
+    """
+    order = []
+    pool = None
+
+    def release(lane):
+        order.append(lane)
+        return 120_000
+
+    pool = _pool(rows=524_288, release=release, lanes=4)
+    for lane in (0, 1, 2, 3):
+        _finished_chat(pool, lane, 120_000)
+    held = sum(len(ids) for ids in pool.lanes.values())
+    assert held == 4 * -(-(120_000 + PAD) // BS) and set(pool.idle) == {0, 1, 2, 3}
+    pool.release(3)  # the cache's cold prefill on lane 3 (N48: its points to the host), then the pool drops its stream
+    pool.finish(3)
+    pool.admit(3)
+    _prefill(pool, 3, 250_000)
+    assert order[0] == 3 and order[1:] == [0] and 1 in pool.idle and 2 in pool.idle  # one more lane was enough
+    assert pool.stats["dry"] == 0 and pool.stats["sync_spill"] == 0
+    assert len(pool.lanes[3]) == -(-(250_000 + PAD) // BS)
+    pool.check()

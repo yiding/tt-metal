@@ -11,8 +11,10 @@ forbidden, prefix cache on), one arm per process; the arm is the environment (NC
 Per reply: tokens, prefill wall, every step's wall (the first step after a prefill is the warm-up today). Residency
 record (tt/residency.State.stats): sections, mismatches, captures, evictions, checked replays; captures per reply.
 
-Arm proof (exit 3 when it fails): resident arms ran sections (> 0) with residency active and, from the second reply
-on, captured nothing new (every first step a replay); the off arm ran no section. --negctl (resident arm only): the
+Arm proof (exit 3 when it fails): resident arms ran sections (> 0) with residency active, no mismatch, no failed
+capture and, from the second reply on, captured nothing new (every first step a replay); the off arm ran no section.
+--evict (resident arm with a small --trace-mb, e.g. 28 at B=2): the LRU must evict (> 0), no mismatch, no failed
+capture; the "later replies capture nothing" rule does not apply (evicted keys are captured again). --negctl (resident arm only): the
 states' h_last buffers are dropped after the open, so every prefill leaves a new block: the gate then requires a
 mismatch on every prefill section (the check fires) and the same tokens (the fallback releases, today's behaviour).
 
@@ -67,6 +69,7 @@ def main():
     ap.add_argument("--blocks", default="all")
     ap.add_argument("--trace-mb", type=int, default=64)
     ap.add_argument("--negctl", action="store_true")
+    ap.add_argument("--evict", action="store_true", help="the eviction arm's proof (with a small --trace-mb)")
     a = ap.parse_args()
     corpus = json.load(open(BENCH))
     tok = {c["id"]: c["tokens"] for c in corpus}
@@ -159,15 +162,23 @@ def main():
         out["residency"] = dict(rs.stats)
         out["traces"] = {f"{type(d).__name__}@{i}": [str(k) for k in d.traces] for i, d in enumerate(m.decoders)
                          if getattr(d, "traces", None)}
+        out["trace_mb"] = {f"{type(d).__name__}@{i}": {str(k): v for k, v in d.trace_mb.items()}
+                           for i, d in enumerate(m.decoders) if getattr(d, "trace_mb", None)}  # region in use after each capture
+        out["kind_mb"] = {f"{k[0]}/{k[1]}": round(v, 2) for k, v in rs.sizes.items()}
+        out["region_end_mb"] = RS.region_mb(mesh)
         st = rs.stats
         if arm == "off":
             proof = {"no_sections": st["sections"] == 0}
         elif a.negctl:
             pre = [r for r in out["replies"]]
             proof = {"sections": st["sections"] > 0, "every_reply_mismatch": all(r["mismatch"] >= 1 for r in pre)}
+        elif a.evict:
+            proof = {"sections": st["sections"] > 0, "no_mismatch": st["mismatch"] == 0, "evicted": st["evicted"] > 0,
+                     "no_capture_failed": st["capture_failed"] == 0}
         else:
             later = [r for r in out["replies"] if r["turn"] > 1]
             proof = {"sections": st["sections"] > 0, "no_mismatch": st["mismatch"] == 0,
+                     "no_capture_failed": st["capture_failed"] == 0,
                      "later_replies_capture_nothing": bool(later) and all(r["captures"] == 0 for r in later)}
             if RS.CHECK:
                 proof["checked_replays"] = st["checked_replays"] > 0
@@ -181,7 +192,8 @@ def main():
         json.dump(out, open(a.out, "w"), indent=1, default=str)
         R.close_mesh(mesh)
     first = [(r["lane"], r["turn"], r["first_step_ms"], r["captures"], r["mismatch"]) for r in out["replies"]]
-    print("N52 residency gate", arm, "check" if RS.CHECK else "", "negctl" if a.negctl else "", "PASS" if ok else "FAIL",
+    print("N52 residency gate", arm, "check" if RS.CHECK else "", "negctl" if a.negctl else "", "evict" if a.evict else "",
+          "PASS" if ok else "FAIL",
           out.get("proof"), "first steps (lane, turn, ms, captures, mismatch)", first, out["wall_s"], "s", flush=True)
     return 0 if ok else 3
 

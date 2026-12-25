@@ -408,13 +408,15 @@ def test_a_chat_turn_may_quote_its_own_earlier_turns_code_words():
     assert SC.check({**t, "text": "OPAL-123 and PIKE-456"})  # another conversation's word still fails
 
 
-def test_a_cold_busy_branch_and_a_different_solo_reply_fail(tmp_path, prompts, monkeypatch):
-    """run 4: every branch must restore (bsy_b2 cold here), and bsy's greedy tokens must equal bsy_solo's"""
+def test_a_cold_busy_branch_fails_and_a_different_solo_reply_is_reported(tmp_path, prompts, monkeypatch):
+    """run 4: every branch must restore (bsy_b2 cold here); bsy's greedy tokens vs bsy_solo's are reported, not a rule
+    (the expert cache's state moves greedy text: r3_c_on_on, first diff at token 9 before any branch)"""
     rc, d, _ = _run(tmp_path, prompts, monkeypatch, solo_diff=True, cold_branch=True)
     assert rc == 1
     fails = d["verdict"]["fails"]
     assert any(f.startswith("branch bsy_b2 prefilled cold") for f in fails), fails
-    assert any(f.startswith("bsy greedy tokens differ from bsy_solo at 0 of 600") for f in fails), fails
+    assert not any("bsy_solo" in f for f in fails), fails
+    assert d["verdict"]["busy"]["first_diff"] == 0 and "reported only" in d["verdict"]["busy"]["note"]
 
 
 def test_no_forced_release_fails(tmp_path, prompts, monkeypatch):

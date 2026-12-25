@@ -184,8 +184,11 @@ RELEASE_RE = re.compile(r"(\d\d:\d\d:\d\d)[^\n]*nc95 shared KV pool: idle lane (
 # timing the model does not have.) MIN_RELEASES: the pressure phase must take back at least this many idle lanes.
 MIN_RELEASES = 2
 LINE_T_RE = re.compile(r"12-\d\d (\d\d):(\d\d):(\d\d)")
-# run 4: bsy's request again, alone (after the drain): its greedy tokens must equal those of bsy (which ran while two
-# branches copied out of its lane). Its prefill restores bsy's prompt point (the state at the prompt end: bitwise).
+# run 4: bsy's request again, alone (after the drain): its greedy tokens are compared with bsy's (which ran while two
+# branches copied out of its lane) and the first difference REPORTED, not a rule: with the expert cache on, greedy text
+# moves with the cache's state alone (validation/nc95-n38/copy/r3_c_on_on.json: the source's ids differ from the
+# no-branch arm at token 9, inside the 16 steps before any branch exists). The copy's bitwise claim is carried by
+# tools/n38_copy_check with the cache off (c_off_strict / c_off_on: source unchanged, copy rows == cold rows).
 BUSY_SOLO = {"id": "bsy_solo", "prompt": "bsy", "max": 600, "body": {"temperature": 0.0, "ignore_eos": True}}
 BUSY_SEED = "bsy"  # both bsy runs use seed_for("bsy") (greedy: unused, kept equal anyway)
 
@@ -770,8 +773,9 @@ def branch_rules(reuse: dict, recs) -> list[str]:
 
 
 def busy_case(recs, sent: float | None) -> dict:
-    """run 4: bsy decoded while its branches were sent (else the case was not exercised); its greedy ids equal those of
-    bsy_solo (the same request alone); its longest pause, and the one around the branches' send"""
+    """run 4: bsy decoded while its branches were sent (else the case was not exercised); its greedy ids vs bsy_solo's
+    (the same request alone): the first difference, reported only (BUSY_SOLO's comment); its longest pause, and the
+    one around the branches' send"""
     by = {r.get("id"): r for r in recs}
     a, b = by.get("bsy"), by.get("bsy_solo")
     res, f = {"fails": []}, None
@@ -795,8 +799,10 @@ def busy_case(recs, sent: float | None) -> dict:
     if diff is None and len(ia) != len(ib):
         diff = min(len(ia), len(ib))
     res["first_diff"] = diff
-    if not ia or diff is not None:
-        f.append(f"bsy greedy tokens differ from bsy_solo at {diff} of {len(ia)} (expert-cache rounding? see analysis)")
+    if not ia:
+        f.append("bsy has no tokens")
+    elif diff is not None:  # informative: the expert cache's state moves greedy text (BUSY_SOLO's comment)
+        res["note"] = f"bsy greedy tokens differ from bsy_solo at {diff} of {len(ia)} (expert-cache state; reported only)"
     return res
 
 

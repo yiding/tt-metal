@@ -68,6 +68,7 @@ KINDS = {
     "toolreq": ("What is the weather in Paris? Use celsius.", {"tools": TOOLS, "tool_choice": "required"}, None),
     "toolauto": ("What is the weather in Oslo in celsius? Call the tool.", {"tools": TOOLS}, None),
 }
+AFTER_THINKING = ("regex", "choice")  # vLLM starts these grammars after [/THINK]; the others hold from the first token
 ESSAYS = ["Write a long essay about the history of the printing press.",
           "Explain in detail how a compiler turns source code into machine code.",
           "Tell a long story about a lighthouse keeper and a storm.",
@@ -172,7 +173,8 @@ def judge(rec, kind):
 
 def ask(kind, effort, seed, max_tokens, greedy=False):
     q, f, _ = KINDS[kind]
-    text = q if kind.startswith("tool") else f"{q}\n\n```python\n{CODE}\n```"
+    code = CODE[:1500] if kind in AFTER_THINKING else CODE  # (short: the thinking has to end)
+    text = q if kind.startswith("tool") else f"{q}\n\n```python\n{code}\n```"
     b = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": effort,
          "seed": seed, **f}
     return {**b, "temperature": 0.0} if greedy else b
@@ -189,6 +191,7 @@ def main():
     ap.add_argument("--rows", type=int, default=1)
     ap.add_argument("--max-new", type=int, default=512)
     ap.add_argument("--law-tokens", type=int, default=700)
+    ap.add_argument("--think-tokens", type=int, default=4000)  # max_tokens of the kinds constrained after the thinking
     a = ap.parse_args()
     out = {"args": vars(a), "load_start": load(), "requests": [], "notes": [], "ok": True}
 
@@ -199,6 +202,9 @@ def main():
         print(phase, rec["name"], *verdict, rec["finish"], len(rec["ids"]), "tok",
               {k: round(rec[k], 3) for k in ("ttft_s", "ms_pass", "tok_pass", "tok_s") if rec.get(k)}, flush=True)
         json.dump(out, open(a.out, "w"))
+
+    def limit(kind):
+        return a.think_tokens if kind in AFTER_THINKING else a.law_tokens
 
     def plain(rec):
         return ("BAD", rec["error"]) if "error" in rec else ("ok", "")
@@ -233,7 +239,7 @@ def main():
         jobs = [(k, e, g, 100 + i) for i, (k, e, g) in enumerate(jobs)]
         for i in range(0, len(jobs), a.rows):
             grp = jobs[i:i + a.rows]
-            for (k, e, g, s), r in zip(grp, together([lambda j=j: send(a, ask(j[0], j[1], j[3], a.law_tokens, j[2]),
+            for (k, e, g, s), r in zip(grp, together([lambda j=j: send(a, ask(j[0], j[1], j[3], limit(j[0]), j[2]),
                                                                       name=f"{j[0]}-{j[1]}{'-greedy' if j[2] else ''}")
                                                       for j in grp])):
                 keep("law", r, judge(r, k), kind=k)
@@ -257,7 +263,7 @@ def main():
                    for l in range(a.rows)]
             [keep("json", r, judge(r, "findings"), kind="findings") for r in together(one)]
     if "mixed" in a.phases:
-        for j, k in enumerate(("findings", "toolreq", "metrics")):
+        for j, k in enumerate(("findings", "toolreq", "metrics", "choice")):
             b = {"prompt": ESSAYS[j], "max_tokens": a.max_new, "seed": 60 + j, "ignore_eos": True,
                  **({"temperature": 0.0} if j == 2 else {})}
             alone = send(a, b, chat=False, name=f"alone-{j}")
@@ -265,7 +271,8 @@ def main():
             # (the structured one a little later: requests prefilled in one call with a structured one get their first
             # token from vLLM's host sampler, a different draw)
             pl, st = together([lambda: send(a, b, chat=False, name=f"beside-{j}"),
-                               lambda: time.sleep(1.0) or send(a, ask(k, "low", 80 + j, a.max_new), name=f"{k}-beside")])
+                               lambda: time.sleep(1.0) or send(a, ask(k, "low", 80 + j, a.think_tokens if k in AFTER_THINKING
+                                                                      else a.max_new), name=f"{k}-beside")])
             v = plain(pl)
             keep("mixed", pl, v if v[0] == "BAD" or pl["ids"] == alone["ids"] else ("BAD", "ids differ from the run alone"),
                  arm="beside")

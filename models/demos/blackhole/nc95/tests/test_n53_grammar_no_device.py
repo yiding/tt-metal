@@ -276,11 +276,14 @@ class Front:
     """vLLM's grammar flow between the fake runner and the adapter: host-sampled prefill of a structured request, drafts
     trimmed to the grammar-valid prefix, deferred decode, bitmask rows [B, 1 + K, W] (all ones past a request's drafts)"""
 
-    def __init__(self, m, structured, free=True):
+    def __init__(self, m, structured, free=True, announce=True):
         self.m, self.structured, self.run, self.mixed = m, structured, None, 0
         # free: the plugin's rule for a request still thinking (no token of the step can be constrained): its step is not
         # deferred. Without it (vLLM grammars that hold from the first token) every step of a structured request is
         self.free, self.freed = free, 0
+        # announce: the plugin samples every structured prefill on the host. False: the plugin before 2026-12-25, which
+        # sampled it on the device while the request was still thinking (test_an_unannounced_grammar_is_refused)
+        self.announce = announce
         self.host_first = set()  # requests whose first token vLLM drew: prefilled in one call with a structured one
 
     def __getattr__(self, name):
@@ -291,7 +294,10 @@ class Front:
         return r is not None and r.rid in self.structured
 
     def prefill_forward(self, *, sampling_params, empty_slots, **kw):
-        if not any(self._is(s) for s in empty_slots) or sampling_params is None:
+        held = [self.run.slots[s].rid for s in empty_slots if self._is(s)]
+        if not self.announce:
+            held = [r for r in held if rule(r, []) is not None]
+        if not held or sampling_params is None:
             return self.m.prefill_forward(sampling_params=sampling_params, empty_slots=empty_slots, **kw)
         lg = self.m.prefill_forward(sampling_params=None, empty_slots=empty_slots, **kw)
         ids = []
@@ -342,10 +348,10 @@ class Front:
         return res
 
 
-def serve(reqs, structured, lanes, spec=True, corrupt=0.0, accept=0.8, eos_every=0, free=True):
+def serve(reqs, structured, lanes, spec=True, corrupt=0.0, accept=0.8, eos_every=0, free=True, announce=True):
     dev = GDevice(lanes, eos_every=eos_every, accept=accept)
     m = core.NC95VLLMAdapter(dev, lanes=lanes, depth=K, speculative=spec, max_model_len=4096, vocab=V)
-    f = Front(m, structured, free)
+    f = Front(m, structured, free, announce)
     run = f.run = FakeRunner(f, lanes, spec=spec, corrupt_drafts=corrupt)
     for r in reqs:
         run.add(r)
@@ -412,6 +418,69 @@ def test_host_sampled_neighbour_demotes_the_structured_lane():
     assert m.counters["structured_demoted"] == 1 and all(out[r.rid] == want(r, {"s"}) for r in s)
 
 
+# ------------------------------------------------------------------------------------------------ a grammar after the thinking
+def ends_at(where):
+    """a grammar that starts after output token `where`, the end of the thinking (0: the first token; -1: no thinking)"""
+    def r(rid, out):
+        if len(out) <= where:
+            return None
+        h = base._h("e", rid, out[-1:], len(out))
+        return pack({(h >> s) % V for s in range(0, 24, 2)} | {3 + h % 60})
+
+    return r
+
+
+@pytest.mark.parametrize("lanes", [1, 2])
+def test_thinking_that_ends_anywhere(monkeypatch, lanes):
+    """choice / regex: free at the prefill and for `where` tokens, constrained afterwards: the thinking ends on the first
+    token, inside a verified draft and on a step's last token. One stream, two of them, and one beside a plain request"""
+    at, masked = set(), 0
+    for where, i in [(w, i) for w in range(9) for i in range(6)]:
+        monkeypatch.setitem(globals(), "rule", ends_at(where))
+        r = [Req("s", base.prompt(i), temperature=1.0, seed=i, max_tokens=30), Req("t", base.prompt(i + 50), max_tokens=26),
+             Req("p", base.prompt(i + 90), temperature=1.0, seed=9, max_tokens=30)]
+        for reqs, st in ((r[:lanes], {"s", "t"}), (r[::2], {"s"})):
+            out, m, dev, f = serve(reqs, st, lanes, accept=0.9)
+            assert all(out[q.rid] == want(q, st, host_first=f.host_first) for q in reqs)
+            assert m.counters["plain_id_steps"] == 0  # speculates before and after
+            masked += m.counters["masked_steps"]
+            n = 0
+            for _, took in f.run.deliveries["s"]:
+                if n <= where < n + len(took):
+                    at.add((where - n, len(took)))
+                n += len(took)
+    # the thinking ended on the first token (one alone), inside a verify with tokens after it, and as a step's last token
+    assert {(0, 1), (0, 2), (0, 3), (1, 3), (1, 2), (2, 3)} <= at and masked > 500
+
+
+def test_an_unannounced_grammar_is_refused(monkeypatch):
+    """the cards, 2026-12-25 (s2, choice-low beside choice-high): the plugin sampled the prefill of a thinking request on
+    the device, so the lane was a plain one: it may hold tokens drawn ahead of vLLM's commit, which met no mask. The
+    adapter cannot serve that request; the plugin announces every grammar at the prefill instead (host-sampled)"""
+    monkeypatch.setitem(globals(), "rule", ends_at(6))
+    r = [Req("a", base.prompt(1), max_tokens=30), Req("b", base.prompt(2), max_tokens=30)]
+    with pytest.raises(core.NC95VLLMError, match="sampled on the device"):
+        serve(r, {"a", "b"}, 2, announce=False)
+    out, *_ = serve(r, {"a", "b"}, 2)
+    assert all(out[q.rid] == want(q, {"a", "b"}) for q in r)
+
+
+@pytest.mark.parametrize("where", [3, 4, 5, 6])
+def test_a_dead_end_ends_its_own_request_only(monkeypatch, where):
+    """a set that allows nothing: the request gets EOS (vLLM's grammar rejects it: finish reason "error",
+    test_n53_plugin_no_device.py); the stream beside it keeps every token"""
+    live = ends_at(1)
+    monkeypatch.setitem(globals(), "rule", lambda rid, out: pack([]) if rid == "s" and
+                        len(out) >= where else live(rid, out))
+    for other, st in ((Req("p", base.prompt(1), temperature=1.0, seed=5, max_tokens=60), {"s"}),
+                      (Req("t", base.prompt(4), max_tokens=40), {"s", "t"})):
+        first = Req("x", base.prompt(9), max_tokens=2)  # the dying request arrives later, on its own prefill
+        alone = serve([other, first], st, 2)[0][other.rid]
+        out, m, *_ = serve([other, first, Req("s", base.prompt(2), max_tokens=40)], st, 2)
+        assert out["s"][-1] == core.EOS and len(out["s"]) == where + 1
+        assert out[other.rid] == alone and m.failed is None
+
+
 def dense(rows=1):
     m = core.NC95VLLMAdapter(GDevice(1), lanes=1, depth=K, speculative=True, max_model_len=4096, vocab=V)
     lg = m.prefill_forward(tokens=torch.tensor([[1, 5, 6]]), prompt_lens=[3], sampling_params=None)
@@ -422,8 +491,7 @@ def dense(rows=1):
 
 def test_deferred_validation_keeps_the_payload():
     m, sp, p = dense()
-    for bad in (torch.zeros(1, V // 32, dtype=torch.int32), torch.ones(1, 1, dtype=torch.int32),
-                torch.ones(1, V // 32, dtype=torch.int64)):
+    for bad in (torch.ones(1, 1, dtype=torch.int32), torch.ones(1, V // 32, dtype=torch.int64)):
         with pytest.raises(core.NC95VLLMError):
             m.sample_deferred_decode(p, sp, grammar_bitmask=bad)
     with pytest.raises(core.NC95VLLMError, match="sampling_params"):

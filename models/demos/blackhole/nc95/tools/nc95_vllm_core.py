@@ -68,6 +68,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+import numpy as np
 import torch
 
 from models.demos.blackhole.nc95.tools.nc95_vllm_guard import media_present
@@ -494,9 +495,18 @@ class DecodeCall:
     live: list[int]
 
 
+def eos_words(vocab: int) -> np.ndarray:
+    """the set {EOS} in vLLM's packing"""
+    w = np.zeros(vocab // 32, dtype=np.uint32)
+    w[EOS >> 5] = 1 << (EOS & 31)
+    return w.view(np.int32)
+
+
 def mask_rows(grammar_bitmask: Any, call: DecodeCall, vocab: int) -> dict[int, list] | None:
     """vLLM's bitmask [rows, W] or [rows, 1 + drafts, W] (int32, LSB first, 1 = allowed) as {live row: [the set of verify
-    row 0 .. num_valid_drafts]} in tt/grammar row values; None without a bitmask. A row that allows nothing raises."""
+    row 0 .. num_valid_drafts]} in tt/grammar row values; None without a bitmask. A set that allows nothing (a grammar
+    with a dead end; no legal continuation exists) becomes {EOS}: vLLM's grammar rejects that token, which ends this one
+    request with an error (finish reason "error"); raising here would stop the engine for every request."""
     if grammar_bitmask is None:
         return None
     t = torch.as_tensor(grammar_bitmask)
@@ -508,8 +518,10 @@ def mask_rows(grammar_bitmask: Any, call: DecodeCall, vocab: int) -> dict[int, l
         if call.valid[r] + 1 > a.shape[1]:
             raise NC95VLLMError(f"row {r}: {a.shape[1]} mask rows for {call.valid[r]} drafts")
         out[r] = [GR.as_words(a[r, j], vocab) for j in range(call.valid[r] + 1)]
-        if any(m is not None and not m.any() for m in out[r]):
-            raise NC95VLLMError(f"row {r}: the grammar allows no token")
+        for j, m in enumerate(out[r]):
+            if m is not None and not m.any():
+                logger.error("nc95: row %d: the grammar allows no token at column %d: the request ends there", r, j)
+                out[r][j] = eos_words(vocab)
     return out
 
 
@@ -890,7 +902,8 @@ class NC95VLLMAdapter:
                     if masks is not None or len(known) < self.R:
                         sets[req.lane] = known + [GR.UNKNOWN] * (self.R - len(known))
                 elif masks is not None and any(m is not None for m in masks[r]):
-                    raise NC95VLLMError(f"row {r}: a grammar mask for a request whose prefill sampled on the device")
+                    raise NC95VLLMError(f"row {r}: a grammar mask for a request whose prefill sampled on the device (the "
+                                        "plugin samples every structured request's prefill on the host, thinking or not)")
             res = self.backend.spec_step(steps, masks=sets) if sets else self.backend.spec_step(steps)
             if any(m is not None and m is not GR.UNKNOWN for rows in sets.values() for m in rows):
                 self.counters["masked_steps"] += 1

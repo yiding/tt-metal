@@ -18,6 +18,9 @@ without the program, lane 1 differs from it. Every recording holds the mask prog
 With NC95_TRACE_RESIDENT=1 (N52) each traced run is repeated with its recordings kept across the prefills: same tokens, no
 key recorded twice (chain_h is first recorded here: the first start runs eagerly), no residency mismatch.
 
+--prompt-file / --prompt-id / --prompt-len 4080 --parts lanes: two lanes past 2048 rows, whose decode crosses row 4096 (a
+block of N54's paged pool), for the run with every switch on against the same run with the pool off (same tokens).
+
     python n53_card_check.py --out f.json        (under tt-hw + hwguard)
 """
 
@@ -43,9 +46,14 @@ def main():
     ap.add_argument("--prompt-len", type=int, default=600)
     ap.add_argument("--steps", type=int, default=16)
     ap.add_argument("--max-ctx", type=int, default=8192)
+    ap.add_argument("--prompt-file", default=str(CORPUS))
+    ap.add_argument("--prompt-id", default="long")
+    ap.add_argument("--parts", nargs="+", default=["greedy", "sampled", "off", "lanes"],
+                    choices=["greedy", "sampled", "off", "lanes"])
     a = ap.parse_args()
-    toks = next(c for c in json.load(open(CORPUS)) if c["id"] == "long")["tokens"]
+    toks = next(c for c in json.load(open(a.prompt_file)) if c["id"] == a.prompt_id)["tokens"]
     prompts = [toks[: a.prompt_len], toks[1000 : 1000 + a.prompt_len - 37]]
+    assert [len(p) for p in prompts] == [a.prompt_len, a.prompt_len - 37] and a.prompt_len + 3 * a.steps < a.max_ctx
     out, t_all = {"args": vars(a), "load_start": load_avg(), "parts": {}, "ok": True}, time.time()
     mesh = R.open_mesh(2, trace_region_size=R.TRACE_MB << 20)
     import ttnn
@@ -170,20 +178,24 @@ def main():
 
         prm, p2 = S.SamplingParams(temperature=1.0, min_p=0.005, seed=4242), S.SamplingParams(temperature=0.8, min_p=0.02, seed=99)
         known = [k + 1, k + 1, 1, 2]
-        for name, q in (("greedy", S.GREEDY), ("sampled", prm)):
+        for name, q in [x for x in (("greedy", S.GREEDY), ("sampled", prm)) if x[0] in a.parts]:
             fn = lambda l, h, dr, i: rows_of(h, dr, known[i % 4], narrow=i % 4 == 0)  # noqa: E731
             e, t = (run(name, drv.one[0], [0], [q], fn, eager) for eager in (True, False))
             note(name, good(e, t) and kept(name, t, drv.one[0], [0], [q], fn), eager=e, traced=t)
-        plain, off = (run("lanes, no sets", drv.multi, [0, 1], [prm, p2], lambda l, h, dr, i: None, False, closed=c)
-                      for c in (True, False))
-        note("off", plain["gen"] == off["gen"] and once(plain, 0) and once(off, 1), closed=plain, open=off)
+        no_sets = lambda l, h, dr, i: None  # noqa: E731
+        plain = run("lanes, no sets", drv.multi, [0, 1], [prm, p2], no_sets, False, closed=True)
+        if "off" in a.parts:
+            off = run("lanes, no sets", drv.multi, [0, 1], [prm, p2], no_sets, False)
+            note("off", plain["gen"] == off["gen"] and once(plain, 0) and once(off, 1), closed=plain, open=off)
 
         def narrow(l, h, dr, i):
             return rows_of(h, dr, k + 1 if i % 3 else 1, narrow=True) if l == 1 and i < a.steps - 2 else None
 
-        e, t = (run("lanes", drv.multi, [0, 1], [prm, p2], narrow, eager) for eager in (True, False))
-        note("lanes", good(e, t) and e["gen"][0] == plain["gen"][0] and e["gen"][1] != plain["gen"][1]
-             and e["binding"] >= 0.9 * e["masked"] and kept("lanes", t, drv.multi, [0, 1], [prm, p2], narrow), eager=e, traced=t, plain=plain)
+        if "lanes" in a.parts:
+            e, t = (run("lanes", drv.multi, [0, 1], [prm, p2], narrow, eager) for eager in (True, False))
+            note("lanes", good(e, t) and e["gen"][0] == plain["gen"][0] and e["gen"][1] != plain["gen"][1]
+                 and e["binding"] >= 0.9 * e["masked"] and kept("lanes", t, drv.multi, [0, 1], [prm, p2], narrow),
+                 eager=e, traced=t, plain=plain)
         out["table"] = dict(m.mask_table.cache.stats)
         out["dram"] = R.dram_view(mesh)
         out["trace_resident"] = RS.active(m)

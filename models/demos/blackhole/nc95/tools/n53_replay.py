@@ -3,8 +3,9 @@
 
 """N53 offline law check of tools/n53_serve_client.py's output (vLLM venv, no device): every token of every structured
 response is replayed through a fresh matcher of the grammar vLLM built for that request; a token outside the allowed set
-of its row fails. The grammar comes from vLLM's own request code (parser, to_sampling_params), so it is the served one;
-it starts at the first token when the parser made it, after [/THINK] otherwise.
+of its row fails. The grammar comes from vLLM's own request code (parser, to_sampling_params) and the backend from its
+own choice (_validate_structured_outputs), so both are the served ones; it starts at the first token when the parser made
+it, after [/THINK] otherwise. A kind of the law phase none of whose responses reached a constrained row fails too.
 
     PYTHONPATH=$PWD:$PWD/models/demos/blackhole/nc95/tools/vllm_compat python .../n53_replay.py VIEW law.json ...
 """
@@ -24,6 +25,7 @@ def main():
     from vllm.parser.parser_manager import ParserManager
     from vllm.tokenizers import get_tokenizer
     from vllm.v1.structured_output.backend_guidance import GuidanceBackend
+    from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
     from vllm.v1.structured_output.request import get_structured_output_key
 
     from models.demos.blackhole.nc95.tools.n53_serve_client import AUTO
@@ -31,9 +33,12 @@ def main():
     tok = get_tokenizer(sys.argv[1], tokenizer_mode="mistral")
     parser = ParserManager.get_parser(tool_parser_name="mistral", reasoning_parser_name="mistral",
                                       enable_auto_tools=True, model_name="nc95")
-    cfg = SimpleNamespace(structured_outputs_config=SimpleNamespace(disable_any_whitespace=False,
-                                                                    disable_additional_properties=False))
-    backend = GuidanceBackend(cfg, tokenizer=tok, vocab_size=262144)
+    so_cfg = SimpleNamespace(backend="auto", disable_any_whitespace=True, disable_additional_properties=False)
+    cfg = SimpleNamespace(structured_outputs_config=so_cfg, speculative_config=SimpleNamespace(num_speculative_tokens=2),
+                          num_speculative_tokens=2)
+    backends = {n: b(cfg, tokenizer=tok, vocab_size=262144) for n, b in (("guidance", GuidanceBackend),
+                                                                         ("xgrammar", XgrammarBackend))}
+    backend = backends["guidance"]
     end_think = tok.mistral.instruct_tokenizer.tokenizer.get_special_token("[/THINK]")
     eos, total, bad = backend.ll_tokenizer.eos_token, Counter(), []
 
@@ -41,7 +46,11 @@ def main():
         """(StructuredOutputsParams, constrained from the first token) of a request body"""
         r = ChatCompletionRequest(**{k: v for k, v in body.items() if k != "return_token_ids"})
         r = parser(tok, r.tools, model_config=None, chat_template_kwargs={}).adjust_request(request=r)
-        return r.to_sampling_params(4096, {}).structured_outputs, bool(r._grammar_from_parser)
+        sp = r.to_sampling_params(4096, {})
+        sp._validate_structured_outputs(SimpleNamespace(is_diffusion=False), so_cfg, tok)
+        return sp.structured_outputs, bool(r._grammar_from_parser)
+
+    reached = {}  # law kind -> constrained tokens replayed
 
     for path in sys.argv[2:]:
         for rec in json.load(open(path))["requests"]:
@@ -61,9 +70,13 @@ def main():
                 from vllm.sampling_params import StructuredOutputsParams
 
                 key = get_structured_output_key(StructuredOutputsParams(grammar=so.grammar))
-            m = backend.compile_grammar(*key)
+            name = (rec["chat"] and so._backend) or "guidance"
+            total[f"{name} responses"] += 1
+            m = backends[name].compile_grammar(*key)
             ids = rec["ids"]
             start = 0 if now else (ids.index(end_think) + 1 if end_think in ids else len(ids))
+            if rec["phase"] == "law":
+                reached[rec["kind"]] = reached.get(rec["kind"], 0) + len(ids) - start
             total["responses"] += 1
             total["free tokens (thinking before a regex / choice)"] += start
             mask = backend.allocate_token_bitmask(1)
@@ -87,7 +100,8 @@ def main():
             else:
                 if rec["finish"] in ("stop", "tool_calls") and start < len(ids) and ids[-1] != eos and not m.is_terminated():
                     total["stopped without EOS in the ids"] += 1
-    print(json.dumps(dict(total)))
+    bad += [("law", k, "no response of this kind became constrained") for k, n in reached.items() if not n]
+    print(json.dumps(dict(total)), "constrained tokens per kind", json.dumps(reached))
     for b in bad[:20]:
         print("BAD", *b)
     print("ok", not bad)

@@ -542,6 +542,9 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     UNIT_S.clear()
     info["decode_steps"] = {type(d).__name__: warm_decoder(m, d, sampled) for d in flat}
     info["mask_rows"] = warm_masks(m, flat)
+    from models.demos.blackhole.nc95.tt import dsa as _dsa
+
+    info["rt_width"], info["trace_resident"] = _dsa.RT_WIDTH, RS.RESIDENT  # N52: what this open ran with
     info["decode_s"] = round(time.time() - t1, 2)
     info["decode_unit_s"] = {k: dict(v) for k, v in UNIT_S.items()}
     if rollback:

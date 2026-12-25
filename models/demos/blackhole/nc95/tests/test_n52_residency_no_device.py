@@ -615,3 +615,22 @@ def test_gate_proof_recorded_at_open():
     lanes = dict(out, args={"lanes": 2}, captures_open=5, residency=dict(st, captures=5),
                  traces={"x": ["1", "2", "3", "4", "5"]})
     assert all(res_proof(lanes).values())
+
+
+def test_gate_opened_as_claimed():
+    """r3 arms are checked against the open record, not the environment"""
+    from models.demos.blackhole.nc95.tools.n52_residency_gate import opened_as_claimed
+
+    MB = 2**20 / 1e6
+    res = {"open": {"rt_width": 2, "trace_resident": True, "decode_steps": {"SpecDecoder": 1, "Decoder": 1}},
+           "region_mb": [24.0, 192 * MB], "captures_open": 2, "residency": {"sections": 8}}
+    assert opened_as_claimed(res, "rt=2,res=1,region=192")["ok"]
+    assert not opened_as_claimed(res, "rt=2,res=1,region=64")["ok"]  # another region
+    mode1 = dict(res, open=dict(res["open"], rt_width=1, decode_steps={"SpecDecoder": 5, "Decoder": 5}))
+    assert not opened_as_claimed(mode1, "rt=2,res=1,region=192")["ok"]  # another mode
+    norec = dict(res, captures_open=0)
+    assert not opened_as_claimed(norec, "rt=2,res=1,region=192")["ok"]  # not recorded at open
+    off = {"open": {"rt_width": 2, "trace_resident": False, "decode_steps": {"SpecDecoder": 1}},
+           "region_mb": [0.0, 64 * MB], "captures_open": 0, "residency": {"sections": 0}}
+    assert opened_as_claimed(off, "rt=2,res=0,region=64")["ok"]
+    assert not opened_as_claimed(dict(off, open=dict(off["open"], trace_resident=True)), "rt=2,res=0,region=64")["ok"]

@@ -63,6 +63,32 @@ def cmp(fa, fb):
     return 0 if same else 1
 
 
+def opened_as_claimed(out, expect: str) -> dict:
+    """--expect rt=R,res=0|1,region=MiB against the open record: {"ok": bool, ...what was read}"""
+    want = dict(kv.split("=") for kv in expect.split(","))
+    op = out.get("open") or {}
+    steps = op.get("decode_steps") or {}
+    size_mb = (out.get("region_mb") or [0, 0])[1]
+    got = {"rt_width": op.get("rt_width"), "trace_resident": op.get("trace_resident"), "decode_classes": steps,
+           "region_mib": round(size_mb * 1e6 / 2**20, 1), "captures_open": out.get("captures_open", 0),
+           "sections": (out.get("residency") or {}).get("sections", 0)}
+    ok = True
+    if "rt" in want:
+        ok &= got["rt_width"] == int(want["rt"])
+        if int(want["rt"]) == 2:
+            ok &= bool(steps) and all(v == 1 for v in steps.values())
+    if "res" in want:
+        if want["res"] == "1":
+            ok &= got["trace_resident"] is True and got["sections"] > 0
+            if want.get("rt") == "2":
+                ok &= got["captures_open"] > 0
+        else:
+            ok &= got["trace_resident"] is False and got["sections"] == 0 and got["captures_open"] == 0
+    if "region" in want:
+        ok &= abs(got["region_mib"] - float(want["region"])) < 0.5
+    return dict(got, ok=bool(ok))
+
+
 def res_proof(out, evict=False):
     """a resident arm's proof from its record (also on a saved JSON: --reproof). Without eviction every key is
     captured at most once per open (captures == resident keys at the end) and from the third reply on nothing is
@@ -118,6 +144,11 @@ def main():
                     help="negative control: inside lane 0's prefill section of turn TURN, one extra DRAM buffer is "
                          "allocated and kept (a block that was not there at entry): the check must fire in that "
                          "reply only")
+    ap.add_argument("--expect", default="", metavar="rt=2,res=1,region=192",
+                    help="the arm as claimed, checked against the open record (not the environment): the run-time "
+                         "width mode the open ran with and the key classes its decode warm visited (mode 2: one per "
+                         "decoder), residency on at the open (and recorded at open with mode 2) or off (no "
+                         "section ran), the trace region the mesh opened with (MiB, from the allocator)")
     ap.add_argument("--evict", action="store_true", help="the eviction arm's proof (with a small --trace-mb)")
     a = ap.parse_args()
     corpus = json.load(open(BENCH))
@@ -143,7 +174,8 @@ def main():
         out["region_mb"] = RS.region_mb(mesh)
         sv = be.serving or {}
         out["open"] = {k: sv.get(k) for k in ("open_s", "dsa_s", "dsa_combos", "decode_s", "decode_unit_s", "record",
-                                               "record_s", "record_trace_mb", "fit")}
+                                               "record_s", "record_trace_mb", "fit", "rt_width", "trace_resident",
+                                               "decode_steps")}
         out["captures_open"] = RS.state(m).stats["captures"] if RS.RESIDENT else 0
         kept = []
         if a.negctl:
@@ -240,6 +272,9 @@ def main():
                      "no_freed_unexpected": st.get("freed_unexpected", 0) == 0}
         else:
             proof = res_proof(out, a.evict)
+        if a.expect:
+            out["opened"] = opened_as_claimed(out, a.expect)
+            proof["opened_as_claimed"] = out["opened"]["ok"]
         out["proof"] = proof
         ok = all(proof.values())
         m.release_traces(force=True)

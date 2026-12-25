@@ -6,16 +6,27 @@ layer, the drafter, keep_front and every decoder at host positions deep into the
 touches must have a block (dsa.py's `pv.pool.row(lane, kv_end - 1)`, the IndexError of S2's first card open), also
 when the pool holds fewer rows than lanes x max_ctx, and the pool must be empty and in its initial order (free list,
 counters, table) when serving starts. The device is NC95Device over the host pool fake of
-test_n54_shared_wiring_no_device; every layer / decoder is a fake that grows as the real one and checks coverage."""
+test_n54_shared_wiring_no_device; every layer / decoder is a fake that grows as the real one and checks coverage.
+
+Residency is on (N52: NC95_TRACE_RESIDENT=1, as the target configuration serves): the mesh is tests/n54_fake_residency's
+fake (block tables, a trace region, captures), so the open's record step runs; the fake decoders capture a unit on its
+second run while residency is active, as the real capture sites do. With NC95_DSA_RT_WIDTH 2 and a context above the
+DSA top-k (one key class) the record step drives every decoder at its deepest position: T1 (12-25) found it asked the
+pool for a row past the lane (record_resident outside warm_blocks, at smax - R); with 4 lanes on a pool of 2 x lane
+rows it would also run the pool dry."""
 
 import copy
 from types import SimpleNamespace
 
 import pytest
 
+from models.demos.blackhole.nc95.tests import n54_fake_residency as FR
 from models.demos.blackhole.nc95.tests import test_n54_shared_wiring_no_device as W
 from models.demos.blackhole.nc95.tt import paged as P
 from models.demos.blackhole.nc95.tt import paged_pool as S
+from models.demos.blackhole.nc95.tt.decode import Decoder as REAL_DECODER
+from models.demos.blackhole.nc95.tt.decode import SpecDecoder as REAL_SPEC
+from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder as REAL_LANES
 
 MAX_CTX, SEG, TOPK = 512, 256, 256
 
@@ -39,26 +50,29 @@ class Layer:
 
     hd, ihd, topk = 256, 128, TOPK
 
-    def __init__(self, cover, key):
-        self.cover, self.key = cover, key
+    def __init__(self, cover, key, max_ctx=MAX_CTX):
+        self.cover, self.key, self.max_ctx = cover, key, max_ctx
 
     def smax(self, s):
-        return MAX_CTX
+        return self.max_ctx
 
     def __call__(self, x, s, pos, masks, parts=None):
         self.cover(s["st"], int(pos) + int(x.shape[-2]), self.key)
         return None
 
 
-def _model(monkeypatch, blocks):
+def _model(monkeypatch, blocks, lanes=2, max_ctx=MAX_CTX, rt_width=0):
+    from models.demos.blackhole.nc95.tt import dsa as DSA
     from models.demos.blackhole.nc95.tt import model as M
     from models.demos.blackhole.nc95.tt import serving as SV
 
-    m = W.device(monkeypatch, blocks=blocks, lanes=2, max_ctx=MAX_CTX)
+    m = W.device(monkeypatch, blocks=blocks, lanes=lanes, max_ctx=max_ctx)
     cover = Cover(m)
-    m.layers = {1: {"kind": "dsa", "mixer": Layer(cover, "dsa")}}
-    m.mtp = {"dsa": Layer(cover, "mtp_dsa")}
-    m.mesh = SimpleNamespace(set_program_cache_misses_allowed=lambda b: None)
+    m.layers = {1: {"kind": "dsa", "mixer": Layer(cover, "dsa", max_ctx)}}
+    m.mtp = {"dsa": Layer(cover, "mtp_dsa", max_ctx)}
+    m.mesh = FR.install(monkeypatch)  # residency on, its reads on the fake mesh (module docstring)
+    monkeypatch.setattr(DSA, "RT_WIDTH", rt_width)
+    monkeypatch.setattr(DSA, "SELECT", True)
     m.d = SimpleNamespace(dim=8)
     m.masks, m.emb_dev, m.mask_table, m.vocab_ar = {}, None, None, None
     for name in ("release_traces", "samp_host", "head_top1", "sample_first"):
@@ -98,17 +112,12 @@ def _model(monkeypatch, blocks):
 
     monkeypatch.setattr(kv_write, "keep_front", keep_front)
     monkeypatch.setattr(M, "prefill_need_mb", lambda seg, max_ctx=0: 1.0)
-    # the pool coverage of the warm is checked here; N52's record at open (NC95_TRACE_RESIDENT=1 at import: the suite's
-    # switches-on run) reads the mesh's trace region and is checked by test_n52_residency_no_device
-    from models.demos.blackhole.nc95.tt import residency as RS
-
-    monkeypatch.setattr(RS, "RESIDENT", False)
     return m, cover
 
 
 def _states(m):
     out = []
-    for st in W.states(m):
+    for st in W.states(m, m.lanes):
         pv = m._pools.view(st["lane"])
         st["layers"] = {1: {"pv": pv, "ik": SimpleNamespace(padded_shape=(1, 1, 32, 128))}}
         st["mtp"] = {"pv": pv, "ik": SimpleNamespace(padded_shape=(1, 1, 32, 128))}
@@ -118,42 +127,51 @@ def _states(m):
     return out
 
 
-def _decoders(m, cover, sts):
-    """the backend's decoders (one SpecDecoder per lane + the LaneSpecDecoder), steps growing as decode.py / lanes.py"""
-    from models.demos.blackhole.nc95.tt.decode import SpecDecoder
-    from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder
-
-    k = 2
+def spec_decoder(m, cover, st, runs, k=2):
+    """a SpecDecoder fake: start / step grow as decode.py's and capture as its _exec sites under residency"""
     ahead = S.spec_rows_ahead(k)
-    out = []
-    for st in sts:
-        d = object.__new__(SpecDecoder)
-        d.smax, d.R, d.k, d.dev, d.use_trace = MAX_CTX, k + 1, k, True, True
+    d = object.__new__(REAL_SPEC)
+    d.smax, d.R, d.k, d.dev, d.use_trace, d.traces = m.max_ctx, k + 1, k, True, True, {}
 
-        def start(g0, p, st=st):
-            m.kv_grow(st, int(p) + k)
-            cover(st, int(p) + k, "start")
-            return [0] * k
+    def start(g0, p):
+        m.kv_grow(st, int(p) + k)
+        cover(st, int(p) + k, "start")
+        runs(d, "chain_h")
+        return [0] * k
 
-        def step(tok, drafts, p, params=None, st=st):
-            m.kv_grow(st, int(p) + ahead)  # (decode.py:665: at the deepest bucket past lane_rows by k - 1)
-            cover(st, min(int(p) + ahead, MAX_CTX), "spec_step")
-            return None, drafts
+    def step(tok, drafts, p, params=None):
+        m.kv_grow(st, int(p) + ahead)  # (decode.py:665: at the deepest bucket past lane_rows by k - 1)
+        cover(st, min(int(p) + ahead, m.max_ctx), "spec_step")
+        if params is not None:
+            runs(d, "step_s")
+        return None, drafts
 
-        d.start, d.step = start, step
-        out.append(d)
-    d = object.__new__(LaneSpecDecoder)
-    d.smax, d.R, d.k, d.B, d.dev, d.use_trace = MAX_CTX, k + 1, k, len(sts), True, True
+    d.start, d.step = start, step
+    return d
+
+
+def lanes_decoder(m, cover, sts, runs, k=2):
+    """a LaneSpecDecoder fake on states `sts` (lanes 0..n-1)"""
+    ahead = S.spec_rows_ahead(k)
+    d = object.__new__(REAL_LANES)
+    d.smax, d.R, d.k, d.B, d.dev, d.use_trace, d.traces = m.max_ctx, k + 1, k, len(sts), True, True, {}
 
     def lstep(toks, drafts, ps, params=None):
         for st, p in zip(sts, ps):
             m.kv_grow(st, int(p) + ahead)
-            cover(st, min(int(p) + ahead, MAX_CTX), "lanes_step")
+            cover(st, min(int(p) + ahead, m.max_ctx), "lanes_step")
+        if params is not None:
+            runs(d, ("step_s", len(sts)))
         return None, drafts
 
     d.step = lstep
-    out.append(d)
-    return out
+    return d
+
+
+def _decoders(m, cover, sts):
+    """the backend's decoders (one SpecDecoder per lane + the LaneSpecDecoder), steps growing as decode.py / lanes.py"""
+    runs = FR.UnitRuns(m)
+    return [spec_decoder(m, cover, st, runs) for st in sts] + [lanes_decoder(m, cover, sts, runs)]
 
 
 @pytest.mark.parametrize("blocks", [10, 16])  # 640 rows < 2 lanes x 512 (the target's kind of pool); 1024 = both lanes
@@ -233,3 +251,83 @@ def test_a_second_open_refuses_history_it_cannot_reset(monkeypatch):
     with pytest.raises(S.PoolError, match="points 1"):
         _open(SV, m, cover, sts)
     assert len(pool.points) == 1 and not m._kv_warm
+
+
+# ------------------------------------------------------------------------------- N52's record at open on the shared pool
+DEEP = 4096  # above the DSA top-k (2048): with NC95_DSA_RT_WIDTH=2 one key class per decoder, recorded at the open
+
+
+def _pool_ok(m, pool):
+    assert pool.lanes == {} and pool.points == {} and pool.free == list(range(1, pool.nblocks)) and not pool.dirty
+    assert all(b == P.NULL for row in m._pools.mirror.rows for b in row) and not m._kv_warm
+    pool.check()
+
+
+@pytest.mark.parametrize("rt_width", [0, 2])
+def test_the_record_at_open_stays_inside_each_lane(monkeypatch, rt_width):
+    """2 lanes on a pool of 1.5 lanes: RT_WIDTH 2 records every SpecDecoder's chain_h + step_s and the lanes decoder's
+    step_s at the deepest position without asking for a row past the lane (T1: 'lane 0 rows 262145 past its 262144');
+    RT_WIDTH 0 skips the record (several key classes). The pool is as before the open either way."""
+    from models.demos.blackhole.nc95.tt import serving as SV
+
+    m, cover = _model(monkeypatch, 3 * DEEP // W.BS // 2, lanes=2, max_ctx=DEEP, rt_width=rt_width)
+    sts = _states(m)
+    info = _open(SV, m, cover, sts)
+    rec = info["record"]
+    if rt_width == 2:
+        assert {k: len(v["keys"]) for k, v in rec.items()} == {"0:SpecDecoder": 2, "1:SpecDecoder": 2,
+                                                               "2:LaneSpecDecoder": 1}
+        assert info["record_trace_mb"] > 0
+    else:
+        assert all(v["keys"] == [] and "skipped" in v for v in rec.values()) and len(rec) == 3
+    assert max(e for w, _, e in cover.seen) <= DEEP
+    _pool_ok(m, m._pools.pool)
+
+
+def test_four_lanes_record_the_packed_key_plan_on_a_pool_of_two_lanes(monkeypatch):
+    """the S3b backend's open at 4 lanes (NC95DeviceBackend: one B=1 decoder per lane, lanes decoders of 2 / 3 / 4
+    live lanes, N52's packed key plan: lane 0's step_s + chain_h, lanes 1-3's chain_h, each lanes decoder's step_s),
+    residency on, RT_WIDTH 2, on a pool of 2 x lane rows: 8 keys recorded at the deepest position, no lane past its
+    rows, the pool never dry, clean after; the swap programs warmed once"""
+    from models.demos.blackhole.nc95.tools import nc95_vllm as NV
+    from models.demos.blackhole.nc95.tt import decode as Dc
+    from models.demos.blackhole.nc95.tt import lanes as LN
+    from models.demos.blackhole.nc95.tt.fused import samp_ctl
+
+    m, cover = _model(monkeypatch, 2 * DEEP // W.BS, lanes=4, max_ctx=DEEP, rt_width=2)
+    sts = iter(_states(m))
+    m.new_state = lambda mtp=True: next(sts)
+    swaps = []
+    m.swap_lane_states = lambda a, b, one_way=False: swaps.append((a["lane"], b["lane"], one_way)) or 1
+    m.lane_tensors = lambda st: [None] * 82
+    m.prefill_seg_info, m.tp, m.d.vocab = None, 2, 1024
+    runs = FR.UnitRuns(m)
+
+    def plain(m_, st):
+        d = object.__new__(REAL_DECODER)
+        d.smax, d.rows, d.samp, d.use_trace, d.traces = m.max_ctx, 1, None, True, {}
+
+        def step(toks, p, params=None):
+            m.kv_grow(st, int(p) + len(toks))
+            cover(st, int(p) + len(toks), "plain_step")
+            return [0]
+
+        d.step = step
+        return d
+
+    monkeypatch.setattr(Dc, "SpecDecoder", lambda m_, st, depth=2, laws=None, lane=0, **k: spec_decoder(m, cover, st, runs))
+    monkeypatch.setattr(Dc, "Decoder", plain)
+    monkeypatch.setattr(LN, "LaneSpecDecoder", lambda m_, states, depth=2, laws=None, **k: lanes_decoder(m, cover, states, runs))
+    monkeypatch.setattr(samp_ctl, "SharedLaws", lambda *a, **k: SimpleNamespace(drop=lambda lane: None))
+    monkeypatch.setenv(NV.PREFIX_CACHE_ENV, "0")  # (the cache's own open: rollback warm / staging, tested elsewhere)
+    be = NV.NC95DeviceBackend(m, 4, 2, True, seg=SEG)
+    info = be.serving
+    rec = info["record"]
+    assert be.packed and sorted(be.multi_n) == [2, 3, 4]
+    assert {k: len(v["keys"]) for k, v in rec.items()} == {
+        "0:SpecDecoder": 2, "1:SpecDecoder:chain": 1, "2:SpecDecoder:chain": 1, "3:SpecDecoder:chain": 1,
+        "4:LaneSpecDecoder": 1, "5:LaneSpecDecoder": 1, "6:LaneSpecDecoder": 1}, rec
+    assert sum(len(v["keys"]) for v in rec.values()) == 8 and not any("skipped" in v for v in rec.values())
+    assert info["swap_warm"]["copies"] == 2 and swaps == [(0, 1, False), (0, 1, True)]
+    assert max(e for w, _, e in cover.seen) <= DEEP and m._pools.pool.stats.get("dry", 0) == 0
+    _pool_ok(m, m._pools.pool)

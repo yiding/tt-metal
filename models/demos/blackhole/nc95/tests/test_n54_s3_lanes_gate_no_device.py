@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from models.demos.blackhole.nc95.tests import n54_fake_residency as FR
 from models.demos.blackhole.nc95.tools import n13_lanes_gate as LG
 from models.demos.blackhole.nc95.tools import n54_lanes4_check as L4
 from models.demos.blackhole.nc95.tt.model import NC95Device as REAL_DEVICE  # (main's NC95Device is faked below)
@@ -222,13 +223,16 @@ PROMPTS = [{"id": "long", "tokens": list(range(3, 300))}, {"id": "code", "tokens
            {"id": "ctx1k", "tokens": list(range(7, 107))}, {"id": "math", "tokens": list(range(11, 74))}]
 
 
-def run_main(monkeypatch, tmp_path, break_swap=None, extra=()):
+def run_main(monkeypatch, tmp_path, break_swap=None, extra=(), resident=False):
     from models.demos.blackhole.nc95.tt import lanes as LN
     from models.demos.blackhole.nc95.tt import model as M
     from models.demos.blackhole.nc95.tt import residency as RS
     from models.demos.blackhole.nc95.tt import runtime as R
 
-    monkeypatch.setattr(RS, "RESIDENT", False)  # (the suite's switches-on run: no trace region on a fake mesh)
+    if resident:  # N52 residency on (its reads on tests/n54_fake_residency's mesh): the swap's eager section
+        FR.install(monkeypatch)
+    else:  # the gate's lanes4 job: NC95_TRACE_RESIDENT unset
+        monkeypatch.setattr(RS, "RESIDENT", False)
     fk = FakeTTNN()
     import ttnn
 
@@ -256,8 +260,9 @@ def run_main(monkeypatch, tmp_path, break_swap=None, extra=()):
     return json.loads(o.read_text()), holder["m"]
 
 
-def test_four_lanes_smoke_and_swap_pass(monkeypatch, tmp_path):
-    out, m = run_main(monkeypatch, tmp_path)
+@pytest.mark.parametrize("resident", [False, True])
+def test_four_lanes_smoke_and_swap_pass(monkeypatch, tmp_path, resident):
+    out, m = run_main(monkeypatch, tmp_path, resident=resident)
     on = out["smoke"]["on"]
     assert "off" not in out["smoke"] and out["args"]["smoke_off"] == 0
     for q in PROMPTS:
@@ -273,9 +278,10 @@ def test_four_lanes_smoke_and_swap_pass(monkeypatch, tmp_path):
     assert not m._pools.pool.lanes  # every lane reset at the end
 
 
+@pytest.mark.parametrize("resident", [False, True])
 @pytest.mark.parametrize("brk", ["contents", "tables"])
-def test_a_broken_swap_fails_the_gate(monkeypatch, tmp_path, brk):
-    out, _ = run_main(monkeypatch, tmp_path, break_swap=brk)
+def test_a_broken_swap_fails_the_gate(monkeypatch, tmp_path, brk, resident):
+    out, _ = run_main(monkeypatch, tmp_path, break_swap=brk, resident=resident)
     assert not out["swap"]["ok"] and not L4.check(out, min_swaps=2)
     bad = [s["step"] for s in out["swap"]["steps"] if not s["ok"]]
     assert "full" in bad

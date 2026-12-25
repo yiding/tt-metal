@@ -9,8 +9,8 @@ subset under a synthetic grammar (the allowed set is a function of the token his
            (sampling.spec_mirror) on the masked logits and draft laws read back from the device;
   lanes    (--lanes 2) a structured lane next to a plain one: both == the same requests run alone / without masks;
   cuts     rows whose set is unknown are never reached (at most j tokens before the first unknown row j);
-  warm     after one plain sampled run and MaskTable.warm, every masked run (greedy too) runs with program-cache misses
-           forbidden: a serving open that warms the plain steps and the mask program covers the masked ones.
+  warm     after one plain sampled run, MaskTable.warm and a state reset (which settles the last step's folded GDP
+           commit), as a serving open does, no masked run (greedy too) adds a program: `new_programs` must be 0.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh_x2.so NC95_MIN_BUCKET=32 python .../n53_sim_decode.py --out f.json
 """
@@ -83,7 +83,7 @@ def main():
         m = NC95Device(mesh, max_ctx=a.max_ctx, blocks=a.blocks, load_mtp=True, load_head=True, lanes=a.lanes)
         st = m.new_state(mtp=True)
         m.open_masks(16)
-        grabbed = {}
+        grabbed, base = {}, {}
         residual = head_sample.residual
 
         def spy(lg, pair, sp, drafts, ar, pos, **kw):
@@ -131,9 +131,14 @@ def main():
                 t = S.sample_mirror(Rw, params.seed, p + acc + 1, 0, m.tp, 64, "res")[0]
             return ds[:acc] + [t], clean
 
-        def warm(T):
+        def warm(T, states):
             m.mask_table.warm(T)
-            mesh.set_program_cache_misses_allowed(False)
+            for s in states:
+                m.reset_state(s)
+            base["n"] = mesh.num_program_cache_entries()
+
+        def new_programs():
+            return mesh.num_program_cache_entries() - base["n"]
 
         def run_spec(params, mode, knowns, check=None):
             d = SpecDecoder(m, st, depth=k, use_trace=(mode == "trace"))
@@ -159,21 +164,25 @@ def main():
             kinds = sorted({str(x[0]) for x in d.traces})
             d.release()
             m.decoders.remove(d)
+            print("run", mode, params.temperature, "gen", gen, "after", round(time.time() - t_start), "s", flush=True)
             return {"gen": gen, "acc": acc, "legal": legal, "mirror": mir, "traces": kinds}
 
         if "sampled" in a.checks:
             run_spec(prm, "trace", [None])  # the plain sampled step's programs, as a serving open warms them
-            warm(k + 1)
-            note("warm", True)
+            warm(k + 1, [st])
+            print("warm after", round(time.time() - t_start), "s", flush=True)
             r = {mode: run_spec(prm, mode, [k + 1, k + 1, 1, 2], check=True if mode == "eager" else None)
                  for mode in ("eager", "trace")}
             ok = (r["eager"]["gen"] == r["trace"]["gen"] and all(x["legal"] for x in r.values())
                   and all(e == e2 and c for e, e2, c in r["eager"]["mirror"]))
-            note("sampled", ok, **r)
+            note("sampled", ok and new_programs() == 0, new_programs=new_programs(), **r)
         if "greedy" in a.checks:
+            if "n" not in base:
+                run_spec(prm, "trace", [None])
+                warm(k + 1, [st])
             r = {mode: run_spec(S.GREEDY, mode, [k + 1, k + 1, 1]) for mode in ("eager", "trace")}
             n = max(len(x["gen"]) for x in r.values())
-            mesh.set_program_cache_misses_allowed(True)  # (the host reference's own programs)
+            fresh = new_programs()  # (before the host reference's own programs)
             dec = Decoder(m, st, use_trace=False)
             m.reset_state(st)
             ref = [m.prefill(prompt, st, mtp=False)[0]]
@@ -188,7 +197,7 @@ def main():
                 ref.append(int(x.argmax()))
             m.decoders.remove(dec)
             ok = all(x["gen"] == ref[: len(x["gen"])] and x["legal"] for x in r.values())
-            note("greedy", ok, ref=ref, **r)
+            note("greedy", ok and fresh == 0, new_programs=fresh, ref=ref, **r)
         if a.lanes > 1:
             from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder
 
@@ -198,7 +207,7 @@ def main():
             # lane 1 structured, lane 0 plain; "none": the same without any mask (lane 0's reference)
             for name, mode, masked in (("none", "trace", 0), ("mask_eager", "eager", 1), ("mask_trace", "trace", 1)):
                 if name == "mask_eager":
-                    warm(a.lanes * (k + 1))
+                    warm(a.lanes * (k + 1), states)
                 d = LaneSpecDecoder(m, states, depth=k, use_trace=mode == "trace")
                 gens, drafts, legal = [], [], True
                 for l, s in enumerate(states):
@@ -218,12 +227,13 @@ def main():
                         legal &= all(GR.allows(synth(hist + em[1][:j]), t) for j, t in enumerate(em[1]))
                     for l in range(2):
                         gens[l] += em[l]
+                print("lanes run", name, gens, legal, "after", round(time.time() - t_start), "s", flush=True)
                 res[name] = {"gen": gens, "legal": legal, "traces": sorted({str(x[0]) for x in d.traces})}
                 d.release()
                 m.decoders.remove(d)
             ok = (res["mask_eager"]["gen"] == res["mask_trace"]["gen"] and res["mask_eager"]["gen"][0] == res["none"]["gen"][0]
                   and res["mask_eager"]["gen"][1] != res["none"]["gen"][1] and all(x["legal"] for x in res.values()))
-            note("lanes", ok, **res)
+            note("lanes", ok and new_programs() == 0, new_programs=new_programs(), **res)
         out["table"] = dict(m.mask_table.cache.stats)
     finally:
         R.close_mesh(mesh)

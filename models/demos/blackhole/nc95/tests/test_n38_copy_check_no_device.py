@@ -125,7 +125,8 @@ def test_saved_run1_copy_branch_rows_equal_the_cold_branch():
     for job, want_rows, want_n in (("c_off_strict", 8192, 72), ("c_off_on", 8392, 81)):
         r = _saved()[job]
         chk = CC.branch_rows_check(r["copy"], r["cold"])
-        assert chk == {"ok": True, "rows": want_rows, "digests": want_n}, (job, chk)
+        how = "same" if job == "c_off_on" else "whole"  # run 1's tool digested every chunk whole
+        assert chk == {"ok": True, "rows": want_rows, "digests": want_n, "how": how}, (job, chk)
         assert r["copy"]["ids"] == r["cold"]["ids"]
 
 
@@ -151,6 +152,68 @@ def test_a_copy_branch_unlike_the_cold_one_fails():
     bad = copy.deepcopy(r["copy"])
     bad["kv"]["kv"][-1][3] = "0" * 16
     assert not CC.branch_rows_check(bad, r["cold"])["ok"]
+
+
+def _r4():
+    import json
+    import pathlib
+
+    return json.load(open(pathlib.Path(__file__).with_name("n38_copy_check_r4.json")))
+
+
+def test_saved_run4_different_reads_fail_chunkwise_and_pass_at_one_split():
+    """r4 c_flat_strict (12-25): copy read at 8192 (its drafter chunk 7168 without row 8191, that row apart), cold read
+    at 8392 (row 8191 inside its chunk 7168). Chunk by chunk below 8192 (the old rule) the two reads differ in that one
+    digest only, though the rows are the same; the chain through the sources passes"""
+    r = _r4()
+    cp, cd = r["copy"], r["cold"]
+    assert (cp["rows_at"], cd["rows_at"]) == (8192, 8392) and "at" not in cd
+    a, b = CC.rows_below(cp["kv"], 8192), CC.rows_below(cd["kv"], 8192)
+    diff = [x[:2] for x, y in zip(a, b) if x != y]
+    nst = max(x[1] for x in a) + 1
+    assert len(a) == len(b) == 72 and diff == [[7168, nst - 1]], diff  # the old rule's one false difference
+    assert not CC.branch_rows_check(cp, cd)["ok"]  # no sources: different reads are not compared
+    chk = CC.branch_rows_check(cp, cd, r["copy_source"], r["cold_source"])
+    assert chk["ok"] and chk["how"] == "chain" and chk["digests"] == 72, chk
+    assert all(chk["parts"].values()), chk
+
+
+@pytest.mark.parametrize("break_", ["copy", "cold", "source", "drafter"])
+def test_saved_run4_chain_fails_on_any_broken_link(break_):
+    r = copy.deepcopy(_r4())
+    if break_ == "copy":
+        r["copy"]["kv"]["kv"][5][2] = "0" * 16
+    elif break_ == "cold":
+        r["cold"]["kv"]["kv"][5][3] = "0" * 16
+    elif break_ == "source":
+        r["cold_source"]["kv"]["kv"][5][2] = "0" * 16
+    else:
+        r["copy"]["kv"]["drafter_last"][0] = "0" * 16
+    assert not CC.branch_rows_check(r["copy"], r["cold"], r["copy_source"], r["cold_source"])["ok"]
+
+
+def test_cold_read_at_the_copy_start_is_compared_whole():
+    """a new run reads the cold branch once more at the copy's start ("at"): the same split, every digest and the
+    drafter row compared directly; r4's copy read stands in for a matching one"""
+    r = _r4()
+    cd = dict(r["cold"], at={"rows": 8192, "kv": copy.deepcopy(r["copy"]["kv"])})
+    chk = CC.branch_rows_check(r["copy"], cd)
+    assert chk == {"ok": True, "rows": 8192, "digests": 72, "how": "same"}, chk
+    cd["at"]["kv"]["drafter_last"] = ["0" * 16, "0" * 16]
+    assert not CC.branch_rows_check(r["copy"], cd)["ok"]
+
+
+def test_the_cold_arm_is_read_at_the_copy_start(monkeypatch):
+    """run_arms: copy before cold, the copy's start handed to the cold arm only"""
+    seen = []
+
+    def fake(be, m, a, arm, S, B, at=None):
+        seen.append((arm, at))
+        return {"arm": arm, "source": {}, **({"branch": {"rows_at": 8192}} if arm != "none" else {})}
+
+    monkeypatch.setattr(CC, "run_arm", fake)
+    assert [r["arm"] for r in CC.run_arms(None, None, None, [], [])] == list(CC.ARMS)
+    assert seen == [("none", None), ("copy", None), ("cold", 8192)]
 
 
 def test_no_pool_args():

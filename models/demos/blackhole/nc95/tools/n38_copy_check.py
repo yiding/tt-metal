@@ -28,7 +28,8 @@ Checked (bitwise; ids and every lane-0 row the decode wrote):
            cold: the same tokens prefilled cold: equal where prefill is row-exact, reported). The MTP drafter's row
            start-1 is compared apart: a copy with drafter "rewrite" rewrites it for the branch's own next token (N34),
            so it must differ only there (c_off_on, 12-25: the one differing chunk / state was exactly this row's).
-  cold     copy vs cold branch rows below the copy's start: equal (gated in both modes; coordinator 12-25)
+  cold     copy vs cold branch rows below the copy's start: equal (gated in both modes; coordinator 12-25), at one
+           split: the cold branch is read once more at the copy's start (branch_rows_check)
   branch   copy vs cold: the branch's ids (gate under strict, where a restored prefill is bitwise the cold one; under
            "on" reported: the drafter row rewrite is held to N34's tolerance, as every host / lane restore).
   decision the copy arm's prefill decision is "copy" (start = 8192 under strict, S's end under on); cold's is "cold".
@@ -170,7 +171,9 @@ def prefill(be, lane, tokens, cold=False, chunked=True):
     return {"P": P, "gen": [int(t0)], "raw": [int(t0)], "drafts": nxt, "verify": None, "steps": [], "prefix": d}
 
 
-def run_arm(be, m, a, arm, S, B) -> dict:
+def run_arm(be, m, a, arm, S, B, at=None) -> dict:
+    """one arm (module doc); at: the copy arm's branch start, where the cold branch is read once more ("at"), so both
+    branches are digested at one split (the drafter's row at-1 apart in both)"""
     ch = not getattr(a, "no_pool", False)
     from models.demos.blackhole.nc95.tools.common import EOS
 
@@ -192,10 +195,22 @@ def run_arm(be, m, a, arm, S, B) -> dict:
         st = int(br["prefix"].get("start") or 0) or len(S)
         out["branch"] = {"ids": br["gen"], "steps": br["steps"], "prefix": br["prefix"], "rows_at": st,
                          "kv": kv_digest(ops, 1, st), "src_kv": kv_digest(ops, 0, st)}
+        if at and int(at) != st:
+            out["branch"]["at"] = {"rows": int(at), "kv": kv_digest(ops, 1, int(at))}
     out["s"] = round(time.time() - t0, 2)
     for l, s in ((0, src), (1, br)):  # the server's hand-back (the next arm's clean drops what the cache keeps)
         if s is not None:
             be.release(l, emitted=s["gen"], raw=s["raw"], verify=s["verify"])
+    return out
+
+
+def run_arms(be, m, a, S, B) -> list:
+    """every arm in ARMS order; the cold arm reads its branch once more at the copy arm's start"""
+    out, at = [], None
+    for arm in ARMS:
+        out.append(run_arm(be, m, a, arm, S, B, at=at if arm == "cold" else None))
+        if arm == "copy":
+            at = out[-1]["branch"]["rows_at"]
     return out
 
 
@@ -205,20 +220,47 @@ def rows_below(d: dict, start: int) -> list:
     return [x for x in d["kv"] if x[0] + c <= start]
 
 
-def branch_rows_check(cp: dict, cd: dict) -> dict:
-    """the copy branch's rows below its start == the cold branch's (gated in both modes): read at the same rows, every
-    digest (the drafter's row start-1 included: both hold the branch's own next token) and the small K / V; read at
-    different rows (strict: the copy's start is the 8192 grid, the cold branch is read to S's end), the whole chunks
-    below the start"""
+def _same_read(x: dict, y: dict) -> bool:
+    """two reads of the same rows: every digest, the drafter's last row, the small K / V"""
+    return (x["kv"] == y["kv"] and x.get("drafter_last") == y.get("drafter_last")
+            and x.get("small") == y.get("small"))
+
+
+def branch_rows_check(cp: dict, cd: dict, sp: dict | None = None, sd: dict | None = None) -> dict:
+    """the copy branch's rows [0, start) == the cold branch's (gated in both modes), compared at ONE split: the copy's
+    start. A read at r rows digests the drafter state's chunk holding row r-1 without that row (kv_digest), so reads at
+    different row counts digest different row sets and are not comparable chunk by chunk (r4 c_flat_strict, 12-25: the
+    copy read at 8192 left row 8191 out of the drafter chunk 7168, the cold read at 8392 kept it in: one false
+    difference). How, in order:
+      same     the cold branch was read at the copy's start (its own start, or the "at" read): every digest, the
+               drafter's row start-1 (both hold the branch's own next token) and the small K / V
+      whole    the copy read has no drafter_last (run 1's tool digested every chunk whole): the whole chunks below the
+               start
+      chain    otherwise (reads at different rows, no "at" read: r4), from sp / sd, the copy / cold arms' sources: the
+               copy == its source read at the start (all digests, the drafter row included); the two arms' sources
+               equal (read at their end, the same pos); the cold branch == its source in every whole chunk below the
+               start, and those chunks cover [0, start). A lane's two reads are of one state (no step between them)."""
     st = int(cp["rows_at"])
-    if int(cd["rows_at"]) == st:
-        ok = (cp["kv"]["kv"] == cd["kv"]["kv"] and cp["kv"].get("drafter_last") == cd["kv"].get("drafter_last")
-              and cp["kv"]["small"] == cd["kv"]["small"])
-        n = len(cp["kv"]["kv"])
-    else:
+    if int(cd["rows_at"]) == st or int((cd.get("at") or {}).get("rows", -1)) == st:
+        other = cd["kv"] if int(cd["rows_at"]) == st else cd["at"]["kv"]
+        return {"ok": _same_read(cp["kv"], other), "rows": st, "digests": len(cp["kv"]["kv"]), "how": "same"}
+    if cp["kv"].get("drafter_last") is None:
         a, b = rows_below(cp["kv"], st), rows_below(cd["kv"], st)
-        ok, n = bool(a) and a == b, len(a)
-    return {"ok": ok, "rows": st, "digests": n}
+        return {"ok": bool(a) and a == b, "rows": st, "digests": len(a), "how": "whole"}
+    out = {"ok": False, "rows": st, "how": "chain"}
+    if sp is None or sd is None:
+        out["why"] = "reads at different rows and no sources"
+        return out
+    c = int(cp["kv"].get("chunk") or cd["kv"].get("chunk") or 1024)
+    below = rows_below(cd["kv"], st)
+    parts = {"copy_is_source": _same_read(cp["kv"], cp["src_kv"]),
+             "sources_equal": sp["kv"] == sd["kv"] and sp["pos"] == sd["pos"] and int(sp["pos"]) >= st,
+             "cold_is_source": bool(below) and below == rows_below(cd["src_kv"], st),
+             "covers": st % c == 0 and int(cd["rows_at"]) > st
+                       and {x[0] for x in below} == set(range(0, st, c)),
+             "small": cp["kv"].get("small") == cd["kv"].get("small")}
+    out.update(parts=parts, ok=all(parts.values()), digests=len(below))
+    return out
 
 
 def compare(res: dict, mode: str) -> dict:
@@ -244,7 +286,7 @@ def compare(res: dict, mode: str) -> dict:
                                      and (dr_same or cp["prefix"].get("drafter") == "rewrite"),
                                      "rows": cp["rows_at"], "drafter_last_same": dr_same,
                                      "drafter": cp["prefix"].get("drafter")}
-    chk["copy_rows_equal_cold"] = branch_rows_check(cp, cd)
+    chk["copy_rows_equal_cold"] = branch_rows_check(cp, cd, by["copy"]["source"], by["cold"]["source"])
     first = next((i for i, (x, y) in enumerate(zip(cp["ids"], cd["ids"])) if x != y), None)
     chk["branch_ids"] = {"ok": cp["ids"] == cd["ids"] or mode != "strict", "same": cp["ids"] == cd["ids"],
                          "first_diff": first, "gated": mode == "strict"}
@@ -320,7 +362,7 @@ def main(argv=None) -> int:
         out["prefix_cache"] = be.cache_mode
         if be.cache is None:
             raise RuntimeError("the prefix cache is off (NC95_VLLM_PREFIX_CACHE=0): nothing to check")
-        out["arms"] = [run_arm(be, m, a, arm, S, B) for arm in ARMS]
+        out["arms"] = run_arms(be, m, a, S, B)
         out["checks"] = compare(out["arms"], be.cache_mode)
         out["cache_on"] = getattr(m, "cache_path", None) is not None
     except Exception as e:  # noqa: BLE001 (recorded; the verdict fails)

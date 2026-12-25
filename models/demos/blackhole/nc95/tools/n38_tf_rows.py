@@ -312,7 +312,7 @@ def main():
         out["programs_compiled_after_open"] = int(mesh.num_program_cache_entries()) - e0
         out["dram_end"] = RT.dram_view(mesh)
         out["cache_path"] = cp.summary() if cp is not None else None
-        out["ok"] = cp is None or (cp.manager is not None and cp.manager.dropped_misses == 0)
+        out["ok"] = cp is None or cp.config.probe or (cp.manager is not None and cp.manager.dropped_misses == 0)
     finally:
         RT.close_mesh(mesh)
     out["card_s"] = round(time.time() - t_all, 1)

@@ -25,11 +25,13 @@ LIMIT = 262_080
 
 class Fake:
     def __init__(self, log_path, codes, drift_gb=0.0, live_after=0, chunk_s=0.004, swap=False, cold=False,
-                 empty_chat=False, die_after=None, recapture=False, hand_back_errors=0, pause=None, bad_restore=False):
+                 empty_chat=False, die_after=None, recapture=False, hand_back_errors=0, pause=None, bad_restore=False,
+                 no_press=False):
         self.log_path, self.codes, self.drift_gb, self.live_after = log_path, codes, drift_gb, live_after
         self.chunk_s, self.swap, self.cold, self.empty_chat, self.die_after = chunk_s, swap, cold, empty_chat, die_after
         self.recapture, self.hand_back_errors, self.pause, self.bad_restore = recapture, hand_back_errors, pause, \
             bad_restore
+        self.no_press = no_press
         self.lock, self.n, self.requests, self.srv = threading.Lock(), 0, 0, None
         open(log_path, "w").close()
         for i, (dec, key) in enumerate((("SpecDecoder#0@[0]", "a"), ("SpecDecoder#0@[0]", "b"),
@@ -54,7 +56,8 @@ class Fake:
             self.n += 1
             n = self.n
         c = {"t": time.time(), "lane": 0, "prefix": {"store_mb": 10.0 * n, "hand_back_errors": self.hand_back_errors},
-             "pool": {"blocks": 256, "live": self.live_after + 8, "busy": self.live_after, "idle": 3, "free": 250, "dry": 0, "idle_release": 2},
+             "pool": {"blocks": 256, "live": self.live_after + 8, "busy": self.live_after, "idle": 3, "free": 250, "dry": 0, "idle_release": 2,
+                      "idle_release_blocks": 0 if self.no_press else 40, "idle_release_s": 0.1, "sync_spill": 0},
              "residency": {"mismatch": 0, "capture_failed": 0, "captures": 3 + (self.recapture and n > 12),
                            "evicted": int(self.recapture and n > 12)},
              "expert_cache": {"hits": 9, "misses": 1, "dropped": 0, "passes": 1},
@@ -119,7 +122,7 @@ class Fake:
                 if fake.swap and code:
                     code = "AMBER-999"
                 fake.log(f"INFO nc95 prefill: lane 0 slot 0, {P} tokens, spec (greedy), seed 1, 0.1 s, prefix "
-                         f"{{'mode': '{'own' if reuse else 'cold'}', "
+                         f"{{'mode': '{(fake.codes.get(('mode', b['prompt'][0])) or 'own') if reuse and not chat else 'own' if reuse else 'cold'}', "
                          f"'start': {(restore - fake.bad_restore) if restore else P // 2 if reuse else 0}}}")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -173,8 +176,10 @@ def prompts(tmp_path):
         code = None if pid == "over" else SC.code_word(pid)
         toks = [1000 + i] * size.get(pid, 3000 if not pid.startswith("q") else 60)
         codes[1000 + i] = code or ""
-        if pid in ("d32k_a_q2", "share_ext"):
+        if pid in ("d32k_a_q2", "share_ext", "d120k_a"):
             codes[("reuse", 1000 + i)] = True
+        if pid == "d120k_a":
+            codes[("mode", 1000 + i)] = "host"
         x = {"id": pid, "tokens": toks, "code": code, "doc": "" if pid.startswith("q") else "doc " * 50,
              "question": f"Q? Begin your answer with the code word {code} on its own line."}
         if pid == "share_ext":
@@ -220,9 +225,13 @@ def test_the_whole_main_path_passes_on_a_good_server(tmp_path, prompts, monkeypa
     assert json.loads(by["chatA.t4"]["text"]) == {"code": SC.code_word("chatA.t4"), "a": 1}
     assert by["d8k_a_logprobs"]["logprobs"] == 40
     assert by["drain_d250k"]["phase"] == "drain" and v["step_1_live"]["ratio"] and v["step_4_live"]["ratio"]
-    assert d["server"]["counter_lines"] == len(d["requests"]) - 1 and len(d["requests"]) == 60  # (the 400 never ran)
-    assert set(v["reuse"]["expected"]) == {"d32k_a_q2_reuse", "share_ext"} | {f"chatA.t{i}" for i in range(2, 10)} | \
-        {"chatB.t2", "chatB.t3", "chatC.t2"}
+    assert d["server"]["counter_lines"] == len(d["requests"]) - 1 and len(d["requests"]) == 70  # (the 400 never ran)
+    assert set(v["reuse"]["expected"]) == {"d32k_a_q2_reuse", "share_ext", "press_followup_d120k_a"} | \
+        {f"chatA.t{i}" for i in range(2, 10)} | {"chatB.t2", "chatB.t3", "chatC.t2"}
+    assert v["reuse"]["expected"]["press_followup_d120k_a"]["ok"] and set(v["branches"]) == {"brs_b1", "brs_b2", "brs_b3"}
+    assert v["pool_pressure"]["idle_release_blocks"] == 40 and v["pool_pressure"]["min_free_blocks"] == 250
+    assert v["preemptions"] == 0 and by["press_d200k_waits"]["phase"] == "pressure"
+    assert by["brs_b2"]["sent"] > by["brs"]["end"]
     assert v["reuse"]["expected"]["share_ext"]["prefills"] == [["own", 3000]]
     assert len(v["chat_turns"]) == 14 and all(t["mode"] == "spec" and t["tok_per_step"] for t in v["chat_turns"].values())
     assert v["captures"] == {"open": 3, "first": 3, "last": 3, "after_open": 0}
@@ -239,6 +248,11 @@ def test_drift_and_a_live_pool_fail_the_run(tmp_path, prompts, monkeypatch):
     assert rc == 1
     fails = " ".join(d["verdict"]["fails"])
     assert "DRAM free_gb drift" in fails and "pool busy blocks 3" in fails
+
+
+def test_no_idle_release_under_pressure_fails(tmp_path, prompts, monkeypatch):
+    rc, d, _ = _run(tmp_path, prompts, monkeypatch, no_press=True)
+    assert rc == 1 and "pool pressure: no idle lane's blocks were taken back (idle_release_blocks 0)" in d["verdict"]["fails"]
 
 
 def test_recording_hand_back_errors_a_long_pause_and_a_wrong_restore_fail(tmp_path, prompts, monkeypatch):

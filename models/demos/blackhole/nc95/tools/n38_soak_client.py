@@ -18,7 +18,13 @@ Phases:
    others used their lane; enough context to press on the pool (a request that must wait); one request over the
    per-stream limit (HTTP 400, then a short request must succeed); cancels during a prompt load, during decode and
    while queued; JSON-grammar chats, penalties / logprobs (host-sampled), temperature 0; one chat of 9 turns.
-3. drain: d250k (16 tokens) takes the idle lanes' blocks (idle releases), then the end probes (as 1).
+3. pool pressure (run 3): d120k_a / d120k_b / d120k_c / d100k at once with short replies, d200k 5 s later (it waits,
+   then is served); the rule: idle lanes' blocks taken back (idle_release_blocks > 0; minimum free blocks, preemptions
+   reported);
+4. drain: d250k (16 tokens) takes the idle lanes' blocks, then a follow-up on d120k_a must restore from the host
+   (mode "host"), then the end probes (as 1).
+A shared text (brs, ~3k) is sent alone at 520 s and, 2 s after its end, three branches that start with it at once:
+their prefill modes are reported (not a rule yet).
 /health and /metrics (running / waiting / preemptions) are polled every --poll-s.
 
 Pass rules (``verdict``):
@@ -140,6 +146,10 @@ SCHEDULE = (
     (420, "doc", {"id": "d120k_c", "prompt": "d120k_c", "max": 1000}),
     (450, "doc", {"id": "q5_short", "prompt": "q5", "max": 50}),
     (480, "doc", {"id": "d32k_b_penalty", "prompt": "d32k_b", "max": 300, "body": {"presence_penalty": 0.4}}),
+    # run 3: a shared text alone, then three branches from it at once (prefill mode reported, not a rule yet)
+    (520, "branch", {"id": "brs_set", "primer": {"id": "brs", "prompt": "brs", "max": 100},
+                     "branches": tuple({"id": f"brs_b{i}", "prompt": f"brs_b{i}", "max": 200, "branch": True}
+                                       for i in (1, 2, 3)), "gap_s": 2}),
     (560, "doc", {"id": "d64k_c_long_reply", "prompt": "d64k_c", "max": 2000}),
     (600, "doc", {"id": "q0_again", "prompt": "q0", "max": 100}),
     (640, "doc", {"id": "d8k_a_greedy", "prompt": "d8k_a", "max": 200, "body": {"temperature": 0.0}}),
@@ -147,6 +157,12 @@ SCHEDULE = (
 PROBE = ("p2k_a", "p2k_b", "p2k_c", "p2k_d")
 PROBE_MAX = 256
 DRAIN = {"id": "drain_d250k", "prompt": "d250k", "max": 16}
+# run 3 pool pressure, between the traffic and the drain: four long prompts at once (restored from the host store or
+# cold), a fifth that cannot fit while they run (waits, then is served), then the drain (takes idle lanes' blocks), then
+# a follow-up on a released document (restores from the host)
+PRESS = tuple({"id": f"press_{p}", "prompt": p, "max": 40} for p in ("d120k_a", "d120k_b", "d120k_c", "d100k"))
+PRESS_WAIT = {"id": "press_d200k_waits", "prompt": "d200k", "max": 40, "after_s": 5}
+FOLLOW = {"id": "press_followup_d120k_a", "prompt": "d120k_a", "max": 60, "reuse": True, "reuse_mode": "host"}
 
 
 WORDS = ("AMBER", "BISON", "CEDAR", "DELTA", "EMBER", "FJORD", "GECKO", "HERON", "IGLOO", "JUNCO", "KOALA", "LOTUS",
@@ -402,7 +418,8 @@ class Run:
         rec = self.new(id=e["id"], phase=phase, kind="doc", prompt=e["prompt"], P=len(p["tokens"]), max=e["max"],
                        expect=e.get("expect", "ok"), body_extra=e.get("body") or {}, cancel=e.get("cancel"),
                        ignore_eos=bool((e.get("body") or {}).get("ignore_eos")), code=p.get("code"),
-                       code_ok=p.get("code_ok") or [], restore_at=p.get("restore_at"), reuse=bool(e.get("reuse")))
+                       code_ok=p.get("code_ok") or [], restore_at=p.get("restore_at"), reuse=bool(e.get("reuse")),
+                       reuse_mode=e.get("reuse_mode"), branch=bool(e.get("branch")))
         if self.dead:
             rec["error"] = "not sent: the server is down"
             self.finished(rec)
@@ -419,6 +436,26 @@ class Run:
         self.srv.stream("/v1/completions", body, rec, self.scaled(e.get("cancel")))
         self.finished(rec)
         return rec
+
+    def together(self, entries, phase="traffic", delays=None):
+        ths = []
+        for i, x in enumerate(entries):
+            th = threading.Thread(target=lambda x=x, d=(delays or {}).get(i, 0.0): (
+                time.sleep(d * self.a.time_scale), self.doc(x, phase=phase)), daemon=True)
+            th.start()
+            ths.append(th)
+        for th in ths:
+            th.join(self.a.timeout)
+
+    def pressure(self):
+        """PRESS at once, PRESS_WAIT a few s later (queued behind them), all to their end"""
+        self.together(list(PRESS) + [PRESS_WAIT], phase="pressure", delays={len(PRESS): PRESS_WAIT["after_s"]})
+
+    def branch(self, e):
+        """the primer alone; gap_s after its end the branches at once"""
+        self.doc(e["primer"])
+        time.sleep(e.get("gap_s", 0) * self.a.time_scale)
+        self.together(e["branches"])
 
     def seq(self, e):
         """doc entries one after another: each sent gap_s after the previous one's end"""
@@ -505,7 +542,7 @@ class Run:
                 self.sleep_until(t)
                 if self.dead is not None:
                     break
-                fn = {"chat": self.chat, "seq": self.seq}.get(kind, self.doc)
+                fn = {"chat": self.chat, "seq": self.seq, "branch": self.branch}.get(kind, self.doc)
                 th = threading.Thread(target=fn, args=(e,), daemon=True)
                 th.start()
                 ths.append(th)
@@ -514,7 +551,10 @@ class Run:
                 while th.is_alive() and self.dead is None and time.time() < deadline:
                     th.join(1.0)
             if self.dead is None:
+                self.pressure()
+            if self.dead is None:
                 self.doc(DRAIN, phase="drain")
+                self.doc(FOLLOW, phase="drain")
                 self.probes("end_warm")
                 self.out["end_probes"] = self.probes("end")
         finally:
@@ -557,13 +597,15 @@ def reuse_table(log_text: str, recs) -> dict:
         modes[mode] = modes.get(mode, 0) + 1
     out = {"modes": modes, "expected": {}}
     for r in recs:
-        if not r.get("reuse") or r.get("status") != 200:
+        if not r.get("reuse") or r.get("status") != 200 or r.get("branch"):
             continue
         P = (r.get("usage") or {}).get("prompt_tokens")
         got = [(m, st) for n, m, st in lines if n == P]
-        at = r.get("restore_at")
-        ok = any(m != "cold" and (st == at if at else st > 0) for m, st in got)
-        out["expected"][r["id"]] = {"P": P, "prefills": got, "restore_at": at, "ok": ok}
+        at, want = r.get("restore_at"), r.get("reuse_mode")
+        ok = any(m != "cold" and (st == at if at else st > 0) and (want is None or m == want) for m, st in got)
+        out["expected"][r["id"]] = {"P": P, "prefills": got, "restore_at": at, "mode": want, "ok": ok}
+    out["branches"] = {r["id"]: [(m, st) for n, m, st in lines if n == (r.get("usage") or {}).get("prompt_tokens")]
+                       for r in recs if r.get("branch")}  # run 3: reported, not a rule yet
     return out
 
 
@@ -750,6 +792,14 @@ def server_checks(log_text: str, at_start: float | None, at_end: float | None, r
             if d > RSS_TOL_MB:
                 f.append(f"engine RSS less the prefix store grew {d} MB")
     res["idle_releases"] = (pool or {}).get("idle_release")
+    # run 3 pool pressure: idle lanes' blocks taken back, the lowest free count seen
+    res["pool_pressure"] = {"idle_release_blocks": (pool or {}).get("idle_release_blocks"),
+                            "idle_release_s": (pool or {}).get("idle_release_s"),
+                            "sync_spill": (pool or {}).get("sync_spill"),
+                            "min_free_blocks": min(((c.get("pool") or {}).get("free") for c in cs
+                                                    if (c.get("pool") or {}).get("free") is not None), default=None)}
+    if pool and not pool.get("idle_release_blocks"):
+        f.append("pool pressure: no idle lane's blocks were taken back (idle_release_blocks 0)")
     return res
 
 
@@ -760,6 +810,8 @@ def verdict(out, recs, srv, dead=None, stopped=None) -> dict:
          "health_failures": out.get("health_failures", []), "fails": []}
     if stopped:
         v["fails"].append(f"client stopped ({stopped}): the server exited?")
+    v["preemptions"] = max((m.get("num_preemptions_total", 0) for m in out.get("metrics") or []), default=None)
+    v["max_waiting"] = max((m.get("num_requests_waiting", 0) for m in out.get("metrics") or []), default=None)
     if dead is not None:
         v["fails"].append(f"the server went down at {dead} s")
     if bad:
@@ -780,6 +832,8 @@ def verdict(out, recs, srv, dead=None, stopped=None) -> dict:
         v["fails"] += srv["fails"]
         v["reuse"] = srv.get("reuse")
         v["chat_turns"] = srv.get("chat_turns")
+        v["pool_pressure"] = srv.get("pool_pressure")
+        v["branches"] = (srv.get("reuse") or {}).get("branches")
         v["longest_gaps_s"] = srv.get("longest_gaps_s")
         v["captures"] = srv.get("captures")
         rr = srv.get("recordings") or {}
@@ -793,10 +847,13 @@ def plan() -> list:
 
 
 def entries():
-    """every doc / chat entry of SCHEDULE (seq steps flattened)"""
+    """every doc / chat entry of SCHEDULE (seq / branch steps flattened) and the pressure phase's"""
     for t, kind, e in SCHEDULE:
-        for x in (e["steps"] if kind == "seq" else (e,)):
-            yield t, ("doc" if kind == "seq" else kind), x
+        xs = e["steps"] if kind == "seq" else ((e["primer"],) + tuple(e["branches"]) if kind == "branch" else (e,))
+        for x in xs:
+            yield t, ("chat" if kind == "chat" else "doc"), x
+    for x in PRESS + (PRESS_WAIT, FOLLOW):
+        yield None, "doc", x
 
 
 def main(argv=None) -> int:
@@ -849,6 +906,7 @@ def report(a, run, stopped) -> int:
     """the verdict and the output file, whatever state the run ended in"""
     out = run.out
     out["health_failures"] = run.health_fail
+    out["metrics"] = run.metrics
     t0 = run.t0
     with run.lock:
         recs = list(run.recs)

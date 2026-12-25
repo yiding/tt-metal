@@ -90,6 +90,7 @@ import contextlib
 import logging
 import os
 import re
+import time
 from collections import OrderedDict
 
 import ttnn
@@ -230,10 +231,14 @@ def section(m, name: str, freeable=()):
     an earlier trace's scratch). `freeable`: (reason, tensor) pairs whose DRAM block may be freed in the section (the
     caller names each; NC95DeviceBackend.prefill); any other entry block gone at exit -> every trace released, counted
     (`stats["freed_unexpected"]`): a persistent buffer freed and made again elsewhere (inside another freed block,
-    which the containment check accepts) would otherwise leave a trace reading the old place."""
+    which the containment check accepts) would otherwise leave a trace reading the old place.
+    Host time (stats only, `stats["section_s"][name]`): entry (entry table + freeable addresses, incl. a first
+    snapshot), snapshot (the exit snapshot), checks (containment / gone / dead bookkeeping), release (a mismatch's
+    release + re-snapshot); totals, count and the largest section."""
     if not active(m):
         yield
         return
+    t0 = time.perf_counter()
     s = state(m)
     ref = s.ref if s.ref is not None else snapshot(m.mesh)
     outs0 = s.allowed_all()
@@ -242,10 +247,14 @@ def section(m, name: str, freeable=()):
     for why, t in freeable:
         if t is not None:
             ok_gone[table_addr(m.mesh, t)] = why
+    t_entry = time.perf_counter() - t0
     try:
         yield
     finally:
+        t1 = time.perf_counter()
         after = snapshot(m.mesh)
+        t2 = time.perf_counter()
+        t_rel = 0.0
         s.stats["sections"] += 1
         allow = s.allowed_all()
         for bt, bs in s.dead.items():
@@ -268,10 +277,25 @@ def section(m, name: str, freeable=()):
             s.stats["last"] = (s.stats["last"] + [rec])[-8:]
             logger.error("nc95 residency: %s left %d new block(s) %s, freed %s: releasing every trace", name, rec["n"],
                          rec["blocks"], rec["freed"])
+            tr = time.perf_counter()
             m.release_traces(force=True)
             after = snapshot(m.mesh)
+            t_rel = time.perf_counter() - tr
         s.dead = {bt: [b for b in bs if b in set(after.get(bt, ()))] for bt, bs in s.dead.items()}
         s.ref = after
+        _section_time(s, name, t_entry, t2 - t1, time.perf_counter() - t2 - t_rel, t_rel)
+
+
+def _section_time(s, name: str, entry: float, snap: float, checks: float, release: float) -> None:
+    """N52: RS.section's own host time per section kind (stats only; the target run reports it)"""
+    d = s.stats.setdefault("section_s", {}).setdefault(
+        name, {"n": 0, "entry_s": 0.0, "snapshot_s": 0.0, "checks_s": 0.0, "release_s": 0.0, "max_s": 0.0})
+    d["n"] += 1
+    d["entry_s"] = round(d["entry_s"] + entry, 6)
+    d["snapshot_s"] = round(d["snapshot_s"] + snap, 6)
+    d["checks_s"] = round(d["checks_s"] + checks, 6)
+    d["release_s"] = round(d["release_s"] + release, 6)
+    d["max_s"] = round(max(d["max_s"], entry + snap + checks + release), 6)
 
 
 def size_key(dec, key) -> tuple:

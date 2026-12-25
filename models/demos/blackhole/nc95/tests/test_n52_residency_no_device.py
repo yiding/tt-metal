@@ -653,3 +653,40 @@ def test_gate_opened_as_claimed():
            "region_mb": [0.0, 64 * MB], "captures_open": 0, "residency": {"sections": 0}}
     assert opened_as_claimed(off, "rt=2,res=0,region=64")["ok"]
     assert not opened_as_claimed(dict(off, open=dict(off["open"], trace_resident=True)), "rt=2,res=0,region=64")["ok"]
+
+
+# ------------------------------------------------------------------------------------------- section host time
+def test_section_records_its_host_time_per_kind(monkeypatch, resident):
+    """RS.section's own host time per section kind (stats only): entry, exit snapshot, checks, release; the snapshot
+    is timed alone (a slow snapshot lands in snapshot_s, not in checks_s), and a mismatch's release in release_s"""
+    import time as _t
+
+    m = _model()
+    d = _Dec(m)
+    t0 = {"DRAM": [(0, 100)], "L1": [], "L1_SMALL": []}
+    t1 = {"DRAM": [(0, 100), (300, 24576)], "L1": [], "L1_SMALL": []}
+    seq = iter([t0, t0, t0, t1, t1])
+
+    def slow(mesh):
+        _t.sleep(0.02)
+        return next(seq)
+
+    monkeypatch.setattr(RS, "snapshot", slow)
+    with RS.section(m, "prefill"):  # first: entry snapshot (no ref yet) + exit snapshot
+        pass
+    with RS.section(m, "prefill"):  # entry from the ref: only the exit snapshot
+        pass
+    with RS.section(m, "release"):  # a block left: mismatch -> release + re-snapshot
+        pass
+    st = RS.state(m).stats["section_s"]
+    p, r = st["prefill"], st["release"]
+    assert p["n"] == 2 and r["n"] == 1 and d.released == 1
+    assert p["snapshot_s"] >= 0.04 and p["entry_s"] >= 0.02 and p["checks_s"] < 0.02 and p["release_s"] == 0.0
+    assert r["release_s"] >= 0.02 and r["snapshot_s"] >= 0.02 and r["checks_s"] < 0.02
+    assert p["max_s"] >= 0.04 and set(p) == {"n", "entry_s", "snapshot_s", "checks_s", "release_s", "max_s"}
+
+
+def test_section_time_is_stats_only():
+    """no switch and no log line for the timer"""
+    src = inspect.getsource(RS._section_time) + inspect.getsource(RS.section)
+    assert "os.environ" not in src and "logger.info" not in src and "print(" not in src

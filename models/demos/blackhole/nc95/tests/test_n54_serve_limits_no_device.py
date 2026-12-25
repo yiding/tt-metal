@@ -189,7 +189,9 @@ SERVE_NOPOOL = (
 
 @pytest.mark.parametrize("seqs,n", [(1, 262080), (2, 131008)])
 def test_a_launch_without_the_pool_keeps_todays_flags(seqs, n, monkeypatch):
-    for k in ("NC95_VLLM_PARSERS", "NC95_VLLM_MTP", "NC95_SPEC_DEPTH", "NC95_VLLM_PREFIX_CACHE", "NC95_MAX_MODEL_LEN"):
+    # today's launch: every switch unset (the suite's switches-on run sets NC95_TRACE_RESIDENT=1: a 192 MB region)
+    for k in ("NC95_VLLM_PARSERS", "NC95_VLLM_MTP", "NC95_SPEC_DEPTH", "NC95_VLLM_PREFIX_CACHE", "NC95_MAX_MODEL_LEN",
+              "NC95_TRACE_RESIDENT", "NC95_TRACE_MB", "NC95_KERNEL_CONFIG_EXTRA_KIB"):
         monkeypatch.delenv(k, raising=False)
     line = _serve_line(False, seqs)
     view = re.search(r"vllm serve (\S+) ", line).group(1)

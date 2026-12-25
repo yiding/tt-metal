@@ -11,8 +11,10 @@ forbidden, prefix cache on), one arm per process; the arm is the environment (NC
 Per reply: tokens, prefill wall, every step's wall (the first step after a prefill is the warm-up today). Residency
 record (tt/residency.State.stats): sections, mismatches, captures, evictions, checked replays; captures per reply.
 
-Arm proof (exit 3 when it fails): resident arms ran sections (> 0) with residency active, no mismatch, no failed
-capture and, from the second reply on, captured nothing new (every first step a replay); the off arm ran no section.
+Arm proof (exit 3 when it fails; `res_proof`, also --reproof x.json on a saved record): resident arms ran sections
+(> 0) with residency active, no mismatch, no failed capture, every key captured at most once per open (no eviction)
+and nothing captured from the third reply on (start()'s chain key is first recorded at the second start); the off arm
+ran no section.
 --evict (resident arm with a small --trace-mb, e.g. 28 at B=2): the LRU must evict (> 0), no mismatch, no failed
 capture; the "later replies capture nothing" rule does not apply (evicted keys are captured again). --negctl (resident arm only): the
 states' h_last buffers are dropped after the open, so every prefill leaves a new block: the gate then requires a
@@ -51,9 +53,35 @@ def cmp(fa, fb):
     return 0 if same else 1
 
 
+def res_proof(out, evict=False):
+    """a resident arm's proof from its record (also on a saved JSON: --reproof). Without eviction every key is
+    captured at most once per open (captures == resident keys at the end) and from the third reply on nothing is
+    captured. (A key can first be captured in reply 2: start()'s chain unit runs eagerly at the first start, while
+    the decoder is not warm, so the second start is the first that records it.)"""
+    st = out["residency"]
+    proof = {"sections": st["sections"] > 0, "no_mismatch": st["mismatch"] == 0,
+             "no_capture_failed": st.get("capture_failed", 0) == 0}
+    if evict:
+        proof["evicted"] = st["evicted"] > 0
+    else:
+        keys = sum(len(v) for v in out["traces"].values())
+        later = out["replies"][2:]
+        proof["no_eviction"] = st["evicted"] == 0
+        proof["each_key_captured_once"] = st["captures"] == keys
+        proof["third_reply_on_captures_nothing"] = bool(later) and all(r["captures"] == 0 for r in later)
+    if out.get("check"):
+        proof["checked_replays"] = st["checked_replays"] > 0
+    return proof
+
+
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--cmp":
         return cmp(sys.argv[2], sys.argv[3])
+    if len(sys.argv) >= 3 and sys.argv[1] == "--reproof":  # host: a saved resident arm under the current rule
+        out = json.load(open(sys.argv[2]))
+        proof = res_proof(out, out["args"].get("evict", False))
+        print(sys.argv[2], "PASS" if all(proof.values()) else "FAIL", proof)
+        return 0 if all(proof.values()) else 3
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--lanes", type=int, default=1)
@@ -172,16 +200,8 @@ def main():
         elif a.negctl:
             pre = [r for r in out["replies"]]
             proof = {"sections": st["sections"] > 0, "every_reply_mismatch": all(r["mismatch"] >= 1 for r in pre)}
-        elif a.evict:
-            proof = {"sections": st["sections"] > 0, "no_mismatch": st["mismatch"] == 0, "evicted": st["evicted"] > 0,
-                     "no_capture_failed": st["capture_failed"] == 0}
         else:
-            later = [r for r in out["replies"] if r["turn"] > 1]
-            proof = {"sections": st["sections"] > 0, "no_mismatch": st["mismatch"] == 0,
-                     "no_capture_failed": st["capture_failed"] == 0,
-                     "later_replies_capture_nothing": bool(later) and all(r["captures"] == 0 for r in later)}
-            if RS.CHECK:
-                proof["checked_replays"] = st["checked_replays"] > 0
+            proof = res_proof(out, a.evict)
         out["proof"] = proof
         ok = all(proof.values())
         m.release_traces(force=True)

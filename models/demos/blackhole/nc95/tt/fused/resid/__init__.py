@@ -34,6 +34,9 @@ LIVE_ROWS = os.environ.get("NC95_RESID_LIVE_ROWS", "1") != "0"
 # NX1 measurement only: profiler zones in the decode / verify program's three kernels (kernels/resid_zone.h); off = the
 # zone-free build (the writer then gets no defines, as before)
 ZONES = os.environ.get("NC95_RESID_ZONES", "0") == "1"
+# Resid bundle switches (default off until gated; the NX1 zone build note): T1 the 1.0 tile filled after the inputs'
+# push
+T1 = os.environ.get("NC95_RESID_T1", "0") == "1"
 _NOC = {}
 
 
@@ -219,6 +222,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         defs.append(("RESID_A", "1"))
     if ZONES:
         defs.append(("RESID_ZONES", "1"))
+    if T1:
+        defs.append(("RESID_ONES_LATE", "1"))
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=[("RESID_ZONES", "1")]) if ZONES else \
         fp.writer_kernel(WRITER, crs, w_cta, w_rt)

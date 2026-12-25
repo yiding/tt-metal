@@ -62,6 +62,24 @@ constexpr bool s_rm = RESID_S_RM != 0;
 constexpr uint32_t live_rows = RESID_ROWS;
 static_assert(!(y_rm || s_rm) || (live_rows >= 1 && live_rows <= 16), "rows parts: live rows inside the top faces");
 
+#ifndef RESID_ONES_LATE
+#define RESID_ONES_LATE 0
+#endif
+// T1 (NC95_RESID_T1): the 1.0 tile is filled after the inputs are pushed, not before their barrier (it is first used by
+// the statistic, after the exchange), so its 1024 stores leave the path the compute waits on
+constexpr bool ones_late = RESID_ONES_LATE != 0;
+
+inline void fill_ones() {
+    CircularBuffer(cb_one).reserve_back(1);
+    CoreLocalMem<volatile uint32_t> one(CircularBuffer(cb_one).get_write_ptr());
+    QZB("rs-rd-one")
+    for (uint32_t i = 0; i < fp32_tile_bytes / 4; ++i) {
+        one[i] = 0x3F800000u;
+    }
+    QZE
+    CircularBuffer(cb_one).push_back(1);
+}
+
 inline void zero_l1(uint32_t dst, uint32_t bytes) {
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
     while (bytes > 0) {
@@ -154,14 +172,9 @@ void kernel_main() {
                 noc_async_read(NW1.get_noc_addr(k0 + k), ln + (K + k) * fp32_tile_bytes, fp32_tile_bytes);
             }
         }
-        CircularBuffer(cb_one).reserve_back(1);
-        CoreLocalMem<volatile uint32_t> one(CircularBuffer(cb_one).get_write_ptr());
-        QZB("rs-rd-one")
-        for (uint32_t i = 0; i < fp32_tile_bytes / 4; ++i) {
-            one[i] = 0x3F800000u;
+        if constexpr (!ones_late) {
+            fill_ones();
         }
-        QZE
-        CircularBuffer(cb_one).push_back(1);
     }
     noc_async_read_barrier();
     CircularBuffer(cb_s).push_back(NS * SP * K);
@@ -175,6 +188,9 @@ void kernel_main() {
         CircularBuffer(cb_nw).push_back(reads * K);
     }
     QZE
+    if constexpr (ones_late && reads > 0) {
+        fill_ones();  // T1: first used by the statistic, after the exchange
+    }
     for (uint32_t r = 0; r < reads; ++r) {
         QZONE("rs-rd-gwait")  // every core's partial of read r landed (the exchange)
         CircularBuffer(cb_gat).reserve_back(G);

@@ -1,0 +1,259 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""tools/n38_target_run.main() off the cards (fakes for the open and the backend: the scheduler, the counters, the
+summary and the json are the tool's own), and tools/n38_target_prompts' cut rule."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("ttnn")
+
+from models.demos.blackhole.nc95.tools import n38_target_prompts as TP  # noqa: E402
+from models.demos.blackhole.nc95.tools import n38_target_run as TR  # noqa: E402
+
+SEG = 8
+
+
+class _Policy:
+    def __init__(self):
+        self.total = SimpleNamespace(hits=0, misses=0, admissions=0, evictions=0, upload_ms=0.0)
+
+
+class _Path:
+    def __init__(self):
+        self.manager = SimpleNamespace(policy=_Policy(), dropped_misses=0, passes=0)
+        self.cpu_calls = self.cpu_pairs = self.cpu_ns = 0
+        self.replayer = SimpleNamespace(counters=SimpleNamespace(cuts=0, enqueue_ns=0, read_ns=0, routed_ns=0,
+                                                                 write_ns=0))
+        self.streamer = SimpleNamespace(uploads=0, upload_host_ns=0)
+        self.config = SimpleNamespace(slots=128, cached=(9, 10))
+
+    def summary(self):
+        return {"hits": self.manager.policy.total.hits}
+
+
+class _Backend:
+    """the NC95DeviceBackend calls the tool makes, with the adapter's rules checked: chunk stops are pass ends below
+    P, the final prefill continues the prompt under way, a packed step is lanes 0..n-1, a swap moves a live lane"""
+
+    def __init__(self, m, lanes, eos_at):
+        self.m, self.lanes, self.seg, self.packed = m, lanes, SEG, lanes > 2
+        self.loading, self.held, self.eos_at = {}, {}, eos_at
+        self.stats = {"spec_multi": 0, "spec_b1": 0, "swap_events": []}
+        self.calls = []
+        self.count = {}
+
+    def prefill_chunk(self, lane, prompt, stop):
+        assert stop % SEG == 0 and stop < len(prompt) and lane not in self.held
+        assert self.loading.get(lane, 0) == stop - SEG
+        self.loading[lane] = stop
+        self.m.cache_path.streamer.uploads += 14
+        self.calls.append(("chunk", lane, stop))
+
+    def prefill(self, lane, prompt, params, spec, logits):
+        assert spec and not logits and params is not None and params.min_p == 0.005 and params.top_p == 1.0
+        assert self.loading.pop(lane, 0) == (len(prompt) - 1) // SEG * SEG
+        self.held[lane] = prompt[0]
+        self.calls.append(("prefill", lane, len(prompt)))
+        return 100 + prompt[0], None, [1, 2]
+
+    def spec_step(self, steps):
+        lanes = sorted(steps)
+        if self.packed:
+            assert lanes == list(range(len(lanes))), lanes
+        elif len(lanes) > 1:
+            assert lanes == list(range(self.lanes))
+        pol = self.m.cache_path.manager.policy.total
+        pol.hits += 10 * len(lanes)
+        pol.misses += 1
+        self.m.cache_path.cpu_pairs += 1
+        out = {}
+        for l in lanes:
+            t0, drafts, p, params = steps[l]
+            key = self.held[l]
+            self.count[key] = self.count.get(key, 0) + 1
+            toks = [2, 2, 2] if self.count[key] == self.eos_at.get(key) else [5, 6, 7]
+            out[l] = (toks, [8, 9])
+        self.calls.append(("step", tuple(lanes)))
+        return out
+
+    def swap_lanes(self, a, b):
+        assert a < b and a not in self.held and b in self.held
+        self.held[a] = self.held.pop(b)
+        if a in self.loading:  # a prompt under way moves with the trade (backend.swap_lanes)
+            self.loading[b] = self.loading.pop(a)
+        self.stats["swap_events"].append({"lanes": (a, b), "loading": b in self.loading})
+
+    def release(self, lane, emitted=(), raw=(), verify=None):
+        assert lane in self.held
+        del self.held[lane]
+        self.calls.append(("release", lane, len(emitted)))
+
+    def pool_stats(self):
+        return {"blocks": 1}
+
+    def close(self):
+        self.calls.append(("close",))
+
+
+def _prompts(tmp_path, lens):
+    ps = [{"id": f"p{i}", "target": n, "subject": f"s{i}", "tokens": [i + 1] * n} for i, n in enumerate(lens)]
+    f = tmp_path / "prompts.json"
+    f.write_text(json.dumps(ps))
+    return str(f)
+
+
+def _fake_open(monkeypatch, lanes_box, eos_at):
+    def open_target(a):
+        m = SimpleNamespace(mesh="mesh", cache_path=_Path(), evict_log=[])
+        be = _Backend(m, a.lanes, eos_at)
+        lanes_box.append(be)
+        return "mesh", m, be, {"seg": SEG}
+
+    monkeypatch.setattr(TR, "open_target", open_target)
+    monkeypatch.setattr(TR, "close_target", lambda mesh, m, be: be.close())
+    monkeypatch.setattr(TR, "view", lambda mesh: {"free_gb": 1.0, "largest_gb": 0.9})
+    monkeypatch.setattr(TR, "decode", lambda ids: " ".join(map(str, ids)))
+
+
+@pytest.mark.parametrize("lanes", [4, 2])
+def test_main_runs_the_target_schedule_off_the_cards(tmp_path, monkeypatch, lanes):
+    box = []
+    _fake_open(monkeypatch, box, eos_at={1: 30})  # the first prompt's reply ends early (EOS at its 30th step)
+    out = tmp_path / "out.json"
+    lens = [8, 20, 33, 41][: lanes + 1]
+    rc = TR.main(["--prompts", _prompts(tmp_path, lens), "--out", str(out), "--lanes", str(lanes), "--max-new", "120",
+                  "--gap-steps", "3"])
+    r = json.loads(out.read_text())
+    assert rc == 0 and r["ok"] and r["error"] is None, r.get("error")
+    be = box[0]
+    calls = be.calls
+    # chunks: every pass end below P, then the final prefill; one decode step between chunks once a lane is live
+    assert sorted(c[2] for c in calls if c[0] == "prefill") == sorted(lens)
+    assert sum(1 for c in calls if c[0] == "chunk") == sum((n - 1) // SEG for n in lens)
+    chunk_ix = [k for k, c in enumerate(calls) if c[0] == "chunk"]
+    assert chunk_ix and all(calls[k + 1][0] == "step" for k in chunk_ix if any(c[0] == "step" for c in calls[:k]))
+    rep = r["replies"]
+    assert rep["p0"]["end"] == "eos" and rep["p0"]["tokens"] < 120  # ended early, not decoded past EOS
+    assert all(rep[f"p{i}"]["end"] == "max_new" and rep[f"p{i}"]["tokens"] == 120 for i in range(1, len(lens)))
+    s = r["summary"]
+    assert s["gaps_n"] > 0 and s["gaps_top"][0]["chunk_ms"] >= 0 and "rest_ms" in s["gaps_top"][0]
+    assert set(s["after_last_chunk"]) == {f"p{i}" for i in range(len(lens))}
+    assert all(1 <= len(v) <= TR.AFTER for v in s["after_last_chunk"].values() if v)
+    assert any(k.endswith("_load") for k in s["per_live"]) and str(min(lanes, len(lens))) in "".join(s["per_live"])
+    assert all(0 < c["rows"] <= SEG and c["depth"] % SEG in (0, c["rows"] % SEG) for c in s["chunks"])
+    assert sum(c["stream_uploads"] for c in s["chunks"]) == 14 * sum(1 for c in calls if c[0] == "chunk")
+    assert r["totals"]["hits"] > 0 and r["verdict"]["no_dropped"]
+    if lanes == 4:
+        assert be.stats["swap_events"]  # p0 ended at lane 0 while others decoded: packed
+    assert calls[-1] == ("close",) and not be.held
+    text = (tmp_path / "out.replies.txt").read_text()
+    assert text.count("=====") == len(lens)
+
+
+def test_prefill_only_loads_every_prompt_without_decode(tmp_path, monkeypatch):
+    box = []
+    _fake_open(monkeypatch, box, eos_at={})
+    out = tmp_path / "off.json"
+    rc = TR.main(["--prompts", _prompts(tmp_path, [8, 20, 33, 41]), "--out", str(out), "--prefill-only"])
+    r = json.loads(out.read_text())
+    assert rc == 0 and r["ok"]
+    calls = box[0].calls
+    assert not [c for c in calls if c[0] == "step"]
+    assert sum(1 for c in calls if c[0] == "prefill") == 4 and sum(1 for c in calls if c[0] == "release") == 4
+    assert len(r["summary"]["chunks"]) == 1 + 3 + 5 + 6
+
+
+def test_an_exception_fails_the_verdict_and_still_closes(tmp_path, monkeypatch):
+    box = []
+    _fake_open(monkeypatch, box, eos_at={})
+
+    def boom(*a, **k):
+        raise RuntimeError("card")
+
+    monkeypatch.setattr(_Backend, "spec_step", boom)
+    out = tmp_path / "x.json"
+    rc = TR.main(["--prompts", _prompts(tmp_path, [8, 20]), "--out", str(out), "--lanes", "2"])
+    r = json.loads(out.read_text())
+    assert rc == 3 and not r["ok"] and "card" in r["error"] and box[0].calls[-1] == ("close",)
+
+
+def test_prompt_cut_keeps_a_paragraph_prefix_that_fits():
+    enc = lambda text: text.split()  # noqa: E731 (a word per token)
+    doc = "\n\n".join(" ".join(f"w{p}_{i}" for i in range(10)) for p in range(100))
+    toks, cut, kept = TP.build(doc, "q q", 205, encode=enc)
+    assert cut and 195 < len(toks) <= 205 and doc[:kept].endswith("_9")
+    toks, cut, kept = TP.build(doc, "q q", 5000, encode=enc)
+    assert not cut and kept == len(doc) and len(toks) == 1002
+
+
+def test_prompt_pick_takes_the_shortest_document_long_enough():
+    items = [{"_id": str(n), "sub_domain": "A", "context": "x " * n} for n in (50, 300, 900)] + \
+            [{"_id": "b", "sub_domain": "B", "context": "x " * 2000}]
+    count = lambda text: len(text.split())  # noqa: E731
+    assert TP.pick(items, "A", 100, count=count)["_id"] == "300"
+    assert TP.pick(items, "A", 100, avoid={"300"}, count=count)["_id"] == "900"
+    assert TP.pick(items, "A", 5000, count=count)["_id"] == "900"  # none long enough: the longest
+
+
+def test_open_target_opens_as_the_server_does(monkeypatch):
+    """open_target's own calls (the server's pool plan at the longest --max-model-len, NC95Device with the shared
+    blocks, the backend with the mask table, the resident-table check), faked at their modules"""
+    import argparse
+
+    from models.demos.blackhole.nc95.tools import nc95_vllm as V
+    from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
+    from models.demos.blackhole.nc95.tt import model as M
+    from models.demos.blackhole.nc95.tt import runtime as R
+
+    seen = {}
+    monkeypatch.setattr(R, "open_mesh", lambda tp, trace_region_size=0: seen.setdefault("mesh", (tp, trace_region_size)))
+    monkeypatch.setattr(R, "dram_view", lambda mesh: {"free_gb": 2.0, "largest_free_gb": 1.7})
+
+    class Dev:
+        def __init__(self, mesh, **kw):
+            seen["dev"] = kw
+            self.mesh, self.cache_path = mesh, None
+
+    class Be:
+        def __init__(self, m, lanes, depth, spec, grammar=False):
+            seen["be"] = (lanes, depth, spec, grammar)
+            self.seg, self.packed, self.serving = 8192, lanes > 2, {"open_s": 1.0}
+
+    monkeypatch.setattr(M, "NC95Device", Dev)
+    monkeypatch.setattr(V, "NC95DeviceBackend", Be)
+    monkeypatch.setattr(V, "require_resident_prefill_fit", lambda m, seg: (1760.0, 1048.6))
+    a = argparse.Namespace(lanes=4, depth=2, pool=TR.POOL, trace_mb=192)
+    mesh, m, be, info = TR.open_target(a)
+    plan = core.shared_pool_plan(core.default_max_model_len(TR.POOL, 4, 2), 4, 2, None, TR.POOL)
+    assert seen["mesh"] == (2, 192 << 20) and seen["be"] == (4, 2, True, True)
+    assert seen["dev"] == {"max_ctx": plan["lane_rows"], "lanes": 4, "load_mtp": True,
+                           "paged_shared_blocks": plan["blocks"]}
+    assert plan["rows"] == TR.POOL and info["max_model_len"] >= 250_000 + 2048 + 64 and info["packed"]
+    assert info["resident_fit_mb"] == (1760.0, 1048.6) and info["view"]["largest_gb"] == 1.7
+
+
+def test_backend_close_logs_the_expert_cache_totals(monkeypatch):
+    """T2's close-time line (model code, NC95DeviceBackend.close): the cache path's summary as json; nothing with the
+    cache off; a failing summary is logged, not raised"""
+    from models.demos.blackhole.nc95.tools import nc95_vllm as nv
+    from models.demos.blackhole.nc95.tt import serving as SV
+
+    lines = []
+    monkeypatch.setattr(nv.logger, "info", lambda fmt, *a: lines.append(fmt % a))
+    monkeypatch.setattr(SV, "close_serving", lambda m: None)
+    for path, want in ((SimpleNamespace(summary=lambda: {"cache": {"hits": 7, "dropped_misses": 0}}), '"hits":7'),
+                       (None, None),
+                       (SimpleNamespace(summary=lambda: 1 / 0), "summary failed: ZeroDivisionError")):
+        lines.clear()
+        be = nv.NC95DeviceBackend.__new__(nv.NC95DeviceBackend)
+        be.m = SimpleNamespace(cache_path=path, release_traces=lambda force=False: None)
+        be.cache, be.serving, be.stats = None, None, {}
+        be.close()
+        got = [x for x in lines if x.startswith("nc95 expert cache:")]
+        assert (got == []) if want is None else (len(got) == 1 and want in got[0]), lines

@@ -515,6 +515,20 @@ class NC95DeviceBackend:
         pool = self.m._pools.pool
         return {**pool.stats, "extents": pool.extent_summary()}
 
+    def expert_cache_summary(self):
+        """N38 (coordinator 12-25): the decode expert cache's totals for the close-time log line, as one json string
+        (hits / misses / hit rate / admissions / uploads / dropped misses and per layer, the CPU miss calls / pairs /
+        ms, the segmented replay's host parts, the prefill stream's uploads), or None with the cache off"""
+        import json
+
+        cp = getattr(self.m, "cache_path", None)
+        if cp is None:
+            return None
+        try:
+            return json.dumps(cp.summary(), default=str, separators=(",", ":"))
+        except Exception as e:  # noqa: BLE001 (a log line must not fail the close)
+            return f"summary failed: {type(e).__name__}: {e}"
+
     def close(self):
         from models.demos.blackhole.nc95.tt.serving import close_serving
 
@@ -522,6 +536,9 @@ class NC95DeviceBackend:
         pool = self.pool_stats()
         if pool is not None:
             logger.info("nc95 shared KV pool: %s", pool)
+        xc = self.expert_cache_summary()
+        if xc is not None:
+            logger.info("nc95 expert cache: %s", xc)
         self.m.release_traces(force=True)
         if self.serving is not None:
             close_serving(self.m)

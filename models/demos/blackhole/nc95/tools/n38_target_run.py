@@ -1,0 +1,438 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N38 first run of the whole target configuration (coordinator 12-25): K128 x 14 cached layers with streamed prefill,
+the N54 paged pool of 524,288 rows shared by up to 4 packed lanes, N52 resident recordings (192 MB), N53's mask table,
+chunked prefill as the server runs it (one 8192-row chunk, then one decode step of the live lanes), sampled replies
+(T 1.0, top_p 1.0, min_p 0.005, a fixed seed per lane).
+
+The model side is the server's own (tools/nc95_vllm.NC95DeviceBackend: prefill_chunk / prefill / spec_step /
+swap_lanes / release), opened as NC95ForCausalLM.initialize_vllm_model opens it (shared_pool_plan, the resident-table
+check). This tool is the scheduler: prompts (tools/n38_target_prompts: a real document + a question per lane, chat
+template) arrive one at a time; a prompt loads while the live lanes decode; the next arrives `--gap-steps` decode
+steps after the previous one is in; each reply runs until EOS or --max-new (never past the end token: a lane that ends
+early lowers the live count, and the log says so); finished lanes are packed (lanes 0..n-1, as the adapter does).
+
+Logged:
+  per decode step: live count, wall ms, emitted per lane, steps since the last chunk (None before the first), whether a
+    prompt is loading, and the deltas of the cache counters (hits / misses / admissions / upload ms of the policy, CPU
+    miss calls / pairs / ms, the segmented replay's enqueue / read / routed / write ms, stream uploads), captures;
+  per chunk: lane, rows, wall s, final or not, the deltas above (stream uploads and their host ms), DRAM free /
+    largest block after it, the eviction log entry, the load;
+  the load at each phase (a chunk, a change of the live count, every 32 steps);
+  the replies as text (special tokens kept) with their stop reason.
+The summary (`summary`) has step-ms medians / p90 per live count (in-load steps apart), hits per step for steps 1-16
+after a prompt's last chunk, chunk s against depth, and the longest gap between two tokens of a decoding lane while a
+prompt loads with its split (chunk, its stream upload host time, the decode step, the rest).
+
+--prefill-only: the prompts' chunks only (no decode; the cache-off arm for the streaming share of the chunk time).
+--lanes 2: the same on N54 S2 (two lanes, unpacked).
+
+Exit 0 pass (no exception, 0 dropped misses, no residency mismatch / failed capture / eviction, no capture after the
+open), 3 fail.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import statistics
+import sys
+import time
+import traceback
+
+from models.demos.blackhole.nc95.tools.common import EOS, decode, load_avg
+
+POOL = 524_288
+GAP_STEPS = 32
+LOAD_EVERY = 32
+AFTER = 16  # steps after a prompt's last chunk reported one by one
+
+
+def _ns(x):
+    return int(x or 0)
+
+
+def counters(m, be) -> dict:
+    """the cumulative counters the deltas are taken from (zeros where a part is off)"""
+    from models.demos.blackhole.nc95.tt import residency as RS
+
+    out = {}
+    cp = getattr(m, "cache_path", None)
+    if cp is not None:
+        mg = cp.manager
+        if mg is not None:
+            t = mg.policy.total
+            out.update(hits=t.hits, misses=t.misses, admissions=t.admissions, evictions=t.evictions,
+                       upload_ms=float(t.upload_ms), dropped=mg.dropped_misses, passes=mg.passes)
+        out.update(cpu_calls=cp.cpu_calls, cpu_pairs=cp.cpu_pairs, cpu_ms=_ns(cp.cpu_ns) / 1e6)
+        c = cp.replayer.counters
+        out.update(cuts=c.cuts, enqueue_ms=c.enqueue_ns / 1e6, read_ms=c.read_ns / 1e6, routed_ms=c.routed_ns / 1e6,
+                   write_ms=c.write_ns / 1e6)
+        sm = cp.streamer
+        if sm is not None:
+            out.update(stream_uploads=sm.uploads, stream_host_ms=sm.upload_host_ns / 1e6)
+    st = RS.state(m).stats
+    out.update(captures=st.get("captures", 0), mismatch=st.get("mismatch", 0))
+    return out
+
+
+def delta(a: dict, b: dict) -> dict:
+    return {k: round(b[k] - a.get(k, 0), 4) for k in b}
+
+
+def view(mesh) -> dict:
+    from models.demos.blackhole.nc95.tt import runtime as R
+
+    dv = R.dram_view(mesh)
+    return {"free_gb": round(dv["free_gb"], 4), "largest_gb": round(dv["largest_free_gb"], 4)}
+
+
+def open_target(a):
+    """mesh + NC95Device + NC95DeviceBackend as the server opens them at --max-num-seqs a.lanes with the pool fixed at
+    a.pool rows (NC95_KV_POOL_TOKENS) and the longest --max-model-len it serves. Returns (mesh, m, be, info)."""
+    from models.demos.blackhole.nc95.tools import nc95_vllm as V
+    from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
+    from models.demos.blackhole.nc95.tt import model as M
+    from models.demos.blackhole.nc95.tt import runtime as R
+
+    t0 = time.time()
+    mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
+    mml = core.default_max_model_len(a.pool, a.lanes, a.depth)
+    plan = core.shared_pool_plan(mml, a.lanes, a.depth, None, a.pool)
+    t1 = time.time()
+    m = M.NC95Device(mesh, max_ctx=plan["lane_rows"], lanes=a.lanes, load_mtp=True, paged_shared_blocks=plan["blocks"])
+    t2 = time.time()
+    be = V.NC95DeviceBackend(m, a.lanes, a.depth, True, grammar=True)
+    fit = V.require_resident_prefill_fit(m, be.seg)
+    info = {"mesh_s": round(t1 - t0, 2), "model_s": round(t2 - t1, 2), "backend_s": round(time.time() - t2, 2),
+            "max_model_len": mml, "plan": plan, "seg": be.seg, "packed": bool(getattr(be, "packed", False)),
+            "resident_fit_mb": fit, "load": load_avg()}
+    sv = be.serving or {}
+    info["serving"] = {k: sv.get(k) for k in ("open_s", "decode_s", "forms_s", "dsa_s", "programs", "record_s",
+                                              "record_trace_mb", "table_kept", "dram_free_gb", "dram_largest_free_gb")}
+    cp = getattr(m, "cache_path", None)
+    info["cache"] = None if cp is None else {"slots": cp.config.slots, "cached": list(cp.config.cached),
+                                             "stream": cp.streamer is not None}
+    info["view"] = view(mesh)
+    return mesh, m, be, info
+
+
+def close_target(mesh, m, be):
+    from models.demos.blackhole.nc95.tt import runtime as R
+
+    try:
+        be.close()
+    finally:
+        R.close_mesh(mesh)
+
+
+class Run:
+    def __init__(self, a, m, be, prompts):
+        from models.demos.blackhole.nc95.tt.sampling import SamplingParams
+
+        self.a, self.m, self.be = a, m, be
+        self.queue = list(prompts)
+        self.params = {p["id"]: SamplingParams(temperature=1.0, top_p=1.0, min_p=0.005, seed=a.seed + 101 * i)
+                       for i, p in enumerate(prompts)}
+        self.lanes = [None] * a.lanes  # lane -> seq
+        self.loading = None  # (lane, seq, next stop)
+        self.steps, self.chunks, self.loads, self.done = [], [], [], []
+        self.since_arrival = None  # decode steps since the last prompt finished loading
+        self.since_chunk = None
+        self.t0 = time.time()
+        self.c = counters(m, be)
+        self.n_last = 0
+
+    def _load(self, what):
+        self.loads.append({"t_s": round(time.time() - self.t0, 2), "what": what, "load": load_avg()})
+
+    def live(self):
+        return [l for l, s in enumerate(self.lanes) if s is not None and not s.get("end")]
+
+    def _free_lane(self):
+        busy = {l for l, s in enumerate(self.lanes) if s is not None}
+        if self.loading is not None:
+            busy.add(self.loading[0])
+        return min(l for l in range(self.a.lanes) if l not in busy)
+
+    def _arrive(self):
+        p = self.queue.pop(0)
+        lane = self._free_lane()
+        seq = {"id": p["id"], "lane": lane, "P": len(p["tokens"]), "tokens": p["tokens"], "gen": [], "raw": [],
+               "verify": None, "drafts": None, "t_tok": [], "params": self.params[p["id"]], "arrived_s":
+               round(time.time() - self.t0, 2)}
+        self.loading = [lane, seq, min(self.be.seg, seq["P"]), 0]  # lane, seq, this chunk's end, its start
+        self._load(f"arrive {p['id']} lane {lane}")
+
+    def _chunk(self):
+        lane, seq, stop, start = self.loading
+        P, seg = seq["P"], self.be.seg
+        tb = time.time()
+        if stop < P:
+            self.be.prefill_chunk(lane, seq["tokens"], stop)
+            final = False
+        else:
+            t0, _, nxt = self.be.prefill(lane, seq["tokens"], seq["params"], True, False)
+            seq["gen"], seq["raw"], seq["drafts"] = [int(t0)], [int(t0)], nxt
+            seq["t_tok"].append(time.time())
+            seq["loaded_s"] = round(time.time() - self.t0, 2)
+            final = True
+        s = time.time() - tb
+        c = counters(self.m, self.be)
+        ev = getattr(self.m, "evict_log", None)
+        rec = {"id": seq["id"], "lane": lane, "rows": [start, min(stop, P)], "s": round(s, 3), "final": final,
+               "t_end": time.time(), "d": delta(self.c, c), "view": view(self.m.mesh), "evict": ev[-1] if ev else None,
+               "load": load_avg()}
+        self.c = c
+        self.chunks.append(rec)
+        print("n38 target chunk", json.dumps({k: v for k, v in rec.items() if k != "t_end"}), flush=True)
+        self.since_chunk = 0
+        if final:
+            self.lanes[lane] = seq
+            self.loading = None
+            self.since_arrival = 0
+            seq["prefill_s"] = round(sum(x["s"] for x in self.chunks if x["id"] == seq["id"]), 3)
+            self._pack()
+        else:
+            self.loading[2:] = [min(stop + seg, P), stop]
+
+    def _done(self, seq):
+        return len(seq["gen"]) >= self.a.max_new or (seq["gen"] and seq["gen"][-1] == EOS)
+
+    def _emit(self, seq, toks, p):
+        seq["raw"].extend(int(t) for t in toks)
+        seq["verify"] = (p, len(toks) - 1)
+        now = time.time()
+        for t in toks:
+            if self._done(seq):
+                break
+            seq["gen"].append(int(t))
+            seq["t_tok"].append(now)
+
+    def _step(self):
+        act = self.live()
+        req = {}
+        for l in act:
+            s = self.lanes[l]
+            req[l] = (s["gen"][-1], s["drafts"], s["P"] + len(s["gen"]) - 1, s["params"])
+        ts = time.time()
+        res = self.be.spec_step(req)
+        ms = 1e3 * (time.time() - ts)
+        em = {}
+        for l, (e, nd) in res.items():
+            s = self.lanes[l]
+            s["drafts"] = nd
+            n0 = len(s["gen"])
+            self._emit(s, e, req[l][2])
+            em[l] = len(s["gen"]) - n0
+        c = counters(self.m, self.be)
+        if self.since_chunk is not None:
+            self.since_chunk += 1
+        rec = {"i": len(self.steps), "t_s": round(ts - self.t0, 3), "t_end": time.time(), "n": len(act), "lanes": act,
+               "ms": round(ms, 3), "emitted": [em[l] for l in act], "after_chunk": self.since_chunk,
+               "loading": self.loading is not None, "d": delta(self.c, c)}
+        self.c = c
+        self.steps.append(rec)
+        if self.since_arrival is not None:
+            self.since_arrival += 1
+        if len(act) != self.n_last or len(self.steps) % LOAD_EVERY == 0:
+            self._load(f"step {rec['i']} live {len(act)}")
+            self.n_last = len(act)
+
+    def _retire(self):
+        for l, s in enumerate(self.lanes):
+            if s is not None and self._done(s):
+                s["end"] = "eos" if s["gen"][-1] == EOS else "max_new"
+                s["ended_s"] = round(time.time() - self.t0, 2)
+                self.be.release(l, emitted=s["gen"], raw=s["raw"], verify=s["verify"])
+                self.done.append(s)
+                self.lanes[l] = None
+                self._load(f"end {s['id']} lane {l} ({s['end']}, {len(s['gen'])} tokens)")
+        self._pack()
+
+    def _pack(self):
+        """packed lanes (the adapter's rule): the n live lanes on 0..n-1, each hole below n taking the highest live
+        lane above; a hole holding the prompt under way trades with it (swap_lanes moves a loading prompt too)"""
+        if not getattr(self.be, "packed", False):
+            return
+        act = self.live()
+        n = len(act)
+        holes = [h for h in range(n) if h not in act]
+        outs = sorted((o for o in act if o >= n), reverse=True)
+        for h, o in zip(holes, outs):
+            self.be.swap_lanes(h, o)
+            self.lanes[h], self.lanes[o] = self.lanes[o], self.lanes[h]
+            self.lanes[h]["lane"] = h
+            if self.loading is not None and self.loading[0] == h:
+                self.loading[0] = o
+                self.loading[1]["lane"] = o
+
+    def run(self):
+        while self.queue or self.loading is not None or self.live():
+            if (self.loading is None and self.queue and len(self.live()) < self.a.lanes
+                    and (not self.live() or self.a.prefill_only or (self.since_arrival or 0) >= self.a.gap_steps)):
+                self._arrive()
+            if self.loading is not None:
+                self._chunk()
+            if self.live() and not self.a.prefill_only:
+                self._step()
+                self._retire()
+            elif self.a.prefill_only and self.loading is None and not self.queue:
+                break
+        if self.a.prefill_only:
+            for l, s in enumerate(self.lanes):
+                if s is not None:
+                    s["end"] = "prefill_only"
+                    self.be.release(l, emitted=s["gen"], raw=s["raw"], verify=None)
+                    self.done.append(s)
+                    self.lanes[l] = None
+
+
+def _pct(xs, q):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else None
+
+
+def summarize(run: Run) -> dict:
+    steps, chunks = run.steps, run.chunks
+    by_n = {}
+    for s in steps:
+        key = f"{s['n']}{'_load' if s['loading'] else ''}"
+        by_n.setdefault(key, []).append(s)
+    per_n = {}
+    for k, ss in sorted(by_n.items()):
+        ms = [s["ms"] for s in ss]
+        hits = sum(s["d"].get("hits", 0) for s in ss)
+        miss = sum(s["d"].get("misses", 0) for s in ss)
+        per_n[k] = {"steps": len(ss), "ms_median": round(statistics.median(ms), 3), "ms_p90": round(_pct(ms, 0.9), 3),
+                    "tok_per_step": round(sum(sum(s["emitted"]) for s in ss) / len(ss), 3),
+                    "hit_rate": round(hits / max(1, hits + miss), 4),
+                    "cpu_pairs_per_step": round(sum(s["d"].get("cpu_pairs", 0) for s in ss) / len(ss), 2),
+                    "cpu_ms_per_step": round(sum(s["d"].get("cpu_ms", 0) for s in ss) / len(ss), 3),
+                    "read_ms_per_step": round(sum(s["d"].get("read_ms", 0) for s in ss) / len(ss), 3)}
+    # hits per step for steps 1..AFTER after each prompt's last chunk
+    after = {}
+    finals = [i for i, c in enumerate(chunks) if c["final"]]
+    for fi in finals:
+        c = chunks[fi]
+        nxt = [s for s in steps if s["t_s"] + run.t0 >= c["t_end"] - 1e-6][:AFTER]
+        after[c["id"]] = [{"k": j + 1, "n": s["n"], "hits": s["d"].get("hits"), "misses": s["d"].get("misses"),
+                           "ms": s["ms"], "loading": s["loading"]} for j, s in enumerate(nxt)]
+    # the longest gap between two tokens of a decoding lane while a prompt loads (one chunk + one step apart)
+    gaps = []
+    for s in run.done + [x for x in run.lanes if x is not None]:
+        tt = s["t_tok"]
+        for j in range(1, len(tt)):
+            ch = [c for c in chunks if tt[j - 1] < c["t_end"] <= tt[j] and c["id"] != s["id"]]
+            if not ch:
+                continue
+            st = [x for x in steps if tt[j - 1] < x["t_end"] <= tt[j] + 1e-6]
+            gap = 1e3 * (tt[j] - tt[j - 1])
+            cms = 1e3 * sum(c["s"] for c in ch)
+            sms = sum(x["ms"] for x in st)
+            gaps.append({"id": s["id"], "gap_ms": round(gap, 2), "chunk_ms": round(cms, 2),
+                         "chunk_stream_host_ms": round(sum(c["d"].get("stream_host_ms", 0) for c in ch), 2),
+                         "chunk_uploads": sum(c["d"].get("stream_uploads", 0) for c in ch),
+                         "step_ms": round(sms, 2), "step_upload_ms": round(sum(x["d"].get("upload_ms", 0) for x in st), 2),
+                         "rest_ms": round(gap - cms - sms, 2), "chunk": [c["rows"] for c in ch]})
+    gaps.sort(key=lambda g: -g["gap_ms"])
+    ch = [{"id": c["id"], "depth": c["rows"][1], "rows": c["rows"][1] - c["rows"][0], "s": c["s"],
+           "stream_uploads": c["d"].get("stream_uploads"), "stream_host_ms": c["d"].get("stream_host_ms"),
+           "largest_gb": c["view"]["largest_gb"], "load": c["load"]} for c in chunks]
+    return {"per_live": per_n, "after_last_chunk": after, "gaps_top": gaps[:8], "gaps_n": len(gaps), "chunks": ch,
+            "prefill_s": {s["id"]: s.get("prefill_s") for s in run.done},
+            "replies": {s["id"]: {"tokens": len(s["gen"]), "end": s.get("end")} for s in run.done}}
+
+
+def verdict(out) -> dict:
+    tot = out.get("totals") or {}
+    return {"ran": out.get("error") is None, "no_dropped": tot.get("dropped", 0) == 0,
+            "no_mismatch": tot.get("mismatch", 0) == 0,
+            "no_capture_after_open": tot.get("captures", 0) == 0,
+            "no_eviction": (out.get("residency") or {}).get("evicted", 0) == 0,
+            "no_capture_failed": (out.get("residency") or {}).get("capture_failed", 0) == 0}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prompts", required=True, help="tools/n38_target_prompts output")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--replies", help="the replies as text (default: --out with .replies.txt)")
+    ap.add_argument("--lanes", type=int, default=4)
+    ap.add_argument("--depth", type=int, default=2)
+    ap.add_argument("--pool", type=int, default=POOL)
+    ap.add_argument("--trace-mb", type=int, default=192)
+    ap.add_argument("--max-new", type=int, default=2048)
+    ap.add_argument("--gap-steps", type=int, default=GAP_STEPS, help="decode steps between a prompt in and the next")
+    ap.add_argument("--seed", type=int, default=1225)
+    ap.add_argument("--ids", nargs="*", help="a subset of the prompts, in this order")
+    ap.add_argument("--prefill-only", action="store_true")
+    a = ap.parse_args(argv)
+    prompts = json.load(open(a.prompts))
+    if a.ids:
+        by = {p["id"]: p for p in prompts}
+        prompts = [by[i] for i in a.ids]
+    out = {"args": vars(a), "load_start": load_avg(), "env": {k: v for k, v in os.environ.items() if k.startswith("NC95")},
+           "prompts": [{k: p[k] for k in p if k != "tokens"} | {"P": len(p["tokens"])} for p in prompts], "error": None}
+    t0 = time.time()
+    mesh = m = be = None
+    run = None
+    try:
+        mesh, m, be, info = open_target(a)
+        out["open"] = info
+        out["open_total_s"] = round(time.time() - t0, 2)
+        print("n38 target open", json.dumps(info, default=str), flush=True)
+        c0 = counters(m, be)
+        run = Run(a, m, be, prompts)
+        run.c = c0
+        run.run()
+        out["totals"] = delta(c0, counters(m, be))
+        from models.demos.blackhole.nc95.tt import residency as RS
+
+        out["residency"] = dict(RS.state(m).stats)
+        cp = getattr(m, "cache_path", None)
+        out["cache_summary"] = None if cp is None else cp.summary()
+        out["pool"] = be.pool_stats()
+        out["backend_stats"] = {k: v for k, v in be.stats.items() if not k.endswith("_events")}
+        out["swap_events"] = be.stats.get("swap_events")
+        out["idle_release_events"] = be.stats.get("idle_release_events")
+    except Exception as e:  # noqa: BLE001 (recorded; the verdict fails)
+        out["error"] = f"{type(e).__name__}: {e}"
+        traceback.print_exc()
+    finally:
+        if run is not None:
+            out["steps"] = [{k: v for k, v in s.items() if k != "t_end"} for s in run.steps]
+            out["chunks"] = [{k: v for k, v in c.items() if k != "t_end"} for c in run.chunks]
+            out["loads"] = run.loads
+            try:
+                out["summary"] = summarize(run)
+            except Exception as e:  # noqa: BLE001
+                out["summary_error"] = f"{type(e).__name__}: {e}"
+                traceback.print_exc()
+            seqs = run.done + [s for s in run.lanes if s is not None]
+            out["replies"] = {s["id"]: {"end": s.get("end"), "tokens": len(s["gen"]), "arrived_s": s.get("arrived_s"),
+                                        "loaded_s": s.get("loaded_s"), "ended_s": s.get("ended_s")} for s in seqs}
+            path = a.replies or os.path.splitext(a.out)[0] + ".replies.txt"
+            with open(path, "w") as f:
+                for s in seqs:
+                    f.write(f"===== {s['id']} lane {s['lane']} end {s.get('end')} tokens {len(s['gen'])}\n")
+                    f.write(decode(s["gen"]) + "\n\n")
+        out["load_end"] = load_avg()
+        out["wall_s"] = round(time.time() - t0, 1)
+        if mesh is not None:
+            try:
+                close_target(mesh, m, be)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+    out["verdict"] = verdict(out)
+    out["ok"] = all(out["verdict"].values())
+    json.dump(out, open(a.out, "w"), indent=1, default=str)
+    print("n38 target", "PASS" if out["ok"] else "FAIL", out["verdict"], json.dumps(out.get("summary", {}).get("per_live")),
+          flush=True)
+    return 0 if out["ok"] else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

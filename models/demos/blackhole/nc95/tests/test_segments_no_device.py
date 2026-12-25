@@ -432,18 +432,39 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
     return moe, x
 
 
-def test_cached_moe_call_cuts_after_the_route_and_adds_host_lat_before_the_latent_all_reduce(monkeypatch) -> None:
+@pytest.mark.parametrize("shared_first", [True, False])
+def test_cached_moe_call_cuts_after_the_route_and_adds_host_lat_before_the_latent_all_reduce(monkeypatch,
+                                                                                         shared_first) -> None:
+    """The window: the shared expert and its gather first, then the cached experts (q38fn M5 C1 order: the experts
+    op's launch is dispatched while the shared expert runs); CACHED_SHARED_FIRST=0 keeps the S4 order for the A/B."""
+    from models.demos.blackhole.nc95.tt import moe as MO
+
     log = _Log()
     moe, x = _moe_with_fakes(monkeypatch, log)
+    monkeypatch.setattr(MO, "CACHED_SHARED_FIRST", shared_first)
     out = moe(x, SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), parts=True)
+    shared = ["linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True"]
+    experts = ["experts:down:rows=True"]
     assert log == [
         "ds_shard", "linear:down", "linear:gate", "route:gate:dense=False:remap=remap(down)", "deallocate",
         "cut:3",                                                    # expert cut: the record is written
-        "experts:down:rows=True", "linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True",  # window
+        *(shared + experts if shared_first else experts + shared),  # window
         "resume:3",                                                 # resume cut: host_lat written
         "add:acc+host_lat(acc,rows=True)", "all_reduce:acc+h:True", "norm:ar(acc+h):cfg(up)", "linear:up",
     ]
     assert out == ("zparts", "ar(sw2)", "up")
+
+
+def test_cached_window_order_default_is_shared_first() -> None:
+    import importlib
+    import os
+
+    from models.demos.blackhole.nc95.tt import moe as MO
+
+    if "NC95_EXPERT_CACHE_SHARED_FIRST" not in os.environ:
+        assert MO.CACHED_SHARED_FIRST is True
+    src = importlib.import_module("inspect").getsource(MO)
+    assert 'os.environ.get("NC95_EXPERT_CACHE_SHARED_FIRST", "1") != "0"' in src
 
 
 @pytest.mark.parametrize("rows,parts_dim,gathered", [(False, 1, False), (True, 1, False), (True, 2, True)])

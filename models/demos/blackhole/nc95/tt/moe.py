@@ -67,6 +67,12 @@ AR_FOLD = os.environ.get("NC95_MOE_AR_FOLD", "1") != "0"
 # the same per-element SFPU sequence, bitwise); 0 = the composed ops for prefill
 RELU2_ROWS = os.environ.get("NC95_RELU2_ROWS", "1") != "0"
 
+# N38 window order (q38fn M5 C1: "the hit compute sits after the shared expert"): in a cached layer's device window
+# the shared expert (and its gather) runs first, so the experts op's launch is dispatched while the shared expert
+# runs instead of right after the expert cut's drain (profile p6: a 69 us gap before it). Independent programs,
+# bitwise either way; 0 = the S4 order (experts first) for the A/B.
+CACHED_SHARED_FIRST = os.environ.get("NC95_EXPERT_CACHE_SHARED_FIRST", "1") != "0"
+
 
 def _relu2_bf16(ops, x, clamp, w_next=None):
     """Ops.bf16(Ops.relu2(x, clamp)) of a bf16 linear output. w_next (N29): the DS weight the result feeds: its
@@ -498,8 +504,8 @@ class MoELayer:
         """N38: the indexed fused path of a cached layer (tt/cache_path): down before the route (the remapped route
         records lat), the expert cut after it, the cached experts and the shared expert in the device window, the resume
         cut, the host's miss sum (host_lat, in the experts output's layout: N39 rows or TILE) added before the latent
-        all-reduce. Same ops as the resident path but the add (probe: + 0.0) and the order (down / gate, shared before
-        routed: independent programs)."""
+        all-reduce. Same ops as the resident path but the add (probe: + 0.0) and the order (down / gate; in the window the
+        shared expert before the cached experts, CACHED_SHARED_FIRST: independent programs)."""
         ops, cache = self.ops, self.cache
         T = int(tuple(xs.shape)[-2])
         self._xsh = ops.ds_shard(xs, self.gate, self.down)
@@ -516,10 +522,15 @@ class MoELayer:
         cache.cut(self, T)
         fold = AR_FOLD and SMALL_FUSED and ops.tp > 1  # the latent norm sums the gathered parts
         rows = fold and ar_rows.admit(T, ops.tp)
-        acc = self.experts_slots(lat, ids, w, rows=rows, weights=cache.weights(self))
         zfold = self._zfold(parts, T)
-        part = self._shared(xf, zfold)
-        pg = ops.all_reduce(part, parts=True) if zfold else None
+        if CACHED_SHARED_FIRST:
+            part = self._shared(xf, zfold)
+            pg = ops.all_reduce(part, parts=True) if zfold else None
+            acc = self.experts_slots(lat, ids, w, rows=rows, weights=cache.weights(self))
+        else:
+            acc = self.experts_slots(lat, ids, w, rows=rows, weights=cache.weights(self))
+            part = self._shared(xf, zfold)
+            pg = ops.all_reduce(part, parts=True) if zfold else None
         cache.resume(self, T)
         acc = ttnn.add(acc, cache.host_lat(T, acc))  # N49 gathered parts: host_lat is too (cache_path)
         routed = self._routed(ops.all_reduce(acc, parts=fold))

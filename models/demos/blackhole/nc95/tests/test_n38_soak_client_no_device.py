@@ -32,8 +32,18 @@ class Fake:
             bad_restore
         self.lock, self.n, self.requests, self.srv = threading.Lock(), 0, 0, None
         open(log_path, "w").close()
+        for i, (dec, key) in enumerate((("SpecDecoder#0@[0]", "a"), ("SpecDecoder#0@[0]", "b"),
+                                        ("SpecDecoder#1@[1]", "a"))):
+            self.recording(dec, key, i + 1, None)
         self.log("nc95: serving open {'seg': 8192, 'record': {'0:SpecDecoder': {'keys': ['a', 'b'], 'captures': 2, "
                  "'s': 0.6}, '1:SpecDecoder': {'keys': ['a'], 'captures': 1, 's': 0.2}}, 'record_blocks': {'lanes': [0]}}")
+        self.log("nc95 recording: open done, 3 recorded at the open")
+        self.first_use = False
+
+    def recording(self, dec, key, n, since, evicted=()):
+        self.log("nc95 recording: " + json.dumps({"t": time.time(), "dec": dec, "key": key, "s": 0.3, "trace_mb": 11.5,
+                                                   "region_mb": 40.0, "n": n, "since_open": since,
+                                                   "evicted": [list(e) for e in evicted]}))
 
     def log(self, line):
         with self.lock, open(self.log_path, "a") as f:
@@ -101,6 +111,11 @@ class Fake:
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if not chat and b.get("logprobs") and not fake.first_use:  # a plain lane's first host step
+                    fake.first_use = True
+                    fake.recording("Decoder#9@[3]", "(4096, 'h')", 4, 1)
+                if fake.recapture and not chat and b.get("presence_penalty"):  # run 1: an open key again, no eviction
+                    fake.recording("SpecDecoder#0@[0]", "a", 5, 2)
                 if fake.swap and code:
                     code = "AMBER-999"
                 fake.log(f"INFO nc95 prefill: lane 0 slot 0, {P} tokens, spec (greedy), seed 1, 0.1 s, prefix "
@@ -210,7 +225,9 @@ def test_the_whole_main_path_passes_on_a_good_server(tmp_path, prompts, monkeypa
         {"chatB.t2", "chatB.t3", "chatC.t2"}
     assert v["reuse"]["expected"]["share_ext"]["prefills"] == [["own", 3000]]
     assert len(v["chat_turns"]) == 14 and all(t["mode"] == "spec" and t["tok_per_step"] for t in v["chat_turns"].values())
-    assert v["captures"] == {"open": 3, "first": 3, "last": 3, "after_open": 0} and v["longest_gaps_s"][0][1] < 1.0
+    assert v["captures"] == {"open": 3, "first": 3, "last": 3, "after_open": 0}
+    assert v["recordings"]["lines"] == 4 and v["recordings"]["at_open"] == 3 and not v["recordings"]["re_recorded"]
+    assert [(x["dec"], x["since_open"]) for x in v["recordings"]["first_uses"]] == [("Decoder#9@[3]", 1)] and v["longest_gaps_s"][0][1] < 1.0
     assert by["chatA.t2"]["code"] == SC.code_word("chatA.t2")
     assert by["chatA.t2"]["text"].startswith(by["chatA.t2"]["code"])
     part = [json.loads(x) for x in open(str(out) + ".requests.jsonl")]
@@ -229,7 +246,7 @@ def test_recording_hand_back_errors_a_long_pause_and_a_wrong_restore_fail(tmp_pa
                     pause=(SC.code_word("q5"), 1.5), bad_restore=True)
     assert rc == 1
     fails = " ".join(d["verdict"]["fails"])
-    assert "trace recordings after the open with 1 eviction(s): 4 captures, 3 at the open" in fails and "hand_back_errors 1" in fails
+    assert "SpecDecoder#0@[0] a recorded again after the open without an eviction for room" in fails and "hand_back_errors 1" in fails
     assert "reply paused longer than 1.0 s: [('q5_short'" in fails
     assert "no prefix reuse where it must happen: ['share_ext']" in fails
 
@@ -308,3 +325,18 @@ def test_check_rules():
     assert SC.check({**c, "text": "OPAL-123 and PIKE-456"})  # another request's word
     assert SC.check({**c, "text": "OPAL-123 and PIKE-456", "code_ok": ["PIKE-456"]}) == []  # (share_ext: share's)
     assert re.fullmatch(r"[A-Z]+-\d{3}", SC.code_word("x"))
+
+
+def test_recordings_rule():
+    def line(dec, key, since, evicted=()):
+        return "nc95 recording: " + json.dumps({"t": 5.0, "dec": dec, "key": key, "s": 0.4, "trace_mb": 11.0,
+                                                 "since_open": since, "evicted": [list(e) for e in evicted]})
+
+    log = "\n".join([line("A", "k", None), line("B", "k", 1), line("C", "k", 2, evicted=[("A", "k")]),
+                     line("A", "k", 3), line("B", "k", 4)])
+    recs = [{"id": "r", "times": [1.0, 2.0, 6.5, 7.0]}]
+    r = SC.recordings(log, recs)
+    assert r["at_open"] == 1 and [x["dec"] for x in r["first_uses"]] == ["B", "C"]
+    assert r["first_uses"][0]["gap_around"] == (4.5, "r")
+    assert [x.get("after_eviction") for x in r["re_recorded"]] == [True, None]  # A after its eviction; B again: fails
+    assert r["fails"] == ["B k recorded again after the open without an eviction for room"]

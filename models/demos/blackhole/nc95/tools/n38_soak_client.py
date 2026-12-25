@@ -44,9 +44,10 @@ Pass rules (``verdict``):
   restore point must lie before the prompt's last token and grid points are multiples of the prefill segment.)
 - chat turns: per turn the server's "nc95 request done" line (matched by prompt length): mode, tokens per device step,
   and whether a host-sampled request (logprobs / penalties) was live at the same time; a plain turn without one fails;
-- no hand-back errors (counters), no trace recorded again after the open (captures above the open's recorded ones
-  are first uses of forms the open does not record, reported; with evictions they fail; the other re-recording causes
-  fail as residency counters), no program-cache miss (compile);
+- no hand-back errors (counters), no program-cache miss (compile); recordings (the server's "nc95 recording: {...}"
+  lines, tt/residency.capturing): a (decoder, key) recorded at the open or earlier after it and recorded again without
+  an eviction for room in between fails (run 1's forced releases); each first use is reported with its seconds and
+  the longest reply gap around it (a server without the lines: captures above the open's fail only with evictions);
 - the longest pause between two chunks of a running reply is at most GAP_LIMIT_S (the longest ones are reported).
 Every reply's text (content + reasoning) is kept in the output for reading; each finished request is also appended at
 once to OUT.requests.jsonl. The client stops sending after 3 failed health polls, and on SIGTERM (job_multi.sh, when
@@ -60,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import hashlib
 import http.client
 import json
@@ -594,6 +596,60 @@ def chat_turns(log_text: str, recs) -> dict:
     return {"turns": out, "fails": fails}
 
 
+REC_RE = re.compile(r"nc95 recording: (\{[^\n]*\})")
+
+
+def gap_around(recs, t: float):
+    """the longest pause between two chunks of a running reply that spans time t: (s, request id) or None"""
+    best = None
+    for r in recs:
+        ts = r.get("times") or []
+        if len(ts) < 2 or not ts[0] <= t <= ts[-1]:
+            continue
+        i = bisect.bisect_left(ts, t)
+        if 0 < i < len(ts):
+            g = ts[i] - ts[i - 1]
+            if best is None or g > best[0]:
+                best = (round(g, 3), r["id"])
+    return best
+
+
+def recordings(log_text: str, recs=()) -> dict:
+    """the server's "nc95 recording: {...}" lines (tt/residency.capturing): a (decoder, key) recorded at the open or
+    earlier after it must not be recorded again unless an eviction for room released it in between (then it is a
+    re-recording, reported with its cost). Each recording after the open: time, seconds, MB, and the longest reply
+    gap around it."""
+    lines = []
+    for mt in REC_RE.finditer(log_text):
+        try:
+            lines.append(json.loads(mt.group(1)))
+        except ValueError:
+            pass
+    out = {"lines": len(lines), "at_open": 0, "first_uses": [], "re_recorded": [], "fails": []}
+    have, evicted = set(), set()
+    for x in lines:
+        k = (x.get("dec"), x.get("key"))
+        for d, key in x.get("evicted") or ():
+            evicted.add((d, key))
+            have.discard((d, key))
+        if x.get("since_open") is None:
+            out["at_open"] += 1
+            have.add(k)
+            continue
+        row = {"t": x.get("t"), "dec": k[0], "key": k[1], "s": x.get("s"), "trace_mb": x.get("trace_mb"),
+               "since_open": x.get("since_open"), "gap_around": gap_around(recs, x.get("t") or 0.0)}
+        if k in have:
+            out["fails"].append(f"{k[0]} {k[1]} recorded again after the open without an eviction for room")
+            out["re_recorded"].append(row)
+        elif k in evicted:
+            out["re_recorded"].append({**row, "after_eviction": True})
+            evicted.discard(k)
+        else:
+            out["first_uses"].append(row)
+        have.add(k)
+    return out
+
+
 def open_captures(log_text: str) -> int | None:
     """the traces recorded at the open (the serving-open line's record entries)"""
     m = OPEN_RE.search(log_text)
@@ -651,10 +707,11 @@ def server_checks(log_text: str, at_start: float | None, at_end: float | None, r
     base = oc if oc is not None else (cs[0].get("residency") or {}).get("captures", 0)
     res["captures"] = {"open": oc, "first": (cs[0].get("residency") or {}).get("captures"), "last": rs.get("captures")}
     res["captures"]["after_open"] = rs.get("captures", 0) - base
-    # a form the open does not record (a plain lane's first host-sampled / device-sampled step, a new live count) is
-    # recorded at its first use; recording one again needs a release (freed_unexpected / mismatch / capture_failed,
-    # failed above) or an eviction
-    if rs.get("captures", 0) > base and rs.get("evicted", 0):
+    rec = recordings(log_text, recs)
+    res["recordings"] = rec
+    if rec["lines"]:
+        f += rec["fails"]
+    elif rs.get("captures", 0) > base and rs.get("evicted", 0):  # (a server without recording lines)
         f.append(f"trace recordings after the open with {rs['evicted']} eviction(s): {rs.get('captures')} captures, "
                  f"{base} at the open")
 
@@ -709,6 +766,8 @@ def verdict(out, recs, srv, dead=None, stopped=None) -> dict:
         v["chat_turns"] = srv.get("chat_turns")
         v["longest_gaps_s"] = srv.get("longest_gaps_s")
         v["captures"] = srv.get("captures")
+        rr = srv.get("recordings") or {}
+        v["recordings"] = {k: rr.get(k) for k in ("lines", "at_open", "first_uses", "re_recorded")}
     v["ok"] = not v["fails"]
     return v
 

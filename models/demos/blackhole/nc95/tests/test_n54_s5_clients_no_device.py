@@ -88,8 +88,9 @@ class FakeServer:
             f.write(LAUNCH + "\n" + POOL_OPEN + "\n" + FIT + "\n")
 
     def _release(self, f, lane, during):
+        # the line's last argument: the pool's reason (N38, nc95_vllm._release_idle), as the server writes it
         f.write(_line("nc95_vllm.py", "nc95 shared KV pool: idle lane", lane, self.pos.pop(lane), 0.61, during, 0.2,
-                      0.41))
+                      0.41, f"; need 13 blocks, 0 free, idle lanes oldest first [{lane}]"))
 
     def completion(self, url, model, p, max_new, temperature, seed=None, stream=False, fields=None):
         toks, k = list(p["tokens"]), self.k

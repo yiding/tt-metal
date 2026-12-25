@@ -15,6 +15,7 @@ tools/nc95_vllm_serve.sh.
 from __future__ import annotations
 
 import contextlib
+import json
 import multiprocessing
 import os
 import time
@@ -26,6 +27,7 @@ from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
 from models.demos.blackhole.nc95.tt import runtime as R
 
 logger = core.logger
+COUNTERS_LOG = os.environ.get("NC95_COUNTERS_LOG", "0") == "1"  # N38 soak: counters after every request
 
 # qwen38 contracts.FABRIC_CONFIG at TP2 (tt/runtime.open_mesh applies it); written out so that importing this class
 # (the plugin reads the capabilities at config time) does not import contracts before set_tp
@@ -204,10 +206,15 @@ class NC95DeviceBackend:
         cp = sum(float(x[2]) for x in tm if x[0] != "kv_rows_verify")
         self.stats["idle_releases"] = self.stats.get("idle_releases", 0) + 1
         ev = self.stats.setdefault("idle_release_events", [])
+        # N38 soak: the pool's reason (paged_pool._reclaim: blocks needed, free before, idle lanes oldest first)
+        pool = getattr(getattr(self.m, "_pools", None), "pool", None)
+        why = getattr(pool, "last_reclaim", None) or {}
         ev.append({"lane": lane, "rows": rows, "s": round(sec, 3), "copy_s": round(cp, 3), "verify_s": round(ver, 3),
-                   "during": self._phase})
+                   "during": self._phase, "why": dict(why)})
         logger.info("nc95 shared KV pool: idle lane %d released for another stream (%d rows to the host) in %.3f s "
-                    "during %s (copies %.3f s, verify %.3f s)", lane, rows, sec, self._phase, cp, ver)
+                    "during %s (copies %.3f s, verify %.3f s)%s", lane, rows, sec, self._phase, cp, ver,
+                    f"; need {why['need']} blocks, {why['free']} free, idle lanes oldest first {why['idle']}"
+                    if why else "")
         return rows
 
     def _state_changed(self, lane):
@@ -471,11 +478,56 @@ class NC95DeviceBackend:
         return int(d.step([t0], p, params=params)[0])
 
     def release(self, lane, emitted=(), raw=(), verify=None, ahead=False, plain=False, delivered=None):
-        """N52: one eager section (tt/residency.section)"""
+        """N52: one eager section (tt/residency.section). With NC95_COUNTERS_LOG=1 (N38 soak) the counters that
+        otherwise print only at close follow every request's end ("nc95 counters: {...}"): vLLM's abort shutdown can
+        kill the engine before the close lines."""
         from models.demos.blackhole.nc95.tt import residency as RS
 
         with RS.section(self.m, "release"):
-            return self._release_section(lane, emitted, raw, verify, ahead, plain, delivered)
+            out = self._release_section(lane, emitted, raw, verify, ahead, plain, delivered)
+        if COUNTERS_LOG:
+            try:
+                logger.info("nc95 counters: %s", json.dumps(self.counters(lane), default=str, separators=(",", ":")))
+            except Exception as e:  # noqa: BLE001 (a log line must not fail a request)
+                logger.warning("nc95 counters failed: %s: %s", type(e).__name__, e)
+        return out
+
+    def counters(self, lane=None) -> dict:
+        """N38 soak: host-side counters (no device work but the allocator's DRAM view): the request's lane, the prefix
+        cache, the shared pool's blocks (total / live / idle / free) and counters, the residency stats, the expert
+        cache totals (hits / misses / dropped), DRAM free and largest free block per card (GB), host RSS (MB)"""
+        from models.demos.blackhole.nc95.tt import residency as RS
+        from models.demos.blackhole.nc95.tt import runtime as R
+
+        out = {"t": round(time.time(), 3), "lane": lane}
+        if self.cache is not None:
+            c = self.cache.stats
+            out["prefix"] = {"prefills": c["prefills"], "reused": c["reused"], "tokens": c["tokens"],
+                             "modes": c["modes"], "hand_back": self.stats["hand_back"],
+                             "hand_back_errors": self.stats.get("hand_back_errors", 0),
+                             "store_mb": round(self.cache.store.used / (1 << 20), 1)}
+        if getattr(self.m, "paged_shared_blocks", None) and getattr(self.m, "_pools", None) is not None:
+            pool = self.m._pools.pool
+            idle_lanes = getattr(pool, "idle", {}) or {}
+            busy = {b for lane, ids in (getattr(pool, "lanes", {}) or {}).items() if lane not in idle_lanes for b in ids}
+            # live: blocks on lanes, idle lanes' kept histories included (reclaimable); busy: lanes with a request
+            out["pool"] = {"blocks": pool.nblocks, "live": len(pool.live_blocks()), "busy": len(busy),
+                           "idle_lanes": sorted(idle_lanes), "idle": len(pool.idle_blocks()),
+                           "free": sum(1 for r in pool.ref if r == 0), **pool.stats}
+        out["residency"] = {k: v for k, v in RS.state(self.m).stats.items() if isinstance(v, (int, float))}
+        cp = getattr(self.m, "cache_path", None)
+        if cp is not None and cp.manager is not None:
+            t = cp.manager.policy.total
+            out["expert_cache"] = {"hits": t.hits, "misses": t.misses, "dropped": cp.manager.dropped_misses,
+                                   "passes": cp.manager.passes}
+        dv = R.dram_view(self.m.mesh)
+        out["dram"] = {"free_gb": round(dv["free_gb"], 4), "largest_gb": round(dv["largest_free_gb"], 4)}
+        try:
+            with open("/proc/self/status") as f:
+                out["rss_mb"] = next(int(x.split()[1]) // 1024 for x in f if x.startswith("VmRSS:"))
+        except OSError:
+            pass
+        return out
 
     def _release_section(self, lane, emitted=(), raw=(), verify=None, ahead=False, plain=False, delivered=None):
         """the lane's turn back to the prefix cache (core.hand_back); the state stays for the next prefill. A plain

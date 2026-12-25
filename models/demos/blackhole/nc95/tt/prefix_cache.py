@@ -11,6 +11,10 @@ tokens the lane's state covers; per prompt it picks the longest usable start and
   lane   a restore point the lane still holds the KV rows of: GDP state from the host (H2D), continue at its h;
   host   a restore point whose KV rows are a host image: the lane's own points are spilled first (its KV image to the
          host, once), then KV + GDP H2D, continue at h;
+  copy   (N38) a restore point held only by ANOTHER lane's rows (that lane may be busy: decoding, or a prompt under
+         way): its KV rows [0, h) are copied out to a host image (read only; that lane keeps running and keeps the
+         point), the GDP snapshot is on the host already; then as host. Every later lane restores from that image
+         (host mode) without another copy. Several requests can so branch at once from one text on another lane.
   cold   nothing usable: the lane's points are spilled, the state is reset, prefill from 0.
 
 Restore points (tt/prefix.Point in the B1 HostStore, one LRU under a byte budget):
@@ -91,15 +95,16 @@ class Decision:
 class PrefixCache:
     def __init__(self, ops, lanes: int, seg: int, budget: int = DEFAULT_BUDGET, *, strict_cold: bool = False,
                  spill: bool = True, grid_points: bool = True, prompt_points: bool = True, turn_points: bool = True,
-                 min_host: int | None = None):
+                 min_host: int | None = None, copy_lanes: bool = True):
         self.ops, self.seg = ops, seg
+        self.copy_lanes = copy_lanes  # N38: copy points out of other lanes' rows on demand (the "copy" mode)
         self.min_host = MIN_HOST if min_host is None else int(min_host)
         self.store = HostStore(seg, budget)
         self.lanes: list[LaneState | None] = [None] * lanes
         self.strict_cold, self.spill = strict_cold, spill
         self.save_grid, self.save_prompt, self.save_turn = grid_points, prompt_points, turn_points
         self.stats = {"prefills": 0, "tokens": 0, "reused": 0, "modes": {}, "drafter": {}, "saved": {}, "spills": 0,
-                      "rollbacks": 0}
+                      "rollbacks": 0, "copies": 0, "copy_rows": 0}
         self.last_decision: Decision | None = None
         self.partial: dict[int, Partial] = {}  # N54 S3a: lane -> the prompt under way (begin / advance / abort)
         # N48 step 2: per lane, the host KV image its caches came from and the row below which every row (target and
@@ -119,17 +124,25 @@ class PrefixCache:
                 ok = c > L.pos or not mtp
                 best = Decision("own", L.pos, drafter="ok" if ok else "stale", clean=L.clean and ok and L.pos % self.seg == 0)
         kinds = ("grid",) if self.strict_cold else KINDS
-        e = self.store.lookup_entry(tokens, kinds=kinds, lane=lane)
+        oth = self.copy_lanes
+        e = self.store.lookup_entry(tokens, kinds=kinds, lane=lane, others=oth)
         while e is not None and ((self.strict_cold and mtp and e.point.drafter_token != tokens[e.point.h])
                                  or (e.point.where != f"lane:{lane}" and e.point.h < self.min_host)):
             # drafter row bitwise too (strict_cold); N48 cost rule: a host hit shorter than min_host costs more than
             # cold (a shorter lane point may still be taken: no KV copy)
-            e = self.store.lookup_entry(tokens, kinds=kinds, lane=lane, max_h=e.point.h - 1)
+            e = self.store.lookup_entry(tokens, kinds=kinds, lane=lane, max_h=e.point.h - 1, others=oth)
         if e is not None and e.point.h > best.start:
             h = e.point.h
-            mode = "lane" if e.point.where == f"lane:{lane}" else "host"
+            if e.point.where == f"lane:{lane}":
+                mode = "lane"
+            elif e.kv is not None:
+                mode = "host"
+            else:  # N38: only another lane's rows hold it
+                mode = "copy"
             dr = "ok" if e.point.drafter_token == tokens[h] else ("rewrite" if e.hidden is not None else "stale")
             best = Decision(mode, h, e, drafter=dr, clean=e.point.kind == "grid" and (dr == "ok" or not mtp))
+            if mode == "copy":
+                best.info["copy_from"] = int(e.point.where.split(":")[1])
         return best
 
     # ---------------------------------------------------------------------------------------------- prefill
@@ -196,12 +209,21 @@ class PrefixCache:
 
     def _setup(self, lane: int, tokens, mtp: bool, params, d: Decision) -> "Partial":
         ops, store = self.ops, self.store
-        if d.mode in ("host", "cold"):
+        if d.mode == "copy":
+            d.entry.pins += 1
+            try:
+                ok = self._copy_out(d.info["copy_from"], d.entry)
+            finally:
+                d.entry.pins -= 1
+            if not ok:  # the image does not fit the host budget: cold (the source lane is untouched either way)
+                d.info["copy_failed"] = True
+                d.mode, d.start, d.entry, d.drafter, d.clean = "cold", 0, None, "ok", True
+        if d.mode in ("host", "copy", "cold"):
             if d.entry is not None:
                 d.entry.pins += 1  # the spill below must not evict it
             try:
                 self._release_lane(lane)
-                if d.mode == "host":
+                if d.mode in ("host", "copy"):
                     ops.restore_kv(lane, d.entry.kv)
                     self.kv_base[lane] = [d.entry.kv, d.entry.kv.rows]
                     ops.restore_gdp(lane, d.entry.gdp)
@@ -335,7 +357,13 @@ class PrefixCache:
         cannot reach it (HostStore._reachable), so it cannot be `d.entry`; checked anyway."""
         dropped = False
         e = d.entry
-        if e is not None and e.point.where in ("host", f"lane:{lane}"):
+        if e is not None and e.kv is not None and e.point.where.startswith("lane:") and e.point.where != f"lane:{lane}":
+            # N38: an image copied out of another lane's rows (copy / host mode): the image goes, the point stays that
+            # lane's (its rows are not suspect: the failed pass ran on this lane)
+            if e.pins == 0:
+                self.store.detach_image(e)
+                dropped = True
+        elif e is not None and e.point.where in ("host", f"lane:{lane}"):
             k = next((k for k, v in self.store.entries.items() if v is e), None)
             if k is not None and e.pins == 0:
                 self.store._drop(k)
@@ -359,6 +387,30 @@ class PrefixCache:
         if ok:
             self.stats["saved"][kind] = self.stats["saved"].get(kind, 0) + 1
 
+    def _copy_out(self, src: int, e) -> bool:
+        """N38 copy mode: copy the KV rows [0, e.point.h) of lane `src` (which holds point `e`) to a host image, read
+        only: `src` keeps running (a decode, or a prompt under way past h) and keeps its points; the image serves
+        every point of `src` up to h (HostStore.attach_image). The chunks below `src`'s image mark are shared with
+        the image it came from (N48 step 2), and `src`'s mark moves to the new image when that is higher (a later
+        spill of `src` copies only the rows past it). False: the image does not fit (nothing attached)."""
+        h = int(e.point.h)
+        assert e.point.where == f"lane:{src}" and e.kv is None, (e.point.where, src)
+        base = self.kv_mark(src)
+        T = getattr(self.ops, "T", None)
+        n0 = len(T.timings) if T is not None else 0
+        kv = self.ops.save_kv(src, h) if base is None else self.ops.save_kv(src, h, base=base)
+        if T is not None:  # the prefill log line's copies: the copy out apart from a spill of the taking lane
+            T.timings[n0:] = [("kv_copy_d2h" if w == "kv_rows_d2h" else w, nb, s) for w, nb, s in T.timings[n0:]]
+        if not self.store.attach_image(src, kv):
+            return False
+        self.stats["copies"] += 1
+        self.stats["copy_rows"] += h
+        mark = min(h, int(kv.rows)) // 32 * 32
+        b = self.kv_base[src]
+        if mark > 0 and (b is None or b[0].tensors is None or b[1] < mark):
+            self.kv_base[src] = [kv, mark]
+        return True
+
     def _kv_rewrite(self, lane: int, row: int):
         """rows >= row of the lane are (about to be) rewritten: its image mark drops to the 32-row tile holding row"""
         b = self.kv_base[lane]
@@ -377,8 +429,8 @@ class PrefixCache:
         self._kv_rewrite(lane, h)
         st = self.store
         for k in [k for k, e in st.entries.items() if e.point.where == f"lane:{lane}" and e.point.h > h]:
-            assert st.entries[k].pins == 0
-            st._drop(k)
+            assert st.entries[k].pins == 0 or st.entries[k].kv is not None
+            st.unlane(k)  # N38: a point with a copied-out image stays, as a host point
 
     def _spill_lane_above(self, lane: int, h: int):
         """N35: a lane-mode prefill keeps the lane's rows < h and rewrites the rest. The lane's points past h belong to
@@ -390,7 +442,10 @@ class PrefixCache:
         above = [e for e in st.lane_points(lane) if e.point.h > h]
         if not above or not self.spill:
             return
-        rows = max(e.point.h for e in above)
+        if all(e.kv is not None for e in above):  # N38: every one has a copied-out image already: no copy
+            st.spill_lane(lane, None, above=h)
+            return
+        rows = max(e.point.h for e in above if e.kv is None)
         # N48: the image shares the chunks below the lane's mark with the image the lane came from (if any); after it
         # the lane's rows < h still equal the new image (they are kept), so the new image becomes the lane's base: a
         # switch back and forth between two conversations sharing a prefix copies only the rows past it
@@ -406,8 +461,10 @@ class PrefixCache:
         mine = st.lane_points(lane)
         # no LaneState (end_turn dropped the continuation: overshoot without a snapshot, plain / ahead steps) still
         # leaves the points up to the prompt valid (_drop_lane_above(P) lowered the mark): spill them too
-        if mine and self.spill and max(e.point.h for e in mine) >= self.min_host:
-            rows = max(e.point.h for e in mine)
+        if mine and all(e.kv is not None for e in mine):  # N38: all copied out already: to the host, no copy
+            st.drop_lane(lane)
+        elif mine and self.spill and max(e.point.h for e in mine) >= self.min_host:
+            rows = max(e.point.h for e in mine if e.kv is None)
             base = self.kv_mark(lane)
             kv = self.ops.save_kv(lane, rows) if base is None else self.ops.save_kv(lane, rows, base=base)
             if st.spill_lane(lane, kv):

@@ -246,7 +246,7 @@ def test_strict_cold_runs_exactly_the_cold_passes(seed):
         cut = rng.randrange(1, len(base))
         prompt = base[:cut] + _toks(rng.randrange(1, 300), rng.randrange(10**6))
         _, _, d = c.prefill(lane, prompt, mtp=True)
-        assert d.mode in ("cold", "lane", "host") and d.start % SEG == 0
+        assert d.mode in ("cold", "lane", "host", "copy") and d.start % SEG == 0  # copy: N38
         hits += d.start > 0
         assert ops.st[lane]["gdp"][1] == tuple(plan_continue(len(prompt), 0, SEG, ROOM)), "not the cold passes"
         assert ops.st[lane]["dr"] == prompt[1:] + [_t0(prompt)]  # the drafter rows too (no stale row)

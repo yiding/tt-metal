@@ -26,6 +26,7 @@
 #include "../../kernels/gdp_dm.h"
 #include "cbs.h"
 #include "../../kernels/gdp_qk_once.h"  // N47 q / k once per dv pair
+#include "../../kernels/gdp_zone.h"  // DP12 / NX1 measurement zones (off by default)
 
 using namespace gdp;
 using namespace gdp_dm;
@@ -42,6 +43,7 @@ static_assert(rows + 3 <= face_rows, "X3 inside the top faces");
 }  // namespace
 
 void kernel_main() {
+    GZONE("g-rd-all")
     uint32_t a = 0;
     const uint32_t p_addr = get_arg_val<uint32_t>(a++);
     const uint32_t win_addr = get_arg_val<uint32_t>(a++);
@@ -188,7 +190,7 @@ void kernel_main() {
     const uint32_t zero_l1 = CircularBuffer(cb_zero).get_write_ptr();
     fill_words(zero_l1, 2 * bf16_face_bytes / 4, 0);
 
-    noc_async_read_barrier();
+    GZB("g-rd-land") noc_async_read_barrier(); GZE  // its end: every DRAM read of the call landed
     // window / history reads landed: half 0 may overwrite the shared q / k columns (N47 split: none are shared)
     if constexpr (dvs == 2 && !gdp_qk::on) {
         if (d == 1) {
@@ -205,6 +207,7 @@ void kernel_main() {
         noc_async_read_barrier();
     }
     if (row0 != 0) {  // lanes mode: this lane's rows to the top of the db / P / z tiles (rows never overlap: row0 >= rows)
+        GZONE("g-rd-lane")
         const uint32_t dl = CircularBuffer(cb_db).get_write_ptr();
         for (uint32_t k = 0; k < dbt; ++k) {
             copy_rows_top_bf16(dl + k * bf16_tile_bytes, 0, dl + k * bf16_tile_bytes, row0, rows);
@@ -225,6 +228,7 @@ void kernel_main() {
     CircularBuffer(cb_gc).push_back(2);
 
     // padding rows of the projection and z tiles <- 0 (before the slot copies read the projection tiles)
+    GZB("g-rd-prep")
     for (uint32_t g = 0; g < ct; ++g) {
         if (!gdp_qk::owns_tile(g, d)) {
             continue;
@@ -262,6 +266,7 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
+    GZE
     CircularBuffer(cb_p).push_back(ct);
     CircularBuffer(cb_slot).push_back(3 * ct);
     CircularBuffer(cb_tap).push_back(4 * ct);

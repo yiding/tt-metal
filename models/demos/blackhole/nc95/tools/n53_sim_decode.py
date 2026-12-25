@@ -171,7 +171,7 @@ def main():
             run_spec(prm, "trace", [None])  # the plain sampled step's programs, as a serving open warms them
             warm(k + 1, [st])
             print("warm after", round(time.time() - t_start), "s", flush=True)
-            r = {mode: run_spec(prm, mode, [k + 1, k + 1, 1, 2], check=True if mode == "eager" else None)
+            r = {mode: run_spec(prm, mode, [1, k + 1, 2, k + 1], check=True if mode == "eager" else None)
                  for mode in ("eager", "trace")}
             ok = (r["eager"]["gen"] == r["trace"]["gen"] and all(x["legal"] for x in r.values())
                   and all(e == e2 and c for e, e2, c in r["eager"]["mirror"]))
@@ -180,7 +180,7 @@ def main():
             if "n" not in base:
                 run_spec(prm, "trace", [None])
                 warm(k + 1, [st])
-            r = {mode: run_spec(S.GREEDY, mode, [k + 1, k + 1, 1]) for mode in ("eager", "trace")}
+            r = {mode: run_spec(S.GREEDY, mode, [1, k + 1, k + 1]) for mode in ("eager", "trace")}
             n = max(len(x["gen"]) for x in r.values())
             fresh = new_programs()  # (before the host reference's own programs)
             dec = Decoder(m, st, use_trace=False)

@@ -68,11 +68,14 @@ class Ctl:
                                                         mesh_mapper=self._rep), self.abuf)
 
     def set_drafts(self, drafts):
-        """drafts[l]: lane l's k drafts (host -> device; the pick counter reset)."""
-        v = torch.zeros(1, 1, 1, 32, dtype=torch.int32)
+        """drafts[l]: lane l's k drafts (host -> device; the pick counter reset). An id may be tt/grammar.NO_TOKEN
+        (0xFFFFFFFF: every kernel compares ids as uint32, so it is no column and no target)."""
+        from models.demos.blackhole.nc95.tt.fused.samp_ctl import words_tensor
+
+        w = [0] * 32
         for l, d in enumerate(drafts):
-            for j, t in enumerate(d):
-                v[0, 0, 0, l * self.k + j] = int(t)
+            w[l * self.k : l * self.k + len(d)] = [int(t) for t in d]
+        v = words_tensor(w, 32)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(v, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                                         mesh_mapper=self._rep), self.drafts)
 

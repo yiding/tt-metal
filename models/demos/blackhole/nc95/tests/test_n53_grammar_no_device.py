@@ -97,6 +97,23 @@ def test_slot_cache_failed_upload():
     assert c.assign([pack([1])]) == [0] and c.assign([pack([2])]) == [0]
 
 
+def test_capped_drafts_reach_the_device(monkeypatch):
+    """the tensor SpecCtl.set_drafts sends holds NO_TOKEN as the uint32 word 0xFFFFFFFF (found on the simulator: an int32
+    element assignment overflows)"""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.nc95.tt.fused import spec_ctl
+
+    sent = []
+    monkeypatch.setattr(spec_ctl, "ttnn", SimpleNamespace(
+        from_torch=lambda v, **kw: v, uint32=None, ROW_MAJOR_LAYOUT=None, copy_host_to_device_tensor=lambda v, d: sent.append(v)))
+    cls = next(c for c in vars(spec_ctl).values() if isinstance(c, type) and hasattr(c, "set_drafts"))
+    cls.set_drafts(SimpleNamespace(k=2, _rep=None, drafts=None), [[5, GR.NO_TOKEN], [V - 1, 7]])
+    got = sent[0].numpy().astype(np.uint32).reshape(-1).tolist()
+    assert sent[0].dtype == torch.int32 and tuple(sent[0].shape) == (1, 1, 1, 32)
+    assert got == [5, 0xFFFFFFFF, V - 1, 7] + [0] * 28
+
+
 def test_step_kind():
     """plain steps keep their own trace; they borrow a live masked trace (no row masked) only without one of their own"""
     log = []

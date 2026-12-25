@@ -363,3 +363,19 @@ def test_fluid_model_orders():
 
     old, new = BS.fluid("old", 9, bank_gbs=56.0), BS.fluid("quad", 9, bank_gbs=56.0)
     assert new["end_us"] < old["end_us"] and new["w1_end_us"] <= old["w1_end_us"]
+
+
+def test_sweep_default_is_on(monkeypatch):
+    """XI1: the balanced column order is the default (q2 12-25); NC95_XIDX_SWEEP=0 gives the old order back"""
+    import importlib
+
+    from models.demos.blackhole.nc95.tt.fused import experts_idx as XI
+
+    try:
+        monkeypatch.delenv("NC95_XIDX_SWEEP", raising=False)
+        assert importlib.reload(XI).SWEEP == 1
+        monkeypatch.setenv("NC95_XIDX_SWEEP", "0")
+        assert importlib.reload(XI).SWEEP == 0
+    finally:
+        monkeypatch.delenv("NC95_XIDX_SWEEP", raising=False)
+        importlib.reload(XI)

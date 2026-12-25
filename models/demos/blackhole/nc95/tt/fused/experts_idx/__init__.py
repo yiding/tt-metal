@@ -46,11 +46,12 @@ W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "6"))  # cb_w2 depth in slot
 DEDUP = int(os.environ.get("NC95_XIDX_DEDUP", "1"))
 # XI1 measurement only: profiling zones in the three kernels (kernels/xidx_zone.h); off = the build unchanged
 ZONES = os.environ.get("NC95_XIDX_ZONES", "0") == "1"
-# XI1 step 4a (A/B switch, default 0 = today's binary): A cores i with bit 2 set read their two w1 columns in the order
+# XI1 step 4a (default 1 since q2 12-25: cached calls -5..-79 us, resident -9..-107 us at 1-4 streams, outputs
+# identical; 0 = the old order, for A/B only): A cores i with bit 2 set read their two w1 columns in the order
 # (1, 0). A w1 unit's bank is its column % 8 (xlayout), so in the old order all 64 A cores read 4 of the 8 banks at a
 # time (columns 2i, then 2i + 1); this order puts 8 A cores on every bank (tools/xi1_bank_sweep). Reader and writer
 # only; bitwise by construction (every column's tiles and its h destination are the same, only the time order moves).
-SWEEP = int(os.environ.get("NC95_XIDX_SWEEP", "0"))
+SWEEP = int(os.environ.get("NC95_XIDX_SWEEP", "1"))
 
 
 def f32bits(v: float) -> int:

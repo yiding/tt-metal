@@ -64,6 +64,9 @@ def _resid_fakes(monkeypatch, got):
     monkeypatch.setattr(RS.ttnn, "CoreRangeSet", lambda rs: tuple(rs))
     monkeypatch.setattr(RS, "cores_for", lambda mesh, n: [SimpleNamespace(x=i % 12, y=i // 12) for i in range(n)])
     monkeypatch.setattr(RS, "noc_coords", lambda mesh: {(x, y): (x, y, 20 - x, 20 - y) for x in range(12) for y in range(12)})
+    # the zone build is compared on the bundle-off program (RB1's switches have their own test file)
+    monkeypatch.setattr(RS, "T1", False)
+    monkeypatch.setattr(RS, "C3", False)
     return RS
 
 

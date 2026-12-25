@@ -34,12 +34,11 @@ LIVE_ROWS = os.environ.get("NC95_RESID_LIVE_ROWS", "1") != "0"
 # NX1 measurement only: profiler zones in the decode / verify program's three kernels (kernels/resid_zone.h); off = the
 # zone-free build (the writer then gets no defines, as before)
 ZONES = os.environ.get("NC95_RESID_ZONES", "0") == "1"
-# Resid bundle switches (default off until gated; the NX1 zone build note): T1 the 1.0 tile filled after the inputs'
-# push; T2 the row-major part reads with one address / stateful set-up per row; C3 the partials gathered at core 0
-# and broadcast back once (cores on a logical rectangle, kernels/writer.cpp)
-T1 = os.environ.get("NC95_RESID_T1", "0") == "1"
-T2 = os.environ.get("NC95_RESID_T2", "0") == "1"
-C3 = os.environ.get("NC95_RESID_C3", "0") == "1"
+# Resid bundle switches (default on, RB1 bench 12-25; 0 = the previous program): T1 the 1.0 tile filled after the
+# inputs' push; C3 the partials gathered at core 0 and broadcast back once (cores on a logical rectangle,
+# kernels/writer.cpp). (T2, stateful row-part reads, was dropped: no gain at 1-3 rows, +0.7..1.9 us at 12.)
+T1 = os.environ.get("NC95_RESID_T1", "1") == "1"
+C3 = os.environ.get("NC95_RESID_C3", "1") == "1"
 _NOC = {}
 
 
@@ -250,8 +249,6 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         defs.append(("RESID_ZONES", "1"))
     if T1:
         defs.append(("RESID_ONES_LATE", "1"))
-    if T2:
-        defs.append(("RESID_ROWS_FAST", "1"))
     if C3:
         defs.append(("RESID_XC", "1"))
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)

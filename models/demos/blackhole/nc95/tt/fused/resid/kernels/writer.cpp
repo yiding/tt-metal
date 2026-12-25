@@ -91,21 +91,13 @@ void kernel_main() {
             }
             CircularBuffer(cb_part).pop_front(reads);
         }
-        if constexpr (do_write) {
-            QZB("rs-wr-snwait") CircularBuffer(cb_sn).wait_front(sn_streams * K); QZE
-            const uint32_t l = CircularBuffer(cb_sn).get_read_ptr();
-            for (uint32_t s = 0; s < sn_streams; ++s) {
-                for (uint32_t k = 0; k < K; ++k) {
-                    noc_async_write(l + (s * K + k) * fp32_tile_bytes, SN.get_noc_addr(s * DT + k0 + k), fp32_tile_bytes);
-                }
-            }
-        }
         if (reads > 0 && me == 0) {
             QZONE("rs-wr-bcast")  // root: every partial landed, one broadcast of the region, one of the flag
             volatile tt_l1_ptr uint32_t* g = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem[0]));
             noc_semaphore_wait(g, N - 1);
             noc_semaphore_set(g, 0);
-            noc_async_write_barrier();
+            // its own partials were committed by the send barrier above; its S' writes are issued only after both
+            // broadcasts, so neither barrier here waits for DRAM writes (RB1 bench: at 12 rows that wait held all N cores)
             const bool far = noc_index != 0;  // NoC 1: the rectangle from the far corner
             if constexpr (N > 1) {
                 bcast(gat_base, get_noc_multicast_addr(far ? x1 : x0, far ? y1 : y0, far ? x0 : x1, far ? y0 : y1, gat_base),
@@ -118,6 +110,16 @@ void kernel_main() {
                 bcast(get_semaphore(one_sem),
                       get_noc_multicast_addr(far ? x1 : x0, far ? y1 : y0, far ? x0 : x1, far ? y0 : y1, get_semaphore(sem[1])),
                       4, N - 1);
+            }
+        }
+        // S' after the exchange on every core (the root: after its broadcasts; the others: after their one increment)
+        if constexpr (do_write) {
+            QZB("rs-wr-snwait") CircularBuffer(cb_sn).wait_front(sn_streams * K); QZE
+            const uint32_t l = CircularBuffer(cb_sn).get_read_ptr();
+            for (uint32_t s = 0; s < sn_streams; ++s) {
+                for (uint32_t k = 0; k < K; ++k) {
+                    noc_async_write(l + (s * K + k) * fp32_tile_bytes, SN.get_noc_addr(s * DT + k0 + k), fp32_tile_bytes);
+                }
             }
         }
     }

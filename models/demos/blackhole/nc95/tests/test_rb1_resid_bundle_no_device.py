@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""rb1 resid bundle (NC95_RESID_T1 / T2 / C3, default off) and the gdp_step read-group measurement build
+"""rb1 resid bundle (NC95_RESID_T1 / C3, default on; T2 dropped) and the gdp_step read-group measurement build
 (NC95_GDP_READ_ZONES): each switch only adds its define (C3 also its rectangle cores, five writer args and the
 source semaphore); C3's rectangle check; the C3 writer uses no path-reserving multicast; the reader fills the 1.0 tile
 after the inputs' push under T1; the read-group macros compile out; nx1_zones' read-group decode and table."""
@@ -35,22 +35,25 @@ def _fakes(monkeypatch, got):
     RS = _resid_fakes(monkeypatch, got)
     monkeypatch.setattr(RS.fp, "semaphore_descriptor", lambda i, crs, initial=0: ("sem", i, initial))
     monkeypatch.setattr(RS, "rect_cores", lambda mesh, n: (RECT_CORES[:n], (1, 2, 9, 5)))
-    for k in ("ZONES", "T1", "T2", "C3"):
+    for k in ("ZONES", "T1", "C3"):
         monkeypatch.setattr(RS, k, False)
     return RS
 
 
-def test_switches_default_off():
+def test_switches_default_on_and_t2_gone():
     import os
 
     from models.demos.blackhole.nc95.tt.fused import resid as RS
 
-    for k in ("T1", "T2", "C3"):
-        assert getattr(RS, k) is False or os.environ.get(f"NC95_RESID_{k}") == "1"
+    for k in ("T1", "C3"):
+        assert getattr(RS, k) is True or os.environ.get(f"NC95_RESID_{k}") == "0"
+    assert not hasattr(RS, "T2")
+    src = (KD / "resid" / "kernels" / "reader.cpp").read_text() + (KD / "resid" / "__init__.py").read_text()
+    assert "ROWS_FAST" not in src and "read_rows_part" not in src
 
 
 @pytest.mark.parametrize("form", ["w2", "n1"])
-@pytest.mark.parametrize("sw,define", [("T1", "RESID_ONES_LATE"), ("T2", "RESID_ROWS_FAST"), ("C3", "RESID_XC")])
+@pytest.mark.parametrize("sw,define", [("T1", "RESID_ONES_LATE"), ("C3", "RESID_XC")])
 def test_each_switch_only_adds_its_define(monkeypatch, form, sw, define):
     got = {}
     RS = _fakes(monkeypatch, got)
@@ -125,6 +128,13 @@ def test_c3_writer_uses_no_path_reserving_multicast():
     assert w.index("noc_async_write_barrier();", j) < w.index("bcast(get_semaphore(one_sem)", j)
     k = w.index('QZONE("rs-wr-send")  // this core\'s partials to the root')
     assert w.index("noc_async_write_barrier();", k) < w.index("noc_semaphore_inc(get_noc_addr(rx, ry", k)
+    # the root issues no DRAM write before its broadcasts: S' (cb_sn) comes after the flag broadcast in the C3 block,
+    # and no barrier sits between the gather wait and the data broadcast
+    xc = w[w.index("if constexpr (xc) {"): w.index("for (uint32_t r = 0; r < (xc ? 0 : reads); ++r)")]
+    assert xc.index("bcast(get_semaphore(one_sem)") < xc.index("CircularBuffer(cb_sn).wait_front")
+    assert xc.count("CircularBuffer(cb_sn).wait_front") == 1
+    gw = xc.index("noc_semaphore_wait(g, N - 1);")
+    assert "noc_async_write_barrier" not in xc[gw: xc.index("bcast(gat_base", gw)]
 
 
 def test_t1_fills_the_ones_tile_after_the_inputs_push():

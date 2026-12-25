@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Resid bundle check, one device (simulator or card): every decode / verify form of tt/fused/resid with the bundle
-switches (T1 the 1.0 tile after the inputs' push, T2 the stateful row-part reads, C3 the root gather + broadcast) each
+switches (T1 the 1.0 tile after the inputs' push, C3 the root gather + broadcast) each
 alone and all together gives the same bytes as all off, at the given row counts; then a repeat loop of back-to-back
 calls (no readback in between) alternating a 32-core 2-read form and the 24-core latent form with every switch on,
 every call's outputs compared at the end (a lost flag hangs or gives wrong bytes).
@@ -23,7 +23,7 @@ import torch
 
 from models.demos.blackhole.nc95.tt import runtime as R
 
-ARMS = {"T1": ("T1",), "T2": ("T2",), "C3": ("C3",), "all": ("T1", "T2", "C3")}
+ARMS = {"T1": ("T1",), "C3": ("C3",), "all": ("T1", "C3")}
 FORMS = ["w1", "w1pr", "w2", "w2pr", "w1z", "r1", "r2", "n1pr", "f1", "f2"]
 
 
@@ -105,7 +105,7 @@ def main():
     dev, raw, case, outs = forms(mesh, g)
 
     def setsw(names):
-        resid.T1, resid.T2, resid.C3 = ("T1" in names), ("T2" in names), ("C3" in names)
+        resid.T1, resid.C3 = ("T1" in names), ("C3" in names)
 
     try:
         for form in a.forms:

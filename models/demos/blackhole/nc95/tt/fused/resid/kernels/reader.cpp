@@ -111,37 +111,6 @@ inline void read_rows_tile(const Acc& A, uint32_t part, uint32_t col, uint32_t d
     zero_l1(dst + 2 * face, 2 * face);
 }
 
-#ifndef RESID_ROWS_FAST
-#define RESID_ROWS_FAST 0
-#endif
-// T2 (NC95_RESID_T2): read_rows_tile for all K hidden tiles of one part at once: per row one address computation and one
-// stateful set-up (the row's 2K pieces of 64 B lie in one DRAM page), then 2K stateful one-packet reads. Same bytes in
-// the same slots; the padding zero fills follow in zero_rows_pad (a plain read re-programs the read command buffer).
-constexpr bool rows_fast = RESID_ROWS_FAST != 0;
-
-template <typename Acc>
-inline void read_rows_part(const Acc& A, uint32_t part, uint32_t col0, uint32_t dst0, uint32_t tile_bytes) {
-    constexpr uint32_t row_bytes = 64, face = 1024;
-    for (uint32_t r = 0; r < live_rows; ++r) {
-        const uint64_t base = A.get_noc_addr(part * live_rows + r, col0 * 2 * row_bytes);
-        noc_async_read_one_packet_set_state(base, row_bytes);
-        const uint32_t lo = static_cast<uint32_t>(base);
-        for (uint32_t k = 0; k < K; ++k) {
-            const uint32_t d = dst0 + k * tile_bytes + r * row_bytes;
-            noc_async_read_one_packet_with_state(lo + k * 2 * row_bytes, d);
-            noc_async_read_one_packet_with_state(lo + k * 2 * row_bytes + row_bytes, d + face);
-        }
-    }
-}
-
-inline void zero_rows_pad(uint32_t dst) {
-    constexpr uint32_t row_bytes = 64, face = 1024;
-    if constexpr (live_rows < 16) {
-        zero_l1(dst + live_rows * row_bytes, (16 - live_rows) * row_bytes);
-        zero_l1(dst + face + live_rows * row_bytes, (16 - live_rows) * row_bytes);
-    }
-    zero_l1(dst + 2 * face, 2 * face);
-}
 }  // namespace
 
 void kernel_main() {
@@ -171,13 +140,6 @@ void kernel_main() {
     CircularBuffer(cb_s).reserve_back(NS * SP * K);
     const uint32_t ls = CircularBuffer(cb_s).get_write_ptr();
     for (uint32_t s = 0; s < NS * SP; ++s) {
-        if constexpr (s_rm && rows_fast) {
-            read_rows_part(S, s, k0, ls + s * K * fp32_tile_bytes, fp32_tile_bytes);
-            for (uint32_t k = 0; k < K; ++k) {
-                zero_rows_pad(ls + (s * K + k) * fp32_tile_bytes);
-            }
-            continue;
-        }
         for (uint32_t k = 0; k < K; ++k) {
             if constexpr (s_rm) {
                 read_rows_tile(S, s, k0 + k, ls + (s * K + k) * fp32_tile_bytes);
@@ -190,13 +152,6 @@ void kernel_main() {
         CircularBuffer(cb_y).reserve_back(YP * K);
         const uint32_t ly = CircularBuffer(cb_y).get_write_ptr();
         for (uint32_t p = 0; p < YP; ++p) {
-            if constexpr (y_rm && rows_fast) {
-                read_rows_part(Y, p, k0, ly + p * K * y_bytes, y_bytes);
-                for (uint32_t k = 0; k < K; ++k) {
-                    zero_rows_pad(ly + (p * K + k) * y_bytes);
-                }
-                continue;
-            }
             for (uint32_t k = 0; k < K; ++k) {
                 if constexpr (y_rm) {
                     read_rows_tile(Y, p, k0 + k, ly + (p * K + k) * y_bytes);

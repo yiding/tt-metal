@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Resid bundle op timing, one chip (card): per form and row count, --n calls of one resid program back to back in one
-captured trace per switch state (off, T1, T2, C3, all), replayed --reps times with the states interleaved; time = wall of
+captured trace per switch state (off, T1, C3, all = T1 + C3), replayed --reps times with the states interleaved; time = wall of
 execute_trace / n (profiler off, so it includes the ~0.3 us gap between programs, the same in every state). Every call's
 outputs in every state must equal the off state's bytes (a card-side bitwise check and a back-to-back loop of n calls).
 
-Bar before the full gate (coordinator 12-25): all three on at least 3.5 us faster per 32-core program at 3 rows.
+Bar before the gate (coordinator 12-25, second round): all on vs off <= -3.5 us at w1pr rows 3, <= -2.0 us at rows 12
+in w1pr, w1z and f1 (the forms that write S'), and w2pr rows 12 not above 0.
 
     python models/demos/blackhole/nc95/tools/rb1_bench.py --out b.json
 """
@@ -22,6 +23,16 @@ from models.demos.blackhole.nc95.tools.rb1_check import ARMS, FORMS, forms
 from models.demos.blackhole.nc95.tt import runtime as R
 
 STATES = ["off"] + list(ARMS)
+BAR = {"w1pr_r3": -3.5, "w1pr_r12": -2.0, "w1z_r12": -2.0, "f1_r12": -2.0, "w2pr_r12": 0.0}
+
+
+def bar(us: dict) -> dict:
+    """all - off per bar case (median us/call); a case missing from the run fails the bar"""
+    cases = {}
+    for k, need in BAR.items():
+        d = us[k]["all"]["median"] - us[k]["off"]["median"] if k in us else float("inf")
+        cases[k] = {"d": d, "need": need, "ok": d <= need}
+    return {"cases": cases, "pass": all(c["ok"] for c in cases.values())}
 
 
 def main():
@@ -46,7 +57,7 @@ def main():
     ok = True
 
     def setsw(names):
-        resid.T1, resid.T2, resid.C3 = ("T1" in names), ("T2" in names), ("C3" in names)
+        resid.T1, resid.C3 = ("T1" in names), ("C3" in names)
 
     try:
         for form in a.forms:
@@ -91,10 +102,10 @@ def main():
                             ttnn.deallocate(t)
     finally:
         R.close_mesh(mesh)
-    b = res["us"].get("w1pr_r3")
-    if b:
-        res["bar"] = {"form": "w1pr_r3", "all_minus_off_us": b["all"]["median"] - b["off"]["median"], "need": -3.5}
-        print("BAR w1pr rows 3: all - off = %+.2f us (need <= -3.5)" % res["bar"]["all_minus_off_us"], flush=True)
+    res["bar"] = bar(res["us"])
+    for k, v in res["bar"]["cases"].items():
+        print(f"BAR {k}: all - off = {v['d']:+.2f} us (need <= {v['need']:+.1f}) {'ok' if v['ok'] else 'MISS'}", flush=True)
+    print("BAR", "PASS" if res["bar"]["pass"] else "FAIL", flush=True)
     res["ok"] = ok
     res["load_end"] = os.getloadavg()
     json.dump(res, open(a.out, "w"), indent=1)

@@ -73,7 +73,8 @@ def main():
     try:
         m = NC95Device(mesh, max_ctx=a.max_ctx, blocks=a.blocks, load_mtp=True, load_head=True)
         st = m.new_state(mtp=True)
-        smax = int(tuple(next(v for v in st["layers"].values() if "ik" in v)["ik"].shape)[-2])
+        from models.demos.blackhole.nc95.tt.dsa import DSALayer
+        smax = DSALayer.smax(next(v for v in st["layers"].values() if "ik" in v))
         key_ar = m.key_arange(smax)
         arms = {}
         for arm in ("whole", "live", "whole2"):

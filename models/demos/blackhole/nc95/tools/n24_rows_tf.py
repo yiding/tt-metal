@@ -103,7 +103,8 @@ def main():
     try:
         m = NC95Device(mesh, max_ctx=max_ctx)
         st = m.new_state()
-        smax = int(tuple(st["mtp"]["ik"].shape)[-2])
+        from models.demos.blackhole.nc95.tt.dsa import DSALayer
+        smax = DSALayer.smax(st["mtp"])
         key_ar = m.key_arange(smax)
         print("loaded", m.load_s, "smax", smax, flush=True)
         probe = {"on": False, "rec": None}

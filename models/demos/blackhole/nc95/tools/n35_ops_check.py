@@ -123,12 +123,14 @@ def main():
             """N48 (--replicas): every DSA / MTP cache of lane l, rows [0, rows), bitwise equal on every card"""
             if not a.replicas:
                 return
-            from models.demos.blackhole.nc95.tt.prefix_store import dsa_states, dsa_tensors
+            from models.demos.blackhole.nc95.tt.prefix_store import dsa_states, dsa_tensors, lane_rows
 
             bad, n = [], 0
             for j, s_ in enumerate(dsa_states(m, be.states[l])):
                 for t in dsa_tensors(s_):
-                    xs = [ttnn.to_torch(d_)[..., : min(rows, int(tuple(t.shape)[-2])), :].contiguous() for d_ in ttnn.get_device_tensors(t)]
+                    pool = t is s_.get("kvp") or t is s_.get("ik")  # N54: a paged pool is read as the lane's rows
+                    xs = [(lane_rows(s_, ttnn.to_torch(d_)) if pool else ttnn.to_torch(d_))[..., : min(rows, int(tuple(t.shape)[-2])), :].contiguous()
+                          for d_ in ttnn.get_device_tensors(t)]
                     n += 1
                     if len(xs) != a.tp or not all(torch.equal(xs[0].view(torch.uint8) if xs[0].dtype != torch.uint8 else xs[0],
                                                               x.view(torch.uint8) if x.dtype != torch.uint8 else x) for x in xs[1:]):
@@ -284,12 +286,14 @@ def main():
             whatever an earlier history left)"""
             import hashlib
 
-            from models.demos.blackhole.nc95.tt.prefix_store import dsa_states, dsa_tensors
+            from models.demos.blackhole.nc95.tt.prefix_store import dsa_states, dsa_tensors, lane_rows
 
             h = hashlib.sha1()
-            for t in [t for s_ in dsa_states(m, be.states[l]) for t in dsa_tensors(s_)]:
+            for s_, t in [(s_, t) for s_ in dsa_states(m, be.states[l]) for t in dsa_tensors(s_)]:
                 for d_ in ttnn.get_device_tensors(t):
                     x = ttnn.to_torch(d_)
+                    if t is s_.get("kvp") or t is s_.get("ik"):  # N54: a paged pool is read as the lane's rows
+                        x = lane_rows(s_, x)
                     h.update(x[..., :rows, :].contiguous().view(torch.uint8).numpy().tobytes())
             return h.hexdigest()[:16]
 

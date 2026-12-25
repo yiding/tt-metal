@@ -330,6 +330,7 @@ class NC95Device:
     # N54 paged pools (nc95-internal; tt/paged.py). The class attributes let tests pick the block size and order.
     paged_bs = None  # None = paged.BLOCK_ROWS
     paged_order = "ascending"  # contiguous extents per lane (sparse_sdpa's L1 staging covers them)
+    paged_lanes = None  # None = self.lanes; a tool holding two state sets (n13 smoke: on / off drivers) asks for more
     _pools = None
 
     def _paged_lane(self, lane):
@@ -339,15 +340,16 @@ class NC95Device:
         if self._pools is None:
             bs = self.paged_bs or paged.BLOCK_ROWS
             per = -(-self.max_ctx // bs)
-            pool = paged.BlockPool(1 + per * self.lanes, bs, self.paged_order)
+            pool = paged.BlockPool(1 + per * (self.paged_lanes or self.lanes), bs, self.paged_order)
             dsa = [L["mixer"] for L in self.layers.values() if L["kind"] != "gdp"]
             self._dsa_slot = {id(x): i for i, x in enumerate(dsa + ([self.mtp["dsa"]] if self.mtp is not None else []))}
             self._pools = paged.Pools(self.mesh, len(self._dsa_slot), 2 * dsa[0].hd, dsa[0].ihd, pool, self.max_ctx)
         P = self._pools
+        nl = self.paged_lanes or self.lanes
         if lane is None:
-            lane = next((l for l in range(self.lanes) if l not in P.pool.lanes), None)
+            lane = next((l for l in range(nl) if l not in P.pool.lanes), None)
             if lane is None:
-                raise ValueError(f"nc95 paged: every one of the {self.lanes} lanes holds a state (release_state first)")
+                raise ValueError(f"nc95 paged: every one of the {nl} lanes holds a state (release_state first)")
         P.pool.assign(lane, self.max_ctx)
         P.sync()
         return P.view(lane)

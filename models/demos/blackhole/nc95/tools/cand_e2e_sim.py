@@ -96,7 +96,8 @@ def main():
         out["head_ds"] = bool(getattr(m, "head_ds", False))
         out["ring_kib"] = getattr(mesh, "nc95_kernel_config_extra_kib", None)
         st = m.new_state(mtp=True)
-        smax = int(tuple(next(v for v in st["layers"].values() if "ik" in v)["ik"].shape)[-2])
+        from models.demos.blackhole.nc95.tt.dsa import DSALayer
+        smax = DSALayer.smax(next(v for v in st["layers"].values() if "ik" in v))
         key_ar = m.key_arange(smax)
         m.reset_state(st)
         r = m.prefill(prompt, st, mtp=False)

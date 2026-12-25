@@ -53,7 +53,8 @@ def main():
         for bi, L in m.layers.items():
             if L["kind"] == "gdp":
                 L["mixer"].alloc_verify(st["layers"][bi], 4)
-        smax = int(tuple(next(st["layers"][bi] for bi, L in m.layers.items() if L["kind"] == "dsa")["ik"].shape)[-2])
+        from models.demos.blackhole.nc95.tt.dsa import DSALayer
+        smax = DSALayer.smax(next(st["layers"][bi] for bi, L in m.layers.items() if L["kind"] == "dsa"))
         key_ar = m.key_arange(smax)
         inps = {r: StepInputs(m, r) for r in (1, 4)}
         for P in [p or len(toks) - 4 for p in a.P]:

@@ -53,6 +53,10 @@ def main():
         return ttnn.to_torch(ttnn.get_device_tensors(h)[0]).reshape(-1, h.shape[-1])[:T].clone()
 
     try:
+        from models.demos.blackhole.nc95.tt import paged
+
+        if paged.PAGED and "smoke" in a.parts:  # N54: the smoke's spec-off driver holds 2 more lane states
+            NC95Device.paged_lanes = 4
         m = NC95Device(mesh, max_ctx=a.max_ctx, lanes=2)
         out["model_load_s"] = m.load_s
         drv = LaneDriver(m, spec=True)

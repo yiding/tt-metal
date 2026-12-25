@@ -487,6 +487,33 @@ def keep_table(m, seg: int, emb) -> dict:
     return rec
 
 
+ROW_BYTES = 11520  # DRAM per cache row per card, every state of a lane (N54, measured; n33 opens: ~11.8 KB)
+
+
+def table_fits(m, need: int, view: dict) -> None:
+    """refuse an open whose embedding table has no free block, with what was asked and what would fit (r3 b2_res,
+    12-25: 2 x 131072 with the 192 MB resident trace region left a 737.7 MB block for the 805.3 MB table), instead of
+    the allocator's raw out-of-memory error. need: the table's bytes per card; view: R.dram_view. Runs only where the
+    table is placed (place_embedding with the table released): an open that keeps it in place (N38 keep_table) never
+    asks."""
+    nb = max(1, int(view.get("banks") or 1))
+    largest = view["largest_free_gb"] * 1e9
+    if -(-need // nb) * nb <= largest:
+        return
+    short = need - largest
+    lanes = max(1, int(getattr(m, "lanes", 1) or 1))
+    rows = -(-int(short) // (ROW_BYTES * lanes) // 1024) * 1024 + 1024  # per lane, whole 1024s, plus one for slack
+    ctx = max(0, int(m.max_ctx) - rows)
+    res = os.environ.get("NC95_TRACE_RESIDENT", "0") == "1"
+    raise RuntimeError(
+        f"nc95: the open does not fit: max_ctx {m.max_ctx} x {lanes} lane(s) with a {R.TRACE_MB} MB trace region per "
+        f"card ({'NC95_TRACE_RESIDENT=1' if res else 'NC95_TRACE_MB / default'}) leaves a largest free DRAM block of "
+        f"{largest / 1e6:.1f} MB, and the embedding table needs {need / 1e6:.1f} MB ({short / 1e6:.1f} MB short; free "
+        f"{view['free_gb'] * 1e3:.1f} MB in all). It would fit with a context of at most ~{ctx} per lane (each "
+        f"1024 rows per lane free ~{ROW_BYTES * 1024 * lanes / 1e6:.1f} MB per card), with the expert cache on (N38: "
+        f"fewer resident experts){', or with the trace residency off (64 MB region)' if res else ''}.")
+
+
 def place_embedding(m, info: dict | None = None):
     """(N32 / N33) allocate the device embedding table as the last large buffer: after the states, decoder / lane
     buffers and every persistent tensor and program of the first prefills (the prefill warm), so an eviction of the
@@ -494,6 +521,8 @@ def place_embedding(m, info: dict | None = None):
     kernel binaries (KBs) are allocated after it. Records whether a release would merge (largest free block grows by
     the table)."""
     emb = m.emb_dev
+    if not emb.resident and hasattr(emb, "V"):  # (a table without its dims, e.g. a test's stand-in: not sized)
+        table_fits(m, emb.V * (emb.D // emb.tp) * 2, R.dram_view(m.mesh))
     emb.upload()
     if info is None:
         return

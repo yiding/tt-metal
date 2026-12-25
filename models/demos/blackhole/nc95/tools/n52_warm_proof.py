@@ -15,9 +15,11 @@ rollback warm too), so the decode forms warmed are the served ones:
   3. real prefills with misses forbidden: per lane a cold prefill then continuations at the given lengths, off the
      8192-row grid (every pass of plan_continue: forms, widths, the paged pool's rows when on). Pass: no miss and the
      entry count unchanged after every prefill.
-  2b. (only when 2 failed) the gap list: the full warm per (form, width) with misses forbidden; each combo that
+  2b. (only when 2 failed on a forbidden miss) the gap list: the full warm per (form, width) with misses forbidden; each combo that
      misses records its first missing op, then runs with misses allowed (its new entries), so one run lists every
-     combo with a gap; 3 then runs on the filled cache (prefills beyond the full warm).
+     combo with a gap; 3 then runs on the filled cache (prefills beyond the full warm). Any other failure (e.g. out
+     of memory) is recorded and ends the listing. Steps 2 / 2b run with the embedding table released, as the open's
+     warm does, unless the open kept it in place (N38 table_kept); it is uploaded again before 3.
 --full: the reference arm (the open runs today's full warm). The open's total ("programs") is printed for comparison with a logged full-warm open of the same configuration
 (e.g. int_gate's 262k open); since 2 proves targeted >= full on the width programs, an equal total proves the sets
 are equal.
@@ -33,6 +35,9 @@ import time
 from models.demos.blackhole.nc95.tools.common import load_avg
 
 TOKENS = "/data/q38fn-ws/validation/nc95-n43/tokens_262k.json"
+
+
+MISS = "cache misses are forbidden"
 
 
 def op_name(err: str) -> str:
@@ -54,16 +59,27 @@ def gaps(m, mesh, wd, st, seg, combos, mtp, ent):
             wd(m, st, seg, {(F, W): a}, mtp, full=True)
             ttnn.synchronize_device(mesh)
             continue
-        except Exception as e:  # noqa: BLE001  (a forbidden miss)
+        except Exception as e:  # noqa: BLE001
+            if MISS not in repr(e):  # not a forbidden miss (e.g. out of memory): record it and stop listing
+                m.masks.clear()
+                rows.append({"F": F, "W": W, "a": a, "op": None, "error": repr(e)[:400], "new_entries": ent() - e0})
+                break
             op = op_name(repr(e))
         m.masks.clear()
         mesh.set_program_cache_misses_allowed(True)
+        fill = None
         try:
             wd(m, st, seg, {(F, W): a}, mtp, full=True)
             ttnn.synchronize_device(mesh)
+        except Exception as e:  # noqa: BLE001  (the fill itself failed: recorded, the listing stops)
+            fill = repr(e)[:400]
+            m.masks.clear()
         finally:
             mesh.set_program_cache_misses_allowed(False)
         rows.append({"F": F, "W": W, "a": a, "op": op, "new_entries": ent() - e0})
+        if fill:
+            rows.append({"F": F, "W": W, "a": a, "op": None, "error": fill, "new_entries": 0})
+            break
     m.reset_state(st)
     e0, err = ent(), None
     try:
@@ -71,11 +87,16 @@ def gaps(m, mesh, wd, st, seg, combos, mtp, ent):
         ttnn.synchronize_device(mesh)
     except Exception as e:  # noqa: BLE001
         err = repr(e)[:400]
+        m.masks.clear()
     m.reset_state(st)
     ops = {}
     for r in rows:
-        ops[r["op"]] = ops.get(r["op"], 0) + 1
-    return {"rows": rows, "summary": {"combos_missing": len(rows), "combos": len(combos), "first_miss_ops": ops,
+        if r["op"] is not None:
+            ops[r["op"]] = ops.get(r["op"], 0) + 1
+    other = [r["error"] for r in rows if r["op"] is None]
+    return {"rows": rows, "summary": {"other_error": other[0] if other else None,
+                                      "combos_missing": sum(r["op"] is not None for r in rows), "combos": len(combos),
+                                      "first_miss_ops": ops,
                                       "new_entries": sum(r["new_entries"] for r in rows), "s": round(time.time() - t0, 2),
                                       "full_again_new_entries": ent() - e0, "full_again_error": err}}
 
@@ -145,20 +166,33 @@ def main():
         states = be.states
         st0, seg = states[0], info["seg"]
         mtp = "mtp" in st0 and m.mtp is not None
-        e0, t0, err = ent(), time.time(), None
+        # the open's warm ran with the embedding table released unless N38 kept it in place (wp3 D, 12-25: with the
+        # table resident the full warm ran out of DRAM at 131k x 2 pool on): the same here, uploaded again after
+        emb = getattr(m, "emb_dev", None)
+        rel = emb is not None and emb.resident and not (info.get("table_kept") or {}).get("kept")
+        out["table_released_for_warm"] = bool(rel)
+        if rel:
+            emb.release()
         try:
-            wd(m, st0, seg, S.dsa_combos(m, st0, seg), mtp, full=True)
-            import ttnn
+            e0, t0, err = ent(), time.time(), None
+            try:
+                wd(m, st0, seg, S.dsa_combos(m, st0, seg), mtp, full=True)
+                import ttnn
 
-            ttnn.synchronize_device(mesh)
-        except Exception as e:  # noqa: BLE001  (a forbidden miss)
-            err = repr(e)[:400]
-        m.reset_state(st0)
-        out["full_after"] = {"new_entries": ent() - e0, "error": err, "s": round(time.time() - t0, 2)}
-        print("full warm after targeted", json.dumps(out["full_after"]), flush=True)
-        if err:  # 2b. list every gap: per (form, width), misses forbidden; a miss -> its op, then the combo with misses
-            out["gaps"] = gaps(m, mesh, wd, st0, seg, S.dsa_combos(m, st0, seg), mtp, ent)  # allowed (filled)
-            print("gaps", json.dumps(out["gaps"]["summary"]), flush=True)
+                ttnn.synchronize_device(mesh)
+            except Exception as e:  # noqa: BLE001  (a forbidden miss, or another failure: gaps() tells them apart)
+                err = repr(e)[:400]
+            m.masks.clear()
+            m.reset_state(st0)
+            out["full_after"] = {"new_entries": ent() - e0, "error": err, "s": round(time.time() - t0, 2),
+                                 "miss": bool(err) and MISS in err}
+            print("full warm after targeted", json.dumps(out["full_after"]), flush=True)
+            if err and MISS in err:  # 2b. every gap: per (form, width), misses forbidden; a miss -> its op, then the
+                out["gaps"] = gaps(m, mesh, wd, st0, seg, S.dsa_combos(m, st0, seg), mtp, ent)  # combo filled
+                print("gaps", json.dumps(out["gaps"]["summary"]), flush=True)
+        finally:
+            if rel:
+                emb.upload()
         # 3. real prefills (cold + continuations), misses forbidden
         cap = m.cache_rows()
         out["prefills"] = []

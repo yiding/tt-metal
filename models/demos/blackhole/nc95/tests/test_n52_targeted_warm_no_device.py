@@ -135,6 +135,11 @@ def test_warm_proof_main_runs_for_one_and_two_lanes(lanes, tmp_path, monkeypatch
         def __init__(self, mesh_, max_ctx, load_mtp, load_head, lanes):
             assert mesh_ is mesh
             self.max_ctx, self.lanes, self.mtp = max_ctx, lanes, None
+            self.masks = SimpleNamespace(clear=lambda: None)
+            emb = SimpleNamespace(resident=True)
+            emb.release = lambda: (calls.append("release"), setattr(emb, "resident", False))
+            emb.upload = lambda: (calls.append("upload"), setattr(emb, "resident", True))
+            self.emb_dev = emb  # the open released / placed it; resident when the tool starts (not kept: released)
 
         def cache_rows(self):
             return self.max_ctx
@@ -167,6 +172,10 @@ def test_warm_proof_main_runs_for_one_and_two_lanes(lanes, tmp_path, monkeypatch
     r = json.loads(out.read_text())
     assert r["ok"] and r["targeted"]["full"] is False
     assert [c for c in calls if c[0] == "warm"] == [("warm", False), ("warm", True)]  # targeted in the open, then full
+    # the full warm with the table released (as the open's warm; wp3 D ran out of DRAM with it resident), then back
+    seq = [c if isinstance(c, str) else c[0] for c in calls]
+    i = seq.index("release")
+    assert seq[i:i + 3] == ["release", "warm", "upload"] and seq.index("prefill") > i + 2 and r["table_released_for_warm"]
     pf = [c for c in calls if c[0] == "prefill"]
     assert {c[1] for c in pf} == set(range(lanes)) and pf[0][1:] == (0, 0, 1000) and pf[1][1:] == (0, 1000, 4000)
     assert calls[-1] == "close"
@@ -324,7 +333,8 @@ def test_warm_proof_gaps_lists_every_combo_with_a_miss(monkeypatch):
         for c in combos:
             if c in lack and c not in cache["have"]:
                 if not allowed[0]:
-                    raise RuntimeError(f'TT_THROW\ninfo:\nDevice operation "{lack[c]}": program cache miss occurred')
+                    raise RuntimeError(f'TT_THROW\ninfo:\nDevice operation "{lack[c]}": program cache miss '
+                                       'occurred, but cache misses are forbidden')
                 cache["have"].add(c)
                 cache["n"] += 3
 
@@ -337,3 +347,26 @@ def test_warm_proof_gaps_lists_every_combo_with_a_miss(monkeypatch):
     assert s["combos_missing"] == 3 and s["new_entries"] == 9 and s["first_miss_ops"] == {"SliceDeviceOperation": 2,
                                                                                          "PadDeviceOperation": 1}
     assert s["full_again_new_entries"] == 0 and s["full_again_error"] is None and allowed[0] is False
+
+
+def test_warm_proof_gaps_stops_at_a_failure_that_is_not_a_miss(monkeypatch):
+    """wp3 D (12-25): an out-of-memory in the per-combo warm is no gap: recorded as other_error, the listing stops"""
+    import sys
+
+    from models.demos.blackhole.nc95.tools import n52_warm_proof as WP
+
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(synchronize_device=lambda m: None))
+    ran = []
+
+    def wd(m, st, seg, combos, mtp, full=False):
+        ran.append(sorted(combos))
+        if (128, 4096) in combos:
+            raise RuntimeError("TT_FATAL bank_manager.cpp:396 Out of Memory: Not enough space to allocate")
+
+    mesh = SimpleNamespace(set_program_cache_misses_allowed=lambda v: None)
+    m = SimpleNamespace(masks=SimpleNamespace(clear=lambda: None), reset_state=lambda st: None)
+    combos = {(32, 2048): 0, (128, 4096): 2048, (256, 8192): 6144}
+    g = WP.gaps(m, mesh, wd, {}, 8192, combos, False, lambda: 0)
+    s = g["summary"]
+    assert s["combos_missing"] == 0 and "Out of Memory" in s["other_error"] and s["first_miss_ops"] == {}
+    assert ran[:2] == [[(32, 2048)], [(128, 4096)]] and [(256, 8192)] not in ran[:3]  # stopped after the failure

@@ -80,9 +80,9 @@ def is_packed(descriptor):
 
 def test_switch_values(monkeypatch):
     monkeypatch.delenv(rt.PACKED_ENV, raising=False)
-    assert rt.packed_users_from_env() == ()  # off by default
     both = ("router_tail", "moe_dense")
-    for value, users in (("", ()), ("0", ()), ("1", both), ("router_tail", both[:1])):
+    assert rt.packed_users_from_env() == both  # on by default
+    for value, users in (("", both), ("0", ()), ("1", both), ("router_tail", both[:1])):
         monkeypatch.setenv(rt.PACKED_ENV, value)
         assert rt.packed_users_from_env() == users
     monkeypatch.setenv(rt.PACKED_ENV, "yes")
@@ -99,11 +99,11 @@ def test_where_the_packed_form_serves(monkeypatch, user):
                 wanted = SERVED and (user == rt.NAME or switch == "1")
                 assert is_packed(built(monkeypatch, switch, **case)) == wanted, (switch, case)
                 if not wanted:
-                    assert words(monkeypatch, switch, **case) == words(monkeypatch, None, **case), (switch, case)
-                assert words(monkeypatch, "0", **case) == words(monkeypatch, None, **case)
+                    assert words(monkeypatch, switch, **case) == words(monkeypatch, "0", **case), (switch, case)
+                assert words(monkeypatch, "1", **case) == words(monkeypatch, None, **case)
                 # fp32 logits (the second model's) keep today's program
                 case["dtype"] = FP32
-                assert words(monkeypatch, switch, **case) == words(monkeypatch, None, **case), (switch, case)
+                assert words(monkeypatch, switch, **case) == words(monkeypatch, "0", **case), (switch, case)
 
 
 @pytest.mark.parametrize("change", [dict(TOPK_FIRST=False), dict(LEAVES=2), dict(LEAVES=1)])
@@ -111,7 +111,7 @@ def test_other_trees_keep_their_program(monkeypatch, change):
     for name, value in change.items():
         monkeypatch.setattr(rt, name, value)
     assert not is_packed(built(monkeypatch, "1"))
-    assert words(monkeypatch, "1") == words(monkeypatch, None)
+    assert words(monkeypatch, "1") == words(monkeypatch, "0")
 
 
 def test_another_top_k_keeps_its_program(monkeypatch):

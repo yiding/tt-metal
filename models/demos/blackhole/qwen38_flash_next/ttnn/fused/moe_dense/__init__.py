@@ -8,7 +8,7 @@ The four depend only on the gathered hidden and the linears before them, so they
 cores:
 
   G1  the top-k: ``router_tail.program_parts`` unchanged, on the placement helper's 4 x 5 rectangle (its first row);
-      ``QWEN38_ROUTER_TAIL_PACKED=1`` has its packed form here too;
+      the packed form by default, ``QWEN38_ROUTER_TAIL_PACKED=0`` or ``router_tail`` turn it off here;
   G2  the shared eltwise: ``shared_expert``'s reader and compute unchanged on the five storage cores ``(0..4, 0)``;
       its writer is gr_read's multicast writer, which multicasts the core's intermediate tile into the down workers'
       in0 CB and raises their semaphore (and writes the sigmoid tile from core 0);

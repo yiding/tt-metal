@@ -525,3 +525,57 @@ def test_an_aborted_prompt_goes_idle_and_its_rows_come_back_from_the_host():
     assert (d.mode, d.start) == ("host", 640) and t0 == _t0(p)
     assert ops.pool.stats["dry"] == 0 and ops.pool.stats["sync_spill"] == 0
     ops.pool.check()
+
+
+# ------------------------------------------------------------------------------ with N53 device grammars (on 78fd2d68)
+from models.demos.blackhole.nc95.tests import test_n53_grammar_no_device as G  # noqa: E402
+
+
+class GChunkDevice(ChunkDevice, G.GDevice):
+    """the chunk API over N53's grammar fake (masked spec steps, host-drawn first token of a structured request)"""
+
+
+class GChunkRunner(ChunkRunner):
+    """ChunkRunner whose request holds its slot from the prompt's last chunk on, as vLLM's: the grammar front then sees
+    a structured prefill (host-sampled first token) on the chunk that ends the prompt"""
+
+    def _prefill_turn(self):
+        if self.pa is None:
+            free = [s for s in range(self.lanes) if self.slots[s] is None]
+            if not free:
+                return False
+            self.pa = [free[0], self.waiting.pop(0), 0]
+        if self.pa[2] + self.chunk >= len(self.pa[1].prompt):
+            self.slots[self.pa[0]] = self.pa[1]
+        return super()._prefill_turn()
+
+
+@pytest.mark.parametrize("structured", [{"s"}, {"a", "s"}])
+@pytest.mark.parametrize("chunk", [7, 16])
+def test_grammar_request_loads_in_chunks_while_another_stream_speculates(resident, structured, chunk):
+    """a structured request prefills in chunks on one lane while the other lane's stream speculates (plain or itself
+    structured, its steps masked); each request's tokens are its unchunked grammar truth, the loading lane's decoders
+    are untouched until its last chunk, and the structured request speculates once it decodes"""
+    dev = GChunkDevice(2)
+    m = Chunked(dev, lanes=2, depth=VC.K, speculative=True, max_model_len=4096, vocab=VC.V)
+    assert m.device_grammar_enabled
+    f = G.Front(m, structured)
+    run = f.run = GChunkRunner(f, 2, chunk)
+    a = VC.Req("a", VC.prompt(11, 6), temperature=1.0, seed=7, max_tokens=60)  # one call (below a chunk)
+    s = VC.Req("s", VC.prompt(12, 50), temperature=1.0, seed=8, max_tokens=40)
+    run.add(a)
+    run.add(s)
+    out = run.run()
+    for r in (a, s):
+        assert out[r.rid] == G.want(r, structured, 0, f.host_first), r.rid
+    log = dev.log
+    chunks = [i for i, x in enumerate(log) if x[0] == "chunk"]
+    assert len(chunks) == run.chunk_steps >= 2 and all(log[i][1] == log[chunks[0]][1] for i in chunks)
+    lane = log[chunks[0]][1]
+    between = log[chunks[0]:chunks[-1]]
+    assert any(x[0] == "spec" for x in between)  # the other stream speculated between the chunks
+    assert all(lane not in x[1] for x in between if x[0] == "spec")  # never the loading lane
+    after = log[chunks[-1]:]
+    assert any(x[0] == "spec" and lane in x[1] and lane in x[2] for x in after)  # s decodes masked and speculates
+    assert m.counters["masked_steps"] > 5 and m.counters["prefill_chunked"] == 1 and m.partial is None
+    assert m.counters["plain_id_steps"] == m.counters["plain_logits_steps"] == 0

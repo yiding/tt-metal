@@ -380,24 +380,36 @@ class DSALayer:
         """DSL1: lanes_attend's select path on the shared pool without row slices: each lane's score reads its rows of
         the lane-major qi / wts by offset, its top-k ids are translated to pool rows, and tt/fused/sparse_attend's
         attend_lanes packs every lane's q in one program, runs one sparse_sdpa per call and unpacks every call's
-        output into the step's rows in one program (no concat). Each lane's rows are bitwise its attend_selected on a
-        slice (the fused form). Returns bf16 [1, 1, B*R, Hq*256]."""
+        output into the step's rows in one program (no concat). DSL2: lanes share sparse_sdpa calls
+        (sparse_attend.call_plan: 2 verify lanes of 3 rows, or up to 6 draft lanes of 1 row, per call, each row at SPLITS
+        key splits); a shared call's ids are the lanes' translated ids in one tensor. Each lane's rows are bitwise its
+        attend_selected on a slice (the fused form). Returns bf16 [1, 1, B*R, Hq*256]."""
         from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
         from models.demos.blackhole.nc95.tt.fused import page_rows, sparse_attend
 
         ops = self.ops
         R = lp.rows
         qb, qib, wf = ops.bf16(q), ops.bf16(qi), ops.f32(wts)
-        calls = [(l * R, R) for l in range(len(lp.lanes))]
+        plan = sparse_attend.call_plan(len(lp.lanes), R)  # DSL2: lanes sharing a sparse_sdpa call
         idxs = []
-        for l, (s, dp) in enumerate(zip(sts, lp.lanes)):
-            scores, bound = DS.score(qib, wf, s["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None, pv=s["pv"],
-                                     row0=l * R, rows=R)
-            idx = DS.topk(scores, bound)
-            ttnn.deallocate(scores)
-            page_rows.translate(idx, s["pv"])
-            idxs.append(idx)
-        o = sparse_attend.attend_lanes(qb, idxs, sts[0]["kvp"], self.Hq, calls)
+        for row0, rows, lanes in plan:
+            shared = None
+            if len(lanes) > 1:
+                shared = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rows, DS.TOPK]), ttnn.uint32,
+                                                        ttnn.ROW_MAJOR_LAYOUT, q.device(), ttnn.DRAM_MEMORY_CONFIG)
+            for l in lanes:
+                s, dp = sts[l], lp.lanes[l]
+                scores, bound = DS.score(qib, wf, s["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None, pv=s["pv"],
+                                         row0=l * R, rows=R)
+                idx = DS.topk(scores, bound)
+                ttnn.deallocate(scores)
+                if shared is None:
+                    page_rows.translate(idx, s["pv"])
+                else:  # the lane's pool rows straight into its rows of the call's ids
+                    page_rows.translate(idx, s["pv"], out=shared, out_row0=l * R - row0)
+                    ttnn.deallocate(idx)
+            idxs.append(idx if shared is None else shared)
+        o = sparse_attend.attend_lanes(qb, idxs, sts[0]["kvp"], self.Hq, [(r0, n) for r0, n, _ in plan])
         for idx in idxs:
             ttnn.deallocate(idx)
         return o

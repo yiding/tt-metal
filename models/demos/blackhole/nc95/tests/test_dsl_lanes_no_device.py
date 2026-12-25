@@ -86,3 +86,25 @@ def test_score_row0_is_the_last_reader_arg():
     assert "ww[(row0 + r) * 16 + h]" in src
     py = (FUSED / "dsa_select" / "__init__.py").read_text()
     assert "w.index, n] + extra + [int(row0)]" in py
+
+
+def test_call_plan_pairs(monkeypatch):
+    monkeypatch.setattr(SA, "LANE_PAIRS", True)
+    assert SA.call_plan(2, 3) == [(0, 6, [0, 1])]
+    assert SA.call_plan(3, 3) == [(0, 6, [0, 1]), (6, 3, [2])]
+    assert SA.call_plan(4, 3) == [(0, 6, [0, 1]), (6, 6, [2, 3])]
+    assert SA.call_plan(4, 1) == [(0, 4, [0, 1, 2, 3])]  # drafts: one call
+    for B, R in ((2, 3), (3, 3), (4, 3), (4, 1), (4, 2)):
+        plan = SA.call_plan(B, R)
+        SA._check_calls([(r0, n) for r0, n, _ in plan], B * R)
+        assert [l for _, _, ls in plan for l in ls] == list(range(B))
+        assert all(n * SA.SPLITS <= 110 for _, n, _ in plan)  # every row keeps SPLITS splits on the 110-core grid
+    monkeypatch.setattr(SA, "LANE_PAIRS", False)
+    assert SA.call_plan(3, 3) == [(0, 3, [0]), (3, 3, [1]), (6, 3, [2])]
+
+
+def test_translate_out_args():
+    src = (FUSED / "page_rows" / "kernels" / "translate.cpp").read_text()
+    assert "get_arg_val<uint32_t>(10)" in src and "get_arg_val<uint32_t>(11)" in src
+    py = (FUSED / "page_rows" / "__init__.py").read_text()
+    assert "pv.args()\n           + [dst.buffer_address(), int(out_row0)]" in py  # in place: idx's own address and row 0

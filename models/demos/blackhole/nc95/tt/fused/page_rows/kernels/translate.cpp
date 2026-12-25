@@ -7,7 +7,8 @@
 // Unit u = (row u / chunks, chunk u % chunks) of `chunk` ids; core i of n takes units i, i + n, ...
 // Compile-time args: chunk (ids per unit; divides K).
 // Runtime args: idx address, row bytes (K * 4), units, chunks per row, i, n, then paged.h's 4 (table address, lane
-// row, table page bytes, lbs).
+// row, table page bytes, lbs), then (DSL2) the output address and its first row: row r goes to output row out_row0 + r
+// (the idx address and 0: in place, as before).
 
 #include <cstdint>
 
@@ -30,6 +31,8 @@ void kernel_main() {
     cb_reserve_back(cb_pt, 1);
     const nc95_paged::Table pt = nc95_paged::load_args(6, get_write_ptr(cb_pt));
     const InterleavedAddrGen<true> IDX = {.bank_base_address = idx_addr, .page_size = row_bytes};
+    const InterleavedAddrGen<true> OUT = {.bank_base_address = get_arg_val<uint32_t>(10), .page_size = row_bytes};
+    const uint32_t out_row0 = get_arg_val<uint32_t>(11);
     cb_reserve_back(cb_buf, 1);
     const uint32_t l1 = get_write_ptr(cb_buf);
     for (uint32_t u = first; u < units; u += stride) {
@@ -44,7 +47,7 @@ void kernel_main() {
                 v[k] = nc95_paged::row(pt, g);
             }
         }
-        noc_async_write(l1, src, chunk * 4);
+        noc_async_write(l1, OUT.get_noc_addr(out_row0 + r, off), chunk * 4);
         noc_async_write_barrier();
     }
 }

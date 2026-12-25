@@ -111,6 +111,20 @@ LANE_ROWS = os.environ.get("NC95_DSA_LANE_ROWS", "1") != "0"
 # Runtime-arg slots for calls: always MAX_CALLS (unused slots zero), so every program of one compile has the same
 # per-core arg count (generic_op's program hash does not see arg counts: inventory A13).
 MAX_CALLS = 4
+# DSL2: lanes share sparse_sdpa calls of up to lanes_per_call(R) lanes (q38fn DQ2-A, 86280c03): every row keeps SPLITS
+# key splits (the B=1 tree), so a call holds at most ROWS_MAX rows (ROWS_MAX x SPLITS fits the grid). The ids of a
+# shared call are the lanes' pool rows (one pool), translated straight into the call's id tensor.
+LANE_PAIRS = os.environ.get("NC95_DSA_LANE_PAIRS", "1") != "0"
+
+
+def lanes_per_call(R: int) -> int:
+    return max(1, ROWS_MAX // R) if LANE_PAIRS else 1
+
+
+def call_plan(B: int, R: int):
+    """[(row0, rows, [lanes])]: consecutive lanes, lanes_per_call(R) per call."""
+    g = lanes_per_call(R)
+    return [(l0 * R, R * len(range(l0, min(B, l0 + g))), list(range(l0, min(B, l0 + g)))) for l0 in range(0, B, g)]
 
 
 def _check_calls(calls, T: int):

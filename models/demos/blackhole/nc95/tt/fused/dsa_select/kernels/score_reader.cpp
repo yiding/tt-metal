@@ -21,6 +21,10 @@
 // PAGED (N54): ik is a paged index-key pool; 4 more runtime args (paged.h: table address, lane row, page bytes, lbs)
 // after the above, named cb_pt = the table row's L1 page. Key tile row t is read from the pool tile row of the lane's
 // logical tile row t; the rest is unchanged.
+// Last runtime arg (DSL1, every form): row0, the first of this call's `rows` rows in the q / w tiles (a lane's rows of
+// the lane-major step tile; 0 = rows 0..rows-1 as before). The positions stay the call's own tile (rows 0..rows-1).
+// Rows row0.. are moved to rows 0.. of the L1 query faces (an exact copy; rows >= rows of those faces are not used:
+// every output row depends on its own query row only, and only rows < rows are written).
 
 #include <cstdint>
 
@@ -76,6 +80,17 @@ void kernel_main() {
     const auto ik = TensorAccessor(ik_args, ik_addr);
     const auto wt = TensorAccessor(w_args, w_addr);
     const auto pos = TensorAccessor(pos_args, pos_addr);
+
+#if defined(PAGED) && defined(SCORE_RT)
+    constexpr uint32_t row0_arg = 11;
+#elif defined(PAGED)
+    constexpr uint32_t row0_arg = 10;
+#elif defined(SCORE_RT)
+    constexpr uint32_t row0_arg = 7;
+#else
+    constexpr uint32_t row0_arg = 6;
+#endif
+    const uint32_t row0 = get_arg_val<uint32_t>(row0_arg);
 
     cb_reserve_back(cb_scratch, 1);
     const uint32_t scratch = get_write_ptr(cb_scratch);  // 2 KB: position face, weight face
@@ -165,7 +180,7 @@ void kernel_main() {
     for (uint32_t h = 0; h < 4; ++h) {
         volatile tt_l1_ptr uint32_t* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wa + h * 4096);
         for (uint32_t r = 0; r < rows; ++r) {
-            const uint32_t v = ww[r * 16 + h];
+            const uint32_t v = ww[(row0 + r) * 16 + h];
             for (uint32_t c = 0; c < 16; ++c) {
                 tile[r * 16 + c] = v;        // face 0
                 tile[256 + r * 16 + c] = v;  // face 1
@@ -173,6 +188,18 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
+    if (row0 != 0) {  // rows row0.. -> rows 0.. of faces 0 and 1 (ascending: a source row is read before it is overwritten)
+        for (uint32_t t = 0; t < 16; ++t) {
+            for (uint32_t f = 0; f < 2; ++f) {
+                volatile tt_l1_ptr uint32_t* fa = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(qa + t * 2048 + f * 512);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        fa[r * 8 + w] = fa[(row0 + r) * 8 + w];
+                    }
+                }
+            }
+        }
+    }
     cb_push_back(cb_q, 16);
     cb_push_back(cb_w, 4);
 

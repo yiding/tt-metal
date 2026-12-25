@@ -365,6 +365,8 @@ class DSALayer:
                         xs = ttnn.to_memory_config(ttnn.slice(x, [0, 0, l * R + r, 0], [1, 1, l * R + r + 1, w]), _row_shard(w))
                         ttnn.experimental.paged_update_cache(s[name], xs, update_idxs_tensor=dp.i32[r])
                         ttnn.deallocate(xs)
+        if lane_rows_applies(sts, lp, self.topk):
+            return self.lanes_attend_rows(q, qi, wts, sts, lp)
         outs = []
         for l, (s, dp) in enumerate(zip(sts, lp.lanes)):
             sl = lambda t: ttnn.slice(t, [0, 0, l * R, 0], [1, 1, (l + 1) * R, int(tuple(t.shape)[-1])])  # noqa: E731
@@ -373,6 +375,32 @@ class DSALayer:
             else:
                 outs.append(self.attend(sl(q), sl(qi), sl(wts), s, dp.Sp, dp.mask, dp.Sp > self.topk, dev=True))
         return outs[0] if B == 1 else ttnn.concat(outs, dim=2)
+
+    def lanes_attend_rows(self, q, qi, wts, sts, lp):
+        """DSL1: lanes_attend's select path on the shared pool without row slices: each lane's score reads its rows of
+        the lane-major qi / wts by offset, its top-k ids are translated to pool rows, and tt/fused/sparse_attend's
+        attend_lanes packs every lane's q in one program, runs one sparse_sdpa per call and unpacks every call's
+        output into the step's rows in one program (no concat). Each lane's rows are bitwise its attend_selected on a
+        slice (the fused form). Returns bf16 [1, 1, B*R, Hq*256]."""
+        from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
+        from models.demos.blackhole.nc95.tt.fused import page_rows, sparse_attend
+
+        ops = self.ops
+        R = lp.rows
+        qb, qib, wf = ops.bf16(q), ops.bf16(qi), ops.f32(wts)
+        calls = [(l * R, R) for l in range(len(lp.lanes))]
+        idxs = []
+        for l, (s, dp) in enumerate(zip(sts, lp.lanes)):
+            scores, bound = DS.score(qib, wf, s["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None, pv=s["pv"],
+                                     row0=l * R, rows=R)
+            idx = DS.topk(scores, bound)
+            ttnn.deallocate(scores)
+            page_rows.translate(idx, s["pv"])
+            idxs.append(idx)
+        o = sparse_attend.attend_lanes(qb, idxs, sts[0]["kvp"], self.Hq, calls)
+        for idx in idxs:
+            ttnn.deallocate(idx)
+        return o
 
     _pf_cks = None
 
@@ -611,6 +639,20 @@ def fused_attn_applies(st, rows: int) -> bool:
     from models.demos.blackhole.nc95.tt.fused import sparse_attend
 
     return FUSED_ATTN and "kvp" in st and rows <= sparse_attend.ROWS_MAX
+
+
+def lane_rows_applies(sts, lp, topk: int) -> bool:
+    """DSL1 (sparse_attend.LANE_ROWS): a lanes step of >= 2 lanes whose every lane takes the fused select path on the
+    shared paged pool (one kvp pool tensor for every lane: N54). Anything else keeps the per-lane slices (pool off is
+    unchanged)."""
+    from models.demos.blackhole.nc95.tt.fused import sparse_attend
+
+    B, R = len(lp.lanes), lp.rows
+    if not (sparse_attend.LANE_ROWS and B >= 2 and B * R <= 16):
+        return False
+    if not all("pv" in s and fused_attn_applies(s, R) and selects(dp, topk) for s, dp in zip(sts, lp.lanes)):
+        return False
+    return all(s["kvp"] is sts[0]["kvp"] and s["ik"] is sts[0]["ik"] for s in sts)
 
 
 def attn_mm_max_keys() -> int:

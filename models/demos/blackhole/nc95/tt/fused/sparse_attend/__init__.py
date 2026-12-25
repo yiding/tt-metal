@@ -102,3 +102,91 @@ def attend(q, idx, kvp, hq: int):
     ttnn.deallocate(o)
     out.update_tensor_topology(q.tensor_topology())
     return out
+
+
+# DSL1 (lanes step, paged pool): the step's lane-major rows go to the attention calls by row offset, one q pack and one
+# o unpack program for every call of the step, instead of per-lane slices of q, a q pack / o unpack per lane and the
+# concat. Per call the same bytes as q_rows / o_rows on a slice (bitwise; tests: tools/dsl_lanes_check).
+LANE_ROWS = os.environ.get("NC95_DSA_LANE_ROWS", "1") != "0"
+# Runtime-arg slots for calls: always MAX_CALLS (unused slots zero), so every program of one compile has the same
+# per-core arg count (generic_op's program hash does not see arg counts: inventory A13).
+MAX_CALLS = 4
+
+
+def _check_calls(calls, T: int):
+    r = 0
+    for row0, rows in calls:
+        assert row0 == r and 1 <= rows <= ROWS_MAX, (calls, T)
+        r += rows
+    assert r == T <= 16 and 1 <= len(calls) <= MAX_CALLS, (calls, T)
+
+
+def _call_args(tensors, calls):
+    args = [v for t, (row0, rows) in zip(tensors, calls) for v in (t.buffer_address(), row0, rows)]
+    return args + [0] * (3 * (MAX_CALLS - len(calls)))
+
+
+def q_rows_lanes(q, hq: int, calls):
+    """q bf16 TILE [1, 1, T, hq * 256] (lane-major step rows); calls = [(row0, rows)] covering rows 0..T-1 in order.
+    Returns one sparse_sdpa query per call: bf16 ROW_MAJOR [1, HEADS, rows, 2 * HD] (q_rows of that row range)."""
+    mesh = q.device()
+    sh = tuple(q.padded_shape)
+    T = int(tuple(q.shape)[-2])
+    assert q.dtype == ttnn.bfloat16 and q.layout == ttnn.TILE_LAYOUT and sh[:3] == (1, 1, 32) and sh[3] == hq * HD, sh
+    assert HEADS % hq == 0
+    _check_calls(calls, T)
+    outs = [F.allocate((1, HEADS, rows, 2 * HD), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh) for _, rows in calls]
+    cores = _cores(hq)
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
+    mr = max(rows for _, rows in calls)
+    per_call = _call_args(outs, calls)
+    wr = F.writer(F.kernel_source(NAME, "q_rows_lanes.cpp"), crs, F.accessor_args(q),
+                  [(c, [q.buffer_address(), h, len(calls)] + per_call) for h, c in enumerate(cores)],
+                  named={"heads": HEADS, "hq": hq, "max_rows": mr, "cb": 0})
+    nbytes = 8 * 2048 + 1024 + mr * 1024 + 64
+    F.run([q] + outs, F.program([wr], [F.cb(0, ttnn.bfloat16, nbytes, 1, crs)]))
+    return outs
+
+
+def o_rows_lanes(os_, hq: int, calls):
+    """os_ = the calls' sparse_sdpa outputs bf16 ROW_MAJOR [1, >= hq, rows, HD]; calls = [(row0, rows)] in order.
+    Returns bf16 TILE [1, 1, T, hq * HD] (T = the rows of all calls; tile rows >= T zero)."""
+    mesh = os_[0].device()
+    T = sum(rows for _, rows in calls)
+    _check_calls(calls, T)
+    for o, (_, rows) in zip(os_, calls):
+        sh = tuple(o.padded_shape)
+        assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.ROW_MAJOR_LAYOUT and sh[1] >= hq and sh[2] == rows and sh[3] == HD, sh
+        assert o.memory_config().buffer_type == ttnn.BufferType.DRAM and not o.is_sharded(), o.memory_config()
+    out = F.allocate((1, 1, T, hq * HD), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    cores = _cores(hq)
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
+    per_call = _call_args(os_, calls)
+    wr = F.writer(F.kernel_source(NAME, "o_rows_lanes.cpp"), crs, F.accessor_args(out),
+                  [(c, [out.buffer_address(), h, len(calls)] + per_call) for h, c in enumerate(cores)],
+                  named={"total_rows": T, "cb": 0})
+    nbytes = 8 * 2048 + T * 512 + 64
+    F.run(list(os_) + [out], F.program([wr], [F.cb(0, ttnn.bfloat16, nbytes, 1, crs)]))
+    return out
+
+
+def attend_lanes(q, idxs, kvp, hq: int, calls):
+    """The attention of a lanes step: q bf16 TILE [1, 1, T, hq * 256] lane-major; calls = [(row0, rows)]; idxs[c] uint32
+    RM [1, 1, rows_c, 2048] = call c's pool-row ids (one shared pool kvp). One q pack, one sparse_sdpa per call (SPLITS
+    key splits for every row: the B=1 tree), one o unpack. Returns bf16 TILE [1, 1, T, hq * 256]; each row equals the
+    B=1 `attend` of its lane."""
+    mesh = q.device()
+    g = mesh.compute_with_storage_grid_size()
+    qrs = q_rows_lanes(q, hq, calls)
+    os_ = []
+    for qr, idx, (_, rows) in zip(qrs, idxs, calls):
+        assert tuple(idx.shape) == (1, 1, rows, TOPK), (tuple(idx.shape), rows)
+        os_.append(ttnn.transformer.sparse_sdpa(qr, kvp, idx, HD, kv_format=ttnn.transformer.SparseKVFormat.BF16,
+                                                scale=HD**-0.5, k_chunk_size=32, compute_kernel_config=_sdpa_ck(mesh),
+                                                num_key_splits=splits_for(rows, int(g.x) * int(g.y)), qk_start_dim=HD))
+        ttnn.deallocate(qr)
+    out = o_rows_lanes(os_, hq, calls)
+    for o in os_:
+        ttnn.deallocate(o)
+    out.update_tensor_topology(q.tensor_topology())
+    return out

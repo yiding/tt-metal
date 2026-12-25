@@ -49,7 +49,7 @@ CB_G = 0
 _DEBUG = []  # tests: [("SCORE_DEBUG", "1" raw head 0 | "2" w tile 0 | "3" relu(raw0) w0)]
 
 
-def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None, rt=None, pv=None):
+def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None, rt=None, pv=None, row0: int = 0, rows: int | None = None):
     """qi bf16 TILE [1, 1, R, 512]; wts fp32 TILE [1, 1, R, 4] (scaled head weights); ik bf16 TILE [1, 1, Smax, 128];
     pos_f fp32 TILE [1, 1, R, 1] (row positions); Sp: key bucket (multiple of 32, >= 2048, <= Smax).
     Returns (scores bf16 ROW_MAJOR [1, 1, R, W], search length uint32 ROW_MAJOR [1, 1, 1, 1]); W = ceil2048(Sp) and
@@ -58,9 +58,14 @@ def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None, rt=None, pv=Non
     bucket(base row 0 + add, smax) on the device; W = ceil2048(smax) and the search length = ceil2048(max(that, 2048))
     (columns past it are not written and not searched). One program for every bucket; equal to the Sp form at its Sp.
     pv (N54): the lane's page view (tt/paged.PageView) of an index-key pool `ik`: key s is read from the pool row of the
-    lane's logical row s (PAGED reader; the lane's rows bound Smax). Scores and bound are those of the flat cache."""
+    lane's logical row s (PAGED reader; the lane's rows bound Smax). Scores and bound are those of the flat cache.
+    row0 / rows (DSL1): the call's rows are rows row0 .. row0 + rows - 1 of qi / wts (a lane's rows of the lane-major
+    step tile, so no slice program); pos_f holds the call's own `rows` positions. Default: all of qi's rows. Bitwise the
+    call on a slice of those rows."""
     mesh = qi.device()
-    R = int(tuple(qi.shape)[-2])
+    R = int(tuple(qi.shape)[-2]) if rows is None else int(rows)
+    assert row0 >= 0 and row0 + R <= int(tuple(qi.shape)[-2]) and row0 + R <= int(tuple(wts.shape)[-2]), (row0, R)
+    assert row0 == 0 or row0 + R <= 16, ("the reader moves rows within faces 0-1 (rows < 16)", row0, R)
     f32out = ("SCORE_F32OUT", "1") in _DEBUG
     defines = list(_DEBUG)
     if rt is not None:
@@ -98,7 +103,7 @@ def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None, rt=None, pv=Non
         named_r["cb_pt"] = CB_PT
     rd = F.reader(F.kernel_source(NAME, "score_reader.cpp"), crs, ct_r,
                   [(w.core, [qi.buffer_address(), ik.buffer_address(), wts.buffer_address(), pos_f.buffer_address(),
-                             w.index, n] + extra) for w in work], named=named_r,
+                             w.index, n] + extra + [int(row0)]) for w in work], named=named_r,
                   defines=rdefs)
     wr = F.writer(F.kernel_source(NAME, "score_writer.cpp"), crs, F.accessor_args(out) + F.accessor_args(bound),
                   [(w.core, [out.buffer_address(), bound.buffer_address(), w.index, n]) for w in work],

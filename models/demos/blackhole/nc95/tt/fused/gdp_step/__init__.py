@@ -92,8 +92,17 @@ def cb_table(rows: int, dbt: int, dvs: int = 1):
 FP32_COPY_CBS = (5, 7, 11, 12, 13, 18, 25, 26, 27, 30, 33, 34, 35)
 
 
-def cores_for(heads: int):
-    return [ttnn.CoreCoord(h % 8, h // 8) for h in range(heads)]
+def cores_for(heads: int, grid=None):
+    """core of program slot h: 8 wide (the N13 layout, unchanged while it fits the grid's rows: B <= 3 lanes x 12 heads
+    x dvs 2 = 72 cores on 9 rows); wider programs (N54 S3b: B=4 is 96 cores, which 8 wide would put on rows up to 11)
+    lay out over the full grid width. grid: the compute grid (x, y); None = the 8-wide layout unchecked."""
+    w = 8
+    if grid is not None:
+        gx, gy = int(grid.x), int(grid.y)
+        assert heads <= gx * gy, f"gdp_step: {heads} cores > the {gx} x {gy} grid"
+        if -(-heads // 8) > gy:
+            w = gx
+    return [ttnn.CoreCoord(h % w, h // w) for h in range(heads)]
 
 
 def _lanes(x):
@@ -149,7 +158,7 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         sh_rt = [sht.buffer_address(), sw // 32, len(scs)] + [v for c in scs for v in nmap[(c.x, c.y)]]
     debug = os.environ.get("NC95_GDP_DEBUG") == "1"
     dvs = 1 if debug else DVS
-    cores = cores_for(B * H * dvs)
+    cores = cores_for(B * H * dvs, mesh.compute_with_storage_grid_size())
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
     def cols(h):

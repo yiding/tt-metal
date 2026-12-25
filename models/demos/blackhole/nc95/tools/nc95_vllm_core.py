@@ -338,6 +338,25 @@ def spec_plan_decision(method: str | None, max_num_seqs: int, requested_k: int, 
     return {"k": depth}
 
 
+def cache_launch(environ: Mapping[str, str] | None = None) -> dict:
+    """N38 (T2, 12-25): what a launch needs for the expert cache, the rule tt/runtime.open_mesh and the eager tools use:
+    with the cache on, 2 command queues (the cuts' reads and the streamed uploads run on cq 1); with streaming, a
+    pinned-memory cache limit that holds the cached layers' host images (stream.pinned_cache_bytes: q38fn's
+    qwen38_pinned_cache.sh rule). An explicit TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES wins. Cache off: {"cqs": 1,
+    "pinned": None} (the launch as before)."""
+    from models.demos.blackhole.nc95.tt import expert_cache as EC
+    from models.demos.blackhole.nc95.tt import stream as ST
+
+    env = os.environ if environ is None else environ
+    cfg = EC.config_from_env(env)
+    if cfg is None:
+        return {"cqs": 1, "pinned": None}
+    pinned = None
+    if cfg.stream and not (env.get(ST.PINNED_ENV) or "").strip():
+        pinned = ST.pinned_cache_bytes(len(cfg.cached))
+    return {"cqs": 2, "pinned": pinned}
+
+
 def hf_config_dict(params: Mapping[str, Any]) -> dict:
     """The HF config.json the launcher writes next to the checkpoint (params.json is refused by vLLM's mistral-format
     adapter: quantization qscheme_act BLOCK). model_type nemochonk (registered by the plugin), num_nextn_predict_layers
@@ -1338,5 +1357,8 @@ if __name__ == "__main__":
         print(write_view(sys.argv[2], sys.argv[3]))
     elif len(sys.argv) == 2 and sys.argv[1] == "defaults":
         print(" ".join(f"{k} {v}" for k, v in generation_defaults().items()))
+    elif len(sys.argv) == 2 and sys.argv[1] == "cache-launch":
+        c = cache_launch()
+        print(c["cqs"], "-" if c["pinned"] is None else c["pinned"])
     else:
-        raise SystemExit("usage: nc95_vllm_core.py view CHECKPOINT ROOT | defaults")
+        raise SystemExit("usage: nc95_vllm_core.py view CHECKPOINT ROOT | defaults | cache-launch")

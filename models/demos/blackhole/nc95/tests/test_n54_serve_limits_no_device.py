@@ -83,7 +83,12 @@ VENV = os.environ.get("NC95_VLLM_VENV", "/data/venvs/vllm-q38fn")
 def _serve_line(paged: bool, seqs: int, pool: int | None = None) -> str:
     if not Path(CHECKPOINT).is_dir() or not Path(VENV, "activate-q38fn.sh").is_file():
         pytest.skip("the launcher's env mode needs the checkpoint and the vLLM venv")
-    env = {k: v for k, v in os.environ.items() if k not in ("NC95_KV_PAGED", core.POOL_TOKENS_ENV)}
+    # (N38: the launch settings this file's goldens hold fixed come out of the caller's environment, so that a suite
+    # run with the cache or residency on compares the same lines: the expert cache adds tt.num_command_queues and the
+    # pinned limit, residency the 192 MB region)
+    env = {k: v for k, v in os.environ.items() if k not in (
+        "NC95_KV_PAGED", core.POOL_TOKENS_ENV, "NC95_EXPERT_CACHE", "NC95_TRACE_RESIDENT", "NC95_TRACE_MB",
+        "TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES")}
     if paged:
         env["NC95_KV_PAGED"] = "1"
     if pool is not None:

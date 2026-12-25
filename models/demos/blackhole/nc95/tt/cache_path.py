@@ -189,8 +189,24 @@ class StagedLat:
 
 
 def mesh_cqs(mesh) -> int:
-    """Command queues the mesh was opened with (runtime.open_mesh records it)."""
-    return int(getattr(mesh, "nc95_cqs", 1))
+    """Command queues the mesh has. runtime.open_mesh records the count it opened with (``nc95_cqs``); a mesh opened
+    elsewhere (the vLLM plugin) is asked: ttnn has no query, so an event is recorded on cq 1, which a one-queue mesh
+    refuses (TT_FATAL "cq_id 1 is out of range" before anything is enqueued). The answer is kept on the mesh. (Before
+    T2, 12-25: a missing attribute read as 1, and the server streamed on one queue without a word.)"""
+    v = getattr(mesh, "nc95_cqs", None)
+    if v is None:
+        import ttnn
+
+        try:
+            ttnn.event_synchronize(ttnn.record_event(mesh, cq_id=1))
+            v = 2
+        except RuntimeError:
+            v = 1
+        try:
+            mesh.nc95_cqs = v
+        except AttributeError:
+            pass
+    return int(v)
 
 
 class _Rows:
@@ -339,6 +355,7 @@ class CachePath:
                 missing = [o for o, moe in self.layers.items() if not moe.streamed]
                 if missing:
                     raise ValueError(f"expert cache: cached layers {missing} hold full weights with streaming on")
+                ST.require_stream_launch(cqs, len(self.layers), self.tp)
                 self.streamer = ST.Streamer(self.mesh, self.tp, images, sorted(self.layers), 1 if cqs > 1 else 0)
                 from models.demos.blackhole.nc95.tt import runtime as RT
 

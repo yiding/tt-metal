@@ -92,6 +92,25 @@ def view(mesh) -> dict:
     return {"free_gb": round(dv["free_gb"], 4), "largest_gb": round(dv["largest_free_gb"], 4)}
 
 
+def open_settings(a, environ=None) -> dict:
+    """The settings this tool's open runs with, in the fields test_n38_launch_parity compares with the launcher's
+    (nc95_vllm_serve.sh env): queues, pinned limit, trace region, L1 ring, residency, mode, pool, prefix cache, CPU
+    threads. The pinned limit is the launcher's rule (nc95_vllm_core.cache_launch) unless the environment sets it."""
+    from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
+    from models.demos.blackhole.nc95.tt import runtime as R
+    from models.demos.blackhole.nc95.tt import stream as ST
+
+    env = dict(os.environ if environ is None else environ)
+    c = core.cache_launch(env)
+    if c["pinned"] is not None:
+        env[ST.PINNED_ENV] = str(c["pinned"])
+    return {"cqs": c["cqs"], "pinned": ST.pinned_limit_bytes(env), "trace_mb": int(a.trace_mb),
+            "l1": R.mesh_open_l1_params(env), "resident": env.get("NC95_TRACE_RESIDENT", "0") == "1",
+            "rt_width": env.get("NC95_DSA_RT_WIDTH"), "expert_cache": env.get("NC95_EXPERT_CACHE"),
+            "kv_paged": env.get("NC95_KV_PAGED", "0") == "1", "pool": int(a.pool), "lanes": int(a.lanes),
+            "prefix_cache": "0", "cpu_threads": env.get("NC95_EXPERT_CACHE_CPU_THREADS")}
+
+
 def open_target(a):
     """mesh + NC95Device + NC95DeviceBackend as the server opens them at --max-num-seqs a.lanes with the pool fixed at
     a.pool rows (NC95_KV_POOL_TOKENS) and the longest --max-model-len it serves. Returns (mesh, m, be, info)."""
@@ -100,7 +119,12 @@ def open_target(a):
     from models.demos.blackhole.nc95.tt import model as M
     from models.demos.blackhole.nc95.tt import runtime as R
 
+    from models.demos.blackhole.nc95.tt import stream as ST
+
     t0 = time.time()
+    pinned = core.cache_launch()["pinned"]  # the launcher's rule (an explicit value wins); before the mesh opens
+    if pinned is not None:
+        os.environ[ST.PINNED_ENV] = str(pinned)
     mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
     if a.lanes == 1:  # one lane (the cache-off chunk arm): the server's --max-num-seqs 1 shape, no shared pool
         mml = core.MAX_CTX - core.HEADROOM
@@ -523,6 +547,7 @@ def main(argv=None) -> int:
     mesh = m = be = None
     run = None
     try:
+        out["settings"] = open_settings(a)
         mesh, m, be, info = open_target(a)
         out["open"] = info
         out["open_total_s"] = round(time.time() - t0, 2)

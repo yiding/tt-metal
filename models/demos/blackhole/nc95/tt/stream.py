@@ -91,6 +91,41 @@ def pinned_cache_bytes(cached_layers: int, margin_layers: int = 2) -> int:
     return -(-n // (1 << 30)) << 30
 
 
+PINNED_ENV = "TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES"
+TT_DEFAULT_PINNED = 4 << 30  # tt-metal rtoptions' default (tt_metal/llrt/rtoptions.hpp)
+
+
+def host_bytes_for(layers: int, tp: int) -> int:
+    """Streamer.host_bytes() before the Streamer exists: ``layers`` cached layers' w1 + w2 banked images per card"""
+    from models.demos.blackhole.nc95.tt import banked_host as BH
+
+    return int(layers) * int(tp) * sum(BH.matrix_layout(k).image_bytes for k in KINDS)
+
+
+def pinned_limit_bytes(environ=None) -> int:
+    """The pinned-memory cache limit this process runs with (tt-metal reads the variable; unset: its 4 GiB)"""
+    v = ((os.environ if environ is None else environ).get(PINNED_ENV) or "").strip()
+    return int(v, 0) if v else TT_DEFAULT_PINNED
+
+
+def require_stream_launch(cqs: int, layers: int, tp: int, environ=None) -> None:
+    """N38 (T2, 12-25): streaming with one command queue or a pinned cache below the host images does not fail, it
+    slows every prompt pass (T2: the server's mesh had one queue and the 4 GiB default: ~1.05 s more per pass, 35 s on
+    a 250k prompt). Refuse the open instead, naming the settings."""
+    if int(cqs) < 2:
+        raise ValueError(
+            f"expert cache streaming needs 2 command queues (uploads on cq 1 under cq 0's prefill); this mesh has "
+            f"{int(cqs)}. vLLM: additional_config tt.num_command_queues = 2 (nc95_vllm_serve.sh sets it with "
+            f"NC95_EXPERT_CACHE on); tools: tt/runtime.open_mesh opens 2 with the cache on")
+    need, have = host_bytes_for(layers, tp), pinned_limit_bytes(environ)
+    if have < need:
+        raise ValueError(
+            f"expert cache streaming pins {need / 2**30:.1f} GiB of host images ({layers} layers x {tp} cards) but "
+            f"{PINNED_ENV} is {have / 2**30:.1f} GiB: the pins would be evicted and redone every pass. Set it to at "
+            f"least {need} (stream.pinned_cache_bytes({layers}) = {pinned_cache_bytes(layers)}; nc95_vllm_serve.sh "
+            f"sets it with NC95_EXPERT_CACHE on)")
+
+
 def host_image(tp: int, lay):
     """A host tensor of the bank buffer spec of ``lay`` (``xlayout.Layout``) and its per-card writable uint8 views
     (bank-major, ``banked_host``'s image order): ``xcache.banked_twin`` without the device buffer."""

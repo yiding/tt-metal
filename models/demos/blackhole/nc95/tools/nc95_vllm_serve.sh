@@ -234,6 +234,21 @@ if [[ ! "$trace_mb" =~ ^[0-9]{1,4}$ ]]; then
     exit 2
 fi
 TT_CONFIG='{"tt": {"l1_small_size": 24576, "trace_region_size": '"$((10#$trace_mb * 1048576))"', "sample_on_device_mode": "all"'"$l1_kwargs"'}}'
+# N38 (T2, 12-25; q38fn qwen38_vllm_serve.sh's num_command_queues + pinned cache): with the expert cache on
+# (NC95_EXPERT_CACHE), tt.num_command_queues 2 (the cuts' reads and the streamed uploads run on cq 1) and, with
+# streaming, TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES* = stream.pinned_cache_bytes(cached layers) (the host images stay
+# pinned; an explicit value wins). The model refuses a streaming open without either (tools/nc95_vllm_core.cache_launch
+# is the rule; tt/stream.require_stream_launch the check). Cache off: nothing here changes the launch.
+read -r cache_cqs cache_pinned < <(python -m models.demos.blackhole.nc95.tools.nc95_vllm_core cache-launch) || {
+    echo "nc95_vllm_serve.sh: the expert cache settings did not parse (NC95_EXPERT_CACHE*)" >&2
+    exit 2
+}
+cache_note=""
+if [[ "$cache_cqs" == 2 ]]; then
+    TT_CONFIG="${TT_CONFIG%\}\}}, \"num_command_queues\": 2}}"
+    [[ "$cache_pinned" != - ]] && export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES="$cache_pinned"
+    cache_note="; expert cache: 2 command queues, pinned cache ${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-tt-metal default} bytes"
+fi
 spec_args=()
 spec_kwargs=""
 if [[ "$mtp" == 1 ]]; then
@@ -282,7 +297,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
 # (the 1-2 stream text as before S3b: a launch without the pool stays byte-identical)
 if ((max_num_seqs > 2)); then v1_note="max_num_seqs 2-4 slow the other requests' steps too"
 else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $compat_note; $parser_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $compat_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

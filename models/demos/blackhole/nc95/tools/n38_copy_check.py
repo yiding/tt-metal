@@ -25,7 +25,9 @@ Checked (bitwise; ids and every lane-0 row the decode wrote):
            count alone does not change them with the cache off (N54 gate g3_lanes4: b3 / b4 vs B=1 bitwise, pool on;
            R3 lanes.json: b2 vs B=1, pool off).
   rows     copy and cold: lane 1's KV rows [0, start) equal lane 0's (the copy's image restored = the source's rows;
-           cold: the same tokens prefilled cold: equal where prefill is row-exact, reported).
+           cold: the same tokens prefilled cold: equal where prefill is row-exact, reported). The MTP drafter's row
+           start-1 is compared apart: a copy with drafter "rewrite" rewrites it for the branch's own next token (N34),
+           so it must differ only there (c_off_on, 12-25: the one differing chunk / state was exactly this row's).
   branch   copy vs cold: the branch's ids (gate under strict, where a restored prefill is bitwise the cold one; under
            "on" reported: the drafter row rewrite is held to N34's tolerance, as every host / lane restore).
   decision the copy arm's prefill decision is "copy" (start = 8192 under strict, S's end under on); cold's is "cold".
@@ -75,20 +77,28 @@ def _shards(h) -> list:
 
 def kv_digest(ops, lane: int, rows: int) -> dict:
     """lane's KV rows [0, rows) through the row path (tt/prefix_store.Transfers.save_kv: one replica; both cards'
-    replicas are equal by N48's check): per staging chunk and DSA state, the live rows' digest; the small K / V"""
+    replicas are equal by N48's check): per staging chunk and DSA state, the live rows' digest; the small K / V. The
+    last state is the MTP drafter's (prefix_store.dsa_states): its row rows-1 is digested apart ("drafter_last"),
+    because a restored point's drafter row h-1 is rewritten for the new next token by design (decision drafter
+    "rewrite", N34) and a cold prefill of another continuation writes it with that continuation's token."""
     import ttnn
 
     img = ops.save_kv(lane, rows)
     pl = img.tensors
-    out = {"rows": int(img.rows), "kv": [], "small": [_digest(t) for t in pl.small]}
+    out = {"rows": int(img.rows), "kv": [], "small": [_digest(t) for t in pl.small], "drafter_last": None}
     for kv_h, ik_h, lo, n in pl.chunks:
         live = min(int(n), rows - int(lo))
         kv, ik = ttnn.to_torch(kv_h), ttnn.to_torch(ik_h)
         nst = kv.shape[-2] // pl.chunk
         for j in range(nst):
-            a = kv[..., j * pl.chunk : j * pl.chunk + live, :]
-            b = ik[..., j * pl.chunk : j * pl.chunk + live, :]
+            last = j == nst - 1 and int(lo) + live == rows  # the drafter state's chunk holding row rows-1
+            m = live - 1 if last else live
+            a = kv[..., j * pl.chunk : j * pl.chunk + m, :]
+            b = ik[..., j * pl.chunk : j * pl.chunk + m, :]
             out["kv"].append([int(lo), j, _digest(a), _digest(b)])
+            if last:
+                r = j * pl.chunk + m
+                out["drafter_last"] = [_digest(kv[..., r : r + 1, :]), _digest(ik[..., r : r + 1, :])]
     return out
 
 
@@ -198,11 +208,17 @@ def compare(res: dict, mode: str) -> dict:
     cp, cd = by["copy"]["branch"], by["cold"]["branch"]
     chk["decision_copy"] = {"ok": cp["prefix"].get("mode") == "copy", "got": cp["prefix"]}
     chk["decision_cold"] = {"ok": cd["prefix"].get("mode") == "cold", "got": cd["prefix"]}
-    chk["copy_rows_equal_source"] = {"ok": cp["kv"]["kv"] == cp["src_kv"]["kv"], "rows": cp["rows_at"]}
+    # every row below h equal; the drafter's row h-1 equal too when the decision kept it ("ok"), else rewritten
+    dr_same = cp["kv"].get("drafter_last") == cp["src_kv"].get("drafter_last")
+    chk["copy_rows_equal_source"] = {"ok": cp["kv"]["kv"] == cp["src_kv"]["kv"]
+                                     and (dr_same or cp["prefix"].get("drafter") == "rewrite"),
+                                     "rows": cp["rows_at"], "drafter_last_same": dr_same,
+                                     "drafter": cp["prefix"].get("drafter")}
     first = next((i for i, (x, y) in enumerate(zip(cp["ids"], cd["ids"])) if x != y), None)
     chk["branch_ids"] = {"ok": cp["ids"] == cd["ids"] or mode != "strict", "same": cp["ids"] == cd["ids"],
                          "first_diff": first, "gated": mode == "strict"}
-    chk["cold_rows_equal_source"] = {"info": cd["kv"]["kv"] == cd["src_kv"]["kv"]}  # row-exact prefill: reported
+    chk["cold_rows_equal_source"] = {"info": cd["kv"]["kv"] == cd["src_kv"]["kv"],  # reported
+                                     "drafter_last_same": cd["kv"].get("drafter_last") == cd["src_kv"].get("drafter_last")}
     return chk
 
 

@@ -13,13 +13,15 @@ import pytest
 from models.demos.blackhole.nc95.tools import n38_copy_check as CC
 
 
-def _arm(arm, ids=(1, 2, 3), kv=("a",), gdp=(("g",),), mode=None, start=0, bids=(7, 8), rows_same=True):
+def _arm(arm, ids=(1, 2, 3), kv=("a",), gdp=(("g",),), mode=None, start=0, bids=(7, 8), rows_same=True,
+         drafter_differs=False, drafter="ok"):
     src = {"ids": list(ids), "steps": [1], "prefix": {"mode": "cold", "start": 0}, "pos": 10,
            "kv": {"rows": 10, "kv": [list(kv)], "small": ["s"]}, "gdp": [list(g) for g in gdp]}
     out = {"arm": arm, "source": src}
     if arm != "none":
-        out["branch"] = {"ids": list(bids), "steps": [1], "prefix": {"mode": mode or arm, "start": start},
-                         "rows_at": 8192, "kv": {"kv": [["r"]]}, "src_kv": {"kv": [["r" if rows_same else "x"]]}}
+        out["branch"] = {"ids": list(bids), "steps": [1], "prefix": {"mode": mode or arm, "start": start, "drafter": drafter},
+                         "rows_at": 8192, "kv": {"kv": [["r"]], "drafter_last": ["d1"]},
+                         "src_kv": {"kv": [["r" if rows_same else "x"]], "drafter_last": ["d0" if drafter_differs else "d1"]}}
     return out
 
 
@@ -93,3 +95,14 @@ def test_cold_branch_turns_copy_mode_off_for_that_prefill_only():
     be3 = _Be()
     CC.prefill(be3, 0, list(range(8392)))
     assert be3.seen == [("chunk", 8192, True), ("final", 8392, True)]
+
+
+def test_the_drafter_row_may_differ_only_when_rewritten():
+    """c_off_on (12-25): a copy at S's end has drafter "rewrite": its drafter row h-1 holds the branch's next token, so
+    it differs from the source's; every other row must still be equal. With drafter "ok" it must be equal too."""
+    ok = CC.compare(_res(drafter_differs=True, drafter="rewrite"), "on")["copy_rows_equal_source"]
+    assert ok["ok"] and not ok["drafter_last_same"]
+    bad = CC.compare(_res(drafter_differs=True, drafter="ok"), "strict")["copy_rows_equal_source"]
+    assert not bad["ok"]
+    bad = CC.compare(_res(drafter_differs=True, drafter="rewrite", rows_same=False), "on")["copy_rows_equal_source"]
+    assert not bad["ok"]

@@ -33,3 +33,21 @@ def test_dsa_gathers_zero_the_sentinel_rows():
     assert re.search(r"if \(id == 0xFFFFFFFFu\) \{[^}]*z\[w\] = 0;", code(DSK / "gather_tl_reader.cpp"), re.S)
     src = code(DSK / "gather.cpp")
     assert "dst[w] = sent ? 0u : src[w];" in src and re.search(r"if \(id == 0xFFFFFFFFu\) \{\s*continue;", src)
+
+
+def test_experts_idx_slot_validity_is_the_exact_weight_bits():
+    # experts_idx treats a slot as valid when its fp32 weight's bits are nonzero; moe_route writes exactly 0u for an
+    # off-card / not-cached slot and zeroes the whole ws tile first (so ws padding is never read as a valid slot)
+    rd = code(ROOT / "tt" / "fused" / "experts_idx" / "kernels" / "reader.cpp")
+    assert "!= 0)" in rd and "for (uint32_t s = 0; s < S; ++s)" in rd
+    wr = code(ROOT / "tt" / "fused" / "moe_route" / "kernels" / "mc_writer.cpp")
+    assert "zero_l1(ws_l1, WST * fp32_tile_bytes);" in wr
+    assert wr.count("? wv : 0u") + wr.count(": 0u;") >= 2
+
+
+def test_experts_idx_p_rows_zeroed_before_the_slot_rows():
+    # P_j rows t < T are zeroed for every j before the valid slots' rows land, so the SFPU P_j * W_j (IEEE under fp32
+    # dest) never sees an L1 leftover in a live row
+    wr = code(ROOT / "tt" / "fused" / "experts_idx" / "kernels" / "writer.cpp")
+    i = wr.index("CircularBuffer(cb_p).reserve_back(KK);")
+    assert "p[o + c] = 0;" in wr[i: i + 600]

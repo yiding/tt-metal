@@ -1195,3 +1195,14 @@ def test_n38_persistent_buffers_are_made_and_freed_only_at_open_and_close():
             if hit and (rel, fn) not in _N38_OPEN_CLOSE:
                 bad.append((rel, fn, sorted(hit)))
     assert bad == [], bad
+
+
+@pytest.mark.parametrize("lanes", [3, 4])
+def test_three_or_four_streams_are_refused_at_open_with_the_reason(lanes):
+    """Until the rows-form fix (with N54 S3's 12-row experts_idx) the cache supports 1-2 lanes: a 3-4 stream launch
+    fails at the cache path's construction (the open) naming the lane count, never later inside a reply."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    m = SimpleNamespace(mesh=None, tp=2, lanes=lanes, d=SimpleNamespace(blocks=()), layers={})
+    with pytest.raises(ValueError, match=f"not supported with {lanes} lanes"):
+        CP.CachePath.__init__(CP.CachePath.__new__(CP.CachePath), m, EC.ExpertCacheConfig(slots=128))

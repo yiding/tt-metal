@@ -148,11 +148,10 @@ DEFAULT_CACHED_LAYERS = {85: 20, 128: 14}
 DEFAULT_RESIDENT = "0-5,8,27"  # = resident_for(85, 20)
 WARM_FILE = str(Path(__file__).with_name("expert_cache_warm.json"))
 SUPPORTED_TP = 2
-# 2 until the rows-form fix lands with N54 S3's 12-row experts_idx (coordinator 12-25): with it, experts_slots gives
-# row-major live rows at 9..12 rows while cache_path.rows_form still says TILE above 8, so a 3-4 stream launch would
-# fail host_lat's layout assert mid-reply; refused at open instead. The after-S3 commit raises it to 4 (4 lanes x
-# (depth 2 + 1) = 12 rows per call, moe_route T <= 16) with rows_form / gathered_form at experts_idx.MAX_ROWS.
-SUPPORTED_MAX_LANES = 2
+# 4 lanes x (depth 2 + 1) = 12 rows per verify call: moe_route records T <= 16, and experts_idx's one program (N54
+# S3b, MAX_ROWS 12) gives the row-major live rows that cache_path.rows_form / gathered_form now expect up to 12 rows.
+# (Was 2 while rows_form still said TILE above 8: host_lat's layout assert would have failed mid-reply at 3-4 lanes.)
+SUPPORTED_MAX_LANES = 4
 
 
 def parse_layers(value: str | None, layers: int = MOE_LAYERS, name: str = RESIDENT_ENV) -> tuple[int, ...] | None:

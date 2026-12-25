@@ -502,6 +502,36 @@ def test_gathered_form_follows_the_experts_idx_gather(monkeypatch) -> None:
     assert not CP.gathered_form(2, 3)
 
 
+@pytest.mark.parametrize("T", list(range(1, 17)))
+def test_rows_form_matches_the_form_experts_slots_hands_back(monkeypatch, T) -> None:
+    """cache_path.rows_form / gathered_form say what MoELayer.experts_slots really returns for a cached call that asks
+    for rows at TP2: experts_idx's one program (row-major live rows, gathered when line_gather admits T) up to
+    experts_idx.MAX_ROWS (12 with N54 S3b; 3-4 lanes x 3 verify rows = 9 or 12), TILE pieces at 13..16 rows. A
+    disagreement would fail host_lat's layout assert mid-reply."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+    from models.demos.blackhole.nc95.tt import moe as MOE
+    from models.demos.blackhole.nc95.tt.fused import experts_idx
+
+    assert experts_idx.MAX_ROWS == 12
+    for flag in ("AR_FOLD", "SMALL_FUSED", "EXPERTS_FUSED"):
+        monkeypatch.setattr(MOE, flag, True)
+    monkeypatch.setattr(MOE, "_sparse_cfg", lambda *a: None)
+    tile = SimpleNamespace(rows=False, gathered=False)
+    monkeypatch.setattr(experts_idx, "run", lambda *a, rows_out=False, gather=False, **kw: SimpleNamespace(
+        rows=rows_out, gathered=gather))
+    monkeypatch.setattr(ttnn, "slice", lambda t, *a: t, raising=False)
+    monkeypatch.setattr(ttnn, "concat", lambda ts, dim: tile, raising=False)
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: None, raising=False)
+    layer = MOE.MoELayer.__new__(MOE.MoELayer)
+    layer.ops, layer.k, layer.cfg, layer.banked = SimpleNamespace(tp=2), 10, {}, True
+    layer.w1 = layer.w2 = None
+    layer.d = SimpleNamespace(expert_hidden=1856, latent=768, relu2_clamp=None)
+    lat = SimpleNamespace(shape=(1, 1, T, 768))
+    out = layer.experts_slots(lat, None, None, rows=True, weights=("w1", "w2"))
+    assert (out.rows, out.gathered) == (CP.rows_form(2, T), CP.gathered_form(2, T))
+    assert CP.rows_form(2, T) == (T <= 12)
+
+
 def test_cached_moe_call_reads_the_slot_weights_of_the_cache(monkeypatch) -> None:
     """With the cache manager (S3), experts_idx reads the layer's K-slot pair instead of its resident weights."""
     log = _Log()

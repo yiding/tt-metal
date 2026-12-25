@@ -68,11 +68,18 @@ def decode_rows(lanes: int, depth: int = SPEC_DEPTH) -> tuple[int, ...]:
 def rows_form(tp: int, T: int) -> bool:
     """The cached call's experts output (and so host_lat) is N39's row-major live rows: MoELayer._call_cached asks for
     them when the latent all-reduce folds (AR_FOLD, SMALL_FUSED, TP > 1, ar_rows.admit) and experts_slots gives them
-    on its one-program path (EXPERTS_FUSED, T <= 8; 9..16 rows: TILE pieces)."""
+    on its one-program path (EXPERTS_FUSED, T <= experts_idx.MAX_ROWS = 12 since N54 S3b; 13..16 rows: TILE pieces)."""
     from models.demos.blackhole.nc95.tt import moe as MOE
-    from models.demos.blackhole.nc95.tt.fused import ar_rows
+    from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx
 
-    return bool(MOE.AR_FOLD and MOE.SMALL_FUSED and tp > 1 and ar_rows.admit(T, tp) and MOE.EXPERTS_FUSED and T <= 8)
+    return bool(
+        MOE.AR_FOLD
+        and MOE.SMALL_FUSED
+        and tp > 1
+        and ar_rows.admit(T, tp)
+        and MOE.EXPERTS_FUSED
+        and T <= experts_idx.MAX_ROWS
+    )
 
 
 def gathered_form(tp: int, T: int) -> bool:

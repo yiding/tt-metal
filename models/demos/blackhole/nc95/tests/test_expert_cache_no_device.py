@@ -261,10 +261,9 @@ def test_layer_grammar():
 
 
 def test_launch_support_allowlist():
-    for tp, lanes in ((2, 1), (2, 2), (2, None)):  # 3-4 streams after the rows-form fix (with N54 S3)
+    for tp, lanes in ((2, 1), (2, 2), (2, 3), (2, 4), (2, None)):  # 3-4 streams: rows form to 12 rows (N54 S3b)
         assert ec.launch_support(tp, lanes) is None
-    for args, part in (((1,), "TP1"), ((1, 1), "TP1"), ((4, None), "TP4"), ((2, 3), "3 lanes"), ((2, 4), "4 lanes"),
-                       ((2, 5), "5 lanes"), ((2, 0), "0 lanes")):
+    for args, part in (((1,), "TP1"), ((1, 1), "TP1"), ((4, None), "TP4"), ((2, 5), "5 lanes"), ((2, 0), "0 lanes")):
         why = ec.launch_support(*args)
         assert why is not None and f"with {part} " in why and why.startswith("NC95_EXPERT_CACHE is not supported")
 

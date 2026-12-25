@@ -648,11 +648,11 @@ def _host_build(layout):
 
 @pytest.mark.parametrize("T", [1, 3, 8, 9, 12, 16])
 def test_staged_lat_rewrites_the_image_bitwise_like_from_torch(T):
-    """StagedLat (rows form T <= 8: row-major; else fp32 TILE): the in-place image of a sum equals ttnn.from_torch's
+    """StagedLat (rows form T <= 12: row-major; else fp32 TILE): the in-place image of a sum equals ttnn.from_torch's
     image of [routed] byte for byte, cut after cut (the padding stays zero); checked at construction (ok)."""
     from models.demos.blackhole.nc95.tt import cache_path as CP
 
-    rows = T <= 8
+    rows = T <= 12  # rows_form: experts_idx.MAX_ROWS (N54 S3b)
     build = _host_build(ttnn.ROW_MAJOR_LAYOUT if rows else ttnn.TILE_LAYOUT)
     st = CP.StagedLat(build, 1, T, 768, rows)
     assert st.ok
@@ -826,7 +826,7 @@ def _cut_host_run(parts, stage, data, layers, T, monkeypatch):
     path.manager, path.cpu, path._counting = cache, _SumCpu(cpu_log), False
     path.cpu_calls = path.cpu_pairs = path.cpu_ns = path.part_cuts = 0
     path.part_ns = dict.fromkeys(("pre", "kernel", "post", "image", "write"), 0)
-    rows = T <= 8
+    rows = T <= 12  # rows_form: experts_idx.MAX_ROWS (N54 S3b)
     build = _host_build(ttnn.ROW_MAJOR_LAYOUT if rows else ttnn.TILE_LAYOUT)
 
     def image(r):
@@ -866,7 +866,7 @@ def _cut_host_run(parts, stage, data, layers, T, monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["tail", "early"])
-@pytest.mark.parametrize("T", [3, 12])
+@pytest.mark.parametrize("T", [3, 9, 12, 16])
 def test_cut_host_new_order_is_bitwise_the_old(fake_events, monkeypatch, stage, T):
     """Every cut-host part on vs none (the S4 order): the same CPU calls (ids, miss masks), the same host_lat image
     bytes per cut (warm writes aside: the new order also writes the stale image while the CPU computes), the same
@@ -1197,10 +1197,10 @@ def test_n38_persistent_buffers_are_made_and_freed_only_at_open_and_close():
     assert bad == [], bad
 
 
-@pytest.mark.parametrize("lanes", [3, 4])
-def test_three_or_four_streams_are_refused_at_open_with_the_reason(lanes):
-    """Until the rows-form fix (with N54 S3's 12-row experts_idx) the cache supports 1-2 lanes: a 3-4 stream launch
-    fails at the cache path's construction (the open) naming the lane count, never later inside a reply."""
+@pytest.mark.parametrize("lanes", [5, 8])
+def test_more_than_four_streams_are_refused_at_open_with_the_reason(lanes):
+    """The cache supports 1-4 lanes (4 x 3 verify rows = 12 = experts_idx.MAX_ROWS): a wider launch fails at the
+    cache path's construction (the open) naming the lane count, never later inside a reply."""
     from models.demos.blackhole.nc95.tt import cache_path as CP
 
     m = SimpleNamespace(mesh=None, tp=2, lanes=lanes, d=SimpleNamespace(blocks=()), layers={})

@@ -444,6 +444,42 @@ def test_lat_early_reads_the_latent_rows_behind_the_route_and_pushes_them_with_t
         assert tail.index("noc_async_read_barrier();") < tail.index("CircularBuffer(cb_lat).push_back(LT);")
 
 
+@pytest.mark.parametrize("lat_early", [False, True])
+def test_zone_blocks_keep_every_variable_used_after_them(lat_early):
+    """the zone build (XIDX_ZONES) turns XZB / XZE into { ... }: a variable declared inside a zone block and used after
+    it compiles only without zones (the LAT_EARLY lat_pending flag in the x-rd-ids zone did, 9890a66f; caught by the
+    simulator before q6). Per kernel: a scalar declared inside an XZB .. XZE block may
+    appear after it only as a new declaration."""
+    import re
+    from pathlib import Path
+
+    kd = Path(__file__).resolve().parents[1] / "tt/fused/experts_idx/kernels"
+    defs = {"XIDX_LAT_EARLY"} if lat_early else set()
+    for name in ("reader.cpp", "writer.cpp", "compute.cpp"):
+        zone_blocks = []
+        src = _code((kd / name).read_text(), defs)
+        for m in re.finditer(r'XZB\("[^"]*"\)', src):
+            # the matching XZE: count nested XZB / XZE after this one
+            k, n = m.end(), 1
+            while n:
+                nb, ne = src.find("XZB(", k), src.find("XZE", k)
+                assert ne >= 0, (name, m.group(0))
+                if 0 <= nb < ne:
+                    n, k = n + 1, nb + 4
+                else:
+                    n, k = n - 1, ne + 3
+            zone_blocks.append((m.end(), k - 3))
+        bare = re.sub(r'"[^"]*"', lambda q: '"' + " " * (len(q.group()) - 2) + '"', src)  # strings blanked, same offsets
+        for b0, b1 in zone_blocks:
+            body = bare[b0:b1]
+            for d in re.finditer(r"^\s*(?:const\s+|constexpr\s+)?(?:bool|u?int\d+_t|uint32_t|auto)\s+(\w+)\s*[=;(]",
+                                 body, re.M):
+                use = re.search(rf"\b{d.group(1)}\b", bare[b1 + 3:])  # first later mention: must be a new declaration
+                if use:
+                    line = bare[b1 + 3:][:use.start()].rsplit("\n", 1)[-1]
+                    assert re.search(r"(bool|u?int\d+_t|auto)\s*$", line), (name, lat_early, d.group(1))
+
+
 @pytest.mark.parametrize("how", ["env", "arg"])
 def test_lat_early_build_only_adds_the_define_to_the_reader(monkeypatch, how):
     got = {}

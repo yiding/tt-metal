@@ -74,6 +74,9 @@ void kernel_main() {
     CircularBuffer(cb_wsraw).reserve_back(WST);
     const uint32_t meta = CircularBuffer(cb_meta).get_write_ptr();
     const uint32_t wsl = CircularBuffer(cb_wsraw).get_write_ptr();
+#if defined(XIDX_LAT_EARLY)
+    bool lat_pending = false;  // outside the x-rd-ids zone's block: the w1 loop below reads it (zone build)
+#endif
     XZB("x-rd-ids")
 #if defined(XIDX_LAT_EARLY)
     // XI1: the latent rows do not depend on the route (ids / weights): an A core issues them right behind the route
@@ -87,7 +90,6 @@ void kernel_main() {
         noc_async_read(WS.get_noc_addr(i), wsl + i * fp32_tile_bytes, fp32_tile_bytes);
     }
 #if defined(XIDX_LAT_EARLY)
-    bool lat_pending = false;
     if (is_a) {
         noc_async_read_set_trid(trid_lat);
         CircularBuffer(cb_lat).reserve_back(LT);

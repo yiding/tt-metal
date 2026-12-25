@@ -31,7 +31,9 @@ hit; the CPU misses are bitwise independent of the thread count (cpu/nc95_moe.cp
 prefill layers are waited for by event. The inputs that decide the state are the warm set at open, the sequence of
 passes and the rows each pass routes, i.e. this tool's schedule, which counts steps and chunks (no wall-clock rule).
 So two opens running this tool must agree exactly (tokens, accepted counts, per-step hits / misses / admissions, TF
-logits); the queue compares them with cmp.py and keeps the pair only if identical.
+logits); the queue compares them with cmp.py and keeps the pair only if identical. The json's "result" section holds
+the outputs without the cache counters (result_view), so a later change of cache policy or slot count, which changes
+hits / misses / admissions by design, can be compared on its outputs alone: cmp.py REF.json NEW.json result.
 
 Exit 0 when every part ran (no exception, no dropped misses, no residency mismatch), 3 otherwise.
 """
@@ -246,6 +248,27 @@ def stats_record(be) -> dict:
     return st
 
 
+STREAM_KEYS = ("P", "end", "lane_end", "gen", "raw", "verify", "emitted_per_step", "prefix")
+
+
+def result_view(out) -> dict:
+    """the outputs alone, without the expert cache's counters (hits / misses / admissions / uploads per step and part,
+    residency, pool): what a later change of cache policy or slot count is judged by (cmp.py A B result), while the
+    whole file stays the identical-pair rule. TF rows (ids + values), every stream's tokens, emitted counts per step,
+    end, last lane and prefix-cache decision, the live counts, the append's released rows."""
+    r = {}
+    if "tf" in out:
+        r["tf"] = [{k: x[k] for k in ("lanes", "lane", "id", "P", "rows", "tokens", "ids", "vals")} for x in out["tf"]["rows"]]
+    for part in ("replies", "append"):
+        if part in out:
+            p = out[part]
+            r[part] = {"live_counts": p["live_counts"],
+                       "streams": {i: {k: s.get(k) for k in STREAM_KEYS} for i, s in sorted(p["streams"].items())}}
+            if "released" in p:
+                r[part]["released"] = p["released"]
+    return r
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompts", required=True, help="validation/nc95-dp11/prompts.json (capital .. ctx262k)")
@@ -287,6 +310,7 @@ def main(argv=None) -> int:
             out["replies"], done = run_replies(m, be, prompts, a, REPLIES, "replies")
             if "append" in a.parts:
                 out["append"] = run_append(m, be, prompts, a, done)
+        out["result"] = result_view(out)
         out["totals"] = TR.delta(c0, TR.counters(m, be))
         from models.demos.blackhole.nc95.tt import residency as RS
 
@@ -307,7 +331,8 @@ def main(argv=None) -> int:
                 traceback.print_exc()
     tot = out.get("totals") or {}
     out["verdict"] = {"no_error": out["error"] is None, "no_dropped": not tot.get("dropped"),
-                      "no_mismatch": not tot.get("mismatch"), "parts": all(p in out for p in a.parts)}
+                      "no_mismatch": not tot.get("mismatch"), "parts": all(p in out for p in a.parts),
+                      "result": all(p in out.get("result", {}) for p in a.parts)}
     out["ok"] = all(out["verdict"].values())
     json.dump(out, open(a.out, "w"), indent=1, default=str)
     print("n52 target ref", "PASS" if out["ok"] else "FAIL", out["verdict"], flush=True)

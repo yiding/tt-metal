@@ -249,6 +249,23 @@ def test_main_runs_every_part_and_two_runs_compare_equal(tmp_path, monkeypatch):
     # a second open of the same set: equal under the reference compare rule
     rc2, r2, _ = _run(tmp_path, monkeypatch, "b")
     assert rc2 == 0 and compared(r) == compared(r2)
+    # the "result" section: outputs only (cmp.py A B result), no cache counters, every part
+    res = r["result"]
+    assert set(res) == {"tf", "replies", "append"} and r["verdict"]["result"]
+    assert res["tf"][0]["ids"] == tf[0]["ids"] and res["replies"]["streams"]["t40k"]["gen"] == st["t40k"]["gen"]
+    assert res["append"]["released"] == ap["released"]
+
+    def keys(x):
+        return set(x) | {k for v in x.values() if isinstance(v, dict) for k in keys(v)} if isinstance(x, dict) else (
+            set().union(*map(keys, x)) if isinstance(x, list) and x else set())
+
+    assert not keys(res) & {"d", "hits", "misses", "admissions", "steps", "chunks", "totals", "residency", "pool"}
+    # a cache-policy change (other counters, same outputs) passes the result compare and fails the whole-file one
+    r3 = json.loads(json.dumps(r2))
+    r3["replies"]["d"] = {"hits": -1}
+    assert compared(r3["result"]) == compared(r["result"]) and compared(r3) != compared(r)
+    r3["result"]["replies"]["streams"]["long"]["gen"][-1] += 1  # an output change fails it
+    assert compared(r3["result"]) != compared(r["result"])
 
 
 def test_args_are_refused_without_their_parts(tmp_path):

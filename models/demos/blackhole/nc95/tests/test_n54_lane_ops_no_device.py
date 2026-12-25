@@ -52,3 +52,58 @@ def test_gdp_cores_grid_assert():
     gdp_step.cores_for(110, GRID)
     with pytest.raises(AssertionError, match="grid"):
         gdp_step.cores_for(111, GRID)
+
+
+# --- 2. kv_write.run_lanes: consecutive lane groups that fit the grid ------------------------------------------------
+
+
+UNITS = 36  # one DSA lane's column tiles (S3b inventory, note 10.13 A): every kv_write pair's x width / 32
+
+
+class _X:
+    def __init__(self, w):
+        self.shape = (1, 1, 32, w)
+
+
+def test_kv_units_count_column_tiles():
+    from models.demos.blackhole.nc95.tt.fused import kv_write
+
+    pairs = [(_X(512), None), (_X(256), None), (_X(128), None, 0), (_X(256), None, 0)]
+    assert kv_write._units(pairs) == 16 + 8 + 4 + 8
+
+
+@pytest.mark.parametrize("lanes,groups", [(1, [[0]]), (2, [[0, 1]]), (3, [[0, 1, 2]]), (4, [[0, 1, 2], [3]])])
+def test_kv_lane_groups(lanes, groups):
+    from models.demos.blackhole.nc95.tt.fused import kv_write
+
+    assert kv_write.lane_groups([UNITS] * lanes, 110) == groups
+
+
+def test_kv_lane_groups_keep_order_and_refuse_a_lane_over_the_grid():
+    from models.demos.blackhole.nc95.tt.fused import kv_write
+
+    g = kv_write.lane_groups([50, 50, 20, 70, 40], 110)
+    assert g == [[0, 1], [2, 3], [4]] and sum(g, []) == list(range(5))
+    with pytest.raises(AssertionError, match="one lane"):
+        kv_write.lane_groups([36, 111], 110)
+
+
+def test_kv_run_lanes_one_program_while_it_fits(monkeypatch):
+    """run_lanes calls the unchanged N13 body once with every lane while they fit, else once per group, in order"""
+    from models.demos.blackhole.nc95.tt.fused import kv_write
+
+    class Dev:
+        def compute_with_storage_grid_size(self):
+            return GRID
+
+    class X(_X):
+        def device(self):
+            return Dev()
+
+    calls = []
+    monkeypatch.setattr(kv_write, "_run_group", lambda lanes, rows: calls.append(([l[2] for l in lanes], rows)) or len(calls))
+    pairs = [(X(32 * UNITS), None)]
+    for n, want in ((3, [([0, 3, 6], 3)]), (4, [([0, 3, 6], 3), ([9], 3)])):
+        calls.clear()
+        out = kv_write.run_lanes([(pairs, None, l * R) for l in range(n)], R)
+        assert calls == want and out == len(want)

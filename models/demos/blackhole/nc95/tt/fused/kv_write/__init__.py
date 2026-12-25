@@ -34,9 +34,40 @@ def run(pairs, pos):
     return run_lanes([(pairs, pos, 0)], int(tuple(pairs[0][0].shape)[-2]))
 
 
+def _units(pairs) -> int:
+    """data-movement cores a lane's pairs take: one per 32-column tile of each input"""
+    return sum(int(tuple(pr[0].shape)[-1]) // 32 for pr in pairs)
+
+
+def lane_groups(units, cores: int) -> list[list[int]]:
+    """N54 S3b: consecutive lane groups whose units fit `cores` (one group while all lanes fit: the N13 program).
+    A single lane over the grid is refused (no lane's columns are split over programs)."""
+    groups, cur, n = [], [], 0
+    for l, u in enumerate(units):
+        assert u <= cores, f"kv_write: one lane takes {u} cores > the {cores}-core grid"
+        if cur and n + u > cores:
+            groups.append(cur)
+            cur, n = [], 0
+        cur.append(l)
+        n += u
+    groups.append(cur)
+    return groups
+
+
 def run_lanes(lanes, rows):
     """lanes: [(pairs, pos, row0)] (N13: lane l's `rows` rows are input rows row0.. of its pairs' x, written at its
-    own position into its own caches), all in one program."""
+    own position into its own caches), all in one program while their cores fit the grid (one core per column tile:
+    36 per lane, so up to 3 lanes on 110 cores); N54 S3b: more lanes run as consecutive groups, one program each
+    (a copy: the same bytes either way). Returns the last cache."""
+    grid = lanes[0][0][0][0].device().compute_with_storage_grid_size()
+    groups = lane_groups([_units(pairs) for pairs, _, _ in lanes], int(grid.x) * int(grid.y))
+    out = None
+    for g in groups:
+        out = _run_group([lanes[l] for l in g], rows)
+    return out
+
+
+def _run_group(lanes, rows):
     x0 = lanes[0][0][0][0]
     mesh = x0.device()
     TX = int(tuple(x0.shape)[-2])

@@ -494,16 +494,22 @@ def _src(rel):
 
 @pytest.mark.parametrize("rel", ["tt/decode.py", "tt/lanes.py"])
 def test_every_capture_and_replay_hooked(rel):
+    # N38: the decoders' trace calls all go through segments.Tracer (SG.tracer(m)); a direct ttnn trace call here
+    # would bypass both the hooks and the segmented path
     src = _src(rel)
-    caps = [m.start() for m in re.finditer(r"ttnn\.begin_trace_capture\(", src)]
+    for direct in ("ttnn.begin_trace_capture(", "ttnn.execute_trace(", "ttnn.release_trace("):
+        assert direct not in src, (rel, direct)
+    caps = [m.start() for m in re.finditer(r"SG\.tracer\([^)]*\)\.capture\(", src)]
     assert caps
     for i in caps:
         assert "with RS.capturing(" in src[max(0, i - 200):i], (rel, src[i - 200:i])
-    for m in re.finditer(r"ttnn\.execute_trace\(", src):
+    reps = list(re.finditer(r"SG\.tracer\([^)]*\)\.replay\(", src))
+    assert reps
+    for m in reps:
         assert "RS.replayed(" in src[max(0, m.start() - 160):m.start()], (rel, src[m.start() - 160:m.start()])
     for m in re.finditer(r"def release\(self\):", src):
         body = src[m.start():m.start() + 500]
-        if "ttnn.release_trace(" in body:
+        if re.search(r"SG\.tracer\([^)]*\)\.release\(", body):
             assert "RS.forget(self)" in body
     assert src.count("def release_key(self, key):") == src.count("RS.forget(self)")
 
@@ -540,7 +546,8 @@ def test_trace_outputs_read_before_the_next_replay(rel):
         i = stmts.index(p)
         for st in stmts[i + 1:]:
             txt = ast.unparse(st)
-            assert "_exec(" not in txt and "execute_trace(" not in txt, (rel, "replay before the read", txt)
+            assert "_exec(" not in txt and "execute_trace(" not in txt and ".replay(" not in txt, \
+                (rel, "replay before the read", txt)
             if re.search(rf"\b{name}\b", txt):
                 assert re.search(rf"_tokens\({name}\)|{name}\.t\b|to_torch\(ttnn\.get_device_tensors\({name}\)", txt), \
                     (rel, txt)
@@ -552,14 +559,25 @@ def test_trace_outputs_read_before_the_next_replay(rel):
         from models.demos.blackhole.nc95.tt import decode as D
 
         src = inspect.getsource(D.Decoder.step)
-        assert src.count("ttnn.execute_trace(") == 1 and src.rstrip().endswith("return self._token(pair, kind, params, pos0)")
+        assert len(re.findall(r"SG\.tracer\([^)]*\)\.replay\(", src)) == 1 and "execute_trace(" not in src
+        assert src.rstrip().endswith("return self._token(pair, kind, params, pos0)")
 
 
 def test_capture_sites_set_the_tid():
     for rel in ("tt/decode.py", "tt/lanes.py"):
+        # N38: the tid reaches the residency hook through on_begin, which segments.Tracer.capture calls right after
+        # its plain begin_trace_capture (test_n38_joins_no_device checks that order on a fake ttnn)
         src = _src(rel)
-        assert src.count("with RS.capturing(self, key) as cap:") == src.count("cap.tid = tid = ttnn.begin_trace_capture(")
-        assert src.count("cap.tid = tid = ttnn.begin_trace_capture(") == src.count("ttnn.begin_trace_capture(")
+        n = src.count("with RS.capturing(self, key) as cap:")
+        assert n
+        caps = re.findall(r"SG\.tracer\([^)]*\)\.capture\(", src)
+        assert len(caps) == n
+        assert src.count('on_begin=lambda t: setattr(cap, "tid", t))') == n
+    from models.demos.blackhole.nc95.tt import segments as SGm
+
+    body = inspect.getsource(SGm.Tracer.capture)
+    i = body.index("tid = ttnn.begin_trace_capture(")
+    assert re.match(r"tid = ttnn\.begin_trace_capture\([^)]*\)\s*if on_begin is not None:\s*on_begin\(tid\)", body[i:])
 
 
 def test_backend_eager_entry_points_in_sections():

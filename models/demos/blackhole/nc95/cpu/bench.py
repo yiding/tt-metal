@@ -6,6 +6,7 @@
 D43 ``kbench.py`` (wake + a device-segment gap before each call).
 
     python -m models.demos.blackhole.nc95.cpu.bench --json out.json [--q38fn] [--rows 1 3 6 12] [--misses 0 1 2 ...]
+    (N38 S4: --layouts device banked --real-layers L25 L30 L57 times the expert cache's banked host images)
 
 - Working set: ``--virtual-layers`` (28, nc95's trunk) layer slots over ``--real-layers`` real device-cache layers,
   each slot its own mapping (own page tables), so consecutive calls read different bytes far beyond the 128 MB L3.
@@ -93,8 +94,15 @@ def spin(ns):
         pass
 
 
-def nc95_engine(args, threads, unit_major=False):
+def nc95_engine(args, threads, layout="unit"):
     real = args.real_layers
+    unit_major = layout == "unit"
+    if layout == "banked":  # N38 S4: the expert cache's banked host images (tt/banked_host)
+        from models.demos.blackhole.nc95.tt import banked_host as BH
+
+        return Nc95CpuMoE(BH.default_dir(NC95_CACHE), layers=range(args.virtual_layers), threads=threads,
+                          resolver=lambda v: real[v % len(real)], share_mappings=False, spin_us=args.spin_us,
+                          banked=True)
     if unit_major:
         from models.demos.blackhole.nc95.cpu.cpu_cache import cpu_layer_files, default_dir
 
@@ -157,8 +165,9 @@ def main():
     p.add_argument("--real-layers", nargs="+", default=["L5", "L30", "L57"])
     p.add_argument("--q38-real-layers", type=int, nargs="+", default=[0, 20, 40])
     p.add_argument("--q38fn", action="store_true", help="ABAB against q38fn's Qwen38CpuMoE")
-    p.add_argument("--layouts", nargs="+", default=["unit"], choices=["unit", "device"],
-                   help="nc95 weight layouts to time: unit = the CPU cache (cpu_cache.py), device = the device cache")
+    p.add_argument("--layouts", nargs="+", default=["unit"], choices=["unit", "device", "banked"],
+                   help="nc95 weight layouts to time: unit = the CPU cache (cpu_cache.py), device = the device cache, "
+                        "banked = the expert cache's banked host images (N38 S4; built layers only)")
     p.add_argument("--items", type=int, default=40)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--units", type=int, nargs=5, default=None, help="nc95 set_units (fine_max fw1 fw2 cw1 cw2)")
@@ -182,7 +191,7 @@ def main():
     gap = int(args.gap_us * 1e3)
 
     t0 = time.time()
-    engines = {f"nc95_{lay}": nc95_engine(args, threads, lay == "unit") for lay in args.layouts}
+    engines = {f"nc95_{lay}": nc95_engine(args, threads, lay) for lay in args.layouts}
     nc = next(iter(engines.values()))
     q38 = q38_engine(args, threads) if args.q38fn else None
     meta["setup_s"] = round(time.time() - t0, 1)

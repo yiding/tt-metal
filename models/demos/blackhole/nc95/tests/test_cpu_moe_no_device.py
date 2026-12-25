@@ -15,6 +15,7 @@ import threading
 import time
 
 import pytest
+import numpy as np
 import torch
 
 from models.demos.blackhole.nc95.cpu import reference as ref
@@ -280,6 +281,53 @@ def test_unit_major_layout_is_bitwise_the_device_order(syn):
         b.set_units(*default_units())
 
 
+def _banked_pointers(syn):
+    """syn's NE experts as one compact N16 banked image per matrix (tt/banked_host; bank stride = NE expert runs)."""
+    from models.demos.blackhole.nc95.tt import banked_host as BH
+
+    out, keep = {}, []
+    for k, kind in enumerate(("w1", "w2")):
+        lay = BH.matrix_layout(kind, E=syn.n)
+        tiles = np.concatenate([syn.bufs[2 * i + k].numpy().view(np.uint8).reshape(-1) for i in range(syn.n)])
+        img = torch.from_numpy(BH.banked_image(tiles, lay).reshape(-1).copy())
+        keep.append(img)
+        run = lay.U // BH.BANKS * lay.unit_bytes
+        out[kind] = [img.data_ptr() + (e % syn.n) * run for e in range(512)]
+        out[kind + "_bank"] = lay.bank_bytes
+    assert out["w1_bank"] == out["w2_bank"]
+    return out, keep
+
+
+def test_banked_layout_is_bitwise_the_device_order(syn):
+    """N38 S4: layout 2 (the N16 banked host images, the expert cache's upload source) computes the device order's bits,
+    for every unit width and span."""
+    p, keep = _banked_pointers(syn)
+    g = torch.Generator().manual_seed(21)
+    cases = _cases(g, [1, 2, 3, 6, 9, 12, 13, 40])
+    with syn.engine(threads=6) as a, Nc95CpuMoE.from_pointers([(p["w1"], p["w2"])], threads=6) as b:
+        b.set_layer_layout(0, 2, p["w1_bank"])
+        assert all(torch.equal(x, y) for x, y in zip(_run(a, cases), _run(b, cases)))
+        try:
+            for cfg in ((0, 1, 1, 8, 6), (512, 2, 3, 1, 1), (512, 8, 6, 8, 6)):
+                b.set_units(*cfg)
+                for spans in ((1, 1), (2, 6), (2, 3)):
+                    b.set_spans(*spans)
+                    assert all(torch.equal(x, y) for x, y in zip(_run(a, cases), _run(b, cases))), (cfg, spans)
+        finally:
+            b.set_units(*default_units())
+            b.set_spans(1, 1)
+    del keep
+
+
+def test_banked_layout_rejects_bad_bank_stride(syn):
+    with Nc95CpuMoE.from_pointers([(syn.w1, syn.w2)], threads=2) as b:
+        for bad in (0, 1000, 221184 + 576):
+            with pytest.raises(RuntimeError, match="bank_bytes"):
+                b.set_layer_layout(0, 2, bad)
+        with pytest.raises(RuntimeError):
+            b.set_layer_layout(0, 3, 221184)
+
+
 def test_rows_are_independent_of_the_call(syn, eng):
     """A row's result does not depend on the other rows of its call (so callers may split or merge rows)."""
     g = torch.Generator().manual_seed(8)
@@ -456,6 +504,27 @@ def test_real_cpu_cache_is_bitwise_the_device_cache():
     g = torch.Generator().manual_seed(14)
     with Nc95CpuMoE(cache, layers, threads=8, populate=False) as a, \
             Nc95CpuMoE(cdir, layers, threads=8, populate=False, unit_major=True) as b:
+        for layer in layers:
+            for rows in (1, 3, 12):
+                lat = _lat(g, rows)
+                idx, w = _routing(g, rows)
+                assert torch.equal(a.routed(layer, lat, idx, w), b.routed(layer, lat, idx, w)), (layer, rows)
+
+
+@needs_real
+def test_real_banked_images_are_bitwise_the_device_cache():
+    """N38 S4: the banked host images (tt/banked_host, the expert cache's), where built, compute the device cache's bits
+    through ``Nc95CpuMoE(banked=True)`` (both cards' images, global ids)."""
+    from models.demos.blackhole.nc95.tt import banked_host as BH
+
+    cache, ck = REAL
+    root = BH.default_dir(cache)
+    layers = [l for l in ("L25", "L18", "L64") if BH.image_path(root, f"{l}.moe.w2", 1).exists()][:2]
+    if not layers:
+        pytest.skip("no banked host images built (python -m models.demos.blackhole.nc95.tt.banked_host)")
+    g = torch.Generator().manual_seed(22)
+    with Nc95CpuMoE(cache, layers, threads=8, populate=False) as a, \
+            Nc95CpuMoE(root, layers, threads=8, populate=False, banked=True) as b:
         for layer in layers:
             for rows in (1, 3, 12):
                 lat = _lat(g, rows)

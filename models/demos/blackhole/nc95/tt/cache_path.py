@@ -21,19 +21,23 @@ same values the ungathered form gets by adding r on card 0 before the gather.
 
 In a capture the cuts end segments (tt/segments.SegmentRecorder); eagerly (warm-up, first runs, prefill tails) the
 cut is serviced at once on cq 0. Every buffer a cut touches is persistent: the table, a record and a host_lat per row
-count (allocated at construction for the decode forms ``decode_rows(lanes)``, before any capture; other row counts on their first,
-eager, use).
+count, all allocated at construction (the serving open, before the 8192-row fit check) for every row count 1..16 the
+cached call takes (``ROW_COUNTS``; < 2 MB per card): nothing is created on first use, so no buffer lands inside the
+free region a long prefill measured.
 
 Modes:
 - probe (NC95_EXPERT_CACHE_PROBE=1: K = 256, identity table, the resident weights, no host work: the misses are none,
   host_lat stays zero): the bitwise gate of the segmentation (S2);
 - the cache (S3, tt/cache_manager.CacheManager): K-slot weights per cached layer, the LRU policy, uploads at the pass
   boundary (the replayer's pass hook; an eager pass's at its first cached layer), the decision at the pass tail
-  (deferred behind the pass's last segment). Until the CPU MoE (S4) the misses are dropped, only behind
-  NC95_EXPERT_CACHE_NO_CPU=1 (mechanics checks).
+  (deferred behind the pass's last segment). The misses are summed on the CPU (S4: nc95/cpu over the banked host
+  images, one call per cut for both cards; the replayer wakes its workers as a cut's segment is enqueued);
+  NC95_EXPERT_CACHE_NO_CPU=1 drops them instead (mechanics checks).
 """
 
 from __future__ import annotations
+
+import time
 
 import numpy as np
 import torch
@@ -44,6 +48,7 @@ from models.demos.blackhole.nc95.tt import segments as SG
 from models.demos.blackhole.nc95.tt.ops import DRAM
 
 SPEC_DEPTH = 2
+ROW_COUNTS = tuple(range(1, 17))  # the cached call's row counts (MoELayer: ROUTE_FUSED and T <= 16), all made at open
 
 
 def decode_rows(lanes: int, depth: int = SPEC_DEPTH) -> tuple[int, ...]:
@@ -135,14 +140,26 @@ class _Rows:
         return ttnn.to_torch(self._host).to(torch.int32).reshape(-1)
 
 
+CPU_THREADS_ENV = "NC95_EXPERT_CACHE_CPU_THREADS"  # the CPU MoE's workers (default: nc95.cpu.moe.default_threads())
+
+
+def open_cpu(root, names: dict):
+    """The CPU MoE of the built cached layers (S4): ``nc95.cpu.Nc95CpuMoE`` over the banked host images (layout 2, the
+    slot uploads' source: one page-cache copy), layer key = the cached ordinal, both cards' images (global ids)."""
+    import os
+
+    from models.demos.blackhole.nc95.cpu.moe import Nc95CpuMoE
+
+    env = os.environ.get(CPU_THREADS_ENV)
+    stems = {o: n[: -len(".moe")] if n.endswith(".moe") else n for o, n in names.items()}
+    return Nc95CpuMoE(root, layers=sorted(stems), threads=int(env) if env else None, resolver=stems.__getitem__,
+                      banked=True)
+
+
 class CachePath:
     """The cut glue between MoELayer, the segment recorder / replayer and the host (the CutPort of tt/segments)."""
 
     def __init__(self, m, config: EC.ExpertCacheConfig):
-        if not config.probe and not config.no_cpu:
-            raise NotImplementedError(
-                "N38 S3: the expert cache computes its misses on the CPU from S4 on; NC95_EXPERT_CACHE_NO_CPU=1 runs the "
-                "cache mechanics with the misses dropped (checks only), NC95_EXPERT_CACHE_PROBE=1 the probe")
         why = EC.launch_support(m.tp, getattr(m, "lanes", 1))
         if why is not None:
             raise ValueError(why)
@@ -167,18 +184,26 @@ class CachePath:
         self.replayer = SG.SegmentReplayer(self.mesh, cq_id=0, read_cq_id=1 if cqs > 1 else 0)
         m.tracer = SG.Tracer(self.mesh, self.recorder, self.replayer)
         self.rows = {}
-        for T in decode_rows(int(getattr(m, "lanes", 1) or 1)):
-            self.buffers(T)
+        decode_rows(int(getattr(m, "lanes", 1) or 1))  # the launch's decode rows fit the record limit
+        for T in ROW_COUNTS:
+            self.rows[T] = _Rows(self.mesh, self.tp, T, self.k, self.latent)
         self.eager_cuts = 0
         self.observing = True  # False inside suspend() (the serving open's warm-up passes)
         self._eager_open = False  # an eager pass passed its boundary (its first cached layer) and is not done
         self._last = max(self.layers) if self.layers else None
         self.manager = None
+        self.cpu = None
+        self.cpu_calls = self.cpu_pairs = 0
+        self.cpu_ns = 0
         if not config.probe:
             from models.demos.blackhole.nc95.tt import cache_manager as CM
 
-            images = CM.Images(CM.image_root(m), CM.image_names(m, sorted(self.layers)), self.tp)
-            self.manager = CM.CacheManager(self, images)
+            names = CM.image_names(m, sorted(self.layers))
+            images = CM.Images(CM.image_root(m), names, self.tp)
+            if not config.no_cpu:
+                self.cpu = open_cpu(images.root, names)
+                self.replayer.wake = self.cpu.wake
+            self.manager = CM.CacheManager(self, images, cpu=self.cpu)
             self.manager.tail_cq = 1 if cqs > 1 else None
             self.replayer.pass_hooks.append(self._replay_boundary)
 
@@ -221,10 +246,8 @@ class CachePath:
 
     def buffers(self, T: int) -> _Rows:
         b = self.rows.get(T)
-        if b is None:
-            if self.recorder.capturing:
-                raise SG.SegmentError(f"expert cache: no buffers for {T} rows allocated before the capture")
-            b = self.rows[T] = _Rows(self.mesh, self.tp, T, self.k, self.latent)
+        if b is None:  # every row count is allocated at open (coordinator rule 12-25: nothing persistent on first use)
+            raise SG.SegmentError(f"expert cache: no buffers for {T} rows (allocated at open: {sorted(self.rows)})")
         return b
 
     def bytes_per_card(self) -> int:
@@ -280,16 +303,27 @@ class CachePath:
 
         mgr = self.manager
         if mgr is not None:
-            ids, _, _ = moe_route.unpack_record(words, cut.rows, self.k, self.latent)
-            ids = ids.numpy()
+            ids_t, ws, lat = moe_route.unpack_record(words, cut.rows, self.k, self.latent)
+            ids = ids_t.numpy()
             if self.observing:
                 mgr.observe(cut.layer, ids)
-            mgr.dropped_misses += int(mgr.misses(cut.layer, ids).sum())
+            miss = mgr.misses(cut.layer, ids)
+            pairs = int(miss.sum())
+            routed = None
+            if pairs and self.cpu is None:
+                mgr.dropped_misses += pairs  # NC95_EXPERT_CACHE_NO_CPU=1 (mechanics checks)
+            elif pairs:
+                # S4: one call for both cards' misses (global ids; the slot weights and lat as the device read them)
+                started = time.perf_counter_ns()
+                routed = self.cpu.routed(cut.layer, lat, ids_t, ws, miss=torch.from_numpy(miss))
+                self.cpu_ns += time.perf_counter_ns() - started
+                self.cpu_calls += 1
+                self.cpu_pairs += pairs
             if self.observing:
                 mgr.routed_done(cut.layer)
                 if cut.layer == self._last:
                     replayer.defer(mgr.pass_tail)
-            return None
+            return routed
         if self.config.assert_mode:
             ids, _, _ = moe_route.unpack_record(words, cut.rows, self.k, self.latent)
             rows = self.policy.table()[:, self.order.index(cut.layer)]
@@ -308,9 +342,15 @@ class CachePath:
                 "built": sorted(self.layers), "cqs": mesh_cqs(self.mesh), "overlap": self.recorder.overlap,
                 "rows": sorted(self.rows), "bytes_per_card": self.bytes_per_card(), "eager_cuts": self.eager_cuts,
                 "replay": self.replayer.counters.snapshot(),
-                "cache": None if self.manager is None else self.manager.summary()}
+                "cache": None if self.manager is None else self.manager.summary(),
+                "cpu": None if self.cpu is None else {"threads": self.cpu.threads, "calls": self.cpu_calls,
+                                                      "pairs": self.cpu_pairs, "ms": round(self.cpu_ns / 1e6, 3)}}
 
     def close(self) -> None:
         if self.manager is not None:
             self.manager.close()
             self.manager = None
+        if self.cpu is not None:
+            self.replayer.wake = None
+            self.cpu.close()
+            self.cpu = None

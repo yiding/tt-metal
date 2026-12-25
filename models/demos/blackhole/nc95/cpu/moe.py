@@ -38,6 +38,7 @@ NUM_EXPERTS = 512
 CARD_EXPERTS = 256
 EXPERT_BYTES = 768 * 4096 // 1024 * 576  # one matrix of one expert in bfp4_b tiles: 1,769,472
 DTYPE_BFLOAT4_B = 4
+BANKED_RUN = EXPERT_BYTES // 8  # 221,184: one expert's run per bank of an N16 banked image (w1 and w2)
 DEFAULT_CALLER_IDLE_ROWS = 10
 MAX_ROWS = 128
 _DT_F32, _DT_BF16, _DT_I16, _DT_I32, _DT_I64, _DT_U16 = range(6)
@@ -83,6 +84,8 @@ def _lib() -> ctypes.CDLL:
         lib.nc95_set_spans.argtypes = [i, i]
         lib.nc95_set_layer_layout.argtypes = [vp, i, i]
         lib.nc95_set_layer_layout.restype = i
+        lib.nc95_set_layer_layout2.argtypes = [vp, i, i, u64]
+        lib.nc95_set_layer_layout2.restype = i
         lib.nc95_max_rows.restype = i
         lib.nc95_expert_bytes.restype = u64
         if lib.nc95_default_caller_idle_rows() != DEFAULT_CALLER_IDLE_ROWS:
@@ -171,6 +174,8 @@ class Nc95CpuMoE:
         share_mappings: map each file once (default). False maps it once per layer key (benchmarks: virtual layers).
         unit_major: read the CPU cache (``cpu_cache.py``: the same bytes, each kernel unit's tiles contiguous; N37:
             ~16 % faster per call than the device cache's TILE order) from ``cache_dir`` instead of the device cache.
+        banked: read the N38 banked host images (``tt/banked_host``: ``<cache_dir>/<layer>.moe.<w1|w2>.c<card>.banked``,
+            one file per card and matrix, the expert cache's upload and stream source) from ``cache_dir`` (layout 2).
     """
 
     def __init__(
@@ -185,6 +190,7 @@ class Nc95CpuMoE:
         resolver: Callable[[object], tuple[Path, Path]] | None = None,
         share_mappings: bool = True,
         unit_major: bool = False,
+        banked: bool = False,
     ):
         self._lib = _lib()
         self.layers = tuple(layers)
@@ -193,6 +199,8 @@ class Nc95CpuMoE:
         self._create(threads, pin, spin_us)
         self._slot = {layer: i for i, layer in enumerate(self.layers)}
         self._maps: dict[object, tuple[int, int]] = {}
+        if unit_major and banked:
+            raise ValueError("unit_major and banked are exclusive")
         if unit_major:
             from models.demos.blackhole.nc95.cpu.cpu_cache import cpu_layer_files
 
@@ -201,6 +209,13 @@ class Nc95CpuMoE:
             resolve = resolver or (lambda layer: layer_files(cache_dir, layer))
         try:
             regions = []
+            if banked:
+                for layer in self.layers:
+                    regions += self._map_banked(cache_dir, layer, resolver(layer) if resolver else layer, share_mappings)
+                self.layers_banked = True
+                if populate:
+                    self._populate(regions)
+                return
             for layer in self.layers:
                 w1p, w2p = resolve(layer)
                 ptrs = {}
@@ -223,6 +238,34 @@ class Nc95CpuMoE:
         except BaseException:
             self.close()
             raise
+
+    def _map_banked(self, root, layer, name, share_mappings: bool) -> list[tuple[int, int]]:
+        """Map layer ``name``'s four banked images (w1 / w2 x card) as layer key ``layer`` (layout 2): expert e's
+        pointer is its run in bank 0 of card e // 256's image (``banked_host.expert_runs``: offset (e % 256) * 221,184).
+        With ``banked``, a ``resolver`` maps a layer key to the image name (benchmarks: virtual layers)."""
+        from models.demos.blackhole.nc95.tt import banked_host as BH
+
+        regions, ptrs, bank = [], {}, None
+        for kind in ("w1", "w2"):
+            lay = BH.matrix_layout(kind)
+            run = lay.U // BH.BANKS * lay.unit_bytes
+            if run != BANKED_RUN or lay.bank_bytes != CARD_EXPERTS * BANKED_RUN:
+                raise CacheFormatError(f"banked {kind}: run {run}, bank {lay.bank_bytes} (expected {BANKED_RUN} per expert)")
+            bases = []
+            for card in range(NUM_EXPERTS // CARD_EXPERTS):
+                path = BH.image_path(root, f"{name}.moe.{kind}", card)
+                if Path(path).stat().st_size != lay.image_bytes:
+                    raise CacheFormatError(f"{path}: {Path(path).stat().st_size} bytes, expected {lay.image_bytes}")
+                base, _ = self._map(path, layer if not share_mappings else None)
+                bases.append(base)
+                regions.append((base, lay.image_bytes))
+            ptrs[kind] = [bases[e // CARD_EXPERTS] + (e % CARD_EXPERTS) * BANKED_RUN for e in range(NUM_EXPERTS)]
+            bank = lay.bank_bytes
+        slot = self._slot[layer]
+        self._set_layer(slot, ptrs["w1"], ptrs["w2"])
+        if self._lib.nc95_set_layer_layout2(self._handle, slot, 2, bank):
+            raise RuntimeError(self._lib.nc95_last_error().decode())
+        return regions
 
     def _create(self, threads, pin, spin_us) -> None:
         self._lock = threading.Lock()
@@ -326,11 +369,12 @@ class Nc95CpuMoE:
         Process-wide; bitwise the same for any setting."""
         self._lib.nc95_set_spans(int(w1_span), int(w2_span))
 
-    def set_layer_layout(self, layer, layout: int) -> None:
+    def set_layer_layout(self, layer, layout: int, bank_bytes: int = 0) -> None:
         """Tile order of ``layer``'s expert pointers: 0 = the device cache's row-major TILE order (default), 1 =
-        unit-major (``reference.to_unit_major``: each kernel unit's tiles contiguous). Same bits either way."""
+        unit-major (``reference.to_unit_major``: each kernel unit's tiles contiguous), 2 = banked (``bank_bytes`` between
+        banks; ``tt/banked_host``). Same bits in every layout."""
         with self._lock:
-            if self._lib.nc95_set_layer_layout(self._live_handle(), self._slot[layer], int(layout)):
+            if self._lib.nc95_set_layer_layout2(self._live_handle(), self._slot[layer], int(layout), int(bank_bytes)):
                 raise RuntimeError(self._lib.nc95_last_error().decode())
 
     def set_layer_mask(self, layer, experts: Iterable[int] | None) -> None:

@@ -73,6 +73,8 @@ constexpr int KQ = HT / QUARTERS;                                    // 32 w2 k 
 constexpr int W1_GROUPS = HT / 4;                                    // 32 groups of 4 h tiles
 constexpr int W1_GROUPS_Q = W1_GROUPS / QUARTERS;                    // 8 per quarter
 constexpr int W2_GROUPS = LT / 4;                                    // 6 groups of 4 output tiles
+constexpr int BANKS = 8;                                             // N16 banked layout (layout 2)
+constexpr uint64_t BANK_RUN = uint64_t(LT) * HT * TILE_BYTES / BANKS;  // 221,184: one expert's run per bank (w1 and w2)
 constexpr int SUM_BLOCK = 8;  // k tiles per register accumulation block (then added to the group total)
 constexpr int MAX_ROW_BLOCK = 12;
 constexpr float CLAMP = 16.0f;
@@ -110,14 +112,39 @@ inline __m512 load16(const uint16_t* p) {
 
 // Tiles [j0, j0 + JT) of one 4-tile run (one k tile `kt`) into acc[tile - j0][half][row], NR rows. Every accumulator
 // receives its FMAs in the same order whatever JT and NR are (rows are bitwise independent of the blocking).
-template <int JT, int NR, typename XT>
-inline void tile_part(const uint8_t* rowp, const XT* const* x, int kt, int j0, __m512 (&acc)[JT][2][NR], __m512i ctrl,
+// Tile addressing of one span (N38 S4): tile (k step t, column j). RunAddr: RW consecutive tiles per k step (layouts 0
+// and 1, one run at p0 + t * stride); ColAddr: one pointer per column, its k tiles consecutive (layout 2, banked).
+struct RunAddr {
+    const uint8_t* p0;
+    uint64_t stride;
+    const uint8_t* tile(int t, int j) const { return p0 + uint64_t(t) * stride + uint64_t(j) * TILE_BYTES; }
+    template <int RW>
+    void prefetch(int t) const {
+        const uint8_t* p = p0 + uint64_t(t) * stride;
+        for (int i = 0; i < RW * TILE_BYTES; i += 64) _mm_prefetch(reinterpret_cast<const char*>(p + i), _MM_HINT_T0);
+    }
+};
+
+template <int RW>
+struct ColAddr {
+    const uint8_t* col[RW];
+    const uint8_t* tile(int t, int j) const { return col[j] + uint64_t(t) * TILE_BYTES; }
+    template <int RW2>
+    void prefetch(int t) const {
+        for (int j = 0; j < RW; ++j)
+            for (int i = 0; i < TILE_BYTES; i += 64)
+                _mm_prefetch(reinterpret_cast<const char*>(col[j] + uint64_t(t) * TILE_BYTES + i), _MM_HINT_T0);
+    }
+};
+
+template <int JT, int NR, typename XT, typename A>
+inline void tile_part(const A& ad, int t_, const XT* const* x, int kt, int j0, __m512 (&acc)[JT][2][NR], __m512i ctrl,
                       __m512 lut) {
     alignas(64) float a[NR][JT][64];
     const int k0 = kt * 32;
 #pragma GCC unroll 4
     for (int jj = 0; jj < JT; ++jj) {
-        const uint8_t* t = rowp + (j0 + jj) * TILE_BYTES;
+        const uint8_t* t = ad.tile(t_, j0 + jj);
 #pragma GCC unroll 4
         for (int f = 0; f < 4; ++f) {
             const __m512 sc = face_scales(t + 16 * f);
@@ -135,7 +162,7 @@ inline void tile_part(const uint8_t* rowp, const XT* const* x, int kt, int j0, _
 #pragma GCC unroll 2
                 for (int h = 0; h < 2; ++h) {
                     const int fr = 16 * (2 * fp + h) + i;
-                    const __m512 w = decode_face_row(rowp + (j0 + jj) * TILE_BYTES + 64 + 8 * fr, ctrl, lut);
+                    const __m512 w = decode_face_row(ad.tile(t_, j0 + jj) + 64 + 8 * fr, ctrl, lut);
 #pragma GCC unroll 16
                     for (int r = 0; r < NR; ++r)
                         acc[jj][h][r] = _mm512_fmadd_ps(w, _mm512_set1_ps(a[r][jj][fr]), acc[jj][h][r]);
@@ -153,15 +180,12 @@ std::atomic<int> g_row_block{MAX_ROW_BLOCK};
 // SUM_BLOCK k tiles accumulate from zero in registers (JT tiles per pass; passes after the first read the block from
 // L1/L2) and are added to the total in block order. Every accumulator's FMA chain and block order is independent of
 // RW, JT and NR, so the results are bitwise independent of how columns and rows are spanned and blocked.
-template <int RW, int JT, int NR, typename XT>
-void run_group(const uint8_t* p0, uint64_t stride, int nk, int kt0, const XT* const* x, __m512 (&total)[RW][2][NR]) {
+template <int RW, int JT, int NR, typename XT, typename A>
+void run_group(const A& ad, int nk, int kt0, const XT* const* x, __m512 (&total)[RW][2][NR]) {
     const __m512i ctrl = nibble_ctrl();
     const __m512 lut = _mm512_load_ps(kCodeLut);
     const int pf = g_prefetch_rows.load(std::memory_order_relaxed);
-    auto prefetch = [&](int t) {
-        const uint8_t* p = p0 + t * stride;
-        for (int i = 0; i < RW * TILE_BYTES; i += 64) _mm_prefetch(reinterpret_cast<const char*>(p + i), _MM_HINT_T0);
-    };
+    auto prefetch = [&](int t) { ad.template prefetch<RW>(t); };
     for (int t = 0; t < pf && t < nk; ++t) prefetch(t);
     for (int b0 = 0; b0 < nk; b0 += SUM_BLOCK) {
         const int nb = std::min(SUM_BLOCK, nk - b0);
@@ -173,7 +197,7 @@ void run_group(const uint8_t* p0, uint64_t stride, int nk, int kt0, const XT* co
             for (int i = 0; i < nb; ++i) {
                 const int t = b0 + i;
                 if (j0 == 0 && pf > 0 && t + pf < nk) prefetch(t + pf);
-                tile_part<JT, NR, XT>(p0 + t * stride, x, kt0 + t, j0, acc, ctrl, lut);
+                tile_part<JT, NR, XT>(ad, t, x, kt0 + t, j0, acc, ctrl, lut);
             }
             for (int j = 0; j < JT; ++j)
                 for (int h = 0; h < 2; ++h)
@@ -420,7 +444,11 @@ struct LayerSlot {
     const uint8_t* w2[NUM_EXPERTS] = {};
     // N37 layout: 0 = the device cache's row-major TILE order; 1 = unit-major (CPU copy): w1 group g's 24 x 4 tiles
     // contiguous ([g][kt][4 tiles]), w2 (quarter q, group c)'s 32 x 4 tiles contiguous ([q][c][kt][4 tiles]).
+    // 2 = N16 banked (N38 S4, tt/banked_host: the full-layer host image of a card, banks concatenated): an expert
+    // pointer is its run in bank 0; bank b's run is bank_bytes further per bank. w1 h column n = unit n (24 k tiles) in
+    // bank n % 8 at unit n / 8 of the run; w2 (output column j, quarter q) = unit 4 j + q (32 k tiles), same rule.
     int layout = 0;
+    uint64_t bank_bytes = 0;
     bool masked = false;  // q38fn M5 C1 layer mask: experts computed elsewhere (the device's cache slots)
     uint8_t cached[NUM_EXPERTS] = {};
 };
@@ -504,11 +532,19 @@ struct Engine {
     template <int S, int NR, typename XT>
     void w1_span_rows(const uint8_t* wb, int g, const XT* const* x, uint16_t* const* h) {
         alignas(64) __m512 total[4 * S][2][NR];
-        if (layer->layout == 1)
-            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(wb + uint64_t(g) * LT * 4 * TILE_BYTES, 4 * TILE_BYTES, LT, 0, x,
-                                                         total);
+        if (layer->layout == 2) {  // banked: h column n in bank n % 8, unit n / 8 (24 k tiles each)
+            ColAddr<4 * S> ad;
+            for (int j = 0; j < 4 * S; ++j) {
+                const int n = g * 4 + j;
+                ad.col[j] = wb + uint64_t(n % BANKS) * layer->bank_bytes + uint64_t(n / BANKS) * LT * TILE_BYTES;
+            }
+            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(ad, LT, 0, x, total);
+        } else if (layer->layout == 1)
+            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(RunAddr{wb + uint64_t(g) * LT * 4 * TILE_BYTES, 4 * TILE_BYTES},
+                                                         LT, 0, x, total);
         else
-            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(wb + uint64_t(g) * 4 * TILE_BYTES, W1_ROW, LT, 0, x, total);
+            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(RunAddr{wb + uint64_t(g) * 4 * TILE_BYTES, W1_ROW}, LT, 0, x,
+                                                         total);
         for (int r = 0; r < NR; ++r)
             for (int j = 0; j < 4 * S; ++j)
                 for (int hh = 0; hh < 2; ++hh) store_bf16x16(h[r] + (g * 4 + j) * 32 + 16 * hh, act16(total[j][hh][r]));
@@ -573,12 +609,19 @@ struct Engine {
     template <int S, int NR>
     void w2_span_rows(const uint8_t* wb, int q, int c, const uint16_t* const* x, float* const* y) {
         alignas(64) __m512 total[4 * S][2][NR];
-        if (layer->layout == 1)
+        if (layer->layout == 2) {  // banked: (output column j, quarter q) = unit u = 4 j + q in bank u % 8, unit u / 8
+            ColAddr<4 * S> ad;
+            for (int jj = 0; jj < 4 * S; ++jj) {
+                const int u = (c * 4 + jj) * QUARTERS + q;
+                ad.col[jj] = wb + uint64_t(u % BANKS) * layer->bank_bytes + uint64_t(u / BANKS) * KQ * TILE_BYTES;
+            }
+            run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(ad, KQ, q * KQ, x, total);
+        } else if (layer->layout == 1)
             run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
-                wb + uint64_t(q * W2_GROUPS + c) * KQ * 4 * TILE_BYTES, 4 * TILE_BYTES, KQ, q * KQ, x, total);
+                RunAddr{wb + uint64_t(q * W2_GROUPS + c) * KQ * 4 * TILE_BYTES, 4 * TILE_BYTES}, KQ, q * KQ, x, total);
         else
             run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
-                wb + uint64_t(q) * KQ * W2_ROW + uint64_t(c) * 4 * TILE_BYTES, W2_ROW, KQ, q * KQ, x, total);
+                RunAddr{wb + uint64_t(q) * KQ * W2_ROW + uint64_t(c) * 4 * TILE_BYTES, W2_ROW}, KQ, q * KQ, x, total);
         for (int r = 0; r < NR; ++r)
             for (int j = 0; j < 4 * S; ++j)
                 for (int hh = 0; hh < 2; ++hh) _mm512_storeu_ps(y[r] + (c * 4 + j) * 32 + 16 * hh, total[j][hh][r]);
@@ -945,15 +988,29 @@ int nc95_set_layer(void* h, int slot, const uint8_t* const* w1, const uint8_t* c
     return 0;
 }
 
-// Tile order of a layer slot's expert pointers: 0 = device row-major TILE order (default), 1 = unit-major.
-int nc95_set_layer_layout(void* h, int slot, int layout) {
+// Tile order of a layer slot's expert pointers: 0 = device row-major TILE order (default), 1 = unit-major, 2 = banked
+// (bank_bytes: the byte distance between consecutive banks of the image; a multiple of the 221,184-byte expert run).
+int nc95_set_layer_layout2(void* h, int slot, int layout, uint64_t bank_bytes) {
     auto* eng = static_cast<Engine*>(h);
-    if (slot < 0 || size_t(slot) >= eng->layers.size() || (layout != 0 && layout != 1)) {
+    if (slot < 0 || size_t(slot) >= eng->layers.size() || layout < 0 || layout > 2) {
         g_last_error = "layer slot or layout out of range";
         return -1;
     }
+    if (layout == 2 && (bank_bytes == 0 || bank_bytes % BANK_RUN != 0)) {
+        g_last_error = "banked layout: bank_bytes must be a positive multiple of " + std::to_string(BANK_RUN);
+        return -1;
+    }
     eng->layers[size_t(slot)].layout = layout;
+    eng->layers[size_t(slot)].bank_bytes = layout == 2 ? bank_bytes : 0;
     return 0;
+}
+
+int nc95_set_layer_layout(void* h, int slot, int layout) {
+    if (layout == 2) {
+        g_last_error = "layout 2 needs nc95_set_layer_layout2 (bank_bytes)";
+        return -1;
+    }
+    return nc95_set_layer_layout2(h, slot, layout, 0);
 }
 
 int nc95_set_layer_mask(void* h, int slot, const uint8_t* mask) {

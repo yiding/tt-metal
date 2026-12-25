@@ -464,6 +464,7 @@ def _path_with_manager(monkeypatch, log, last=9):
         dropped_misses=0,
     )
     path.manager = mgr
+    path.cpu, path.cpu_calls, path.cpu_pairs, path.cpu_ns = None, 0, 0, 0
     path.rows = {}
     monkeypatch.setattr(path, "buffers", lambda T: SimpleNamespace(record="rec"), raising=False)
     return path, mgr
@@ -515,6 +516,60 @@ def test_compute_observes_closes_and_defers_the_tail_at_the_last_layer(monkeypat
     assert log[-1] == ("routed_done", 9) and ("pass_tail",) not in log and len(rp._deferred) == 1
     rp.flush_deferred()
     assert log[-1] == ("pass_tail",)
+
+
+def test_compute_sums_the_misses_on_the_cpu_in_one_call(monkeypatch):
+    """S4: a cut with misses makes one CPU call with the record's global ids, slot weights and lat and the host's miss
+    mask (both cards), and returns its sum for host_lat; no misses: no call, None (host_lat zeros)."""
+    from models.demos.blackhole.nc95.tt import segments as SG
+    from models.demos.blackhole.nc95.tt.fused import moe_route
+
+    log, calls = [], []
+    path, mgr = _path_with_manager(monkeypatch, log)
+    T = 3
+    ids = torch.arange(T * 10, dtype=torch.int32) * 17 % 512
+    ws = torch.linspace(0.1, 0.4, T * 10)
+    lat = torch.randn(T, 768).to(torch.bfloat16)
+    words = torch.zeros(moe_route.record_words(T, 10, 768), dtype=torch.int32)
+    words[: T * 10] = ids
+    words[T * 10 : 2 * T * 10] = ws.view(torch.int32)
+    words[2 * T * 10 : 2 * T * 10 + T * 384] = lat.reshape(-1).view(torch.int32)
+    missing = {17, 34, 340}
+    mgr.misses = lambda l, x: np.isin(np.asarray(x), list(missing))
+
+    class Cpu:
+        def routed(self, layer, lat_, ids_, ws_, miss=None):
+            calls.append((layer, lat_.clone(), ids_.clone(), ws_.clone(), miss.clone()))
+            return torch.full((lat_.shape[0], 768), 2.0)
+
+    path.cpu = Cpu()
+    rp = SG.SegmentReplayer(object())
+    out = path.compute(SimpleNamespace(layer=7, rows=T), words, rp)
+    assert len(calls) == 1 and torch.equal(out, torch.full((T, 768), 2.0))
+    layer, lat_, ids_, ws_, miss = calls[0]
+    assert layer == 7 and torch.equal(lat_, lat) and torch.equal(ids_, ids.reshape(T, 10).long())
+    assert torch.equal(ws_, ws.reshape(T, 10))
+    assert torch.equal(miss, torch.from_numpy(np.isin(ids.reshape(T, 10).numpy(), list(missing))))
+    assert path.cpu_calls == 1 and path.cpu_pairs == int(miss.sum()) == 3 and mgr.dropped_misses == 0
+    missing.clear()
+    assert path.compute(SimpleNamespace(layer=7, rows=T), words, rp) is None and len(calls) == 1
+
+
+def test_replayer_wakes_the_cpu_before_each_expert_cut():
+    """S4 (q38fn wake): the replayer calls ``wake`` as it enqueues a segment that ends at an expert cut, before the
+    cut's read; none for a trace without cuts."""
+    from models.demos.blackhole.nc95.tt import segments as SG
+
+    log = []
+    rp = SG.SegmentReplayer(object())
+    rp.wake = lambda: log.append("wake")
+    rp._enqueue = lambda tid: log.append(("enq", tid))
+    rp.service = lambda cut, read_cq_id=None: log.append(("svc", cut.layer))
+    cuts = [SG.SegmentCut(SG.EXPERT, "a", layer=3, rows=1, port=None),
+            SG.SegmentCut(SG.EXPERT, "b", layer=5, rows=1, port=None)]
+    trace = SimpleNamespace(trace_ids=[10, 11, 12], cuts=cuts, label="t")
+    assert rp._run(trace, 0) == 3
+    assert log == [("enq", 10), "wake", ("svc", 3), ("enq", 11), "wake", ("svc", 5), ("enq", 12)]
 
 
 def test_cache_path_hands_the_slot_weights_and_the_prompt():

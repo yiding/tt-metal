@@ -259,6 +259,8 @@ class SegmentReplayer:
         # M5 C6: called by :meth:`pass_tail` (the pass driver, once a pass's last device work is enqueued and before its
         # final readback): the expert cache's tail
         self.tail_hooks: list[Callable[[], None]] = []
+        # N38 S4 (q38fn ``wake``): restarts the CPU MoE workers' spin as a segment that ends at an expert cut goes in
+        self.wake: Callable[[], None] | None = None
         self._depth = 0
 
     def run(self, trace: SegmentedTrace, start: int = 0) -> int:
@@ -317,6 +319,8 @@ class SegmentReplayer:
                 return index
             if cut.kind != EXPERT:
                 raise SegmentError(f"segmented trace {trace.label!r}: {cut.label!r} ({cut.kind}) without its read")
+            if self.wake is not None:
+                self.wake()
             resume = trace.cuts[index] if index < len(trace.cuts) else None
             if resume is None or resume.kind != RESUME:
                 self.service(cut)

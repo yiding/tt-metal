@@ -564,25 +564,44 @@ def test_eager_cut_is_serviced_at_once_and_a_captured_cut_splits(fake_ttnn, monk
     assert not any(e[0] in ("read", "write") for e in log)
 
 
-def test_cache_path_refuses_buffers_first_allocated_inside_a_capture(fake_ttnn) -> None:
+def test_cache_path_never_allocates_buffers_on_first_use(fake_ttnn) -> None:
+    """Every row count's buffers exist from the open (coordinator 12-25: nothing persistent on first use): an unknown
+    row count fails, inside a capture or not."""
     from models.demos.blackhole.nc95.tt import cache_path as CP
 
     path = CP.CachePath.__new__(CP.CachePath)
     path.recorder = SG.SegmentRecorder(object())
     path.rows = {1: "buffers"}
+    assert path.buffers(1) == "buffers"
+    with pytest.raises(SG.SegmentError, match="allocated at open"):
+        path.buffers(5)
     with path.recorder.capture("step"):
         assert path.buffers(1) == "buffers"
-        with pytest.raises(SG.SegmentError, match="before the capture"):
+        with pytest.raises(SG.SegmentError, match="allocated at open"):
             path.buffers(5)
+    assert CP.ROW_COUNTS == tuple(range(1, 17)) and set(CP.decode_rows(4)) <= set(CP.ROW_COUNTS)
 
 
-def test_cache_path_without_the_cpu_needs_the_no_cpu_switch() -> None:
-    """Until the CPU MoE (S4) the cache drops its misses: only the probe or NC95_EXPERT_CACHE_NO_CPU=1 open."""
+def test_cache_path_opens_the_cpu_moe_on_the_banked_images(monkeypatch) -> None:
+    """S4 (replaces S3's "no CPU yet" refusal): the cache opens one ``Nc95CpuMoE`` over the banked host images, keyed by
+    the cached ordinal and resolved to the layer's image name; NC95_EXPERT_CACHE_CPU_THREADS sets its workers."""
+    from models.demos.blackhole.nc95.cpu import moe as cpu_moe
     from models.demos.blackhole.nc95.tt import cache_path as CP
 
-    cfg = EC.config_from_env({"NC95_EXPERT_CACHE": "on"})
-    with pytest.raises(NotImplementedError, match="NO_CPU"):
-        CP.CachePath(SimpleNamespace(tp=2, lanes=1), cfg)
+    seen = {}
+
+    class Fake:
+        def __init__(self, root, layers, threads=None, resolver=None, banked=False, **kw):
+            seen.update(root=root, layers=list(layers), threads=threads, names=[resolver(l) for l in layers],
+                        banked=banked)
+
+    monkeypatch.setattr(cpu_moe, "Nc95CpuMoE", Fake)
+    monkeypatch.setenv(CP.CPU_THREADS_ENV, "20")
+    CP.open_cpu("/imgs", {14: "L39.moe", 9: "L25.moe"})
+    assert seen == {"root": "/imgs", "layers": [9, 14], "threads": 20, "names": ["L25", "L39"], "banked": True}
+    monkeypatch.delenv(CP.CPU_THREADS_ENV)
+    CP.open_cpu("/imgs", {9: "L25.moe"})
+    assert seen["threads"] is None
 
 
 def test_mesh_opens_two_queues_only_with_the_cache_on(monkeypatch) -> None:

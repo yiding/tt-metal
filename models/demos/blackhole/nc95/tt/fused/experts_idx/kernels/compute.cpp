@@ -27,6 +27,7 @@
 #include "../../kernels/gdp_rows.h"
 #include "../../resid/kernels/resid_sfpu.h"
 #include "cbs.h"
+#include "xidx_zone.h"
 
 using namespace ckernel;
 using namespace xidx;
@@ -49,6 +50,7 @@ ALWI void copy_in(uint32_t cb, uint32_t tile, uint32_t dst) {
 }  // namespace
 
 void kernel_main() {
+    XZONE("x-cp-all")
     const uint32_t is_a = get_arg_val<uint32_t>(0);
     const uint32_t nA = get_arg_val<uint32_t>(1);
     const uint32_t q = get_arg_val<uint32_t>(2);
@@ -61,7 +63,7 @@ void kernel_main() {
         CircularBuffer(cb_lat).wait_front(LT);
         for (uint32_t c = 0; c < nA; ++c) {
             for (uint32_t v = 0; v < nu; ++v) {  // one h tile per group: row t = lat row t @ w1[e]
-                CircularBuffer(cb_w1).wait_front(LT);
+                XZ_IF(c == 0, "x-cp-w1w", CircularBuffer(cb_w1).wait_front(LT);)
                 CircularBuffer(cb_hs).reserve_back(1);
                 tile_regs_acquire();
                 reconfig_data_format<SrcOrder::Reverse>(cb_lat, cb_w1);
@@ -77,7 +79,10 @@ void kernel_main() {
                 CircularBuffer(cb_hs).push_back(1);
                 CircularBuffer(cb_w1).pop_front(LT);
             }
+            XZB("x-cp-hcw")
             CircularBuffer(cb_hc).wait_front(CT);
+            XZE
+            XZB("x-cp-relu")
             CircularBuffer(cb_hr).reserve_back(CT);
             for (uint32_t g = 0; g < CT; ++g) {
                 tile_regs_acquire();
@@ -100,6 +105,7 @@ void kernel_main() {
                 pack_tile(0, cb_hr);
                 tile_regs_release();
             }
+            XZE
             CircularBuffer(cb_hr).push_back(CT);
             CircularBuffer(cb_hc).pop_front(CT);
         }
@@ -107,12 +113,16 @@ void kernel_main() {
     }
 
     // B role
+    XZB("x-cp-hw")
     CircularBuffer(cb_h).wait_front(KQ * CT);
+    XZE
     // per group: its w2 quarter once; one o tile per compact h tile its slots fall in (slots ascending in a group)
     for (uint32_t u = 0; u < nu; ++u) {
         const uint32_t i1 = read_tile_value(cb_ctl, 0, 2 + nv + u + 1);
         uint32_t i = read_tile_value(cb_ctl, 0, 2 + nv + u);
+        XZB("x-cp-w2w")
         CircularBuffer(cb_w2).wait_front(KQ);
+        XZE
         while (i < i1) {
             const uint32_t g = read_tile_value(cb_ctl, 0, 2 + i) >> 5;
             while (i < i1 && (read_tile_value(cb_ctl, 0, 2 + i) >> 5) == g) {
@@ -134,8 +144,10 @@ void kernel_main() {
         }
         CircularBuffer(cb_w2).pop_front(KQ);
     }
+    XZB("x-cp-pw")
     CircularBuffer(cb_w).wait_front(KK);
     CircularBuffer(cb_p).wait_front(KK);
+    XZE
     const uint32_t out = q == 0 ? cb_out : cb_part;
     CircularBuffer(out).reserve_back(1);
     tile_regs_acquire();
@@ -151,7 +163,9 @@ void kernel_main() {
         }
     }
     if (q == 0 && Q > 1) {
+        XZB("x-cp-rcvw")
         CircularBuffer(cb_rcv).wait_front(Q - 1);
+        XZE
         for (uint32_t p = 0; p < Q - 1; ++p) {
             copy_in(cb_rcv, p, 1);
             add_binary_tile_init();

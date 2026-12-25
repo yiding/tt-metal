@@ -16,6 +16,7 @@
 #include "api/core_local_mem.h"
 #include "cbs.h"
 #include "../../xlayout/kernels/xlayout.h"
+#include "xidx_zone.h"
 
 using namespace xidx;
 
@@ -42,6 +43,7 @@ static_assert(ids_bytes <= map_offset, "ids page");
 }  // namespace
 
 void kernel_main() {
+    XZONE("x-rd-all")
     uint32_t a = 0;
     const uint32_t lat_addr = get_arg_val<uint32_t>(a++);
     const uint32_t w1_addr = get_arg_val<uint32_t>(a++);
@@ -72,11 +74,13 @@ void kernel_main() {
     CircularBuffer(cb_wsraw).reserve_back(WST);
     const uint32_t meta = CircularBuffer(cb_meta).get_write_ptr();
     const uint32_t wsl = CircularBuffer(cb_wsraw).get_write_ptr();
+    XZB("x-rd-ids")
     noc_async_read(IDS.get_noc_addr(0), meta, ids_bytes);
     for (uint32_t i = 0; i < WST; ++i) {
         noc_async_read(WS.get_noc_addr(i), wsl + i * fp32_tile_bytes, fp32_tile_bytes);
     }
     noc_async_read_barrier();
+    XZE
     CoreLocalMem<volatile uint16_t> ids(meta);
     CoreLocalMem<volatile uint32_t> wsr(wsl);
     // N20: group the valid slots by expert (first-appearance order, slots ascending within a group): each group's
@@ -88,6 +92,7 @@ void kernel_main() {
     uint8_t cnt[max_slots + 1];
     CoreLocalMem<volatile uint8_t> gmap(meta + map_offset);
     uint32_t nv = 0, nu = 0;
+    XZB("x-rd-group")
     for (uint32_t s = 0; s < S; ++s) {
         if (wsr[(s >> 5) * 1024 + row_elem(s & 31, 0)] != 0) {
             const uint32_t e = ids[s];
@@ -112,6 +117,7 @@ void kernel_main() {
             ++nv;
         }
     }
+    XZE
     CircularBuffer(cb_ctl).reserve_back(1);
     CoreLocalMem<volatile uint32_t> ctl(CircularBuffer(cb_ctl).get_write_ptr());
     ctl[0] = nv;
@@ -134,6 +140,7 @@ void kernel_main() {
     // W_j: row t = ws[t*KK + j] on every column (rows >= T unused)
     CircularBuffer(cb_w).reserve_back(KK);
     {
+        XZONE("x-rd-wfill")
         CoreLocalMem<volatile uint32_t> w(CircularBuffer(cb_w).get_write_ptr());
         for (uint32_t j = 0; j < KK; ++j) {
             for (uint32_t t = 0; t < T; ++t) {
@@ -153,18 +160,26 @@ void kernel_main() {
     if (is_a) {
         CircularBuffer(cb_lat).reserve_back(LT);
         const uint32_t l1 = CircularBuffer(cb_lat).get_write_ptr();
+        XZB("x-rd-lat")
         for (uint32_t k = 0; k < LT; ++k) {
             for (uint32_t f = 0; f < 2; ++f) {
                 noc_async_read(LAT.get_noc_addr(k, f * 512), l1 + k * bf16_tile_bytes + f * 512, lat_face_bytes);
             }
         }
         noc_async_read_barrier();
+        XZE
         CircularBuffer(cb_lat).push_back(LT);
         for (uint32_t c = 0; c < nA; ++c) {
+#if defined(XIDX_SWEEP)
+            const uint32_t n = n0 + (c + ((n0 / nA) >> 2)) % nA;  // XI1: A cores 4..7 mod 8 start at their 2nd column
+#else
             const uint32_t n = n0 + c;
+#endif
+            XZB("x-rd-w1c")
             for (uint32_t v = 0; v < nu; ++v) {
                 CircularBuffer(cb_w1).reserve_back(LT);
                 const uint32_t wl = CircularBuffer(cb_w1).get_write_ptr();
+                XZ_IF_BEGIN
                 if constexpr (banked) {
                     const auto u = xlayout::unit_of<LT, HT, 1, 1>(ge[v], n, 0, bfp4_tile_bytes);
                     noc_async_read(get_noc_addr_from_bank_id<true>(u.bank, w1_addr + u.offset), wl, LT * bfp4_tile_bytes);
@@ -175,8 +190,10 @@ void kernel_main() {
                     }
                 }
                 noc_async_read_barrier();
+                XZ_IF_END(c == 0, "x-rd-w1")
                 CircularBuffer(cb_w1).push_back(LT);
             }
+            XZE
         }
     }
 
@@ -184,6 +201,7 @@ void kernel_main() {
     for (uint32_t v = 0; v < nu; ++v) {
         CircularBuffer(cb_w2).reserve_back(KQ);
         const uint32_t wl = CircularBuffer(cb_w2).get_write_ptr();
+        XZB("x-rd-w2")
         if constexpr (banked) {
             const auto u = xlayout::unit_of<HT, LT, 1, Q>(ge[v], m, q, bfp4_tile_bytes);
             noc_async_read(get_noc_addr_from_bank_id<true>(u.bank, w2_addr + u.offset), wl, KQ * bfp4_tile_bytes);
@@ -194,12 +212,15 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
+        XZE
         CircularBuffer(cb_w2).push_back(KQ);
     }
     if (q == 0 && Q > 1) {
         CircularBuffer(cb_rcv).reserve_back(Q - 1);
         volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p));
+        XZB("x-rd-pwait")
         noc_semaphore_wait(sp, Q - 1);
+        XZE
         noc_semaphore_set(sp, 0);
         CircularBuffer(cb_rcv).push_back(Q - 1);
     }

@@ -36,6 +36,8 @@ Checked (bitwise; ids and every lane-0 row the decode wrote):
     /data/tools/tt-hw -n nc95-n38-copy hwguard.sh 1800 env NC95_KV_PAGED=1 NC95_KV_POOL_TOKENS=65536 \\
         NC95_VLLM_PREFIX_CACHE=strict python models/demos/blackhole/nc95/tools/n38_copy_check.py \\
         --prompts .../nc95-dp11/prompts.json --out c.json
+--no-pool (coordinator 12-25): the pool-off server shape (flat per-lane caches, --lanes 2, NC95_KV_PAGED unset), where
+the copy mode is active without a switch at --max-num-seqs 2.
 Exit 0 pass, 3 fail.
 """
 
@@ -86,6 +88,8 @@ def kv_digest(ops, lane: int, rows: int) -> dict:
 
     img = ops.save_kv(lane, rows)
     pl = img.tensors
+    if not hasattr(pl, "chunks"):
+        raise RuntimeError("the KV image is v1 whole tensors (no N48 row staging on this open): rows not comparable")
     out = {"rows": int(img.rows), "chunk": int(pl.chunk), "kv": [], "small": [_digest(t) for t in pl.small],
            "drafter_last": None}
     for kv_h, ik_h, lo, n in pl.chunks:
@@ -247,6 +251,28 @@ def compare(res: dict, mode: str) -> dict:
     return chk
 
 
+def open_flat(a):
+    """the server's pool-off shape (NC95_KV_PAGED unset: flat per-lane caches, at most FLAT_MAX_LANES lanes): mesh +
+    NC95Device(lanes, max_ctx for --max-ctx) + NC95DeviceBackend, as n38_target_run.open_target without the pool.
+    Returns (mesh, m, be, info)."""
+    from models.demos.blackhole.nc95.tools import n38_target_run as TR
+    from models.demos.blackhole.nc95.tools import nc95_vllm as V
+    from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
+    from models.demos.blackhole.nc95.tt import model as M
+    from models.demos.blackhole.nc95.tt import runtime as R
+
+    if core.kv_paged():
+        raise RuntimeError("--no-pool with NC95_KV_PAGED=1: unset it for the flat (pool-off) caches")
+    t0 = time.time()
+    mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
+    lane_rows = core.max_ctx_for(a.max_ctx, a.lanes)
+    m = M.NC95Device(mesh, max_ctx=lane_rows, lanes=a.lanes, load_mtp=True, paged_shared_blocks=None)
+    be = V.NC95DeviceBackend(m, a.lanes, a.depth, True, grammar=a.grammar)
+    info = {"lane_rows": lane_rows, "pool": None, "seg": be.seg, "packed": bool(getattr(be, "packed", False)),
+            "open_s": round(time.time() - t0, 2), "view": TR.view(mesh), "load": load_avg()}
+    return mesh, m, be, info
+
+
 def main(argv=None) -> int:
     from models.demos.blackhole.nc95.tools import n38_target_run as TR
 
@@ -265,7 +291,12 @@ def main(argv=None) -> int:
     ap.add_argument("--trace-mb", type=int, default=64)
     ap.add_argument("--grammar", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--fit-check", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--no-pool", action="store_true",
+                    help="the pool-off server shape (flat per-lane caches, NC95_KV_PAGED unset); --lanes <= 2")
+    ap.add_argument("--max-ctx", type=int, default=16384, help="--no-pool: vLLM's max_model_len for the lane caches")
     a = ap.parse_args(argv)
+    if a.no_pool and a.lanes > 2:
+        ap.error("--no-pool: the flat caches serve at most 2 lanes")
     if set(ARMS) - set(a.arms):
         ap.error("the comparison needs every arm (none copy cold)")
     ps = {p["id"]: p for p in json.load(open(a.prompts))}
@@ -282,7 +313,7 @@ def main(argv=None) -> int:
     t0 = time.time()
     mesh = m = be = None
     try:
-        mesh, m, be, info = TR.open_target(a)
+        mesh, m, be, info = open_flat(a) if a.no_pool else TR.open_target(a)
         out["open"] = info
         out["prefix_cache"] = be.cache_mode
         if be.cache is None:

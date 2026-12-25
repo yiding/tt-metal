@@ -148,3 +148,24 @@ def test_a_copy_branch_unlike_the_cold_one_fails():
     bad = copy.deepcopy(r["copy"])
     bad["kv"]["kv"][-1][3] = "0" * 16
     assert not CC.branch_rows_check(bad, r["cold"])["ok"]
+
+
+def test_no_pool_args():
+    import argparse
+
+    with pytest.raises(SystemExit):
+        CC.main(["--prompts", "x", "--out", "y", "--no-pool", "--lanes", "4"])
+    real = argparse.ArgumentParser.parse_args
+    got = {}
+
+    def grab(self, *a, **k):
+        got["ns"] = real(self, *a, **k)
+        raise KeyboardInterrupt
+
+    argparse.ArgumentParser.parse_args = grab
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            CC.main(["--prompts", "x", "--out", "y", "--no-pool", "--lanes", "2"])
+    finally:
+        argparse.ArgumentParser.parse_args = real
+    assert got["ns"].no_pool and got["ns"].lanes == 2 and got["ns"].max_ctx == 16384

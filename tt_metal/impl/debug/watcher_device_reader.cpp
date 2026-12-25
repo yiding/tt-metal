@@ -303,6 +303,10 @@ constexpr uint64_t watcher_ring_buf_sem_peek_addr =
 // A NOC sanitize record still partially written after this many consecutive polls is reported as corruption.
 constexpr uint32_t max_partial_sanitize_polls = 3;
 
+}  // anonymous namespace
+
+namespace tt::tt_metal {
+
 dev_msgs::launch_msg_t::ConstView get_valid_launch_message(dev_msgs::mailboxes_t::ConstView mbox_data) {
     uint32_t launch_msg_read_ptr = mbox_data.launch_msg_rd_ptr();
     TT_FATAL(
@@ -315,10 +319,6 @@ dev_msgs::launch_msg_t::ConstView get_valid_launch_message(dev_msgs::mailboxes_t
     }
     return mbox_data.launch()[launch_msg_read_ptr];
 }
-
-}  // anonymous namespace
-
-namespace tt::tt_metal {
 
 // Struct containing relevant info for stack usage
 struct stack_usage_info_t {

@@ -60,6 +60,7 @@ public:
     std::string log_file_name();
     int register_kernel(const std::string& name);
     void register_kernel_elf_paths(int id, std::vector<std::string>& paths);
+    std::string running_kernel_name(ChipId device_id, const CoreCoord& virtual_core, uint32_t processor_index);
     void read_kernel_ids_from_file();
     bool killed_due_to_error() { return server_killed_due_to_error_; }
     void set_killed_due_to_error_flag(bool val) { server_killed_due_to_error_ = val; }
@@ -257,6 +258,22 @@ void WatcherServer::Impl::register_kernel_elf_paths(int id, std::vector<std::str
     }
     fprintf(kernel_elf_file_, "%d: %s\n", id, combined_paths.c_str());
     fflush(kernel_elf_file_);
+}
+
+std::string WatcherServer::Impl::running_kernel_name(
+    ChipId device_id, const CoreCoord& virtual_core, uint32_t processor_index) {
+    const auto& hal = env_.get_hal();
+    auto mailbox = hal.get_dev_msgs_factory(HalProgrammableCoreType::TENSIX).create<dev_msgs::mailboxes_t>();
+    env_.get_cluster().read_core(
+        mailbox.data(),
+        mailbox.size(),
+        tt_cxy_pair(device_id, virtual_core),
+        hal.get_dev_noc_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::MAILBOX));
+    const size_t kernel_id =
+        get_valid_launch_message(mailbox.view()).kernel_config().watcher_kernel_ids()[processor_index];
+    const std::lock_guard<std::mutex> lock(kernel_names_mutex_);
+    return kernel_id < kernel_names_.size() ? kernel_names_[kernel_id]
+                                            : fmt::format("<unregistered kernel id {}>", kernel_id);
 }
 
 void WatcherServer::Impl::read_kernel_ids_from_file() {
@@ -685,6 +702,10 @@ std::string WatcherServer::log_file_name() { return impl_->log_file_name(); }
 int WatcherServer::register_kernel(const std::string& name) { return impl_->register_kernel(name); }
 void WatcherServer::register_kernel_elf_paths(int id, std::vector<std::string>& paths) {
     impl_->register_kernel_elf_paths(id, paths);
+}
+std::string WatcherServer::running_kernel_name(
+    ChipId device_id, const CoreCoord& virtual_core, uint32_t processor_index) {
+    return impl_->running_kernel_name(device_id, virtual_core, processor_index);
 }
 bool WatcherServer::killed_due_to_error() { return impl_->killed_due_to_error(); }
 void WatcherServer::set_killed_due_to_error_flag(bool val) { impl_->set_killed_due_to_error_flag(val); }

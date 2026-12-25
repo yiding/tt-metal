@@ -145,8 +145,9 @@ void MetalContext::initialize(
     if (MetalEnvAccessor(*env_).impl().consume_force_reinit()) {
         force_reinit_ = true;
     }
-    // After an L1 ECC halt, tear down so the dispatch cores stuck on the halted worker are reset.
-    if (l1_ecc_halt_detected()) {
+    // After an L1 ECC halt or a failed check, tear down so that the stopped worker and the dispatch cores waiting for
+    // it are reset.
+    if (core_halt_detected()) {
         force_reinit_ = true;
     }
 
@@ -191,8 +192,8 @@ void MetalContext::initialize(
             }
         }
     }
-    // run_launch_phase below releases any BRISC still halted and zeroes every halt record.
-    set_l1_ecc_halt_detected(false);
+    // run_launch_phase below resets every core, releases any BRISC still halted and clears every record.
+    set_core_halt_detected(false);
 
     initialized_ = true;
 

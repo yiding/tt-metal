@@ -4,6 +4,7 @@
 
 #pragma once
 #include <mutex>
+#include <tt-metalium/core_coord.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <string>
 #include <tt-metalium/experimental/context/metal_env.hpp>
@@ -28,6 +29,9 @@ public:
     // files for use after the metal run is completed.
     int register_kernel(const std::string& name);
     void register_kernel_elf_paths(int id, std::vector<std::string>& paths);
+    // The kernel that a Tensix core's processor is running, or ran last, from the core's launch message. Also works
+    // with the watcher off.
+    std::string running_kernel_name(ChipId device_id, const CoreCoord& virtual_core, uint32_t processor_index);
 
     // Test-only helper functions
     bool killed_due_to_error();

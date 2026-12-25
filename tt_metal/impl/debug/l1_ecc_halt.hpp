@@ -10,8 +10,10 @@
 #include <tt-metalium/core_coord.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
-// Blackhole silicon: BRISC halts on an L1 DBE and writes l1_ecc_halt_slot_t::record. Waits detect halts through
-// L1EccHaltWatch.
+// Blackhole silicon: BRISC halts on an L1 DBE and writes l1_ecc_halt_slot_t::record.
+// Blackhole silicon and simulator: a kernel whose check failed writes watcher_msg_t::assert_status and stops, as ASSERT
+// does in watcher builds.
+// Waits detect both through L1EccHaltWatch.
 namespace tt::tt_metal::internal {
 
 // A Tensix BRISC still inside an interrupt handler from an earlier process, and the IRQ it is in (BRISC_INT_NO).
@@ -35,6 +37,10 @@ void check_briscs_released(MetalContext& ctx, ChipId device_id, const std::vecto
 // Zeroes the halt record on every Tensix core of the chip. Call before the chip's cores are reset at init, since
 // the waits during that reset read the records.
 void clear_l1_ecc_halt_records(MetalContext& ctx, ChipId device_id);
+
+// Sets the failed-check record of every Tensix core of the chip to "OK". Call at init while the chip's cores are held
+// in reset, so that no kernel of an earlier process can still write one.
+void clear_failed_check_records(MetalContext& ctx, ChipId device_id);
 
 // Logs the halt record of every Tensix core that halted.
 void report_l1_ecc_at_close(MetalContext& ctx, ChipId device_id);

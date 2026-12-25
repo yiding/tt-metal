@@ -228,10 +228,10 @@ public:
     // Hang detection
     void on_dispatch_timeout_detected();
 
-    // Set when a Tensix BRISC is found with a halt record. Until the next init, halt checks throw at once and device
-    // close skips dispatch teardown.
-    bool l1_ecc_halt_detected() const { return l1_ecc_halt_detected_.load(std::memory_order_acquire); }
-    void set_l1_ecc_halt_detected(bool detected) { l1_ecc_halt_detected_.store(detected, std::memory_order_release); }
+    // Set when a Tensix core is found stopped, by an L1 ECC halt or a kernel's failed check. Until the next init, halt
+    // checks throw at once and device close skips dispatch teardown.
+    bool core_halt_detected() const { return core_halt_detected_.load(std::memory_order_acquire); }
+    void set_core_halt_detected(bool detected) { core_halt_detected_.store(detected, std::memory_order_release); }
 
 private:
     friend class ttsl::Indestructible<MetalContext>;
@@ -274,7 +274,7 @@ private:
     std::mutex dispatch_timeout_detection_mutex_;
     bool dispatch_timeout_detection_processed_ = false;
 
-    std::atomic<bool> l1_ecc_halt_detected_{false};
+    std::atomic<bool> core_halt_detected_{false};
 
     // The MetalEnv is normally owned by the user
     // For the legacy code, we will initialize it in the MetalContext constructor and own the env

@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Blackhole silicon L1 ECC halt. The tests come in three kinds:
+// How host waits report a Tensix core that has stopped for good.
+// FailedCheckTest, on Blackhole silicon and simulator: a kernel records a failed check and stops.
+// L1EccHaltTest, on Blackhole silicon: the L1 ECC halt. The tests come in three kinds:
 // 1. Emulated halt: Blackhole has no L1 error injection, so the host writes the halt record the BRISC handler would
 //    write. These cover the host side: Finish and EventSynchronize report the halt, and the message names the cause.
 // 2. Real ECC errors: a NoC read past the end of L1 raises real DBEs from the unpopulated rows. The handler must
@@ -35,6 +37,7 @@
 
 using namespace tt;
 using namespace tt::tt_metal;
+using ::testing::AllOf;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
@@ -43,6 +46,7 @@ namespace {
 constexpr const char* hang_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_halt_hang.cpp";
 constexpr const char* overread_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_overread.cpp";
 constexpr const char* mret_btb_alias_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_mret_btb_alias.cpp";
+constexpr const char* failed_check_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/failed_check.cpp";
 const CoreCoord test_core{0, 0};
 constexpr auto report_deadline = std::chrono::seconds(30);
 // ECC_CTRL after firmware arms the halt.
@@ -115,7 +119,7 @@ TEST_F(L1EccHaltTest, EmulatedHaltIsReported) {
     auto& cq = devices_[0]->mesh_command_queue();
     distributed::EnqueueMeshWorkload(cq, workload, false);
     expect_halt_reported_by([&] { distributed::Finish(cq); });
-    EXPECT_TRUE(MetalContext::instance().l1_ecc_halt_detected());
+    EXPECT_TRUE(MetalContext::instance().core_halt_detected());
     // A retry after the caught error must not return as if the work had completed.
     EXPECT_THROW(distributed::Finish(cq), std::runtime_error);
 }
@@ -127,7 +131,7 @@ TEST_F(L1EccHaltTest, HaltMessageNamesTheCause) {
     MetalContext::instance().get_cluster().write_core(record_.data(), record_.size(), test_target_, halt_record_addr());
     expect_check_reports("bank 5 row 10 (L1 0x1450)");
 
-    MetalContext::instance().set_l1_ecc_halt_detected(false);
+    MetalContext::instance().set_core_halt_detected(false);
     record_.view().last_l1_error_banks_0_15() = 0x8000000A;  // valid [31], row 10
     record_.view().last_l1_error_banks_16_31() = 0x10000;    // bank 20 [16]
     MetalContext::instance().get_cluster().write_core(record_.data(), record_.size(), test_target_, halt_record_addr());
@@ -171,7 +175,7 @@ TEST_F(L1EccHaltTest, UnpopulatedRowErrorsAreIgnored) {
     // The DBEs raised IRQ 3, and only the handler's clear drops it.
     EXPECT_EQ(irq3, 0u) << "IRQ 3 still raised: the handler did not run";
     EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
-    EXPECT_FALSE(ctx.l1_ecc_halt_detected());
+    EXPECT_FALSE(ctx.core_halt_detected());
 }
 
 // The branch predictor indexes by a hash of the PC, so a taken branch elsewhere can make it predict the handler's mret
@@ -210,7 +214,7 @@ TEST_F(L1EccHaltTest, MretWithAliasedBranchReturns) {
     EXPECT_EQ(int_no, 0u) << "BRISC still in the interrupt handler";
     EXPECT_EQ(irq3, 0u) << "IRQ 3 still raised";
     EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
-    EXPECT_FALSE(ctx.l1_ecc_halt_detected());
+    EXPECT_FALSE(ctx.core_halt_detected());
 }
 
 TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
@@ -245,4 +249,103 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     const uint32_t l1 = devices_[0]->allocator()->get_base_allocator_addr(HalMemType::L1);
     auto copy = single_core_workload(overread_kernel, {l1, l1 + 64, 64});
     this->RunProgram(devices_[0], copy);
+}
+
+class FailedCheckTest : public MeshDispatchFixture {
+protected:
+    void SetUp() override {
+        auto& ctx = MetalContext::instance();
+        const auto target = ctx.get_cluster().get_target_device_type();
+        if (ctx.get_cluster().arch() != tt::ARCH::BLACKHOLE ||
+            (target != tt::TargetDevice::Silicon && target != tt::TargetDevice::Simulator) ||
+            ctx.rtoptions().get_watcher_enabled()) {
+            GTEST_SKIP() << "Waits report failed checks on Blackhole silicon or simulator, with the watcher off";
+        }
+        MeshDispatchFixture::SetUp();
+    }
+
+    tt_cxy_pair target() {
+        return {devices_[0]->get_device_ids()[0], devices_[0]->worker_core_from_logical_core(test_core)};
+    }
+
+    uint32_t words_addr() { return devices_[0]->allocator()->get_base_allocator_addr(HalMemType::L1); }
+
+    // Launches the kernel on the given processor. `request` is as in failed_check.cpp.
+    void launch(const std::string& processor, uint32_t request) {
+        const std::vector<uint32_t> words{request, 0};
+        MetalContext::instance().get_cluster().write_core(
+            words.data(), words.size() * sizeof(uint32_t), target(), words_addr());
+        Program program = CreateProgram();
+        if (processor == "BRISC") {
+            CreateKernel(
+                program,
+                failed_check_kernel,
+                test_core,
+                DataMovementConfig{
+                    .processor = DataMovementProcessor::RISCV_0,
+                    .noc = NOC::RISCV_0_default,
+                    .compile_args = {words_addr()}});
+        } else {
+            CreateKernel(program, failed_check_kernel, test_core, ComputeConfig{.compile_args = {words_addr()}});
+        }
+        distributed::MeshWorkload workload;
+        auto zero = distributed::MeshCoordinate(0, 0);
+        workload.add_program(distributed::MeshCoordinateRange(zero, zero), std::move(program));
+        distributed::EnqueueMeshWorkload(devices_[0]->mesh_command_queue(), workload, false);
+    }
+
+    void write_record(uint8_t tripped) {
+        const auto& hal = MetalContext::instance().hal();
+        auto factory = hal.get_dev_msgs_factory(HalProgrammableCoreType::TENSIX);
+        auto record = factory.create<dev_msgs::debug_assert_msg_t>();
+        record.view().tripped() = tripped;
+        MetalContext::instance().get_cluster().write_core(
+            record.data(),
+            record.size(),
+            target(),
+            hal.get_dev_noc_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::WATCHER) +
+                factory.offset_of<dev_msgs::watcher_msg_t>(dev_msgs::watcher_msg_t::Field::assert_status));
+    }
+};
+
+class FailedCheckProcessorTest : public FailedCheckTest, public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(FailedCheckProcessorTest, IsReportedAndReopeningRecovers) {
+    const std::string processor = GetParam();
+    launch(processor, 1);
+    get_shared_devices().needs_recovery = true;
+    auto& cq = devices_[0]->mesh_command_queue();
+    auto start = std::chrono::steady_clock::now();
+    EXPECT_THAT(
+        [&] { distributed::Finish(cq); },
+        ThrowsMessage<std::runtime_error>(AllOf(
+            HasSubstr("Chip " + std::to_string(target().chip) + " core " + test_core.str() + " "),
+            HasSubstr(processor + " tripped an assert on line 1234"),
+            HasSubstr("Current kernel: " + std::string(failed_check_kernel)))));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, report_deadline);
+    // A retry after the caught error must not return as if the work had completed.
+    EXPECT_THROW(distributed::Finish(cq), std::runtime_error);
+
+    destroy_shared_devices();
+    create_shared_devices(l1_small_size_, trace_region_size_);
+    devices_ = get_shared_devices().devices;
+    EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
+    launch(processor, 0);
+    distributed::Finish(devices_[0]->mesh_command_queue());
+    std::vector<uint32_t> words(2, 0);
+    MetalContext::instance().get_cluster().read_core(
+        words.data(), words.size() * sizeof(uint32_t), target(), words_addr());
+    EXPECT_EQ(words[1], 7u) << "the kernel did not run after reopening";
+}
+
+INSTANTIATE_TEST_SUITE_P(Processors, FailedCheckProcessorTest, ::testing::Values("BRISC", "TRISC1"));
+
+// Only failure codes count, so that an overwritten record doesn't stop a program that is merely slow.
+TEST_F(FailedCheckTest, UnknownCodesAreIgnored) {
+    write_record(0);
+    EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
+    write_record(0xff);
+    EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
+    EXPECT_FALSE(MetalContext::instance().core_halt_detected());
+    write_record(dev_msgs::DebugAssertOK);
 }

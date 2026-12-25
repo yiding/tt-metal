@@ -256,6 +256,8 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
             // 2. With every core held in reset, point those interrupts at code that returns from the handler.
             reset_cores(device_id);
             internal::release_latched_briscs(descriptor_->metal_context(), device_id, released_briscs);
+            // A kernel of an earlier process may have failed a check after the watcher server initialized the records.
+            internal::clear_failed_check_records(descriptor_->metal_context(), device_id);
             // 3. Load firmware and release the cores. A latched BRISC returns from the handler first, then boots.
             try {
                 initialize_and_launch_firmware(device_id);

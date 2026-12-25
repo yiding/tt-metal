@@ -516,6 +516,7 @@ class SpecDecoder:
     def _step_sampled(self, t0, drafts, p, params, masks=None):
         """step() under sampling params (N23): device accept path, sampled units; one record read per unit (stage 1)
         or per step (stage 2, NC95_SPEC_EMB)."""
+        self._wrapped()
         m, k, R, ctl, sc = self.m, self.k, self.R, self.ctl, self.sctl
         ts = time.time()
         sc.set_params([params])
@@ -659,16 +660,27 @@ class SpecDecoder:
         from models.demos.blackhole.nc95.tt import gdp
 
         gdp.settle(self.gdp, keep=self.ctl if self.fold else None)
-        out = self._step(t0, drafts, p, params, masks)
+        self._in_step = True
+        try:
+            out = self._step(t0, drafts, p, params, masks)
+        finally:
+            self._in_step = False
         if self.fold:
             gdp.mark_pending(self.ctl, [self.gdp])
         return out
+
+    def _wrapped(self):
+        """N52: a folding decoder's step outside step() leaves its commit row unmarked (no settle / mark_pending): the
+        next state user folds a stale row (gs 12-25, n52_greedy_steps called _step_sampled directly)"""
+        if self.fold and not getattr(self, "_in_step", False):
+            raise RuntimeError("nc95: a folding SpecDecoder step must run through step() (N29 settle / mark_pending)")
 
     def _step(self, t0, drafts, p, params=None, masks=None):
         """One speculative step; returns (emitted tokens, next drafts). params (N23): sampling.SamplingParams; not
         greedy -> the sampled step (rejection sampling on the device; device accept path and device params only).
         masks (N53): the allowed sets of the k + 1 verify rows (tt/grammar row values), greedy or sampled: the sampled
         step with the mask program."""
+        self._wrapped()
         if masks is not None:
             from models.demos.blackhole.nc95.tt.sampling import GREEDY
 

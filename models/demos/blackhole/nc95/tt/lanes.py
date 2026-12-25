@@ -407,6 +407,7 @@ class LaneSpecDecoder(_Traced):
         ctl.advance(pair)
 
     def _step_sampled(self, t0s, drafts, ps, params, masks=None):
+        self._wrapped()
         m, k, B, R, ctl, sc = self.m, self.k, self.B, self.R, self.ctl, self.sctl
         ts = time.time()
         sc.set_params(params)
@@ -573,16 +574,26 @@ class LaneSpecDecoder(_Traced):
         from models.demos.blackhole.nc95.tt import gdp
 
         gdp.settle([s for g in self.gdp for s in g], keep=self.ctl if self.fold else None)
-        out = self._step(t0s, drafts, ps, params, masks)
+        self._in_step = True
+        try:
+            out = self._step(t0s, drafts, ps, params, masks)
+        finally:
+            self._in_step = False
         if self.fold:
             gdp.mark_pending(self.ctl, self.gdp)
         return out
+
+    def _wrapped(self):
+        """N52: see decode.SpecDecoder._wrapped"""
+        if self.fold and not getattr(self, "_in_step", False):
+            raise RuntimeError("nc95: a folding LaneSpecDecoder step must run through step() (N29 settle / mark_pending)")
 
     def _step(self, t0s, drafts, ps, params=None, masks=None):
         """One speculative step of every lane: t0s[l] the last emitted token, drafts[l] its k drafts, ps[l] its
         position. Returns (emitted tokens per lane, next drafts per lane). params (N23): per-lane
         sampling.SamplingParams (None / greedy for a greedy lane); any sampled lane -> the sampled step.
         masks (N53): per lane None (not constrained) or its R rows' allowed sets (tt/grammar row values)."""
+        self._wrapped()
         if masks is not None and any(mk is not None for mk in masks):  # N53: the sampled step with the mask program
             from models.demos.blackhole.nc95.tt.sampling import GREEDY
 

@@ -26,6 +26,24 @@ from models.demos.blackhole.nc95.tools.common import load_avg
 BENCH = "/data/q38fn-ws/validation/nc95-n27/bench_prompts.json"
 
 
+def step_s(d, t0, drafts, p, params):
+    """arm s: the sampled step with GREEDY words inside decode.SpecDecoder.step's wrapper (N29 settle, mark_pending).
+    Calling d._step_sampled bare (before 12-25) left the folded commit row unmarked, so the next prompt's first step
+    folded a stale abuf row: the gs "code" mismatch was the g arm after s, not step_s. The decoder now raises on a bare
+    call (SpecDecoder._wrapped); at and after the N52 kind merge, d.step(params=GREEDY) is this."""
+    from models.demos.blackhole.nc95.tt import gdp
+
+    gdp.settle(d.gdp, keep=d.ctl if d.fold else None)
+    d._in_step = True
+    try:
+        out = d._step_sampled(t0, drafts, p, params)
+    finally:
+        d._in_step = False
+    if d.fold:
+        gdp.mark_pending(d.ctl, [d.gdp])
+    return out
+
+
 def dump_arms(m, st, d, C, a, GREEDY):
     """both arms eager for a.dump steps per prompt; every head call's logits read back (class-level wrappers of
     NC95Device.head_top1 / head_pair, eager only)"""
@@ -77,7 +95,7 @@ def dump_arms(m, st, d, C, a, GREEDY):
                     if arm == "g":
                         em, drafts = d.step(gen[-1], drafts, P + len(gen) - 1)
                     else:
-                        em, drafts = d._step_sampled(gen[-1], drafts, P + len(gen) - 1, GREEDY)
+                        em, drafts = step_s(d, gen[-1], drafts, P + len(gen) - 1, GREEDY)
                     steps.append({"t0": gen[-1], "p": P + len(gen) - 1, "drafts_in": din, "emitted": [int(t) for t in em],
                                   "drafts_out": [int(t) for t in drafts], "calls": list(calls)})
                     gen += [int(t) for t in em]
@@ -139,7 +157,7 @@ def main():
                         if arm == "g":
                             em, drafts = d.step(gen[-1], drafts, P + len(gen) - 1)
                         else:
-                            em, drafts = d._step_sampled(gen[-1], drafts, P + len(gen) - 1, GREEDY)
+                            em, drafts = step_s(d, gen[-1], drafts, P + len(gen) - 1, GREEDY)
                         ms.append(1e3 * (time.time() - ts))
                         gen += [int(t) for t in em]
                         acc.append(len(em) - 1)

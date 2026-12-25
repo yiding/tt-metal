@@ -422,12 +422,18 @@ def test_the_launcher_accepts_one_to_four_streams():
     assert 'if ((max_num_seqs > 2)) && [[ "${NC95_KV_PAGED:-0}" != 1 ]]; then' in src
     assert '[[ "$mtp" == 0 && "$max_num_seqs" != 1 ]]' in src
     # the guard lines alone, as bash runs them
-    i, j = src.index("max_num_seqs=1\n"), src.index('if ((user_spec)); then')
-    guard = src[i:j].replace('if [[ "$mode" != offline ]]; then', "if true; then")
+    i, j = src.index('export NC95_KV_PAGED="${NC95_KV_PAGED:-1}"\n'), src.index('if ((user_spec)); then')
+    guard = "mode=serve\n" + src[i:j].replace('if [[ "$mode" != offline ]]; then', "if true; then")
     for n, paged, rc in (("3", "1", 0), ("4", "1", 0), ("3", "0", 2), ("5", "1", 2), ("2", "0", 0)):
         p = subprocess.run(["bash", "-c", "set -euo pipefail\n" + guard + "\necho ok", "x", "--max-num-seqs", n],
                            env={"NC95_KV_PAGED": paged, "PATH": os.environ["PATH"]}, capture_output=True, text=True)
         assert p.returncode == rc, (n, paged, p.stderr)
+    # N38 default launch (12-25): no --max-num-seqs is 4 streams with the pool (its default), 1 without it
+    for paged, want in (("1", "4"), ("0", "1"), (None, "4")):
+        env = {"PATH": os.environ["PATH"]} | ({} if paged is None else {"NC95_KV_PAGED": paged})
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\n" + guard + '\necho "$max_num_seqs"', "x"], env=env,
+                           capture_output=True, text=True)
+        assert p.returncode == 0 and p.stdout.split() == [want], (paged, p.stdout, p.stderr)
 
 
 # ---------------------------------------------------------------------------------------------- the backend

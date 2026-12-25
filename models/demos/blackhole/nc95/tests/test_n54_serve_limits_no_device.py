@@ -89,8 +89,10 @@ def _serve_line(paged: bool, seqs: int, pool: int | None = None) -> str:
     env = {k: v for k, v in os.environ.items() if k not in (
         "NC95_KV_PAGED", core.POOL_TOKENS_ENV, "NC95_EXPERT_CACHE", "NC95_TRACE_RESIDENT", "NC95_TRACE_MB",
         "TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES")}
-    if paged:
-        env["NC95_KV_PAGED"] = "1"
+    # (N38 default launch, 12-25: the launcher's defaults are the target set-up, the pool and the expert cache on; the
+    # pool is set either way here and the cache held off, so these goldens compare the pool alone, as before)
+    env["NC95_KV_PAGED"] = "1" if paged else "0"
+    env["NC95_EXPERT_CACHE"] = "off"
     if pool is not None:
         env[core.POOL_TOKENS_ENV] = str(pool)
     p = subprocess.run(["bash", str(SERVE), "env", "--max-num-seqs", str(seqs)], env=env, capture_output=True,

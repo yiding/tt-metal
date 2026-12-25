@@ -34,9 +34,10 @@
 #   parameters have been overridden" line). NC95_VLLM_TEMPERATURE / NC95_VLLM_TOP_P / NC95_VLLM_MIN_P write other
 #   defaults into that file (a separate view per setting).
 # vLLM arguments: --config-format hf --tokenizer VIEW --tokenizer-mode mistral (tekken v15; reasoning_effort
-#   low / high / max reaches the chat template; other values are a 400), --max-model-len (NC95_VLLM_MAX_MODEL_LEN*: 262080 at --max-num-seqs 1,
-#   131008 at 2 without the paged pool), --max-num-seqs 1 (yours may set 2; 3 or 4 with NC95_KV_PAGED=1 and MTP: packed
-#   lanes on one shared pool), --no-enable-prefix-caching (N34 reuses prefixes in the model),
+#   low / high / max reaches the chat template; other values are a 400), --max-model-len (NC95_VLLM_MAX_MODEL_LEN*: with the pool the pool less
+#   every stream's reserve, capped at 262080; without it 262080 at --max-num-seqs 1, 131008 at 2), --max-num-seqs 4
+#   with the pool (the default; yours may set 1-4: packed lanes on one shared pool, MTP), 1 without it (NC95_KV_PAGED=0;
+#   yours may set 2) or with NC95_VLLM_MTP=0 (one stream only), --no-enable-prefix-caching (N34 reuses prefixes in the model),
 #   --speculative-config '{"method": "mtp", "num_speculative_tokens": K}' (NC95_VLLM_MTP=0: none, --max-num-seqs 1
 #   only), --generation-config auto (unless you pass one), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice (NC95_VLLM_PARSERS=0: none), --host 127.0.0.1, and
 #   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all",
@@ -119,7 +120,30 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
     exit 2
 fi
 
+# The target set-up is the default (N38; the user made it the server's default 2026-12-25): the shared paged KV pool
+# on (NC95_KV_PAGED* 1) with NC95_KV_POOL_TOKENS* 524288 rows, --max-num-seqs 4 (packed lanes on that pool; 1 with
+# NC95_VLLM_MTP=0, where more than one stream is refused as before; offline: 1, as its LLM kwargs), the expert cache NC95_EXPERT_CACHE* on (K128 slots x 14 cached MoE layers, the
+# model's default; its CPU MoE on NC95_EXPERT_CACHE_CPU_THREADS* 24 workers), resident decode traces in a 192 MB region
+# and chunked prefill (both follow from the pool below), and the pool-minus-reserve --max-model-len. Every value above
+# is overridable as before (an explicit value wins). The way back to the earlier set-up (one stream, all experts
+# resident, per-lane KV caches): NC95_KV_PAGED=0. With the pool off the launcher's defaults are that set-up's: one
+# stream, NC95_EXPERT_CACHE unset (off), no pool size; NC95_EXPERT_CACHE=on still turns the cache on by itself.
+# The model's own defaults (tt/, tools/nc95_vllm*.py) stay off: tests, benches and references open without the launcher.
+export NC95_KV_PAGED="${NC95_KV_PAGED:-1}"
+if [[ "$NC95_KV_PAGED" != 0 && "$NC95_KV_PAGED" != 1 ]]; then
+    echo "nc95_vllm_serve.sh: NC95_KV_PAGED must be 0 or 1, got '$NC95_KV_PAGED'" >&2
+    exit 2
+fi
 max_num_seqs=1
+if [[ "$NC95_KV_PAGED" == 1 ]]; then
+    export NC95_KV_POOL_TOKENS="${NC95_KV_POOL_TOKENS:-524288}"
+    export NC95_EXPERT_CACHE="${NC95_EXPERT_CACHE:-on}"
+    [[ "$mode" != offline && "${NC95_VLLM_MTP:-1}" != 0 ]] && max_num_seqs=4
+fi
+case "$(printf '%s' "${NC95_EXPERT_CACHE:-}" | tr '[:upper:]' '[:lower:]')" in
+    "" | 0 | off | none) ;;
+    *) export NC95_EXPERT_CACHE_CPU_THREADS="${NC95_EXPERT_CACHE_CPU_THREADS:-24}" ;;
+esac
 user_max_model_len=""
 user_host=0
 user_spec=0
@@ -128,7 +152,7 @@ if [[ "$mode" != offline ]]; then
     user_args=("$@")
     for ((i = 0; i < ${#user_args[@]}; i++)); do
         case "${user_args[i]}" in
-            --max-num-seqs) max_num_seqs="${user_args[i + 1]:-1}" ;;
+            --max-num-seqs) max_num_seqs="${user_args[i + 1]:-}" ;;
             --max-num-seqs=*) max_num_seqs="${user_args[i]#*=}" ;;
             --max-model-len) user_max_model_len="${user_args[i + 1]:-}" ;;
             --max-model-len=*) user_max_model_len="${user_args[i]#*=}" ;;
@@ -248,7 +272,20 @@ cache_note=""
 if [[ "$cache_cqs" == 2 ]]; then
     TT_CONFIG="${TT_CONFIG%\}\}}, \"num_command_queues\": 2}}"
     [[ "$cache_pinned" != - ]] && export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES="$cache_pinned"
-    cache_note="; expert cache: 2 command queues, pinned cache ${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-tt-metal default} bytes"
+    cache_note="; expert cache: 2 command queues, pinned cache ${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-tt-metal default} bytes, CPU MoE ${NC95_EXPERT_CACHE_CPU_THREADS:-model default} threads"
+fi
+# Host memory preflight (N38, coordinator 12-25): the streamed layers' pinned images, their files in the page cache (the
+# CPU MoE's misses read them), the prefix store's budget and the rest of the process, against MemAvailable
+# (tools/nc95_vllm_core.host_memory has the numbers and their source). env mode prints it; serve and offline stop if short.
+read -r mem_ok mem_line < <(python -m models.demos.blackhole.nc95.tools.nc95_vllm_core host-memory) || {
+    echo "nc95_vllm_serve.sh: the host memory preflight failed" >&2
+    exit 2
+}
+if [[ "$mem_ok" != ok && "$mode" != env ]]; then
+    echo "nc95_vllm_serve.sh: not enough free host memory for this launch: $mem_line. Free memory, or lower the need:" \
+        "NC95_VLLM_PREFIX_BUDGET_GB (prefix store, GiB), NC95_EXPERT_CACHE_LAYERS (fewer streamed layers) or" \
+        "NC95_KV_PAGED=0 (the earlier set-up: no expert cache)" >&2
+    exit 2
 fi
 spec_args=()
 spec_kwargs=""
@@ -302,6 +339,7 @@ summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_
 case "$mode" in
     env)
         echo "$summary"
+        echo "$mem_ok $mem_line"
         env | grep -E '^(NC95_|QWEN38_TP|TT_|VLLM_|EXTRA_MODELS_DIR=|OMP_NUM_THREADS=|PYTHONPATH=|PYTHONNOUSERSITE=|VIRTUAL_ENV=)' | sort
         printf 'serve:'
         printf ' %q' "${serve[@]}"
@@ -309,10 +347,12 @@ case "$mode" in
         ;;
     serve)
         echo "$summary" >&2
+        echo "$mem_line" >&2
         exec "${serve[@]}" "$@"
         ;;
     offline)
         echo "$summary" >&2
+        echo "$mem_line" >&2
         exec python "$@"
         ;;
 esac

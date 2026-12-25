@@ -93,16 +93,16 @@ def test_the_pool_alone_gets_the_resident_traces_192_mb_region():
     assert envs["NC95_TRACE_RESIDENT"] == "1" and tt["trace_region_size"] == 192 << 20
     envs, tt, _, _ = _env_mode({"NC95_KV_PAGED": "1", "NC95_TRACE_MB": "128"}, 4)
     assert tt["trace_region_size"] == 128 << 20
-    _, tt, _, _ = _env_mode({}, 2)  # pool and cache off: 64 MB, as before
+    _, tt, _, _ = _env_mode({"NC95_KV_PAGED": "0"}, 2)  # pool and cache off (the way back): 64 MB, as before
     assert tt["trace_region_size"] == 64 << 20
 
 
 @pytest.mark.parametrize("seqs", [1, 2])
 def test_with_the_cache_off_the_launch_is_unchanged(seqs):
-    envs, tt, line, summary = _env_mode({}, seqs)
+    envs, tt, line, summary = _env_mode({"NC95_KV_PAGED": "0"}, seqs)  # the way back: pool and cache off
     assert "num_command_queues" not in tt and "num_command_queues" not in line
     assert "TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES" not in envs and "expert cache:" not in summary
-    on = _env_mode({"NC95_EXPERT_CACHE": "on"}, seqs)
+    on = _env_mode({"NC95_KV_PAGED": "0", "NC95_EXPERT_CACHE": "on"}, seqs)
     q = r'\,\ \"num_command_queues\":\ 2'  # printf %q of the one added key
     assert on[2].count(q) == 1 and on[2].replace(q, "") == line  # nothing else in the serve line moves
 

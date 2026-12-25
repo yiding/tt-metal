@@ -357,6 +357,55 @@ def cache_launch(environ: Mapping[str, str] | None = None) -> dict:
     return {"cqs": 2, "pinned": pinned}
 
 
+# N38 (coordinator 12-25): the launcher's host memory preflight. The EngineCore's host memory at the target set-up:
+# run 4 of the soak (validation/nc95-n38/soak/serve_n38soak.log, counters' rss_mb) 54,477 MiB at the first request
+# (prefix store 114 MiB) and 83,355 MiB at the end (store at its 32 GiB budget). The parts: the streamed layers' pinned
+# host images (tt/stream.host_bytes_for: 25,367,150,592 B at 14 layers, TP2), the same images' files in the page cache
+# (the CPU MoE maps them, cpu/moe.Nc95CpuMoE banked: a miss reads them; dropped pages would be re-read from disk), the
+# prefix store at its budget (NC95_VLLM_PREFIX_BUDGET_GB, default 32 GiB; none with NC95_VLLM_PREFIX_CACHE=0), and the
+# rest of the process: 54,477 MiB - 2 x 24,192 MiB images - 114 MiB store = 5,979 MiB, rounded up to 8 GiB with the
+# vLLM API server.
+PROCESS_HOST_BYTES = 8 << 30
+
+
+def host_memory(environ: Mapping[str, str] | None = None, meminfo: str = "/proc/meminfo") -> dict:
+    """The launch's host memory need by part (bytes) against MemAvailable: {"parts": {...}, "need", "available", "ok"}.
+    Parts: "expert_images" (pinned host images of the streamed layers), "expert_page_cache" (their files, read by the
+    CPU MoE), "prefix_store" (its budget), "process" (PROCESS_HOST_BYTES). Cache off: no expert parts."""
+    from models.demos.blackhole.nc95.tt import expert_cache as EC
+    from models.demos.blackhole.nc95.tt import prefix_store as PS
+    from models.demos.blackhole.nc95.tt import stream as ST
+
+    env = os.environ if environ is None else environ
+    tp = int(env.get("QWEN38_TP") or 2)
+    parts = {}
+    cfg = EC.config_from_env(env)
+    if cfg is not None and cfg.stream:
+        img = ST.host_bytes_for(len(cfg.cached), tp)
+        parts["expert_images"] = img
+        parts["expert_page_cache"] = img
+    if (env.get("NC95_VLLM_PREFIX_CACHE") or "1").strip() != "0":
+        b = env.get("NC95_VLLM_PREFIX_BUDGET_GB")
+        parts["prefix_store"] = int(float(b) * (1 << 30)) if b else int(PS.DEFAULT_BUDGET)
+    parts["process"] = PROCESS_HOST_BYTES
+    avail = None
+    with open(meminfo) as f:
+        for ln in f:
+            if ln.startswith("MemAvailable:"):
+                avail = int(ln.split()[1]) * 1024
+                break
+    if avail is None:
+        raise ValueError(f"{meminfo} has no MemAvailable line")
+    need = sum(parts.values())
+    return {"parts": parts, "need": need, "available": avail, "ok": need <= avail}
+
+
+def host_memory_line(h: dict) -> str:
+    gb = lambda b: f"{b / 1e9:.1f} GB"  # noqa: E731
+    parts = ", ".join(f"{k.replace('_', ' ')} {gb(v)}" for k, v in h["parts"].items())
+    return f"host memory: need {gb(h['need'])} ({parts}), available {gb(h['available'])} (MemAvailable)"
+
+
 def hf_config_dict(params: Mapping[str, Any]) -> dict:
     """The HF config.json the launcher writes next to the checkpoint (params.json is refused by vLLM's mistral-format
     adapter: quantization qscheme_act BLOCK). model_type nemochonk (registered by the plugin), num_nextn_predict_layers
@@ -1366,5 +1415,8 @@ if __name__ == "__main__":
     elif len(sys.argv) == 2 and sys.argv[1] == "cache-launch":
         c = cache_launch()
         print(c["cqs"], "-" if c["pinned"] is None else c["pinned"])
+    elif len(sys.argv) in (2, 3) and sys.argv[1] == "host-memory":
+        h = host_memory(meminfo=sys.argv[2] if len(sys.argv) == 3 else "/proc/meminfo")
+        print("ok" if h["ok"] else "short", host_memory_line(h))
     else:
-        raise SystemExit("usage: nc95_vllm_core.py view CHECKPOINT ROOT | defaults | cache-launch")
+        raise SystemExit("usage: nc95_vllm_core.py view CHECKPOINT ROOT | defaults | cache-launch | host-memory [MEMINFO]")

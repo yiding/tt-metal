@@ -27,27 +27,13 @@ ARMS = {"T1": ("T1",), "T2": ("T2",), "C3": ("C3",), "all": ("T1", "T2", "C3")}
 FORMS = ["w1", "w1pr", "w2", "w2pr", "w1z", "r1", "r2", "n1pr", "f1", "f2"]
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--rows", type=int, nargs="*", default=[1, 3, 6, 9, 12])
-    ap.add_argument("--forms", nargs="*", default=FORMS)
-    ap.add_argument("--arms", nargs="*", default=list(ARMS))
-    ap.add_argument("--repeat", type=int, default=200, help="back-to-back calls of the repeat loop (0: skip)")
-    ap.add_argument("--repeat-rows", type=int, default=3)
-    ap.add_argument("--out", required=True)
-    a = ap.parse_args()
-    bad = [f for f in a.forms if f not in FORMS] + [x for x in a.arms if x not in ARMS]
-    if bad:
-        ap.error(f"unknown {bad}")
-    mesh = R.open_mesh(1)
+def forms(mesh, g):
+    """The resid forms on mesh: (dev, raw, case, outs); case(form, rows) -> a call returning (S', outputs)."""
     import ttnn
 
     from models.demos.blackhole.nc95.tt.fused import resid
 
-    g = torch.Generator().manual_seed(1226)
     DR = ttnn.DRAM_MEMORY_CONFIG
-    res = {"args": vars(a), "load": os.getloadavg(), "cases": [], "repeat": None}
-    ok = True
 
     def dev(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT):
         return ttnn.from_torch(x.contiguous(), dtype=dtype, layout=layout, device=mesh, memory_config=DR)
@@ -93,6 +79,30 @@ def main():
     def outs(r):
         Sn, os_ = r
         return ([Sn] if Sn is not None else []) + [o[0] if isinstance(o, tuple) else o for o in os_]
+
+    return dev, raw, case, outs
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rows", type=int, nargs="*", default=[1, 3, 6, 9, 12])
+    ap.add_argument("--forms", nargs="*", default=FORMS)
+    ap.add_argument("--arms", nargs="*", default=list(ARMS))
+    ap.add_argument("--repeat", type=int, default=200, help="back-to-back calls of the repeat loop (0: skip)")
+    ap.add_argument("--repeat-rows", type=int, default=3)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    bad = [f for f in a.forms if f not in FORMS] + [x for x in a.arms if x not in ARMS]
+    if bad:
+        ap.error(f"unknown {bad}")
+    mesh = R.open_mesh(1)
+    from models.demos.blackhole.nc95.tt.fused import resid
+
+    g = torch.Generator().manual_seed(1226)
+    res = {"args": vars(a), "load": os.getloadavg(), "cases": [], "repeat": None}
+    ok = True
+
+    dev, raw, case, outs = forms(mesh, g)
 
     def setsw(names):
         resid.T1, resid.T2, resid.C3 = ("T1" in names), ("T2" in names), ("C3" in names)

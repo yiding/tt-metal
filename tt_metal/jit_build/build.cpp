@@ -281,6 +281,7 @@ void JitBuildEnv::init(
         if (std::filesystem::exists(gxx)) {
             this->gpp_ += gxx + " ";
             this->gpp_include_dir_ = sfpi_roots[i] + "/include";
+            this->sfpi_root_ = sfpi_roots[i];
             log_debug(tt::LogBuildKernels, "Using {} sfpi at {}", i ? "system" : "local", sfpi_roots[i]);
             sfpi_found = true;
             break;
@@ -567,6 +568,29 @@ void JitBuildEnv::init(
     this->firmware_binary_root_ = this->out_firmware_root_;
 }
 
+std::string JitBuildEnv::get_rust_compiler() const {
+    const std::string default_dir = this->root_ + "runtime/rust-toolchain";
+    const std::string& setting = this->rtoptions_->get_rust_toolchain_dir();
+    // Absolute, because the build steps change the working directory
+    const std::string compiler =
+        fs::absolute(setting.empty() ? default_dir : setting).string() + "/bin/tt-rust-kernel";
+    if (!fs::exists(compiler)) {
+        TT_THROW(
+            "Kernels in Rust need the Rust toolchain, but {} does not exist. {}",
+            compiler,
+            setting.empty()
+                ? "TT_METAL_RUST_TOOLCHAIN is not set, so this is the default place. Set it to the toolchain's "
+                  "directory, or make a link to that directory at " +
+                      default_dir
+                : "The directory is from TT_METAL_RUST_TOOLCHAIN. Without it, the default is " + default_dir);
+    }
+    std::string command = compiler + " --sfpi=" + this->sfpi_root_ + " ";
+    if (this->rtoptions_->get_simulator_enabled()) {
+        command += "--simulator ";
+    }
+    return command + this->rtoptions_->get_rust_flags() + " ";
+}
+
 JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& build_config, const Hal& hal) :
     env_(env),
     is_fw_(build_config.is_fw),
@@ -833,10 +857,17 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
         cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all";
     }
 
+    // A kernel in Rust: its toolchain takes the same arguments, and the kernel's path.
+    const std::string rust_source = settings ? settings->get_rust_source() : "";
+    const std::string compiler = rust_source.empty() ? env_.gpp_ : env_.get_rust_compiler();
+
     // Add the machine-local PCH here so exported recipes remain portable.
-    // Exclude build-map dump flags from the PCH profile.
-    const std::string pch = tt::jit_build::ensure_pch(
-        env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
+    // Exclude build-map dump flags from the PCH profile. Only GCC can read it.
+    std::string pch;
+    if (rust_source.empty()) {
+        pch = tt::jit_build::ensure_pch(
+            env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
+    }
 
     // Preserve the recipe's defines for watcher logging.
     std::vector<std::string> defines = recipe.defines;
@@ -864,12 +895,16 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
         defines.push_back(fmt::format("-DTT_PROFILER_TU_ID={}", tu_id));
     }
 
+    if (!rust_source.empty()) {
+        defines.push_back("--kernel=" + rust_source);
+    }
+
     const std::string obj_path = out_dir + this->objs_[src_index];
     const std::string obj_temp_path = out_dir + this->temp_objs_[src_index];
     const std::string temp_d_path = fs::path(obj_temp_path).replace_extension("d").string();
 
     std::vector<std::string> args = tt::jit_build::utils::build_gpp_argv(
-        env_.gpp_,
+        compiler,
         recipe.compiler_opt_level,
         cflags,
         recipe.includes,
@@ -941,7 +976,8 @@ bool JitBuildState::need_link(const string& out_dir) const {
 }
 
 void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings, const string& link_objs) const {
-    string cmd{"cd " + out_dir + " && " + env_.gpp_};
+    const bool is_rust = settings && !settings->get_rust_source().empty();
+    string cmd{"cd " + out_dir + " && " + (is_rust ? env_.get_rust_compiler() : env_.gpp_)};
     string lflags = this->lflags_;
     if (env_.get_rtoptions().get_build_map_enabled()) {
         lflags += "-Wl,-Map=" + out_dir + this->target_name_ + ".map ";

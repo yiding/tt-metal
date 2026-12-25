@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #include <impl/context/context_types.hpp>
 #include <tt_stl/unreachable.hpp>
@@ -33,6 +34,22 @@ struct KernelSource {
             return this->path_.stem().string();
         }
         return "Kernel_Source_Code";
+    }
+
+    // A kernel in Rust is a file with the extension .rs. Source text is always C++.
+    bool is_rust() const { return this->source_type_ == SourceType::FILE_PATH && this->path_.extension() == ".rs"; }
+
+    // Source text that is surely Rust, for a better error than GCC's: a line starts as no line of C++ can.
+    bool is_rust_text() const {
+        const auto starts_line = [this](std::string_view text) {
+            for (size_t at = this->source_.find(text); at != std::string::npos; at = this->source_.find(text, at + 1)) {
+                if (at == 0 || this->source_[at - 1] == '\n') {
+                    return true;
+                }
+            }
+            return false;
+        };
+        return this->source_type_ == SourceType::SOURCE_CODE && (starts_line("#![") || starts_line("use crate::"));
     }
 
     // The full path, not name(): stems recur across ops and would fuse unrelated TUs onto one event tu-id.

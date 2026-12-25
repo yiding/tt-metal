@@ -3436,6 +3436,11 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
     for (const auto& kernels : kernels_) {
         for (const auto& [id, kernel] : kernels) {
             validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
+            TT_FATAL(
+                !remote_enabled || !kernel->kernel_source().is_rust(),
+                "Kernel {} is in Rust, and the remote compile service only has GCC. Unset TT_METAL_JIT_SERVER_ENABLE "
+                "to compile on this machine.",
+                kernel->kernel_source().source_);
         }
     }
 

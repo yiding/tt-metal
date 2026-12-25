@@ -327,6 +327,9 @@ public:
     uint64_t compute_hash() const;
 
     const std::string& get_full_kernel_name() const override;
+    std::string get_rust_source() const override {
+        return this->kernel_src_.is_rust() ? this->kernel_src_.path_.string() : std::string();
+    }
     std::string get_observability_event_src_id() const override {
         return this->kernel_src_.observability_event_src_id();
     }

@@ -73,6 +73,9 @@ public:
     const std::string& get_out_root_path() const { return out_root_; }
     const std::string& get_out_kernel_root_path() const { return out_kernel_root_; }
     const std::string& get_gpp() const { return gpp_; }
+    // The command that takes the place of get_gpp() for kernels in Rust. Throws if the toolchain isn't there, so only
+    // programs that have such kernels need one.
+    std::string get_rust_compiler() const;
     const std::string& get_out_firmware_root_path() const {
         return out_firmware_root_;
     }  // Path to the firmware directory for this device
@@ -99,6 +102,7 @@ private:
     // Tools
     std::string gpp_;
     std::string gpp_include_dir_;
+    std::string sfpi_root_;
 
     // Compilation options
     std::string cflags_;

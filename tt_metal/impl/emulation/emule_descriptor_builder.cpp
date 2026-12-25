@@ -310,6 +310,7 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
 
             // source (raw KernelSource; path resolution stays in the consumer)
             const auto& ksrc = k.kernel_source();
+            TT_FATAL(!ksrc.is_rust(), "Kernel {} is in Rust, which the emulated target can't run.", ksrc.source_);
             kd.source.is_file = (ksrc.source_type_ == KernelSource::FILE_PATH);
             kd.source.path = ksrc.path_;
             kd.source.inline_src = ksrc.source_;

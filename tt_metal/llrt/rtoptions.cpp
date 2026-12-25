@@ -52,6 +52,8 @@ enum class EnvVarID {
     // ========================================
 
     TT_METAL_CACHE,                           // Cache directory for compiled kernels
+    TT_METAL_RUST_TOOLCHAIN,                  // Directory of the toolchain for kernels in Rust
+    TT_METAL_RUST_FLAGS,                      // Options for the toolchain for kernels in Rust
     TT_METAL_KERNEL_PATH,                     // Path to kernel source files
     TT_METAL_LOGS_PATH,                       // Path for generated logs and debug output
     TT_METAL_SIMULATOR,                       // Path to simulator executable
@@ -512,6 +514,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             this->is_cache_dir_env_var_set = true;
             this->cache_dir_ = normalize_path(value, "tt-metal-cache");
             break;
+
+        // TT_METAL_RUST_TOOLCHAIN
+        // Directory of the toolchain that compiles kernels in Rust (source files with the extension .rs).
+        // Default: runtime/rust-toolchain in the root directory
+        // Usage: export TT_METAL_RUST_TOOLCHAIN=/path/to/toolchain
+        case EnvVarID::TT_METAL_RUST_TOOLCHAIN: this->rust_toolchain_dir = normalize_path(value); break;
+
+        // TT_METAL_RUST_FLAGS
+        // Options for that toolchain, separated by spaces (see `bin/tt-rust-kernel --help` there). Part of the
+        // kernels' cache key.
+        // Default: none
+        // Usage: export TT_METAL_RUST_FLAGS=--unchecked
+        case EnvVarID::TT_METAL_RUST_FLAGS: this->rust_flags = value; break;
 
         // TT_METAL_KERNEL_PATH
         // Path to kernel source files.

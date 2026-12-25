@@ -66,7 +66,12 @@ string get_kernel_source_to_include(const KernelSource& kernel_src) {
         case KernelSource::FILE_PATH: {
             return kernel_main_decl + ("#include \"" + kernel_src.path_.string() + "\"\n");
         }
-        case KernelSource::SOURCE_CODE: return kernel_main_decl + kernel_src.source_;
+        case KernelSource::SOURCE_CODE: {
+            TT_FATAL(
+                !kernel_src.is_rust_text(),
+                "A kernel in Rust has to be a file with the extension .rs. Kernels given as source text are C++.");
+            return kernel_main_decl + kernel_src.source_;
+        }
     }
     ttsl::unreachable();
 }
@@ -679,6 +684,9 @@ FORCE_INLINE constexpr uint32_t get_compile_time_vararg(uint32_t idx) {{
 // (run_kernel() calls it), which is exactly what the shim defines.
 std::string generate_tt_kernel_shim_if_present(
     const JitBuildSettings& settings, const KernelSource& kernel_src, bool is_metal2) {
+    if (kernel_src.is_rust()) {
+        return {};  // The parser and the shim are C++. The Rust toolchain makes the kernel_main() of its kernels.
+    }
     auto sig = parse_kernel_main_signature(kernel_src.get_content());
     if (!sig) {
         return {};

@@ -9,8 +9,10 @@
 #include <memory>
 
 #include "common/stable_hash.hpp"
+#include "jit_build/build.hpp"
 #include "jit_build/hlk_desc.hpp"
 #include "jit_build/jit_build_options.hpp"
+#include "jit_build/jit_build_utils.hpp"
 #include "kernels/kernel.hpp"
 
 #ifdef GENERATE_HASH_LOG
@@ -29,6 +31,11 @@ std::size_t KernelCompileHash(
     hasher.update(build_key);
     hasher.update(stable_hash_hlk_desc(build_options.hlk_desc));
     hasher.update(kernel->compute_hash());
+    if (kernel->kernel_source().is_rust()) {
+        // The build key has the version of GCC only. That of the Rust toolchain covers all of its parts, and says which
+        // options are on that change the code.
+        hasher.update(jit_build::utils::compiler_version(build_options.build_env.get_rust_compiler()));
+    }
     std::size_t compile_hash = static_cast<std::size_t>(hasher.digest());
 
 #ifdef GENERATE_HASH_LOG

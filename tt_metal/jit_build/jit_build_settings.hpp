@@ -209,6 +209,9 @@ public:
     // Zone tu-id registry key: identical across runs and across compile-time-arg variants of one source;
     // get_full_kernel_name() embeds a per-variant hash.
     virtual std::string get_observability_event_src_id() const { return this->get_full_kernel_name(); }
+    // Path of the source file if the kernel is in Rust, otherwise empty. Such a kernel is compiled and linked by the
+    // Rust toolchain (JitBuildEnv::get_rust_compiler) and not by GCC.
+    virtual std::string get_rust_source() const { return {}; }
     // Returns the compiler optimization level
     virtual std::string_view get_compiler_opt_level() const = 0;
     // Returns the linker optimization level

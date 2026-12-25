@@ -187,6 +187,10 @@ class RunTimeOptions {
     bool is_cache_dir_env_var_set = false;
     std::string cache_dir_;
 
+    // Toolchain for kernels in Rust: its directory (empty: the default place in the root directory), and options for it
+    std::string rust_toolchain_dir;
+    std::string rust_flags;
+
     std::string logs_dir_ = (std::filesystem::current_path() / "").string();
 
     bool is_kernel_dir_env_var_set = false;
@@ -1047,6 +1051,11 @@ public:
 
     // Mesh graph descriptor version accessor
     bool get_use_mesh_graph_descriptor_2_0() const { return use_mesh_graph_descriptor_2_0; }
+
+    const std::string& get_rust_toolchain_dir() const { return rust_toolchain_dir; }
+    void set_rust_toolchain_dir(const std::string& dir) { rust_toolchain_dir = dir; }
+    const std::string& get_rust_flags() const { return rust_flags; }
+    void set_rust_flags(const std::string& flags) { rust_flags = flags; }
 
     bool get_force_jit_compile() const { return force_jit_compile; }
     void set_force_jit_compile(bool enable) { force_jit_compile = enable; }

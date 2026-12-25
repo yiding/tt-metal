@@ -4,7 +4,8 @@
 """No-device checks of N54 stage 2's serving limits (user 2026-12-25: the total-token limit = the pool minus the reserve,
 2047 + 511 rows per stream): the shared pool's plan from --max-model-len, get_max_tokens_all_users with and without
 NC95_KV_PAGED, the plugin's own additions on top of it, and the launcher's default length (unchanged without the
-pool)."""
+pool); coordinator S2 item 3: the pool size as its own launch value (NC95_KV_POOL_TOKENS) and the default maximum
+context derived from it."""
 
 from __future__ import annotations
 
@@ -79,12 +80,14 @@ CHECKPOINT = os.environ.get("NC95_CHECKPOINT", "/data/models/NemoChonk-Nano-95B-
 VENV = os.environ.get("NC95_VLLM_VENV", "/data/venvs/vllm-q38fn")
 
 
-def _serve_line(paged: bool, seqs: int) -> str:
+def _serve_line(paged: bool, seqs: int, pool: int | None = None) -> str:
     if not Path(CHECKPOINT).is_dir() or not Path(VENV, "activate-q38fn.sh").is_file():
         pytest.skip("the launcher's env mode needs the checkpoint and the vLLM venv")
-    env = {k: v for k, v in os.environ.items() if k != "NC95_KV_PAGED"}
+    env = {k: v for k, v in os.environ.items() if k not in ("NC95_KV_PAGED", core.POOL_TOKENS_ENV)}
     if paged:
         env["NC95_KV_PAGED"] = "1"
+    if pool is not None:
+        env[core.POOL_TOKENS_ENV] = str(pool)
     p = subprocess.run(["bash", str(SERVE), "env", "--max-num-seqs", str(seqs)], env=env, capture_output=True,
                        text=True, timeout=120)
     assert p.returncode == 0, p.stderr[-2000:]
@@ -98,3 +101,56 @@ def test_the_launch_command_changes_only_with_the_pool_on():
     assert "--max-model-len 262080" in on2
     assert re.sub(r"--max-model-len \d+", "", on2) == re.sub(r"--max-model-len \d+", "", off2)  # nothing else differs
     assert _serve_line(True, 1) == off1
+
+
+# ---------------------------------------------------------------------------------- item 3: a fixed pool
+
+
+@pytest.mark.parametrize("seqs", [2, 4])
+@pytest.mark.parametrize("vb", [16, 64, 2048, None])
+def test_a_fixed_pool_serves_its_default_length_within_its_reserves(seqs, vb):
+    from models.demos.blackhole.nc95.tt.model import prefill_forms
+
+    for pool in (core.TARGET_POOL_TOKENS, 262_144, 100_000):
+        m = core.default_max_model_len(pool, seqs, 2, vb)
+        plan = core.shared_pool_plan(m, seqs, 2, vb, pool=pool)
+        assert plan["rows"] == -(-pool // 2048) * 2048
+        assert plan["budget"] == S.vllm_budget(plan["blocks"] + 1, 2048, seqs, 2, prefill_forms(8192))
+        for real in ((vb,) if vb else (16, 64, 2048)):
+            account = _plugin_account(plan["max_tokens_all_users"], seqs, real)
+            assert m + 3 <= account <= plan["budget"], (pool, m, account, plan)
+        if m < core.MAX_CTX - core.HEADROOM:  # not capped: one more row does not fit
+            with pytest.raises(core.NC95VLLMError, match="does not fit the .*-row KV pool"):
+                core.shared_pool_plan(m + 1, seqs, 2, vb, pool=pool)
+
+
+def test_the_target_pool_default_length_is_one_streams_cap():
+    assert core.default_max_model_len(524_288, 2, 2) == core.default_max_model_len(524_288, 4, 2) == 262_080
+    assert core.default_max_model_len(262_144, 2, 2) == 262_144 - 2 * 2558 - 3 * 2048 - 3
+    plan = core.shared_pool_plan(262_080, 4, 2, 16, pool=524_288)
+    assert plan["blocks"] == 256 and plan["budget"] == 524_288 - 4 * 2558 and plan["lane_rows"] == 262_144
+
+
+def test_pool_tokens_is_read_from_the_launch_and_refuses_less_than_a_block():
+    assert core.pool_tokens({}) is None and core.pool_tokens({core.POOL_TOKENS_ENV: " 524288 "}) == 524_288
+    with pytest.raises(core.NC95VLLMError, match="at least one 2048-row block"):
+        core.pool_tokens({core.POOL_TOKENS_ENV: "100"})
+
+
+def test_get_max_tokens_all_users_follows_the_fixed_pool(monkeypatch):
+    monkeypatch.setenv("NC95_KV_PAGED", "1")
+    monkeypatch.setattr(core, "vllm_block_size", lambda: 16)
+    monkeypatch.setenv(core.POOL_TOKENS_ENV, "524288")
+    got = core.NC95VLLMAdapter.get_max_tokens_all_users(max_model_len=262_080, max_num_seqs=2)
+    assert got == 524_288 - 2 * 2558 - 3 * 16
+    one = core.NC95VLLMAdapter.get_max_tokens_all_users(max_model_len=262_080, max_num_seqs=1)
+    monkeypatch.delenv(core.POOL_TOKENS_ENV)
+    assert one == core.NC95VLLMAdapter.get_max_tokens_all_users(max_model_len=262_080, max_num_seqs=1)  # B=1: S1
+
+
+def test_the_launcher_default_length_is_the_pools():
+    for pool in (262_144, 300_000, 524_288):
+        line = _serve_line(True, 2, pool)
+        assert f"--max-model-len {core.default_max_model_len(pool, 2, 2)} " in line + " ", (pool, line)
+    assert _serve_line(False, 2, 524_288) == _serve_line(False, 2)  # no pool switch: the variable changes nothing
+    assert _serve_line(True, 1, 524_288) == _serve_line(False, 1)  # one stream: the S1 lane, as before

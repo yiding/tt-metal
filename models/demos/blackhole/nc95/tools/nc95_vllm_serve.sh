@@ -151,6 +151,21 @@ default_len=262080
 [[ "$max_num_seqs" == 2 && "${NC95_KV_PAGED:-0}" != 1 ]] && default_len=131008
 pool_note="KV caches per lane"
 [[ "${NC95_KV_PAGED:-0}" == 1 ]] && pool_note="paged KV pool (NC95_KV_PAGED=1; at max_num_seqs 2 one pool shared by the streams, vLLM's account = pool - 2558 rows per stream)"
+# N54 S2 item 3: NC95_KV_POOL_TOKENS fixes the shared pool's rows (2048-row blocks); the default --max-model-len is then
+# the pool less every stream's reserve and the plugin's additions (tools/nc95_vllm_core.default_max_model_len, vLLM
+# block assumed 2048), capped at one stream's 262080
+if [[ "${NC95_KV_PAGED:-0}" == 1 && "$max_num_seqs" != 1 && -n "${NC95_KV_POOL_TOKENS:-}" ]]; then
+    if [[ ! "$NC95_KV_POOL_TOKENS" =~ ^[0-9]+$ ]] || ((NC95_KV_POOL_TOKENS < 2048)); then
+        echo "nc95_vllm_serve.sh: NC95_KV_POOL_TOKENS must be a row count >= 2048, got '$NC95_KV_POOL_TOKENS'" >&2
+        exit 2
+    fi
+    k_=${NC95_SPEC_DEPTH:-2}
+    pad_=$((2 * k_ - 2 > 511 ? 2 * k_ - 2 : 511))
+    pool_blocks_=$(((NC95_KV_POOL_TOKENS + 2047) / 2048))
+    pool_len_=$((pool_blocks_ * 2048 - max_num_seqs * (2047 + pad_) - (max_num_seqs + 1) * 2048 - k_ - 1))
+    default_len=$((pool_len_ < 262080 ? pool_len_ : 262080))
+    pool_note="paged KV pool of $((pool_blocks_ * 2048)) rows (NC95_KV_POOL_TOKENS) shared by $max_num_seqs streams, vLLM's account = pool - 2558 rows per stream"
+fi
 MAX_MODEL_LEN="${user_max_model_len:-${NC95_VLLM_MAX_MODEL_LEN:-$default_len}}"
 mtp="${NC95_VLLM_MTP:-1}"
 if [[ "$mtp" != 0 && "$mtp" != 1 ]]; then

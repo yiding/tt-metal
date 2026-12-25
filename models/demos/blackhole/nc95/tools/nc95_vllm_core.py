@@ -163,6 +163,41 @@ def stream_reserve(k: int) -> int:
     return POOL_BLOCK_ROWS - 1 + max(PAD_ROWS, max(0, 2 * int(k) - 2))
 
 
+POOL_TOKENS_ENV = "NC95_KV_POOL_TOKENS"
+TARGET_POOL_TOKENS = 524_288  # the user's target (12-25): one pool shared by up to 4 streams, once N38 frees the memory
+
+
+def pool_tokens(environ: Mapping[str, str] | None = None) -> int | None:
+    """N54 S2: the shared pool's usable rows as its own launch value (q38fn's QWEN38_QSA_POOL_TOKENS); None = unset:
+    the pool is sized from --max-model-len (one context plus the reserves, as 6083f9f6). Rounded up to 2048-row
+    blocks by shared_pool_plan."""
+    environ = os.environ if environ is None else environ
+    v = environ.get(POOL_TOKENS_ENV, "").strip()
+    if not v:
+        return None
+    n = int(v)
+    if n < POOL_BLOCK_ROWS:
+        raise NC95VLLMError(f"{POOL_TOKENS_ENV}={v}: the pool needs at least one {POOL_BLOCK_ROWS}-row block")
+    return n
+
+
+def _pool_budget(pool: int, seqs: int, k: int, vllm_block: int | None) -> tuple[int, int, int, int]:
+    """(blocks, budget, reserve, plugin_extra) of a pool of `pool` usable rows"""
+    vb = int(vllm_block or POOL_BLOCK_ROWS)
+    blocks = -(-int(pool) // POOL_BLOCK_ROWS)
+    reserve = stream_reserve(k)
+    return blocks, blocks * POOL_BLOCK_ROWS - seqs * reserve, reserve, seqs * vb + vb
+
+
+def default_max_model_len(pool: int, seqs: int, k: int, vllm_block: int | None = None) -> int:
+    """the longest --max-model-len a fixed pool serves: the pool less every stream's reserve and the plugin's own
+    additions (one request at full length plus its verify lookahead fits vLLM's account), capped by what one stream
+    can have (MAX_CTX less the headroom rows)"""
+    seqs = max(int(seqs), 1)
+    _, budget, _, extra = _pool_budget(pool, seqs, k, vllm_block)
+    return max(0, min(budget - extra - int(k) - 1, MAX_CTX - HEADROOM))
+
+
 def vllm_block_size() -> int | None:
     try:
         from vllm.config import get_current_vllm_config_or_none
@@ -173,19 +208,30 @@ def vllm_block_size() -> int | None:
     return None if bs is None else int(bs)
 
 
-def shared_pool_plan(max_model_len: int, seqs: int, k: int, vllm_block: int | None = None) -> dict:
+def shared_pool_plan(max_model_len: int, seqs: int, k: int, vllm_block: int | None = None,
+                     pool: int | None = None) -> dict:
     """N54 S2: the shared pool for `seqs` lanes at vLLM's max_model_len, and vLLM's account on it.
 
     The pool holds one request at max_model_len plus its verify lookahead (k + 1) and every stream's reserve; its
     budget (what vLLM's account may hold, §10.6) = usable rows - seqs x reserve. The plugin adds max(block_size,
     output width 1) per sequence to get_max_tokens_all_users and rounds up to its blocks, so the value returned to it
     (`max_tokens_all_users`) is the budget less that (vllm_block None: the vLLM block size is unknown here, so the
-    pool block size is assumed, the most it can be)."""
+    pool block size is assumed, the most it can be).
+
+    pool (NC95_KV_POOL_TOKENS, coordinator S2 item 3): a fixed pool of that many usable rows instead; max_model_len
+    must fit it (default_max_model_len)."""
     seqs, vb = max(int(seqs), 1), int(vllm_block or POOL_BLOCK_ROWS)
     reserve = stream_reserve(k)
     plugin_extra = seqs * vb + vb
     need = int(max_model_len) + int(k) + 1
-    blocks = -(-(need + plugin_extra + seqs * reserve) // POOL_BLOCK_ROWS)
+    if pool is None:
+        blocks = -(-(need + plugin_extra + seqs * reserve) // POOL_BLOCK_ROWS)
+    else:
+        blocks = -(-int(pool) // POOL_BLOCK_ROWS)
+        if need + plugin_extra > blocks * POOL_BLOCK_ROWS - seqs * reserve:
+            raise NC95VLLMError(f"--max-model-len {max_model_len} does not fit the {blocks * POOL_BLOCK_ROWS}-row KV pool "
+                                f"({POOL_TOKENS_ENV}) shared by {seqs} streams: at most "
+                                f"{default_max_model_len(pool, seqs, k, vllm_block)}")
     budget = blocks * POOL_BLOCK_ROWS - seqs * reserve
     lane_rows = (int(max_model_len) + HEADROOM + 31) // 32 * 32
     if lane_rows > MAX_CTX:
@@ -631,7 +677,8 @@ class NC95VLLMAdapter:
         N54 S2 (NC95_KV_PAGED=1): the shared pool less every stream's reserve (shared_pool_plan)."""
         seqs = max(int(max_num_seqs or 1), 1)
         if kv_paged():
-            return shared_pool_plan(int(max_model_len or 0), seqs, spec_depth(), vllm_block_size())["max_tokens_all_users"]
+            return shared_pool_plan(int(max_model_len or 0), seqs, spec_depth(), vllm_block_size(),
+                                    pool_tokens() if seqs > 1 else None)["max_tokens_all_users"]
         return int(max_model_len or 0) * seqs + (spec_depth() + 1) * seqs
 
     @classmethod

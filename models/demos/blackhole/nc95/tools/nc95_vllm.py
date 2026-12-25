@@ -430,7 +430,7 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
                 raise core.NC95VLLMError(d["reject"])
         plan = None
         if core.kv_paged() and lanes > 1:  # N54 S2: the lanes share one pool (vLLM's account = pool - reserves)
-            plan = core.shared_pool_plan(max_seq_len, lanes, depth, core.vllm_block_size())
+            plan = core.shared_pool_plan(max_seq_len, lanes, depth, core.vllm_block_size(), core.pool_tokens())
             max_ctx = plan["lane_rows"]
         else:
             max_ctx = core.max_ctx_for(max_seq_len, lanes)

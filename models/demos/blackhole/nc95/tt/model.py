@@ -154,6 +154,17 @@ def plan_continue(P: int, start: int, pass_rows: int, room: int, forms: tuple[in
     return out
 
 
+def chunk_passes(P: int, start: int, pass_rows: int, room: int, stop: int | None = None,
+                 forms: tuple[int, ...] | None = None) -> list[tuple[int, int, int, int]]:
+    """N54 S3a: the passes of plan_continue(P, start) that a chunk ending at `stop` runs: every pass ending at or below
+    stop (all of them for stop None or >= P). The rest is plan_continue(P, last end): a later chunk resumes exactly
+    the remaining plan, so chunked passes equal the unchunked ones (W18 option W)."""
+    plan = plan_continue(P, start, pass_rows, room, forms)
+    if stop is None or stop >= P:
+        return plan
+    return [p for p in plan if p[0] + p[1] + p[2] <= stop]
+
+
 # N11 item 3: the MTP drafter's RMS norms as fused one-stream reads (tt/fused/resid; decode / draft rows <= 16; the
 # drafter's prefill pass stays composed)
 MTP_NORM_FUSED = os.environ.get("NC95_MTP_NORM_FUSED", "1") != "0"
@@ -541,28 +552,35 @@ class NC95Device:
         self.masks.clear()
         return h
 
-    def prefill(self, tokens, st, seg: int | None = None, mtp: bool = False, params=None, hook=None):
+    def prefill(self, tokens, st, seg: int | None = None, mtp: bool = False, params=None, hook=None, stop=None):
         """Prefill the prompt `tokens` (the whole sequence, history included) from the state's position st["pos"]
         (0: a cold prefill; N34: > 0, a continuation on a state that holds tokens[:st["pos"]]) in passes of `seg` rows
         (default PREFILL_SEG; plan_continue). Returns (next token: greedy, or sampled under `params` (N23), drafter output
         hidden of the last row or None). With mtp the drafter KV rows start..P-1 are written too (row j: token j+1,
         target hidden j); its row start-1 is the caller's (it holds token `start` if the state's last step wrote it with
         that token, else `mtp_row` rewrites it). The target's final hidden of row P-1 is kept as st["h_last"].
-        hook(st, b) (N34: the prefix cache's grid points) runs after each pass (target and drafter) that ends at b < P."""
+        hook(st, b) (N34: the prefix cache's grid points) runs after each pass (target and drafter) that ends at b < P.
+        N54 S3a stop (a chunk of the prompt, vLLM chunked prefill): run only the passes of the whole prompt's plan that
+        end at or below `stop` (< P) and return (None, None) with st["pos"] at the last such end; rows past it carry
+        over to the next call (plan_continue's suffix from any pass end is the remaining plan, so the chunks together
+        run exactly the unchunked passes). A stop below the first pass end computes nothing and touches nothing."""
         tokens = [int(t) for t in tokens]
         P = len(tokens)
         seg = seg or PREFILL_SEG or self.prefill_seg()
         assert 0 <= st["pos"] < P and seg % 32 == 0, (st["pos"], P)
         served = getattr(self, "serving", None)  # N32: open_serving warmed the passes of one segment size
         assert served is None or seg == served["seg"], ("prefill segment differs from the served one", seg, served["seg"])
+        passes = chunk_passes(P, st["pos"], seg, self.cache_rows(), stop)
+        if not passes:
+            return None, None
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
         if self.cache_path is not None:  # N38: a prompt starts (the cache's reset mode)
             self.cache_path.note_prompt()
         # N34: a continuation's passes are its plan's (the first one up to the next grid point): size the eviction
         # decision by its largest form, not min(P, seg) (a short follow-up on a long conversation keeps the table)
-        rows = max(F for _, _, _, F in plan_continue(P, st["pos"], seg, self.cache_rows()))
+        rows = max(F for _, _, _, F in passes)
         if not self._prefill_evicts(P, seg, rows):
-            return self._prefill_fixed(tokens, st, seg, mtp, params, hook)
+            return self._prefill_fixed(tokens, st, seg, mtp, params, hook, passes)
         emb, blk = self.emb_dev, None
         emb.release()
         rec = {"P": P, "release_addr": emb.released_addr}
@@ -583,7 +601,7 @@ class NC95Device:
             else:
                 blk = [F.allocate((1, 1, EMB_EVICT_BLOCK_MB * 256, 1024), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh)]
         try:
-            return self._prefill_fixed(tokens, st, seg, mtp, params, hook)
+            return self._prefill_fixed(tokens, st, seg, mtp, params, hook, passes)
         except BaseException as e:
             # N35: a failed pass's tensors are still referenced by the exception's frames; the table upload below
             # needs their DRAM back (post2 g_gate262 2026-12-22: OOM uploading the 805 MB table after a miss).
@@ -674,7 +692,7 @@ class NC95Device:
         """n: the pass's real end row (front rows included)"""
         return PrefillPos(a, n, dsa_gran(seg), self.row_mask(F, n, front), front)
 
-    def _prefill_fixed(self, tokens, st, seg, mtp, params, hook=None):
+    def _prefill_fixed(self, tokens, st, seg, mtp, params, hook=None, passes=None):
         """prefill() on the fixed row forms: passes from plan_prefill; pad rows carry PAD_TOKEN (target)
         and PAD_TOKEN drafter inputs, never reach state and are never read; the first token and the drafter's last
         hidden come from the last real row (tt/fused/row_pick: run-time row, one program per form)."""
@@ -685,7 +703,10 @@ class NC95Device:
         old = st.pop("h_last", None)
         if old is not None and old is not st.get("h_last_buf"):
             ttnn.deallocate(old)
-        for a, f, n, F in plan_continue(P, st["pos"], seg, self.cache_rows()):
+        if passes is None:
+            passes = plan_continue(P, st["pos"], seg, self.cache_rows())
+        assert passes and passes[0][0] + passes[0][1] == st["pos"], ("passes do not start at the state", passes, st["pos"])
+        for a, f, n, F in passes:
             s0, b = a + f, a + f + n  # the pass's tokens s0..b-1 on rows f..f+n-1 (N34: f front rows of history)
             pos = self.pass_pos(a, f + n, F, seg, f)
             pad_f, pad_t = [PAD_TOKEN] * f, [PAD_TOKEN] * (F - f - n)

@@ -62,6 +62,19 @@ class LaneState:
 
 
 @dataclass
+class Partial:
+    """N54 S3a: a prompt under way on a lane (chunked prefill): the state covers tokens[:pos] (pos: the last pass end)."""
+
+    tokens: list
+    mtp: bool
+    params: object
+    d: "Decision"
+    keys: ChainKeys
+    pos: int
+    hook: object = None
+
+
+@dataclass
 class Decision:
     mode: str  # own / lane / host / cold
     start: int
@@ -84,6 +97,7 @@ class PrefixCache:
         self.stats = {"prefills": 0, "tokens": 0, "reused": 0, "modes": {}, "drafter": {}, "saved": {}, "spills": 0,
                       "rollbacks": 0}
         self.last_decision: Decision | None = None
+        self.partial: dict[int, Partial] = {}  # N54 S3a: lane -> the prompt under way (begin / advance / abort)
         # N48 step 2: per lane, the host KV image its caches came from and the row below which every row (target and
         # MTP caches) still equals that image: a spill shares the image's chunks below the mark and copies the rest.
         # Every rewrite of rows lowers the mark (a prefill from start, an MTP row rewrite, rows dropped above h); a new
@@ -119,21 +133,60 @@ class PrefixCache:
         """Prefill `tokens` (the whole prompt) on `lane` from the best cached start (cold: from 0, whatever is cached;
         N35: the retry after a failed cached prefill). Returns (t0, g_last, Decision); the decision is also kept as
         last_decision before any device work (the caller's view when this raises)."""
+        assert lane not in self.partial, ("a whole prefill on a lane with a prompt under way", lane)
+        return self.begin(lane, tokens, mtp, params, cold=cold)
+
+    def begin(self, lane: int, tokens, mtp: bool = False, params=None, cold: bool = False, stop: int | None = None):
+        """N54 S3a: start a prefill of the whole prompt `tokens` on `lane` (decision and state setup as prefill) and run
+        its passes that end at or below `stop` (None: all; model.chunk_passes). Returns prefill's (t0, g_last, Decision)
+        when the prompt is done, else None: the prompt is under way (self.partial[lane]) and `advance` runs more."""
         tokens = [int(t) for t in tokens]
+        assert lane not in self.partial, ("a prompt is already under way on the lane", lane)
         self.last_decision = None  # a raise before the decision must not show the previous request's
         d = Decision("cold", 0) if cold else self.decide(lane, tokens, mtp)
         self.last_decision = d
         try:
-            return self._prefill_from(lane, tokens, mtp, params, d)
+            self.partial[lane] = self._setup(lane, tokens, mtp, params, d)
+            return self._run(lane, stop)
         except BaseException:
             # the lane's rows and GDP state are unknown after a raise (a pass may have stopped part way; rows below
             # the lane's points may be rewritten: a lane-mode / own front tile, the drafter row start-1): none of its
             # points may be spilled later, whether or not the caller runs drop_failed (a cold failure is not retried)
+            self.partial.pop(lane, None)
             self.forget(lane)
             raise
 
-    def _prefill_from(self, lane: int, tokens, mtp: bool, params, d: Decision):
-        P = len(tokens)
+    def advance(self, lane: int, stop: int | None = None):
+        """N54 S3a: run the next passes of the prompt under way on `lane` (those ending at or below `stop`; None: to the
+        end). Returns (t0, g_last, Decision) when the prompt is done, else None. Raises as begin (the lane forgotten)."""
+        assert lane in self.partial, ("advance without a prompt under way", lane)
+        self.last_decision = self.partial[lane].d
+        try:
+            return self._run(lane, stop)
+        except BaseException:
+            self.partial.pop(lane, None)
+            self.forget(lane)
+            raise
+
+    def abort(self, lane: int):
+        """N54 S3a: the prompt under way on `lane` ends unfinished (request aborted or preempted). Every pass that ran
+        wrote whole rows, so the state covers tokens[:pos] exactly and every point saved so far (h <= pos) is valid:
+        the lane keeps it as an own continuation (pending token tokens[pos]), reusable by a restart of the same prompt.
+        Returns the rows the state covers (0: nothing; the lane is then forgotten)."""
+        pa = self.partial.pop(lane, None)
+        if pa is None:
+            return 0
+        if pa.pos <= 0:
+            self.forget(lane)
+            return 0
+        # pending token tokens[pos]: the drafter row pos-1 was written with it, unless no pass ran and that row is the
+        # decision's stale one (then no pending token: a restart sees the row as stale again)
+        pend = pa.pos > pa.d.start or not (pa.mtp and pa.d.drafter == "stale")
+        self.lanes[lane] = LaneState(pa.tokens[: pa.pos + int(pend)], pa.pos, pa.d.clean, None)
+        self.stats["aborted"] = self.stats.get("aborted", 0) + 1
+        return pa.pos
+
+    def _setup(self, lane: int, tokens, mtp: bool, params, d: Decision) -> "Partial":
         ops, store = self.ops, self.store
         if d.mode in ("host", "cold"):
             if d.entry is not None:
@@ -161,16 +214,30 @@ class PrefixCache:
         if mtp and d.start > 0 and d.drafter == "rewrite":
             self._kv_rewrite(lane, d.start - 1)
             ops.mtp_row(lane, d.start - 1, tokens[d.start], d.entry.hidden)
-        keys = ChainKeys(tokens, self.seg)
-        hook = None
-        if self.save_grid:
-            kind = "grid" if d.clean else "cont"
+        # the lane's state is the prompt under way's until it is done (or aborted): no continuation to offer meanwhile
+        self.lanes[lane] = None
+        pa = Partial(tokens, mtp, params, d, ChainKeys(tokens, self.seg), d.start)
+        kind = "grid" if d.clean else "cont"
 
-            def hook(b):
-                if b % self.seg == 0:
-                    self._save(lane, keys, b, kind, tokens[b] if mtp else None)
+        def hook(b):
+            pa.pos = b
+            if self.save_grid and b % self.seg == 0:
+                self._save(lane, pa.keys, b, kind, tokens[b] if mtp else None)
 
-        t0, g = ops.prefill(lane, tokens, mtp, params, hook)
+        pa.hook = hook
+        return pa
+
+    def _run(self, lane: int, stop: int | None):
+        pa = self.partial[lane]
+        P = len(pa.tokens)
+        if stop is not None and stop < P:
+            t0, g = self.ops.prefill(lane, pa.tokens, pa.mtp, pa.params, pa.hook, stop=stop)
+            assert t0 is None, ("a chunk below the prompt end returned a token", stop, P)
+            self.stats["chunks"] = self.stats.get("chunks", 0) + 1
+            return None
+        t0, g = self.ops.prefill(lane, pa.tokens, pa.mtp, pa.params, pa.hook)
+        del self.partial[lane]
+        d, tokens, mtp, keys = pa.d, pa.tokens, pa.mtp, pa.keys
         self.lanes[lane] = LaneState(tokens + [t0], P, d.clean, None)
         if self.save_prompt:
             self._save(lane, keys, P, "prompt", t0 if mtp else None, hidden=True)
@@ -188,6 +255,7 @@ class PrefixCache:
         accepted (emitted is a prefix of it; default emitted); verify: (p, a) of the last spec step (its snapshots
         cover rows p..p+a). The state covers [0, P + len(raw) - 1) with raw[-1] pending; with overshoot it is rolled
         back to cover prompt + emitted (needs `verify`; else the lane's own continuation is dropped)."""
+        assert lane not in self.partial, ("end_turn on a lane with a prompt under way", lane)
         L = self.lanes[lane]
         assert L is not None and L.pos + 1 == len(L.tokens), "end_turn without a prefill on the lane"
         raw = list(emitted) if raw is None else list(raw)
@@ -216,6 +284,7 @@ class PrefixCache:
         """N54 S2: the shared pool takes the blocks of `lane` (idle: no running request). Its points go to one host
         image (N48's spill, as when the lane takes another history) or are dropped; its continuation is forgotten, so
         a follow-up restores from the host (or prefills cold). Returns the rows copied (0: nothing kept)."""
+        assert lane not in self.partial, ("idle release of a lane with a prompt under way", lane)
         mine = self.store.lane_points(lane)
         rows = max((e.point.h for e in mine), default=0)
         s0 = self.stats["spills"]
@@ -228,6 +297,7 @@ class PrefixCache:
         self.store.drop_lane(lane)
         self.lanes[lane] = None
         self.kv_base[lane] = None
+        self.partial.pop(lane, None)
 
     def drop_failed(self, lane: int, d: Decision) -> bool:
         """N35: a prefill on `lane` from decision `d` raised. The lane's history and points go (forget), and so does
@@ -393,11 +463,11 @@ class DeviceOps:
         commit_gdp(sts, a, full=True, forbidden=serving_forbidden(self.m))
         self._changed(lane)
 
-    def prefill(self, lane, tokens, mtp, params, hook):
+    def prefill(self, lane, tokens, mtp, params, hook, stop=None):
         # N29: an own continuation prefills on the lane's state as the last generation left it; when that generation's
         # end_turn saved no point (same history already stored) a folded commit is still pending, and GDP mix refuses
         # a pending state outside a folding verify. Settle it first (a no-op when nothing is pending).
         settle(gdp_states(self.m, self.states[lane]))
         self._changed(lane)
         h = None if hook is None else (lambda st, b: hook(b))
-        return self.m.prefill(tokens, self.states[lane], seg=self.seg, mtp=mtp, params=params, hook=h)
+        return self.m.prefill(tokens, self.states[lane], seg=self.seg, mtp=mtp, params=params, hook=h, stop=stop)

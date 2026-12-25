@@ -423,7 +423,10 @@ def capturing(dec, key):
 def opened(m) -> None:
     """serving.open_serving finished: later recordings count from here (`since_open`)"""
     s = state(m)
-    s.open_captures = s.stats["captures"]
+    stats = getattr(s, "stats", None)  # test fakes stand a bare namespace in for State
+    if stats is None:
+        return
+    s.open_captures = stats["captures"]
     print(f"nc95 recording: open done, {s.open_captures} recorded at the open", flush=True)
 
 

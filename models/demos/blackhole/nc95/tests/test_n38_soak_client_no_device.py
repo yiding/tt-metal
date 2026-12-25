@@ -45,7 +45,8 @@ class Fake:
             n = self.n
         c = {"t": time.time(), "lane": 0, "prefix": {"store_mb": 10.0 * n, "hand_back_errors": self.hand_back_errors},
              "pool": {"blocks": 256, "live": self.live_after, "idle": 3, "free": 250, "dry": 0, "idle_release": 2},
-             "residency": {"mismatch": 0, "capture_failed": 0, "captures": 3 + (self.recapture and n > 12)},
+             "residency": {"mismatch": 0, "capture_failed": 0, "captures": 3 + (self.recapture and n > 12),
+                           "evicted": int(self.recapture and n > 12)},
              "expert_cache": {"hits": 9, "misses": 1, "dropped": 0, "passes": 1},
              "dram": {"free_gb": 1.83 - (self.drift_gb if n > 12 else 0.0), "largest_gb": 1.81},
              "rss_mb": 50_000 + 10 * n}
@@ -209,7 +210,7 @@ def test_the_whole_main_path_passes_on_a_good_server(tmp_path, prompts, monkeypa
         {"chatB.t2", "chatB.t3", "chatC.t2"}
     assert v["reuse"]["expected"]["share_ext"]["prefills"] == [["own", 3000]]
     assert len(v["chat_turns"]) == 14 and all(t["mode"] == "spec" and t["tok_per_step"] for t in v["chat_turns"].values())
-    assert v["captures"] == {"open": 3, "first": 3, "last": 3} and v["longest_gaps_s"][0][1] < 1.0
+    assert v["captures"] == {"open": 3, "first": 3, "last": 3, "after_open": 0} and v["longest_gaps_s"][0][1] < 1.0
     assert by["chatA.t2"]["code"] == SC.code_word("chatA.t2")
     assert by["chatA.t2"]["text"].startswith(by["chatA.t2"]["code"])
     part = [json.loads(x) for x in open(str(out) + ".requests.jsonl")]
@@ -228,7 +229,7 @@ def test_recording_hand_back_errors_a_long_pause_and_a_wrong_restore_fail(tmp_pa
                     pause=(SC.code_word("q5"), 1.5), bad_restore=True)
     assert rc == 1
     fails = " ".join(d["verdict"]["fails"])
-    assert "trace recordings after the open: 4 captures, 3 at the open" in fails and "hand_back_errors 1" in fails
+    assert "trace recordings after the open with 1 eviction(s): 4 captures, 3 at the open" in fails and "hand_back_errors 1" in fails
     assert "reply paused longer than 1.0 s: [('q5_short'" in fails
     assert "no prefix reuse where it must happen: ['share_ext']" in fails
 

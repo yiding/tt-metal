@@ -44,8 +44,9 @@ Pass rules (``verdict``):
   restore point must lie before the prompt's last token and grid points are multiples of the prefill segment.)
 - chat turns: per turn the server's "nc95 request done" line (matched by prompt length): mode, tokens per device step,
   and whether a host-sampled request (logprobs / penalties) was live at the same time; a plain turn without one fails;
-- no hand-back errors (counters), no trace recording after the open (residency captures above the open's recorded
-  ones), no program-cache miss (compile);
+- no hand-back errors (counters), no trace recorded again after the open (captures above the open's recorded ones
+  are first uses of forms the open does not record, reported; with evictions they fail; the other re-recording causes
+  fail as residency counters), no program-cache miss (compile);
 - the longest pause between two chunks of a running reply is at most GAP_LIMIT_S (the longest ones are reported).
 Every reply's text (content + reasoning) is kept in the output for reading; each finished request is also appended at
 once to OUT.requests.jsonl. The client stops sending after 3 failed health polls, and on SIGTERM (job_multi.sh, when
@@ -649,8 +650,13 @@ def server_checks(log_text: str, at_start: float | None, at_end: float | None, r
     oc = open_captures(log_text)
     base = oc if oc is not None else (cs[0].get("residency") or {}).get("captures", 0)
     res["captures"] = {"open": oc, "first": (cs[0].get("residency") or {}).get("captures"), "last": rs.get("captures")}
-    if rs.get("captures", 0) > base:
-        f.append(f"trace recordings after the open: {rs.get('captures')} captures, {base} at the open")
+    res["captures"]["after_open"] = rs.get("captures", 0) - base
+    # a form the open does not record (a plain lane's first host-sampled / device-sampled step, a new live count) is
+    # recorded at its first use; recording one again needs a release (freed_unexpected / mismatch / capture_failed,
+    # failed above) or an eviction
+    if rs.get("captures", 0) > base and rs.get("evicted", 0):
+        f.append(f"trace recordings after the open with {rs['evicted']} eviction(s): {rs.get('captures')} captures, "
+                 f"{base} at the open")
 
     def at(t):
         before = [c for c in cs if t is None or c["t"] <= t + LOG_SLACK_S]

@@ -26,6 +26,69 @@ from models.demos.blackhole.nc95.tools.common import load_avg
 BENCH = "/data/q38fn-ws/validation/nc95-n27/bench_prompts.json"
 
 
+def dump_arms(m, st, d, C, a, GREEDY):
+    """both arms eager for a.dump steps per prompt; every head call's logits read back (class-level wrappers of
+    NC95Device.head_top1 / head_pair, eager only)"""
+    import ttnn
+
+    from models.demos.blackhole.nc95.tt import runtime as RT
+    from models.demos.blackhole.nc95.tt.model import NC95Device
+
+    calls = []
+    o_top1, o_pair = NC95Device.head_top1, NC95Device.head_pair
+
+    def rows_of(self, h):
+        lg = self.ops.linear(h, self.W["head"], dtype=ttnn.float32)
+        x = RT.to_host(lg, self.mesh, dim=-1).reshape(-1, lg.shape[-1] * self.tp)
+        ttnn.deallocate(lg)
+        v, i = torch.topk(x.double(), 2, dim=-1)
+        return [{"top": [int(i[r, 0]), int(i[r, 1])], "val": [float(v[r, 0]), float(v[r, 1])],
+                 "gap": float(v[r, 0] - v[r, 1])} for r in range(x.shape[0])]
+
+    def top1(self, h, vocab_ar):
+        pair = o_top1(self, h, vocab_ar)
+        calls.append({"fn": "head_top1", "rows": rows_of(self, h), "pair": RT.to_host(pair, self.mesh, dim=0).reshape(-1).tolist()})
+        return pair
+
+    def hpair(self, h):
+        lg, pair = o_pair(self, h)
+        calls.append({"fn": "head_pair", "rows": rows_of(self, h), "pair": RT.to_host(pair, self.mesh, dim=0).reshape(-1).tolist()})
+        return lg, pair
+
+    NC95Device.head_top1, NC95Device.head_pair = top1, hpair
+    res = []
+    old = d.use_trace
+    try:
+        d.use_trace = False
+        for pid in a.ids:
+            for arm in ("g", "s"):
+                m.release_traces()
+                m.reset_state(st)
+                toks = [int(t) for t in C[pid]]
+                P = len(toks)
+                t0, g_last = m.prefill(toks, st, mtp=True)
+                calls.clear()
+                drafts = d.start(g_last, P)
+                steps = [{"start_drafts": list(drafts), "calls": list(calls)}]
+                gen = [int(t0)]
+                for _ in range(a.dump):
+                    calls.clear()
+                    din = list(drafts)
+                    if arm == "g":
+                        em, drafts = d.step(gen[-1], drafts, P + len(gen) - 1)
+                    else:
+                        em, drafts = d._step_sampled(gen[-1], drafts, P + len(gen) - 1, GREEDY)
+                    steps.append({"t0": gen[-1], "p": P + len(gen) - 1, "drafts_in": din, "emitted": [int(t) for t in em],
+                                  "drafts_out": [int(t) for t in drafts], "calls": list(calls)})
+                    gen += [int(t) for t in em]
+                res.append({"id": pid, "arm": arm, "tokens": gen, "steps": steps})
+                print("dump", pid, arm, gen, flush=True)
+    finally:
+        d.use_trace = old
+        NC95Device.head_top1, NC95Device.head_pair = o_top1, o_pair
+    return res
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompts", default=BENCH)
@@ -34,7 +97,11 @@ def main():
     ap.add_argument("--new", type=int, default=256)
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--trace-mb", type=int, default=64)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--dump", type=int, default=0, metavar="N",
+                    help="after the timed arms: both arms again EAGER (no traces) for N steps per prompt, with every "
+                         "LM-head call's fp32 logits read back: per row the top-2 ids / values (host argmax), the "
+                         "device pair, and per step the inputs, drafts, emitted tokens (why the arms differ)")
+    ap.add_argument("--skip-timed", action="store_true", help="only the --dump arms")
     a = ap.parse_args()
     C = {c["id"]: c["tokens"] for c in json.load(open(a.prompts))}
     out = {"args": vars(a), "load_start": load_avg(), "runs": [], "ok": False}
@@ -57,7 +124,7 @@ def main():
         out["open"] = {k: info.get(k) for k in ("decode_steps", "decode_s", "decode_unit_s", "open_s")}
         out["open_s"] = round(time.time() - t_all, 1)
         keys = {"g": set(), "s": set()}
-        for rep in range(a.reps):
+        for rep in range(0 if a.skip_timed else a.reps):
             for pid in a.ids:
                 for arm in ("g", "s"):
                     m.release_traces()
@@ -81,8 +148,15 @@ def main():
                                         "step_ms_median": statistics.median(ms[2:]), "steps": len(ms)})
                     print(pid, rep, arm, round(out["runs"][-1]["step_ms_median"], 2), "ms", len(ms), "steps", flush=True)
         m.release_traces()
+        if a.dump:
+            out["dump"] = dump_arms(m, st, d, C, a, GREEDY)
     finally:
         RT.close_mesh(mesh)
+    if a.skip_timed:
+        out["load_end"] = load_avg()
+        json.dump(out, open(a.out, "w"), indent=1)
+        print("N52 greedy dump", json.dumps(out.get("dump_summary", {})), flush=True)
+        return 0
     runs = out["runs"]
     pairs = [(r, s) for r in runs if r["arm"] == "g" for s in runs if s["arm"] == "s" and s["id"] == r["id"]
              and s["rep"] == r["rep"]]

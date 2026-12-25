@@ -285,45 +285,57 @@ def _g0(m):
                            mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
 
 
+UNIT_S = {}  # N52: warm_decoder's wall per decoder type and unit kind (s, summed over classes; open_serving's info)
+
+
 def warm_decoder(m, d, sampled: bool = True) -> int:
-    """every key bucket of decoder `d` (eager units); returns the steps run"""
+    """every key bucket of decoder `d` (eager units); returns the steps run. Records the wall of each unit kind
+    (UNIT_S; print-only, N52 open-time split)."""
     tok, n = WARM_TOKEN, 0
+    u = UNIT_S.setdefault(type(d).__name__, {})
+
+    def t(kind, fn, *args, **kw):
+        t0 = time.time()
+        r = fn(*args, **kw)
+        u[kind] = round(u.get(kind, 0.0) + time.time() - t0, 3)
+        return r
+
     with _Eager(d):
         if isinstance(d, SpecDecoder):
             g0 = _g0(m)
             for Sp in buckets(d.smax, d.R):
                 p = Sp - d.R
-                drafts = d.start(g0, p)
+                drafts = t("start", d.start, g0, p)
                 if not d.dev:  # host-accept path: every commit variant (SpecDecoder's own warm-up)
                     for b in range(d.k):
-                        d._commit_all(b, full=True)
-                _, drafts = d.step(tok, drafts, p)
+                        t("commit", d._commit_all, b, full=True)
+                _, drafts = t("greedy", d.step, tok, drafts, p)
                 if sampled and d.dev:
-                    d.step(tok, drafts, p, params=DEV_PARAMS)
-                    d.step(tok, drafts, p)  # sampled -> greedy switch
+                    t("sampled", d.step, tok, drafts, p, params=DEV_PARAMS)
+                    t("greedy_after_sampled", d.step, tok, drafts, p)  # sampled -> greedy switch
                 n += 1
         elif isinstance(d, Decoder):
             for Sp in buckets(d.smax, d.rows):
                 p = Sp - d.rows
-                d.step([tok] * d.rows, p)
+                t("greedy", d.step, [tok] * d.rows, p)
                 if sampled and d.samp is not None:
-                    d.step([tok], p, params=DEV_PARAMS)
-                    d.step([tok], p, params=HOST_PARAMS)
+                    t("sampled", d.step, [tok], p, params=DEV_PARAMS)
+                    t("host_logits", d.step, [tok], p, params=HOST_PARAMS)
                 n += 1
         elif isinstance(d, LaneSpecDecoder):
             for Sp in buckets(d.smax, d.R):
                 ps = [Sp - d.R] * d.B
-                _, drafts = d.step([tok] * d.B, [[tok] * d.k for _ in range(d.B)], ps)
+                _, drafts = t("greedy", d.step, [tok] * d.B, [[tok] * d.k for _ in range(d.B)], ps)
                 if sampled and d.dev:
-                    d.step([tok] * d.B, drafts, ps, params=[DEV_PARAMS] * d.B)
-                    d.step([tok] * d.B, drafts, ps)
+                    t("sampled", d.step, [tok] * d.B, drafts, ps, params=[DEV_PARAMS] * d.B)
+                    t("greedy_after_sampled", d.step, [tok] * d.B, drafts, ps)
                 n += 1
         elif isinstance(d, LaneDecoder):
             for Sp in buckets(d.smax, 1):
                 ps = [Sp - 1] * d.B
-                d.step([tok] * d.B, ps)
+                t("greedy", d.step, [tok] * d.B, ps)
                 if sampled:
-                    d.step([tok] * d.B, ps, params=[DEV_PARAMS] * d.B)
+                    t("sampled", d.step, [tok] * d.B, ps, params=[DEV_PARAMS] * d.B)
                 n += 1
         else:
             raise TypeError(f"open_serving: unknown decoder {type(d).__name__}")
@@ -460,8 +472,10 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             flat += [d.one[0], d.multi]
         else:
             flat.append(d)
+    UNIT_S.clear()
     info["decode_steps"] = {type(d).__name__: warm_decoder(m, d, sampled) for d in flat}
     info["decode_s"] = round(time.time() - t1, 2)
+    info["decode_unit_s"] = {k: dict(v) for k, v in UNIT_S.items()}
     if rollback:
         t2 = time.time()
         info["rollback_warm"] = warm_rollback(m, states)

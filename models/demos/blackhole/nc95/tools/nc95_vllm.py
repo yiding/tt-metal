@@ -503,7 +503,11 @@ class NC95DeviceBackend:
                              "store_mb": round(self.cache.store.used / (1 << 20), 1)}
         if getattr(self.m, "paged_shared_blocks", None) and getattr(self.m, "_pools", None) is not None:
             pool = self.m._pools.pool
-            out["pool"] = {"blocks": pool.nblocks, "live": len(pool.live_blocks()), "idle": len(pool.idle_blocks()),
+            idle_lanes = getattr(pool, "idle", {}) or {}
+            busy = {b for lane, ids in (getattr(pool, "lanes", {}) or {}).items() if lane not in idle_lanes for b in ids}
+            # live: blocks on lanes, idle lanes' kept histories included (reclaimable); busy: lanes with a request
+            out["pool"] = {"blocks": pool.nblocks, "live": len(pool.live_blocks()), "busy": len(busy),
+                           "idle_lanes": sorted(idle_lanes), "idle": len(pool.idle_blocks()),
                            "free": sum(1 for r in pool.ref if r == 0), **pool.stats}
         out["residency"] = {k: v for k, v in RS.state(self.m).stats.items() if isinstance(v, (int, float))}
         cp = getattr(self.m, "cache_path", None)

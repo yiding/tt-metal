@@ -31,7 +31,8 @@ Pass rules (``verdict``):
   STEP_TOL (5 %) of the start probe's; the greedy probe ids are compared too (reported, not a rule: a prefix restore
   may differ in the last bits of the KV);
 - from the server log (``nc95 counters: {...}``, one per request end, NC95_COUNTERS_LOG=1): residency mismatch /
-  freed_unexpected / capture_failed 0, expert cache dropped 0, pool dry 0 and live 0 after the end probes; DRAM free
+  freed_unexpected / capture_failed 0, expert cache dropped 0, pool dry 0 and no busy lane's blocks after the end
+  probes (idle lanes keep their histories: reclaimable); DRAM free
   and largest free block per card the same after the end probes as after the start probes (within 0.01 GB); engine
   RSS less the prefix store within RSS_TOL_MB of the start; no "Traceback", no program-cache miss, no "PoolDry",
   no "hand-back failed".
@@ -128,8 +129,11 @@ SCHEDULE = (
         {"text": "Now name a different city, same JSON format.", "max": 600, "gap_s": 60, "expect": "json",
          "body": {"response_format": {"type": "json_object"}}})}),
     (260, "doc", {"id": "d32k_a_greedy", "prompt": "d32k_a", "max": 300, "body": {"temperature": 0.0}}),
-    (270, "doc", {"id": "share", "prompt": "share", "max": 100}),
-    (290, "doc", {"id": "share_ext", "prompt": "share_ext", "max": 300, "reuse": True}),
+    # share_ext follows share's end (run 2: both waited for a lane and ran together; a point on a busy lane is out of
+    # reach of the others: no host image yet)
+    (270, "seq", {"id": "share_seq", "steps": (
+        {"id": "share", "prompt": "share", "max": 100},
+        {"id": "share_ext", "prompt": "share_ext", "max": 300, "reuse": True, "gap_s": 2})}),
     (300, "doc", {"id": "q4_logprobs", "prompt": "q4", "max": 100, "expect": "logprobs", "body": {"logprobs": 5}}),
     (340, "doc", {"id": "d32k_a_q2_reuse", "prompt": "d32k_a_q2", "max": 400, "reuse": True}),
     (380, "doc", {"id": "d64k_a", "prompt": "d64k_a", "max": 800}),
@@ -416,6 +420,13 @@ class Run:
         self.finished(rec)
         return rec
 
+    def seq(self, e):
+        """doc entries one after another: each sent gap_s after the previous one's end"""
+        for i, step in enumerate(e["steps"]):
+            if i:
+                time.sleep(step.get("gap_s", 0) * self.a.time_scale)
+            self.doc(step)
+
     def scaled(self, cancel):
         """a cancel's after_s x --time-scale (dry runs against a fake server scale everything)"""
         if cancel and "after_s" in cancel:
@@ -424,7 +435,7 @@ class Run:
 
     def chat(self, e):
         p = self.p[e["prompt"]]
-        msgs, prev_end = [], None
+        msgs, prev_end, earlier = [], None, []
         for i, turn in enumerate(e["turns"]):
             if i:
                 if "at" in turn:
@@ -440,7 +451,10 @@ class Run:
                                                  f"JSON object." if turn.get("expect") == "json" else
                                                  f"Begin your answer with the code word {code} on its own line.")
             msgs.append({"role": "user", "content": text})
+            earlier.append(code)
+            # the conversation's earlier turns' code words may be quoted from its history (run 2: chatA's turns)
             rec = self.new(id=rid, phase="traffic", kind="chat", prompt=e["prompt"], turn=i + 1, code=code,
+                           code_ok=list(earlier),
                            max=turn["max"], expect=turn.get("expect", "ok"), body_extra=turn.get("body") or {},
                            reuse=i > 0, after_prev_s=None if prev_end is None else round(time.time() - prev_end, 2))
             if self.dead:
@@ -491,7 +505,7 @@ class Run:
                 self.sleep_until(t)
                 if self.dead is not None:
                     break
-                fn = self.chat if kind == "chat" else self.doc
+                fn = {"chat": self.chat, "seq": self.seq}.get(kind, self.doc)
                 th = threading.Thread(target=fn, args=(e,), daemon=True)
                 th.start()
                 ths.append(th)
@@ -697,8 +711,10 @@ def server_checks(log_text: str, at_start: float | None, at_end: float | None, r
         f.append(f"expert cache dropped {ec['dropped']}")
     if pool.get("dry", 0):
         f.append(f"pool dry {pool['dry']}")
-    if pool and pool.get("live", 0):
-        f.append(f"pool live blocks {pool['live']} after the last request")
+    # idle lanes keep their histories (reclaimable: tests/test_n54_idle_lanes_no_device); blocks of a lane with a
+    # request after the last request are a leak (a server without "busy": the old rule)
+    if pool and pool.get("busy", pool.get("live", 0)):
+        f.append(f"pool busy blocks {pool.get('busy', pool.get('live'))} after the last request")
     res["last"] = last
     hbe = (last.get("prefix") or {}).get("hand_back_errors", 0)
     if hbe:
@@ -776,6 +792,13 @@ def plan() -> list:
     return [(t, kind, e["id"]) for t, kind, e in SCHEDULE]
 
 
+def entries():
+    """every doc / chat entry of SCHEDULE (seq steps flattened)"""
+    for t, kind, e in SCHEDULE:
+        for x in (e["steps"] if kind == "seq" else (e,)):
+            yield t, ("doc" if kind == "seq" else kind), x
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
@@ -792,7 +815,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     prompts = json.load(open(a.prompts))
     have = {x["id"]: len(x["tokens"]) for x in prompts}
-    need = {e["prompt"] for _, _, e in SCHEDULE} | set(PROBE) | {DRAIN["prompt"]}
+    need = {e["prompt"] for _, _, e in entries()} | set(PROBE) | {DRAIN["prompt"]}
     missing = sorted(need - set(have))
     if missing:
         print(f"prompts missing: {missing}", flush=True)

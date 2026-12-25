@@ -54,7 +54,7 @@ class Fake:
             self.n += 1
             n = self.n
         c = {"t": time.time(), "lane": 0, "prefix": {"store_mb": 10.0 * n, "hand_back_errors": self.hand_back_errors},
-             "pool": {"blocks": 256, "live": self.live_after, "idle": 3, "free": 250, "dry": 0, "idle_release": 2},
+             "pool": {"blocks": 256, "live": self.live_after + 8, "busy": self.live_after, "idle": 3, "free": 250, "dry": 0, "idle_release": 2},
              "residency": {"mismatch": 0, "capture_failed": 0, "captures": 3 + (self.recapture and n > 12),
                            "evicted": int(self.recapture and n > 12)},
              "expert_cache": {"hits": 9, "misses": 1, "dropped": 0, "passes": 1},
@@ -166,7 +166,7 @@ class Fake:
 
 @pytest.fixture
 def prompts(tmp_path):
-    ids = sorted({e["prompt"] for _, _, e in SC.SCHEDULE} | set(SC.PROBE) | {SC.DRAIN["prompt"]})
+    ids = sorted({e["prompt"] for _, _, e in SC.entries()} | set(SC.PROBE) | {SC.DRAIN["prompt"]})
     size = {"over": 262_400, "d250k": 249_004, "d200k": 199_533}
     out, codes = [], {}
     for i, pid in enumerate(ids):
@@ -238,7 +238,7 @@ def test_drift_and_a_live_pool_fail_the_run(tmp_path, prompts, monkeypatch):
     rc, d, _ = _run(tmp_path, prompts, monkeypatch, drift_gb=0.05, live_after=3)
     assert rc == 1
     fails = " ".join(d["verdict"]["fails"])
-    assert "DRAM free_gb drift" in fails and "pool live blocks 3" in fails
+    assert "DRAM free_gb drift" in fails and "pool busy blocks 3" in fails
 
 
 def test_recording_hand_back_errors_a_long_pause_and_a_wrong_restore_fail(tmp_path, prompts, monkeypatch):
@@ -340,3 +340,11 @@ def test_recordings_rule():
     assert r["first_uses"][0]["gap_around"] == (4.5, "r")
     assert [x.get("after_eviction") for x in r["re_recorded"]] == [True, None]  # A after its eviction; B again: fails
     assert r["fails"] == ["B k recorded again after the open without an eviction for room"]
+
+
+def test_a_chat_turn_may_quote_its_own_earlier_turns_code_words():
+    """run 2: chatA's later turns quoted the code words of its earlier turns from the history (not mixed streams)"""
+    t = {"expect": "ok", "status": 200, "finish": "stop", "usage": {"completion_tokens": 10}, "max": 10,
+         "code": "OPAL-123", "code_ok": ["UMBER-251", "DELTA-433"]}
+    assert SC.check({**t, "text": "OPAL-123 (as in UMBER-251 and DELTA-433)"}) == []
+    assert SC.check({**t, "text": "OPAL-123 and PIKE-456"})  # another conversation's word still fails

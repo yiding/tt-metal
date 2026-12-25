@@ -8,6 +8,8 @@
 // w_tiles > 0 (fixed width, N6b): the score tensor is w_tiles * 32 wide, the search length is that fixed width (the
 // same for a decode row and the same row inside a verify, so the top-k orders tied keys the same way), and every core
 // fills its share of the columns [B, width) of every row with -inf.
+// SCORE_RT (N52): the search length and the -inf fill end are the reader's run-time width (mailbox word 3 + rows_max,
+// ceil_topk of the device-computed bucket); w_tiles is then the tensor's full width (unused here).
 // Compile-time args: TensorAccessorArgs out, bound. Named: rows, kb, w_tiles. Runtime args: 0 out, 1 bound
 // addresses, 2 core index, 3 cores.
 
@@ -40,6 +42,11 @@ void kernel_main() {
     cb_wait_front(cb_meta_w, 1);
     volatile tt_l1_ptr uint32_t* mw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta_w));
     const uint32_t c0 = mw[0], nc = mw[1], bound = mw[2];
+#ifdef SCORE_RT
+    const uint32_t wend = mw[3 + rows_max] / 32;  // run-time width (tiles)
+#else
+    const uint32_t wend = w_tiles;
+#endif
     uint32_t p[rows];
     for (uint32_t r = 0; r < rows; ++r) {
         p[r] = mw[3 + r];
@@ -50,7 +57,7 @@ void kernel_main() {
     const uint32_t stage = get_write_ptr(cb_stage);  // rows x kb x 64 B (128 B fp32 debug), then the bound word
     if (core == 0) {
         volatile tt_l1_ptr uint32_t* bw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage + rows * kb * 128);
-        bw[0] = w_tiles ? w_tiles * 32 : bound;
+        bw[0] = w_tiles ? wend * 32 : bound;
         noc_async_write(stage + rows * kb * 128, bnd.get_noc_addr(0), 4);
     }
     for (uint32_t b0 = 0; b0 < nc; b0 += kb) {
@@ -98,10 +105,10 @@ void kernel_main() {
     noc_async_write_barrier();
     if constexpr (w_tiles > 0) {
         // -inf fill of the columns [bound, width): this core's contiguous share of the tiles, every row
-        const uint32_t t0 = bound / 32, nt = w_tiles - t0;
+        const uint32_t t0 = bound / 32, nt = wend - t0;
         const uint32_t per = (nt + ncores - 1) / ncores;
-        const uint32_t a = t0 + core * per < w_tiles ? t0 + core * per : w_tiles;
-        const uint32_t b = a + per < w_tiles ? a + per : w_tiles;
+        const uint32_t a = t0 + core * per < wend ? t0 + core * per : wend;
+        const uint32_t b = a + per < wend ? a + per : wend;
         if (a < b) {
             volatile tt_l1_ptr uint32_t* f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage);
             for (uint32_t i = 0; i < stage_bytes / 4; ++i) {

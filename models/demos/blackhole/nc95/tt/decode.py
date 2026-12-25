@@ -93,6 +93,25 @@ def bucket(nkeys: int, smax: int) -> int:
     return min(b, smax)
 
 
+def step_bucket(nkeys: int, smax: int) -> int:
+    """N52: a decoder's key bucket class (its trace key and DevPos.Sp): bucket() with NC95_DSA_RT_WIDTH 0; with 1
+    every bucket past the top-k (the select path) -> smax (one class: the score kernel reads the step's bucket from
+    DevPos.rt at run time)."""
+    b = bucket(nkeys, smax)
+    topk = _dsa_select_topk()
+    if smax <= topk or not _dsa.SELECT:
+        return b
+    if _dsa.RT_WIDTH and b > topk:
+        return smax
+    return b
+
+
+def _dsa_select_topk() -> int:
+    from models.demos.blackhole.nc95.tt.fused.dsa_select import TOPK
+
+    return TOPK
+
+
 
 def commit_gdp(states, a, full=False, forbidden=False):
     """N35: the host-row commit of ONE sequence's GDP states (`states`, settled) to their last verify's row a (state S
@@ -195,11 +214,17 @@ class StepInputs:
         assert other.rows == self.rows
         self.pos_f, self.pos_i = other.pos_f, other.pos_i
 
-    def devpos(self, key_ar, Sp: int, mask: bool | None = None) -> DevPos:
-        """mask: build DevPos.mask (None = only when the DSA calls read it, `mask_needed`; else None in the DevPos)"""
+    def devpos(self, key_ar, Sp: int, mask: bool | None = None, base=None) -> DevPos:
+        """mask: build DevPos.mask (None = only when the DSA calls read it, `mask_needed`; else None in the DevPos).
+        base (N52 RT_WIDTH): (position tile, add) whose row 0 + add gives the step's bucket on the device; None = these
+        rows (pos_f, rows): bucket(pos0 + rows), as the host's."""
+        rt = None
+        if _dsa.RT_WIDTH:
+            smax = int(tuple(key_ar.shape)[-1])
+            rt = (*(base or (self.pos_f, self.rows)), smax)
         if mask is None:
             mask = mask_needed(self.m.d.idx_topk, Sp)
-        return DevPos(self.pos_i, causal_mask(key_ar, self.pos_f, Sp) if mask else None, Sp, self.pos_f)
+        return DevPos(self.pos_i, causal_mask(key_ar, self.pos_f, Sp) if mask else None, Sp, self.pos_f, rt)
 
 
 class Decoder:
@@ -272,7 +297,7 @@ class Decoder:
             assert self.samp is not None, "sampled decode needs rows == 1"
             _set_params(self.samp, params)
         self.inp.set(m.emb[torch.as_tensor(tokens, dtype=torch.long).reshape(-1)].float(), pos0)
-        Sp = bucket(pos0 + self.rows, self.smax)
+        Sp = step_bucket(pos0 + self.rows, self.smax)
         key = Sp if kind == "g" else (Sp, kind)
         if not self.use_trace:
             pair, h = self._run(Sp, kind)
@@ -392,7 +417,7 @@ class SpecDecoder:
         return self.m.head_top1(sel, self.m.vocab_ar)
 
     def _chain(self, Sp):
-        g = self.m.mtp_x(self.cin.x, self.Hc, self.st, self.cin.devpos(self.key_ar, Sp))
+        g = self.m.mtp_x(self.cin.x, self.Hc, self.st, self.cin.devpos(self.key_ar, Sp, base=(self.vin.pos_f, self.R)))
         ttnn.copy(g, self.Hc)
         return self.m.head_top1(g, self.m.vocab_ar)
 
@@ -460,7 +485,7 @@ class SpecDecoder:
         return self._pick_s(sel, False)
 
     def _chain_s(self, Sp):
-        g = self.m.mtp_x(self.cin.x, self.Hc, self.st, self.cin.devpos(self.key_ar, Sp))
+        g = self.m.mtp_x(self.cin.x, self.Hc, self.st, self.cin.devpos(self.key_ar, Sp, base=(self.vin.pos_f, self.R)))
         ttnn.copy(g, self.Hc)
         return self._pick_s(g, True)
 
@@ -495,7 +520,7 @@ class SpecDecoder:
             ctl.set_drafts([drafts])
             if not sc.keep(0, drafts, params, p):  # N45b: unless the shared slots hold exactly their laws
                 sc.invalidate()  # point-mass accept for them
-        Sp = bucket(p + R, self.smax)
+        Sp = step_bucket(p + R, self.smax)
         if self.use_trace and not self._s_ran and (("step_s" if emb else "verify_s"), Sp) not in self.traces:
             m.release_traces()  # new sampled units: their first (eager) runs happen with no trace alive (once: the
             # release clears warm, so releasing on every uncaptured step would keep the units eager forever)
@@ -587,7 +612,9 @@ class SpecDecoder:
         self._dev_next = None
         if self.ctl is not None:
             self.sctl.forget(0)  # N45b: host drafts (point mass), whatever the shared slots hold
-        self._enter(bucket(P + self.R, self.smax))
+        self._enter(step_bucket(P + self.R, self.smax))
+        if _dsa.RT_WIDTH:  # N52: the chain's run-time bucket reads the verify base (the first step rewrites it)
+            self.vin.set(None, P)
         ttnn.copy(g_last, self.Hc)
         d = [int(m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(m.head_top1(g_last, m.vocab_ar))[0]).float())[0])]
         return d + self._chain_from(P, d[0])
@@ -629,7 +656,7 @@ class SpecDecoder:
         ts = time.time()
         rows = [t0] + list(drafts)
         self.vin.set(m.emb[torch.tensor(rows)].float(), p)
-        Sp = bucket(p + self.R, self.smax)
+        Sp = step_bucket(p + self.R, self.smax)
         self._enter(Sp)
         tgt = self._tokens(self._exec(("verify", Sp), lambda: self._verify(Sp))).tolist()
         a = 0
@@ -672,7 +699,7 @@ class SpecDecoder:
         if self._dev_next != (int(t0), tuple(drafts), int(p)):
             self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
             ctl.set_drafts([drafts])
-        Sp = bucket(p + R, self.smax)
+        Sp = step_bucket(p + R, self.smax)
         self._enter(Sp)
         self._exec(("step", Sp), lambda: self._step_units(Sp))
         rec = ctl.read()
@@ -702,7 +729,7 @@ class SpecDecoder:
         self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
         if self._dev_next != (int(t0), tuple(drafts)):  # the device's drafts are not this step's (start / other decoder)
             ctl.set_drafts([drafts])
-        Sp = bucket(p + R, self.smax)
+        Sp = step_bucket(p + R, self.smax)
         self._enter(Sp)
         self._exec(("verify", Sp), lambda: self._verify_dev(Sp))
         rec = ctl.read()

@@ -49,30 +49,53 @@ CB_G = 0
 _DEBUG = []  # tests: [("SCORE_DEBUG", "1" raw head 0 | "2" w tile 0 | "3" relu(raw0) w0)]
 
 
-def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None):
+def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None, rt=None):
     """qi bf16 TILE [1, 1, R, 512]; wts fp32 TILE [1, 1, R, 4] (scaled head weights); ik bf16 TILE [1, 1, Smax, 128];
     pos_f fp32 TILE [1, 1, R, 1] (row positions); Sp: key bucket (multiple of 32, >= 2048, <= Smax).
     Returns (scores bf16 ROW_MAJOR [1, 1, R, W], search length uint32 ROW_MAJOR [1, 1, 1, 1]); W = ceil2048(Sp) and
-    the search length = W with FIXED_W (columns past the live bound -inf), else W = Sp and the live bound."""
+    the search length = W with FIXED_W (columns past the live bound -inf), else W = Sp and the live bound.
+    rt (N52, dsa.RT_WIDTH): (base fp32 position tile, add, smax): Sp is ignored; the kernel computes the bucket
+    bucket(base row 0 + add, smax) on the device; W = ceil2048(smax) and the search length = ceil2048(max(that, 2048))
+    (columns past it are not written and not searched). One program for every bucket; equal to the Sp form at its Sp."""
     mesh = qi.device()
     R = int(tuple(qi.shape)[-2])
-    assert 1 <= R <= ROWS_MAX and Sp % 32 == 0 and Sp >= TOPK, (R, Sp)
-    assert tuple(qi.shape)[-1] == 512 and tuple(ik.shape)[-1] == 128 and int(tuple(ik.shape)[-2]) >= Sp
     f32out = ("SCORE_F32OUT", "1") in _DEBUG
-    W = -(-Sp // TOPK) * TOPK if FIXED_W and not f32out else Sp
+    defines = list(_DEBUG)
+    if rt is not None:
+        base, wadd, smax = rt
+        assert FIXED_W and not f32out, "the run-time width needs the fixed search width (NC95_DSA_FIXED_W=1)"
+        assert 1 <= R <= ROWS_MAX and smax % 32 == 0 and smax >= TOPK, (R, smax)
+        assert tuple(qi.shape)[-1] == 512 and tuple(ik.shape)[-1] == 128 and int(tuple(ik.shape)[-2]) >= smax
+        from models.demos.blackhole.nc95.tt.decode import MIN_BUCKET
+
+        Sp = smax  # the cap's compile-time stand-in (the kernel's cap is the run-time bucket)
+        W = -(-smax // TOPK) * TOPK
+        defines.append(("SCORE_RT", "1"))
+        rt_named = {"wadd": int(wadd), "smax": int(smax), "min_bucket": int(MIN_BUCKET)}
+    else:
+        assert 1 <= R <= ROWS_MAX and Sp % 32 == 0 and Sp >= TOPK, (R, Sp)
+        assert tuple(qi.shape)[-1] == 512 and tuple(ik.shape)[-1] == 128 and int(tuple(ik.shape)[-2]) >= Sp
+        W = -(-Sp // TOPK) * TOPK if FIXED_W and not f32out else Sp
+        base, rt_named = None, {}
     out = F.allocate((1, 1, R, W), ttnn.float32 if f32out else ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
     bound = F.allocate((1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     work = F.grid_cores(mesh, cores)
     crs = F.core_ranges(work, mesh)
     n = len(work)
-    named_r = {"rows": R, "sp_tiles": Sp // 32, "kb": KB, "topk": TOPK, "min_tiles": MIN_TILES, "bound_q": BOUND_Q}
-    rd = F.reader(F.kernel_source(NAME, "score_reader.cpp"), crs,
-                  F.accessor_args(qi) + F.accessor_args(ik) + F.accessor_args(wts) + F.accessor_args(pos_f),
+    named_r = {"rows": R, "sp_tiles": Sp // 32, "kb": KB, "topk": TOPK, "min_tiles": MIN_TILES, "bound_q": BOUND_Q,
+               **rt_named}
+    ct_r = F.accessor_args(qi) + F.accessor_args(ik) + F.accessor_args(wts) + F.accessor_args(pos_f)
+    extra = []
+    if base is not None:
+        ct_r = ct_r + F.accessor_args(base)
+        extra = [base.buffer_address()]
+    rd = F.reader(F.kernel_source(NAME, "score_reader.cpp"), crs, ct_r,
                   [(w.core, [qi.buffer_address(), ik.buffer_address(), wts.buffer_address(), pos_f.buffer_address(),
-                             w.index, n]) for w in work], named=named_r)
+                             w.index, n] + extra) for w in work], named=named_r,
+                  defines=[("SCORE_RT", "1")] if base is not None else ())
     wr = F.writer(F.kernel_source(NAME, "score_writer.cpp"), crs, F.accessor_args(out) + F.accessor_args(bound),
                   [(w.core, [out.buffer_address(), bound.buffer_address(), w.index, n]) for w in work],
-                  named={"rows": R, "kb": KB, "w_tiles": W // 32 if FIXED_W and not f32out else 0}, defines=_DEBUG)
+                  named={"rows": R, "kb": KB, "w_tiles": W // 32 if FIXED_W and not f32out else 0}, defines=defines)
     cp = F.compute(F.kernel_source(NAME, "score_compute.cpp"), crs, named={"kb": KB}, fp32_dest=True, defines=_DEBUG,
                    unpack_to_dest_fp32=(CB_RAW, CB_W), full_sync=True)
     bf, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
@@ -87,7 +110,7 @@ def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None):
         F.cb(CB_SCRATCH, u32, 2048, 1, crs),
         F.cb(CB_STAGE, bf, ROWS_MAX * KB * 128 + 64, 1, crs),
     ]
-    F.run([qi, ik, wts, pos_f, out, bound], F.program([rd, cp, wr], cbs))
+    F.run([qi, ik, wts, pos_f] + ([base] if base is not None else []) + [out, bound], F.program([rd, cp, wr], cbs))
     return out, bound
 
 

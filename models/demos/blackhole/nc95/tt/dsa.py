@@ -29,6 +29,13 @@ from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 NEG = float("-inf")
 SELECT = os.environ.get("NC95_DSA_SELECT", "1") != "0"
+# N52: the select path's key width read at run time (fewer decode traces). 0 = off: the score kernel and top-k are
+# compiled per key bucket Sp (today). 1 = every bucket > topk is one trace key: the score tensor is ceil2048(smax)
+# wide and the score kernel computes the step's bucket on the device from DevPos.rt (a base position tensor + rows),
+# then writes ceil2048(that) as the top-k search length (bitwise mode 0: same search length, same active top-k splits
+# and merge tree).
+RT_WIDTH = int(os.environ.get("NC95_DSA_RT_WIDTH", "0"))
+assert RT_WIDTH in (0, 1), ("NC95_DSA_RT_WIDTH", RT_WIDTH)
 # N7: prefill rows (host int positions) through indexer_score_dsa + topk_large_indices + sparse_sdpa (core ops) when
 # some row of the call has more than topk causal keys (`prefill_select`); 0 = the composed masked-dense chunks.
 # Default 1 since N7 (card gates 12-19: N1-corpus TF vs N4 s6 KL ratio 1.016 [0.994, 1.040]).
@@ -289,7 +296,7 @@ class DSALayer:
 
         ops = self.ops
         c = int(tuple(q.shape)[-2])
-        scores, bound = DS.score(ops.bf16(qi), ops.f32(wts), st["ik"], dp.pos_f, dp.Sp)
+        scores, bound = DS.score(ops.bf16(qi), ops.f32(wts), st["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None)
         idx = DS.topk(scores, bound)
         ttnn.deallocate(scores)
         if fused_attn_applies(st, c):  # N43: q_rows + sparse_sdpa (key splits) + o_rows (not bitwise the chain below)
@@ -332,7 +339,7 @@ class DSALayer:
         outs = []
         for l, (s, dp) in enumerate(zip(sts, lp.lanes)):
             sl = lambda t: ttnn.slice(t, [0, 0, l * R, 0], [1, 1, (l + 1) * R, int(tuple(t.shape)[-1])])  # noqa: E731
-            if SELECT and dp.Sp > self.topk and dp.pos_f is not None:
+            if selects(dp, self.topk):
                 outs.append(self.attend_selected(sl(q), sl(qi), sl(wts), s, dp))
             else:
                 outs.append(self.attend(sl(q), sl(qi), sl(wts), s, dp.Sp, dp.mask, dp.Sp > self.topk, dev=True))
@@ -504,7 +511,7 @@ class DSALayer:
             out = ops.linear_ar(o, self.wo, parts=parts)
             return ops.all_reduce(out, parts=parts)
         self.write_cache(st, pos, k, v, ki)
-        if isinstance(pos, DevPos) and SELECT and pos.Sp > self.topk and pos.pos_f is not None:
+        if isinstance(pos, DevPos) and selects(pos, self.topk):
             o = self.attend_selected(q, qi, wts, st, pos)
         elif isinstance(pos, DevPos):
             o = self.attend(q, qi, wts, st, pos.Sp, pos.mask, pos.Sp > self.topk, dev=True)
@@ -625,10 +632,19 @@ def dense_cont_keys(st, topk: int) -> int:
 class DevPos:
     """Device-side positions of T consecutive query rows (decode / verify; trace-safe): i32 = T int32 [1] tensors
     (row r's cache index), mask [1, 1, T, Sp] fp32 (0 where key <= the row's position, -inf elsewhere), Sp = the key
-    bucket (multiple of 32; keys >= Sp are not read), pos_f = the row positions fp32 [1, 1, T, 1] (or None)."""
+    bucket (multiple of 32; keys >= Sp are not read), pos_f = the row positions fp32 [1, 1, T, 1] (or None).
+    rt (N52, RT_WIDTH): (base fp32 position tile, add, smax): the select path's bucket is bucket(base row 0 + add,
+    smax) computed on the device; Sp then only picks the path (and is the trace key's class)."""
 
-    def __init__(self, i32, mask, Sp, pos_f=None):
-        self.i32, self.mask, self.Sp, self.pos_f = i32, mask, Sp, pos_f
+    def __init__(self, i32, mask, Sp, pos_f=None, rt=None):
+        self.i32, self.mask, self.Sp, self.pos_f, self.rt = i32, mask, Sp, pos_f, rt
+
+
+def selects(dp, topk: int) -> bool:
+    """a decode / verify DevPos takes the select path (N5b): Sp > topk"""
+    if not SELECT or dp.pos_f is None:
+        return False
+    return dp.Sp > topk
 
 
 class LanePos:

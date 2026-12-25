@@ -11,8 +11,13 @@
 // bound_q (a power of two >= 32) is the rounding quantum of B: 2048 makes B a whole number of the top-k's 2048-key
 // chunks, so a decode row and the same row inside a verify (whose B covers 3 more rows) get the same B except when a
 // 2048 boundary falls between them; topk_large_indices orders tied keys differently for different search lengths.
-// Compile-time args: TensorAccessorArgs q, ik, w, pos. Named: rows, sp_tiles, kb, topk, min_tiles, bound_q.
-// Runtime args: 0 q, 1 ik, 2 w, 3 pos addresses, 4 core index, 5 cores.
+// SCORE_RT (N52 run-time width): the key bucket is not compiled in: Sp = min(smax, the smallest min_bucket * 2^j >=
+// base + wadd) with base = row 0 of a second position tile (the step's verify base: every unit of a step uses the
+// step's bucket); Sp replaces sp_tiles * 32 as the cap of B, and the top-k search length ceil_topk(max(Sp, topk)) goes
+// to the writer (mailbox word 3 + rows_max). Equal to the compiled form at the same Sp.
+// Compile-time args: TensorAccessorArgs q, ik, w, pos (, base with SCORE_RT). Named: rows, sp_tiles, kb, topk,
+// min_tiles, bound_q (, wadd, smax, min_bucket with SCORE_RT).
+// Runtime args: 0 q, 1 ik, 2 w, 3 pos addresses, 4 core index, 5 cores (, 6 base address with SCORE_RT).
 
 #include <cstdint>
 
@@ -79,9 +84,29 @@ void kernel_main() {
         p[r] = f2u(pw[r * 16]);
         pmax = p[r] > pmax ? p[r] : pmax;
     }
+#ifdef SCORE_RT
+    constexpr uint32_t wadd = get_named_compile_time_arg_val("wadd");
+    constexpr uint32_t smax = get_named_compile_time_arg_val("smax");
+    constexpr uint32_t min_bucket = get_named_compile_time_arg_val("min_bucket");
+    constexpr auto base_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
+    const auto basep = TensorAccessor(base_args, get_arg_val<uint32_t>(6));
+    noc_async_read(basep.get_noc_addr(0), scratch, 64);  // the position face's first row (p[] already taken)
+    noc_async_read_barrier();
+    const uint32_t need = f2u(pw[0]) + wadd;
+    uint32_t sp = min_bucket;
+    while (sp < need) {
+        sp *= 2;
+    }
+    sp = sp > smax ? smax : sp;
+    const uint32_t cap = sp;
+    const uint32_t wlen = ((sp > topk ? sp : topk) + topk - 1) / topk * topk;
+#else
+    const uint32_t cap = sp_tiles * 32;
+    const uint32_t wlen = 0;
+#endif
     uint32_t bound = (pmax + 1 + bound_q - 1) & ~(bound_q - 1);
     bound = bound < topk ? topk : bound;
-    bound = bound > sp_tiles * 32 ? sp_tiles * 32 : bound;
+    bound = bound > cap ? cap : bound;
     const uint32_t nt = bound / 32;
     uint32_t active = (nt + min_tiles - 1) / min_tiles;
     active = active > cores ? cores : (active == 0 ? 1 : active);
@@ -104,6 +129,7 @@ void kernel_main() {
     for (uint32_t r = 0; r < rows; ++r) {
         mw[3 + r] = p[r];
     }
+    mw[3 + rows_max] = wlen;
     cb_push_back(cb_meta_w, 1);
     if (nc == 0) {
         return;

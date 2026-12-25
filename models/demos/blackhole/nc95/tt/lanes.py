@@ -51,6 +51,7 @@ from models.demos.blackhole.nc95.tt.decode import (
     causal_mask,
     dev_embedding,
     mask_needed,
+    step_bucket,
 )
 from models.demos.blackhole.nc95.tt.dsa import DevPos, LanePos
 from models.demos.blackhole.nc95.tt.ops import DRAM
@@ -96,12 +97,20 @@ class LaneInputs:
                                                         dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self._rep),
                                         self.x)
 
-    def lanepos(self, key_ar, Sps, mask: bool | None = None) -> LanePos:
-        """each lane's DevPos; its mask [1, 1, R, Sp] only when that lane's DSA calls read it (decode.mask_needed, N41)"""
+    def lanepos(self, key_ar, Sps, mask: bool | None = None, base=None) -> LanePos:
+        """each lane's DevPos; its mask [1, 1, R, Sp] only when that lane's DSA calls read it (decode.mask_needed, N41).
+        base (N52 RT_WIDTH): (LaneInputs, add) whose lane-l row 0 + add is lane l's bucket on the device; None = these
+        rows (pos_f[l], rows)."""
+        from models.demos.blackhole.nc95.tt import dsa as _dsa
+
         dps = []
+        smax = int(tuple(key_ar.shape)[-1]) if _dsa.RT_WIDTH else None
         for l, Sp in enumerate(Sps):
+            rt = None
+            if _dsa.RT_WIDTH:
+                rt = (base[0].pos_f[l], base[1], smax) if base is not None else (self.pos_f[l], self.rows, smax)
             need = mask_needed(self.m.d.idx_topk, Sp) if mask is None else mask
-            dps.append(DevPos(self.pos_i[l], causal_mask(key_ar, self.pos_f[l], Sp) if need else None, Sp, self.pos_f[l]))
+            dps.append(DevPos(self.pos_i[l], causal_mask(key_ar, self.pos_f[l], Sp) if need else None, Sp, self.pos_f[l], rt))
         return LanePos(dps, self.rows)
 
 
@@ -195,7 +204,7 @@ class LaneDecoder(_Traced):
         m = self.m
         sampled = params is not None and any(p is not None and not p.greedy for p in params)
         self.inp.set(m.emb[torch.as_tensor(tokens, dtype=torch.long).reshape(-1)].float(), pos)
-        Sps = tuple(bucket(p + 1, self.smax) for p in pos)
+        Sps = tuple(step_bucket(p + 1, self.smax) for p in pos)
         if not sampled:
             if self.use_trace and self._s_ran and ("step", Sps) not in self.traces:
                 self.m.release_traces()  # sampled traces alive: no greedy first (eager) run under them
@@ -308,7 +317,7 @@ class LaneSpecDecoder(_Traced):
                 rows += [int(t0s[l])] + drafts[l]
             self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
             ctl.set_drafts(drafts)
-        Sps = tuple(bucket(p + R, self.smax) for p in ps)
+        Sps = tuple(step_bucket(p + R, self.smax) for p in ps)
         self._enter(Sps)
         self._exec(("step", Sps), lambda: self._step_units(Sps))
         rec = ctl.read()
@@ -368,7 +377,7 @@ class LaneSpecDecoder(_Traced):
         return self._pick_s(sel, False)
 
     def _chain_s(self, Sps):
-        g = self.m.mtp_x(self.cin.x, self.Hc, self.states, self.cin.lanepos(self.key_ar, Sps))
+        g = self.m.mtp_x(self.cin.x, self.Hc, self.states, self.cin.lanepos(self.key_ar, Sps, base=(self.vin, self.R)))
         ttnn.copy(g, self.Hc)
         return self._pick_s(g, True)
 
@@ -403,7 +412,7 @@ class LaneSpecDecoder(_Traced):
             ctl.set_drafts(drafts)
             # N45b: keep the lanes whose shared slots hold exactly these drafts' laws; point mass for the others
             sc.invalidate([l for l in range(B) if not sc.keep(l, drafts[l], params[l], ps[l])])
-        Sps = tuple(bucket(p + R, self.smax) for p in ps)
+        Sps = tuple(step_bucket(p + R, self.smax) for p in ps)
         if self.use_trace and not self._s_ran and (("step_s" if emb else "verify_s"), Sps) not in self.traces:
             m.release_traces()  # once (release clears warm; see decode.SpecDecoder._step_sampled)
         self._enter(Sps)
@@ -470,7 +479,7 @@ class LaneSpecDecoder(_Traced):
         return self.m.head_top1(sel, self.m.vocab_ar)
 
     def _chain(self, Sps):
-        g = self.m.mtp_x(self.cin.x, self.Hc, self.states, self.cin.lanepos(self.key_ar, Sps))
+        g = self.m.mtp_x(self.cin.x, self.Hc, self.states, self.cin.lanepos(self.key_ar, Sps, base=(self.vin, self.R)))
         ttnn.copy(g, self.Hc)
         return self.m.head_top1(g, self.m.vocab_ar)
 
@@ -506,7 +515,7 @@ class LaneSpecDecoder(_Traced):
         self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
         if self._dev_next != (tuple(int(t) for t in t0s), tuple(tuple(d) for d in drafts)):
             ctl.set_drafts(drafts)
-        Sps = tuple(bucket(p + R, self.smax) for p in ps)
+        Sps = tuple(step_bucket(p + R, self.smax) for p in ps)
         self._enter(Sps)
         self._exec(("verify", Sps), lambda: self._verify_dev(Sps))
         rec = ctl.read()
@@ -570,7 +579,7 @@ class LaneSpecDecoder(_Traced):
         for l in range(B):
             rows += [t0s[l]] + list(drafts[l])
         self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
-        Sps = tuple(bucket(p + R, self.smax) for p in ps)
+        Sps = tuple(step_bucket(p + R, self.smax) for p in ps)
         self._enter(Sps)
         tgt = self._tokens(self._exec(("verify", Sps), lambda: self._verify(Sps))).tolist()
         tg = [tgt[l * R : (l + 1) * R] for l in range(B)]

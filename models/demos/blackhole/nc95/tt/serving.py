@@ -30,7 +30,7 @@ import ttnn
 
 from models.demos.blackhole.nc95.tt import model as M
 from models.demos.blackhole.nc95.tt import runtime as R
-from models.demos.blackhole.nc95.tt.decode import MIN_BUCKET, Decoder, SpecDecoder, bucket
+from models.demos.blackhole.nc95.tt.decode import MIN_BUCKET, Decoder, SpecDecoder, bucket, step_bucket
 from models.demos.blackhole.nc95.tt.dsa import PREFILL_SELECT, PrefillPos
 from models.demos.blackhole.nc95.tt.lanes import LaneDecoder, LaneDriver, LaneSpecDecoder
 from models.demos.blackhole.nc95.tt.sampling import RECOMMENDED, SamplingParams
@@ -43,14 +43,16 @@ DEV_PARAMS = SamplingParams(temperature=RECOMMENDED.temperature, min_p=RECOMMEND
 
 
 def buckets(smax: int, rows: int) -> list[int]:
-    """the key buckets bucket(p + rows, smax) of every position p in 0..smax-rows"""
+    """the key buckets bucket(p + rows, smax) of every position p in 0..smax-rows (N52: their trace-key classes
+    step_bucket, each once: with NC95_DSA_RT_WIDTH every select bucket is one class, warmed at its top position)"""
     out, b = [], MIN_BUCKET
     while True:
         out.append(min(b, smax))
         if b >= smax:
             break
         b *= 2
-    return [s for s in out if s >= rows]
+    out = [s for s in out if s >= rows]
+    return list(dict.fromkeys(step_bucket(s, smax) for s in out))
 
 
 def snap(mesh) -> dict:

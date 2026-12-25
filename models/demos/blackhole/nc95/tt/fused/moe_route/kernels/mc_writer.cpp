@@ -131,9 +131,11 @@ void kernel_main() {
     const uint32_t lat_l1 = CircularBuffer(cb_lat).get_write_ptr();
     const uint32_t rec_l1 = CircularBuffer(cb_rec).get_write_ptr();
     noc_async_read(TAB.get_noc_addr(tab_row), tab_l1, 1024);  // 512 x uint16
+#if !defined(ROUTE_REMAP_NO_LAT)  // N38 timing tool: the record without its lat rows (probe only)
     for (uint32_t i = 0; i < LT; ++i) {  // rows 0..15 of each lat tile: faces 0 and 1 (the first 1 KB)
         noc_async_read(LAT.get_noc_addr(i), lat_l1 + i * 1024, 1024);
     }
+#endif
 #endif
     CircularBuffer(cb_wall).reserve_back(ET);
 
@@ -235,7 +237,7 @@ void kernel_main() {
 #endif
             }
         }
-#if defined(ROUTE_REMAP)
+#if defined(ROUTE_REMAP) && !defined(ROUTE_REMAP_NO_LAT)
         // lat rows: word (t, i, c) <- tile i, face c / 8, row t, word c % 8 (8 words = 16 bf16 of one face row)
         for (uint32_t t = 0; t < T; ++t) {
             for (uint32_t i = 0; i < LT; ++i) {

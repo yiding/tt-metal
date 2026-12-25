@@ -39,6 +39,9 @@ SPLIT = int(os.environ.get("NC95_ROUTE_SPLIT", "8"))
 # one merge core for the top-k merge, the 1 / sum and the slot glue; bitwise the single-core form's ids, slot weights
 # and dense weights). 1 = the single-core form above.
 CORES = int(os.environ.get("NC95_ROUTE_CORES", "16"))
+# N38 timing tool only (the record's cost split): the multi-core ROUTE_REMAP writer skips the lat read and repack (the
+# record's lat rows stay zero). Wrong misses for the cache; CachePath allows it with the probe only (no misses).
+REMAP_NO_LAT = os.environ.get("NC95_ROUTE_REMAP_NO_LAT", "0") == "1"
 MC_READER, MC_COMPUTE, MC_WRITER = (f"{KDIR}/mc_{n}.cpp" for n in ("reader", "compute", "writer"))
 
 
@@ -111,7 +114,8 @@ def _remap_parts(remap, T: int, k: int, crs):
     rta = [remap.table.buffer_address(), remap.row, remap.record.buffer_address(), remap.lat.buffer_address()]
     rec_bytes = (record_words(T, k, LT * 32) * 4 + 31) // 32 * 32
     cbs = [fp.cb_descriptor(i, U32, b, n, crs) for i, b, n in remap_cbs(LT, rec_bytes)]
-    return [("ROUTE_REMAP", "1"), ("ROUTE_LT", str(LT))], cta, rta, cbs, [remap.table, remap.lat, remap.record]
+    defs = [("ROUTE_REMAP", "1"), ("ROUTE_LT", str(LT))] + ([("ROUTE_REMAP_NO_LAT", "1")] if REMAP_NO_LAT else [])
+    return defs, cta, rta, cbs, [remap.table, remap.lat, remap.record]
 
 
 def remap_cbs(LT: int, rec_bytes: int):

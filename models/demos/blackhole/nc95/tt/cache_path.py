@@ -272,6 +272,10 @@ class CachePath:
         if why is not None:
             raise ValueError(why)
         self.m, self.config, self.mesh, self.tp = m, config, m.mesh, m.tp
+        from models.demos.blackhole.nc95.tt.fused import moe_route as _mr
+
+        if _mr.REMAP_NO_LAT and not config.probe:  # a timing tool's record without lat: misses would read zeros
+            raise ValueError("NC95_ROUTE_REMAP_NO_LAT=1 is for the probe only (NC95_EXPERT_CACHE_PROBE=1)")
         self.policy = EC.policy_from_config(config, m.tp)
         blocks = EC.moe_blocks(m.d.blocks)
         self.order = self.policy.order  # table row i = cached MoE ordinal order[i]

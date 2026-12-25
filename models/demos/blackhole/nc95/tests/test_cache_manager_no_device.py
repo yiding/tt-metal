@@ -1063,3 +1063,17 @@ def test_boundary_env():
     assert CM.boundary_nb_from_env({CM.BOUNDARY_ENV: "new"}) is True
     with pytest.raises(ValueError):
         CM.boundary_nb_from_env({CM.BOUNDARY_ENV: "maybe"})
+
+
+def test_route_no_lat_variant_is_probe_only(monkeypatch):
+    """The moe_route record-cost tool (NC95_ROUTE_REMAP_NO_LAT): its define reaches the writer, and the cache path
+    refuses it outside the probe (the misses would read zero lat rows)."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+    from models.demos.blackhole.nc95.tt.fused import moe_route as MR
+
+    src = open(os.path.join(os.path.dirname(MR.__file__), "kernels", "mc_writer.cpp")).read()
+    assert src.count("ROUTE_REMAP_NO_LAT") == 2
+    monkeypatch.setattr(MR, "REMAP_NO_LAT", True)
+    m = SimpleNamespace(mesh=None, tp=2, d=SimpleNamespace(blocks=()), layers={})
+    with pytest.raises(ValueError, match="probe only"):
+        CP.CachePath.__init__(CP.CachePath.__new__(CP.CachePath), m, EC.ExpertCacheConfig(slots=128))

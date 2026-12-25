@@ -68,6 +68,10 @@ static_assert(!(y_rm || s_rm) || (live_rows >= 1 && live_rows <= 16), "rows part
 // T1 (NC95_RESID_T1): the 1.0 tile is filled after the inputs are pushed, not before their barrier (it is first used by
 // the statistic, after the exchange), so its 1024 stores leave the path the compute waits on
 constexpr bool ones_late = RESID_ONES_LATE != 0;
+#ifndef RESID_XC
+#define RESID_XC 0
+#endif
+constexpr bool xc = RESID_XC != 0;  // C3 (NC95_RESID_C3): the gather through the root (writer.cpp)
 
 inline void fill_ones() {
     CircularBuffer(cb_one).reserve_back(1);
@@ -237,7 +241,16 @@ void kernel_main() {
     if constexpr (ones_late && reads > 0) {
         fill_ones();  // T1: first used by the statistic, after the exchange
     }
-    for (uint32_t r = 0; r < reads; ++r) {
+    if constexpr (xc && reads > 0) {
+        // C3: the root's flag (semaphore 1) follows its acknowledged broadcast of every read's gathered partials
+        QZONE("rs-rd-gwait")
+        CircularBuffer(cb_gat).reserve_back(reads * G);
+        volatile tt_l1_ptr uint32_t* fp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem[1]));
+        noc_semaphore_wait(fp, 1);
+        noc_semaphore_set(fp, 0);
+        CircularBuffer(cb_gat).push_back(reads * G);
+    }
+    for (uint32_t r = 0; r < (xc ? 0 : reads); ++r) {
         QZONE("rs-rd-gwait")  // every core's partial of read r landed (the exchange)
         CircularBuffer(cb_gat).reserve_back(G);
         volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem[r]));

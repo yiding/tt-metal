@@ -879,16 +879,17 @@ class NC95VLLMAdapter:
                 params = row_kind[r].params if row_kind[r].kind != "vllm_host" else req.params
                 steps[req.lane] = (req.toks[-1], req.device_drafts(drafts[r], self.k), req.device_pos,
                                    None if params is None or params.greedy else params)
-                if masks is None:
-                    continue
-                if req.structured:  # rows past vLLM's drafts: no set is known, they must not be reached
+                if req.structured:  # rows past vLLM's drafts: no set is known, they must not be reached. Without masks
+                    # (still thinking: vLLM leaves every token of this step free) that holds for the rows past them too
                     steps[req.lane] = (steps[req.lane][0], (steps[req.lane][1] + [req.toks[-1]] * self.k)[: self.k],
                                        *steps[req.lane][2:])
-                    sets[req.lane] = masks[r] + [GR.UNKNOWN] * (self.R - len(masks[r]))
-                elif any(m is not None for m in masks[r]):
+                    known = [None] * (len(drafts[r]) + 1) if masks is None else masks[r]
+                    if masks is not None or len(known) < self.R:
+                        sets[req.lane] = known + [GR.UNKNOWN] * (self.R - len(known))
+                elif masks is not None and any(m is not None for m in masks[r]):
                     raise NC95VLLMError(f"row {r}: a grammar mask for a request whose prefill sampled on the device")
             res = self.backend.spec_step(steps, masks=sets) if sets else self.backend.spec_step(steps)
-            if sets:
+            if any(m is not None and m is not GR.UNKNOWN for rows in sets.values() for m in rows):
                 self.counters["masked_steps"] += 1
             self.counters[f"spec_steps_{len(steps)}"] += 1
             for r in spec_need:

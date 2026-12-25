@@ -80,6 +80,8 @@ def step_kind(d, kind: str, Sp, rows, T: int):
     trace and programs; only while a masked trace of this bucket is alive and no plain one is, it replays that one with no
     row masked (the logits are not touched), rather than capture a second trace. The index is written here."""
     mk = kind + "m"
+    if rows is not None and all(r is None or r is UNKNOWN for r in rows):
+        rows = None  # no set to apply (a request still thinking): the cap is in the drafts, any trace will do
     if rows is None and not ((mk, Sp) in d.traces and (kind, Sp) not in d.traces):
         return kind, False
     tab = d.m.mask_table

@@ -94,10 +94,11 @@ def test_step_kind():
     tab = SimpleNamespace(set_rows=lambda r: log.append(list(r)), warmed={3})
     d = SimpleNamespace(traces={}, use_trace=True, m=SimpleNamespace(mask_table=None, release_traces=lambda: log.append("rel")))
     assert GR.step_kind(d, "step_s", 64, None, 3) == ("step_s", False)  # no table at all
-    with pytest.raises(AssertionError):
-        GR.step_kind(d, "step_s", 64, [None] * 3, 3)
-    d.m.mask_table = tab
+    assert GR.step_kind(d, "step_s", 64, [None, GR.UNKNOWN, GR.UNKNOWN], 3) == ("step_s", False)  # a cap, no set
     m = pack([1])
+    with pytest.raises(AssertionError):
+        GR.step_kind(d, "step_s", 64, [m, None, None], 3)
+    d.m.mask_table = tab
     assert GR.step_kind(d, "step_s", 64, [m, None, GR.UNKNOWN], 3) == ("step_sm", True) and log == [[m, None, None]]
     d.traces = {("step_sm", 64): 1}
     assert GR.step_kind(d, "step_s", 64, None, 3) == ("step_sm", True) and log[-1] == []
@@ -213,8 +214,11 @@ class Front:
     """vLLM's grammar flow between the fake runner and the adapter: host-sampled prefill of a structured request, drafts
     trimmed to the grammar-valid prefix, deferred decode, bitmask rows [B, 1 + K, W] (all ones past a request's drafts)"""
 
-    def __init__(self, m, structured):
+    def __init__(self, m, structured, free=True):
         self.m, self.structured, self.run, self.mixed = m, structured, None, 0
+        # free: the plugin's rule for a request still thinking (no token of the step can be constrained): its step is not
+        # deferred. Without it (vLLM grammars that hold from the first token) every step of a structured request is
+        self.free, self.freed = free, 0
 
     def __getattr__(self, name):
         return getattr(self.m, name)
@@ -240,7 +244,7 @@ class Front:
         if not any(self._is(s) for s in live):
             return self.m.decode_forward(tokens=tokens, sampling_params=sampling_params, **kw)
         w = tokens.shape[1]
-        full = torch.full((self.run.lanes, w, V // 32), -1, dtype=torch.int32)
+        full, held = torch.full((self.run.lanes, w, V // 32), -1, dtype=torch.int32), not self.free
         for s in live:
             if not self._is(s):
                 continue
@@ -249,7 +253,7 @@ class Front:
             for j in range(n + 1):
                 mk = rule(r.rid, out)
                 if mk is not None:
-                    full[s, j] = torch.from_numpy(mk)
+                    full[s, j], held = torch.from_numpy(mk), True
                 if j < n:
                     d = int(tokens[s, 1 + j])
                     if not GR.allows(mk, d):
@@ -261,6 +265,9 @@ class Front:
             for s in live:
                 lg[s, 0][~torch.isfinite(GR.mask_logits(torch.zeros(V), full[s, 0].numpy()))] = float("-inf")
             return lg
+        if not held:
+            self.freed += 1
+            return self.m.decode_forward(tokens=tokens, sampling_params=sampling_params, **kw)
         self.mixed += sum(self._is(s) for s in live) < len(live)
         p = self.m.decode_forward(tokens=tokens, sampling_params=None, defer_device_sampling=True, **kw)
         with pytest.raises(core.NC95VLLMError, match="pending"):
@@ -271,10 +278,10 @@ class Front:
         return res
 
 
-def serve(reqs, structured, lanes, spec=True, corrupt=0.0, accept=0.8, eos_every=0):
+def serve(reqs, structured, lanes, spec=True, corrupt=0.0, accept=0.8, eos_every=0, free=True):
     dev = GDevice(lanes, eos_every=eos_every, accept=accept)
     m = core.NC95VLLMAdapter(dev, lanes=lanes, depth=K, speculative=spec, max_model_len=4096, vocab=V)
-    f = Front(m, structured)
+    f = Front(m, structured, free)
     run = f.run = FakeRunner(f, lanes, spec=spec, corrupt_drafts=corrupt)
     for r in reqs:
         run.add(r)
@@ -296,11 +303,13 @@ def want(req, structured, eos_every=0):
 @pytest.mark.parametrize("lanes", [1, 2])
 @pytest.mark.parametrize("corrupt", [0.0, 0.3])
 @pytest.mark.parametrize("eos_every", [0, 23])
-def test_structured_and_plain_requests(lanes, corrupt, eos_every):
+@pytest.mark.parametrize("free", [False, True])
+def test_structured_and_plain_requests(lanes, corrupt, eos_every, free):
     reqs = [Req(f"r{i}", base.prompt(i, 9 + i), temperature=[0.0, 1.0][i % 3 > 0], seed=100 + i, max_tokens=25 + 5 * i)
             for i in range(10)]
     st = {f"r{i}" for i in range(10) if i % 2 or i > 6}
-    out, m, dev, f = serve(reqs, st, lanes, corrupt=corrupt, eos_every=eos_every)
+    out, m, dev, f = serve(reqs, st, lanes, corrupt=corrupt, eos_every=eos_every, free=free)
+    assert bool(f.freed) == free  # thinking steps that were not held for masks
     for r in reqs:
         assert out[r.rid] == want(r, st, eos_every), r.rid
     assert m.counters["masked_steps"] > 20 and (lanes == 1 or f.mixed > 5)
@@ -421,3 +430,23 @@ def test_unset_top_k_stays_on_the_device(structured):
                                     req_id_to_index={"r": 0}))
     assert runner.check_perform_device_sampling(me, True, structured) is True
     assert runner.check_perform_device_sampling(me, False, structured) is (not structured)  # the prefill: host
+
+
+def test_the_automatic_chat_grammar_is_cheap():
+    """vLLM's Mistral parser puts a grammar on every chat; over a default chat it uses two sets that allow all but a few
+    control tokens: two uploads for the whole reply, and all but a few words of each are the op's no-op"""
+    vocab, bans = 262144, ([0, 4, 5, 6], [0, 2, 4, 5, 6])
+    masks = []
+    for b in bans:
+        a = np.ones(vocab, dtype=bool)
+        a[b] = False
+        masks.append(np.packbits(a, bitorder="little").view(np.int32).copy())
+    call = core.DecodeCall(2, 3, "argmax_ids", [[1, 2, 3]] * 2, [10, 10], [2, 2], [0, 1])
+    cache = GR.SlotCache(GR.SLOTS, lambda s, w: None)
+    for i in range(300):
+        bitmask = torch.from_numpy(np.stack([masks[(i + r + j) % 2] for r in range(2) for j in range(3)]).reshape(2, 3, -1))
+        rows = core.mask_rows(bitmask, call, vocab)
+        slots = cache.assign([w for r in (0, 1) for w in rows[r]])
+        assert None not in slots
+    assert cache.stats["uploads"] == 2 and cache.stats["evictions"] == 0
+    assert all(int((m != -1).sum()) == 1 for m in masks)  # one 32-token word of 8192 to patch

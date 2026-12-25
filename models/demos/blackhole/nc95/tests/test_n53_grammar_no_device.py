@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""N53 no-device tests: grammar masks (tt/grammar.py: rows, cap, slot cache, trace kind), the masked law of a speculative
+"""N53 no-device tests: grammar masks (tt/grammar.py: rows, cap, slot cache, one recording per step), the masked law of a speculative
 step on the host mirror, and the adapter's deferred decode (tools/nc95_vllm_core.py) against a fake device and vLLM's
 step rules: structured, mixed, thinking, narrow and host-sampled steps.
 
@@ -114,25 +114,60 @@ def test_capped_drafts_reach_the_device(monkeypatch):
     assert got == [5, 0xFFFFFFFF, V - 1, 7] + [0] * 28
 
 
-def test_step_kind():
-    """plain steps keep their own trace; they borrow a live masked trace (no row masked) only without one of their own"""
-    log = []
-    tab = SimpleNamespace(set_rows=lambda r: log.append(list(r)), warmed={3})
-    d = SimpleNamespace(traces={}, use_trace=True, m=SimpleNamespace(mask_table=None, release_traces=lambda: log.append("rel")))
-    assert GR.step_kind(d, "step_s", 64, None, 3) == ("step_s", False)  # no table at all
-    assert GR.step_kind(d, "step_s", 64, [None, GR.UNKNOWN, GR.UNKNOWN], 3) == ("step_s", False)  # a cap, no set
-    m = pack([1])
+def test_step_mask():
+    """no table: the plain step, and a set is an error; a table: always the mask program, the index rewritten each step"""
+    log, m = [], pack([1])
+    d = SimpleNamespace(m=SimpleNamespace(mask_table=None))  # (no release_traces: nothing here may release)
+    assert GR.step_mask(d, None, 3) is False and GR.step_mask(d, [None, GR.UNKNOWN, GR.UNKNOWN], 3) is False
     with pytest.raises(AssertionError):
-        GR.step_kind(d, "step_s", 64, [m, None, None], 3)
-    d.m.mask_table = tab
-    assert GR.step_kind(d, "step_s", 64, [m, None, GR.UNKNOWN], 3) == ("step_sm", True) and log == [[m, None, None]]
-    d.traces = {("step_sm", 64): 1}
-    assert GR.step_kind(d, "step_s", 64, None, 3) == ("step_sm", True) and log[-1] == []
-    assert GR.step_kind(d, "step_s", 128, None, 3) == ("step_s", False)
-    d.traces[("step_s", 64)] = 1
-    assert GR.step_kind(d, "step_s", 64, None, 3) == ("step_s", False)
-    GR.step_kind(d, "step_s", 64, [m] * 6, 6)  # a row count whose program never ran: no trace may be alive
-    assert log[-1] == "rel"
+        GR.step_mask(d, [m, None, None], 3)
+    d.m.mask_table = tab = SimpleNamespace(set_rows=lambda r: log.append(list(r)), warmed=set(), sealed=False)
+    assert GR.step_mask(d, [m, None, GR.UNKNOWN], 3) is True and log == [[m, None, None]]  # not a serving open: any T
+    assert GR.step_mask(d, None, 3) is True and log[-1] == []
+    tab.sealed, tab.warmed = True, {3, 6}
+    assert GR.step_mask(d, None, 6) is True
+    n = len(log)
+    for rows in (None, [m] * 9):  # sealed: a row count the open did not warm raises, plain or masked
+        with pytest.raises(RuntimeError, match="9 verify rows"):
+            GR.step_mask(d, rows, 9)
+    assert len(log) == n
+
+
+def test_warm_masks_covers_every_served_row_count():
+    """the serving open warms B x R rows of every speculative decoder it serves, then seals the table"""
+    from models.demos.blackhole.nc95.tt import serving
+    from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
+    from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder
+
+    def mk(cls, **kw):
+        d = object.__new__(cls)
+        d.__dict__.update(kw)
+        return d
+
+    warmed = []
+    tab = SimpleNamespace(warm=warmed.append, sealed=False)
+    decs = [mk(SpecDecoder, R=3, dev=True), mk(Decoder), mk(LaneSpecDecoder, R=3, B=2, dev=True)]
+    assert serving.warm_masks(SimpleNamespace(mask_table=None), decs) == [] and not warmed
+    assert serving.warm_masks(SimpleNamespace(mask_table=tab), decs) == warmed == [3, 6] and tab.sealed
+
+
+def test_step_arms_verdict():
+    """tools/n53_step_arms: closed records no mask program, open exactly one more program; same tokens; the cost rule"""
+    from models.demos.blackhole.nc95.tools.n53_step_arms import ARMS, verdict
+
+    def arms(added=0.0, **bad):
+        out = [{"arm": n, "rec": [{"mask": int(n == "open"), "programs": 400 + (n == "open")}], "tokens": [[1, 2]],
+                "same_bucket": True, "step_ms": 25.4 + 0.01 * i + added * (n == "open"),
+                "replay_ms": 24.0 + 0.01 * i + added * (n == "open")} for i, n in enumerate(ARMS)]
+        out[1].update(bad)
+        return out
+
+    assert verdict(arms(), 0.03)[0] == 0 and abs(verdict(arms(), 0.03)[1]["step_ms"]["spread"] - 0.02) < 1e-9
+    assert verdict(arms(0.05), 0.03)[0] == 4 and verdict(arms(0.015), 0.03)[0] == 4  # over the limit; over the spread
+    assert verdict(arms(-0.05), 0.03)[0] == 0
+    for bad in ({"rec": [{"mask": 0, "programs": 400}]}, {"rec": [{"mask": 1, "programs": 402}]}, {"rec": []},
+                {"tokens": [[1, 3]]}, {"same_bucket": False}):
+        assert verdict(arms(**bad), 0.03)[0] == 1, bad
 
 
 # ------------------------------------------------------------------------------------------------ the law

@@ -75,21 +75,20 @@ def cap(drafts, rows) -> list[int]:
     return out
 
 
-def step_kind(d, kind: str, Sp, rows, T: int):
-    """(trace kind, masked) of decoder d's sampled step of `T` verify rows. rows None: a plain step, which keeps its own
-    trace and programs; only while a masked trace of this bucket is alive and no plain one is, it replays that one with no
-    row masked (the logits are not touched), rather than capture a second trace. The index is written here."""
-    mk = kind + "m"
-    if rows is not None and all(r is None or r is UNKNOWN for r in rows):
-        rows = None  # no set to apply (a request still thinking): the cap is in the drafts, any trace will do
-    if rows is None and not ((mk, Sp) in d.traces and (kind, Sp) not in d.traces):
-        return kind, False
+def step_mask(d, rows, T: int) -> bool:
+    """Before decoder d's sampled step of `T` verify rows: write the step's index; whether its units hold the mask
+    program. One recording per key bucket serves masked and plain steps: with the table open every sampled step holds the
+    program, and an index word 0 leaves its row's logits untouched (rows None or a row None / UNKNOWN: a cap is in the
+    drafts). Without a table the step is the plain one and takes no set."""
     tab = d.m.mask_table
-    assert tab is not None, "a masked step needs NC95Device.open_masks() before the first capture"
-    tab.set_rows([None if r is UNKNOWN else r for r in (rows or [])])
-    if d.use_trace and T not in tab.warmed:  # not a warmed open: the program's first run happens with no trace alive
-        d.m.release_traces()
-    return mk, True
+    rows = [None if r is UNKNOWN else r for r in (rows or [])]
+    if tab is None:
+        assert all(r is None for r in rows), "a masked step needs NC95Device.open_masks() before the first capture"
+        return False
+    if tab.sealed and T not in tab.warmed:
+        raise RuntimeError(f"nc95: a masked step of {T} verify rows, the serving open warmed {sorted(tab.warmed)}")
+    tab.set_rows(rows)
+    return True
 
 
 class SlotCache:
@@ -155,6 +154,7 @@ class MaskTable:
         self.now = [0] * INDEX_WORDS
         self.cache = SlotCache(slots, self._upload)
         self.warmed = set()  # row counts T whose program has run
+        self.sealed = False  # a serving open warmed every row count it serves (serving.warm_masks): another is an error
 
     def _host(self, words: np.ndarray):
         import torch

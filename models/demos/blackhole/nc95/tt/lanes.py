@@ -432,7 +432,7 @@ class LaneSpecDecoder(_Traced):
                            (fresh and not sc.keep(l, drafts[l], params[l], ps[l]))])
         Sps = tuple(step_bucket(p + R, self.smax) for p in ps)
         rows = None if masks is None else [r for mk in masks for r in (mk if mk is not None else [None] * R)]
-        kind, masked = grammar.step_kind(self, "step_s" if emb else "verify_s", Sps, rows, B * R)
+        kind, masked = "step_s" if emb else "verify_s", grammar.step_mask(self, rows, B * R)
         if self.use_trace and not self._s_ran and (kind, Sps) not in self.traces:
             m.release_traces()  # once (release clears warm; see decode.SpecDecoder._step_sampled)
         self._enter(Sps)

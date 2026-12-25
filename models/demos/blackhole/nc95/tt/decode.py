@@ -538,7 +538,7 @@ class SpecDecoder:
             if not sc.keep(0, drafts, params, p):  # N45b: unless the shared slots hold exactly their laws
                 sc.invalidate()  # point-mass accept for them
         Sp = step_bucket(p + R, self.smax)
-        kind, masked = grammar.step_kind(self, "step_s" if emb else "verify_s", Sp, masks, R)
+        kind, masked = "step_s" if emb else "verify_s", grammar.step_mask(self, masks, R)
         if self.use_trace and not self._s_ran and (kind, Sp) not in self.traces:
             m.release_traces()  # new sampled units: their first (eager) runs happen with no trace alive (once: the
             # release clears warm, so releasing on every uncaptured step would keep the units eager forever)

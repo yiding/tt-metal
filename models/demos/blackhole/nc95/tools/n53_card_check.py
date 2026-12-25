@@ -6,18 +6,20 @@ forbidden afterwards) and the served decoders (tt/lanes.LaneDriver: a lane's Spe
 The allowed sets are synthetic functions of the token history (tools/n53_sim_decode.synth).
 
   greedy / sampled   one lane; sets of every kind (none, 90 % of the vocabulary, ~130 tokens: every 4th step), rows also capped;
-  lanes              lane 1 with ~130-token sets on every row, lane 0 without any; the last two steps without masks.
+  lanes              lane 1 with ~130-token sets on every row, lane 0 without any; the last two steps without masks;
+  off                the lanes without any set: the recording with the mask program == the one without it (no table).
 
 Each part runs eagerly with read-backs, then traced: traced == eager; every eager step == the host's own step on the
 read-back masked logits (greedy: their argmax; sampled: tools/n53_sim_decode.host_step); allowed columns keep the
 unmasked logits' bits; every token is in its set. binding: steps whose token without the mask (same logits, drafts and
-draws) was not permitted; must be > 0 per part, and all masked steps on the narrow lane. Lanes: lane 0 == the run without
-masks, lane 1 differs from it.
+draws) was not permitted; must be > 0 per part, and 90 % of the masked steps on the narrow lane. Lanes: lane 0 == the run
+without the program, lane 1 differs from it. Every recording holds the mask program once, the run without a table none.
 
     python n53_card_check.py --out f.json        (under tt-hw + hwguard)
 """
 
 import argparse
+import contextlib
 import json
 import time
 
@@ -25,6 +27,7 @@ import torch
 
 from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
 from models.demos.blackhole.nc95.tools.n53_sim_decode import CORPUS, V, host_step, rows_of
+from models.demos.blackhole.nc95.tools.n53_step_arms import recordings
 from models.demos.blackhole.nc95.tt import grammar as GR
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import sampling as S
@@ -50,12 +53,14 @@ def main():
     def u32(t):
         return (ttnn.to_torch(ttnn.get_device_tensors(t)[0]).reshape(-1).long() & 0xFFFFFFFF).tolist()
 
+    stack = contextlib.ExitStack()
     try:
         m = NC95Device(mesh, max_ctx=a.max_ctx, lanes=2)
         m.open_masks()
         drv = LaneDriver(m, spec=True)
         serve_open(m, drv.states, [drv], out=out)
         k, got = drv.multi.k, {}
+        recs = stack.enter_context(recordings())
         residual, apply = head_sample.residual, m.mask_table.apply
 
         def spy_residual(lg, pair, sp, drafts, ar, pos, **kw):
@@ -73,10 +78,14 @@ def main():
 
         head_sample.residual, m.mask_table.apply = spy_residual, spy_apply
 
-        def run(name, d, lanes, params, rows_fn, eager):
-            """the decoder d over `lanes` for a.steps steps from fresh prefills; rows_fn(lane, history, drafts, step)"""
+        table = m.mask_table
+
+        def run(name, d, lanes, params, rows_fn, eager, closed=False):
+            """the decoder d over `lanes` for a.steps steps from fresh prefills; rows_fn(lane, history, drafts, step);
+            closed: without the mask table"""
             m.release_traces()  # an eager run happens with no trace alive
             d.use_trace = not eager
+            m.mask_table = None if closed else table
             gens, drafts, rec = [], [], {"legal": True, "host": True, "bits": True, "binding": 0, "masked": 0, "accepted": 0}
             for l in lanes:
                 m.reset_state(drv.states[l])
@@ -84,6 +93,7 @@ def main():
                 gens.append([int(t0)])
                 drafts.append([int(t) for t in drv.one[l].start(g_last, len(prompts[l]))])
                 drv._state_changed(l)
+            seen = len(recs)
             for i in range(a.steps):
                 ps = [len(prompts[l]) + len(g) - 1 for l, g in zip(lanes, gens)]
                 hist = [prompts[l] + g for l, g in zip(lanes, gens)]
@@ -119,7 +129,8 @@ def main():
                         rec["binding"] += bool(real) and n < len(free) and n < len(toks_) and not GR.allows(rw[n], free[n])
                     gens[x] += toks_
                 drafts = [[int(t) for t in n] for n in nxt]
-            rec.update(gen=gens, traces=sorted({str(key[0]) for key in d.traces}))
+            rec.update(gen=gens, recorded=recs[seen:])
+            m.mask_table = table
             print(name, "eager" if eager else "traced", json.dumps({q: v for q, v in rec.items() if q != "gen"}),
                   round(time.time() - t_all, 1), "s", flush=True)
             return rec
@@ -132,7 +143,10 @@ def main():
 
         def good(e, t):
             return e["gen"] == t["gen"] and all(x["legal"] and x["host"] and x["bits"] for x in (e, t)) and e["binding"] > 0 \
-                and any(key.endswith("_sm") for key in t["traces"])
+                and once(t, 1)
+
+        def once(t, n):
+            return bool(t["recorded"]) and all(x["mask"] == n for x in t["recorded"])
 
         prm, p2 = S.SamplingParams(temperature=1.0, min_p=0.005, seed=4242), S.SamplingParams(temperature=0.8, min_p=0.02, seed=99)
         known = [k + 1, k + 1, 1, 2]
@@ -140,7 +154,9 @@ def main():
             fn = lambda l, h, dr, i: rows_of(h, dr, known[i % 4], narrow=i % 4 == 0)  # noqa: E731
             e, t = (run(name, drv.one[0], [0], [q], fn, eager) for eager in (True, False))
             note(name, good(e, t), eager=e, traced=t)
-        plain = run("lanes without masks", drv.multi, [0, 1], [prm, p2], lambda l, h, dr, i: None, False)
+        plain, off = (run("lanes, no sets", drv.multi, [0, 1], [prm, p2], lambda l, h, dr, i: None, False, closed=c)
+                      for c in (True, False))
+        note("off", plain["gen"] == off["gen"] and once(plain, 0) and once(off, 1), closed=plain, open=off)
 
         def narrow(l, h, dr, i):
             return rows_of(h, dr, k + 1 if i % 3 else 1, narrow=True) if l == 1 and i < a.steps - 2 else None
@@ -151,6 +167,7 @@ def main():
         out["table"] = dict(m.mask_table.cache.stats)
         out["dram"] = R.dram_view(mesh)
     finally:
+        stack.close()
         R.close_mesh(mesh)
     out["wall_s"] = time.time() - t_all
     json.dump(out, open(a.out, "w"), indent=1)

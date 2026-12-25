@@ -343,12 +343,15 @@ def warm_decoder(m, d, sampled: bool = True) -> int:
 
 
 def warm_masks(m, decoders) -> list:
-    """N53: the grammar mask program once per verify row count of the speculative decoders (NC95Device.open_masks ran:
-    a masked step is the sampled step plus this one program, whose hash holds neither the index nor an address)"""
+    """N53: with a mask table open, the mask program once per verify row count of the speculative decoders, with a set (its
+    hash holds neither the index nor an address); then the table is sealed: a step of another row count is an error"""
+    if m.mask_table is None:
+        return []
     rows = sorted({d.R * getattr(d, "B", 1) for d in decoders if isinstance(d, (SpecDecoder, LaneSpecDecoder)) and d.dev})
-    for T in rows if m.mask_table is not None else ():
+    for T in rows:
         m.mask_table.warm(T)
-    return rows if m.mask_table is not None else []
+    m.mask_table.sealed = True
+    return rows
 
 
 def place_embedding(m, info: dict | None = None):

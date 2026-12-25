@@ -863,11 +863,13 @@ class NC95Device:
 
     # ------------------------------------------------------------------------------------------------ sampling (N23)
     def open_masks(self, slots: int | None = None):
-        """N53: allocate the grammar mask table (tt/grammar.MaskTable) once, before any trace capture. A model that never
-        calls this has no table and runs no masked step."""
+        """N53: allocate the grammar mask table (tt/grammar.MaskTable) once, before any trace capture. From then on every
+        sampled speculative step holds the mask program (tt/grammar.step_mask); a model that never calls this has no
+        table and its steps are the plain ones."""
         from models.demos.blackhole.nc95.tt import grammar
 
         if self.mask_table is None:
+            assert not any(getattr(d, "traces", None) for d in self.decoders), "open_masks: traces without the program"
             self.mask_table = grammar.MaskTable(self.mesh, self.d.vocab, self.tp, slots or grammar.SLOTS)
         return self.mask_table
 

@@ -20,12 +20,14 @@ def test_rename_arms_maps_n43_names():
 
 def test_cache_counts_and_delta():
     assert T._cache_counts(None) is None and T._delta(None, None) is None
-    total = SimpleNamespace(hits=10, misses=2)
+    total = SimpleNamespace(hits=10, misses=2, admissions=1, evictions=1)
     cp = SimpleNamespace(cpu_calls=3, cpu_pairs=5, manager=SimpleNamespace(policy=SimpleNamespace(total=total),
                                                                             dropped_misses=0))
     a = T._cache_counts(cp)
     cp.cpu_calls, cp.cpu_pairs, total.hits, total.misses = 4, 9, 30, 6
-    assert T._delta(a, T._cache_counts(cp)) == {"cpu_calls": 1, "cpu_pairs": 4, "hits": 20, "misses": 4, "dropped": 0}
+    total.admissions = 3
+    assert T._delta(a, T._cache_counts(cp)) == {"cpu_calls": 1, "cpu_pairs": 4, "hits": 20, "misses": 4,
+                                                 "admissions": 2, "evictions": 0, "dropped": 0}
 
 
 def test_score_on_over_off_with_the_missed_pairs(tmp_path, monkeypatch):

@@ -7,7 +7,7 @@ NC95_EXPERT_CACHE=128 ...), the same token path in every arm.
 --mode timing (job c, the cut host work): prefill a corpus sequence up to its reply, then ``--steps1`` 1-row steps
 (sampled, the device draw: temp 1.0 / top_p 1.0 / min_p 0.005) and ``--steps3`` 3-row steps (greedy, the verify
 programs) fed the reply's own tokens (the outputs are read, never fed back): no per-step hash or logits readback. Per
-block: wall ms per step (steps that captured a trace left out), the cache's per-cut host parts (pre, kernel, post,
+block: the drawn / greedy tokens each step returned (kept for the arm comparison), wall ms per step (steps that captured a trace left out), the cache's per-cut host parts (pre, kernel, post,
 image, write, deferred), the replayer's per-cut read / routed / write and per-segment enqueue, CPU calls and pairs,
 load before and after.
 
@@ -48,7 +48,9 @@ def _cache_counts(cp):
         return None
     t = cp.manager.policy.total if cp.manager is not None else None
     return {"cpu_calls": cp.cpu_calls, "cpu_pairs": cp.cpu_pairs, "hits": t.hits if t else 0,
-            "misses": t.misses if t else 0, "dropped": cp.manager.dropped_misses if cp.manager is not None else 0}
+            "misses": t.misses if t else 0, "admissions": t.admissions if t else 0,
+            "evictions": t.evictions if t else 0,
+            "dropped": cp.manager.dropped_misses if cp.manager is not None else 0}
 
 
 def _delta(a, b):
@@ -92,16 +94,17 @@ def timing(a, m, st, cp, toks, a0, out):
             cp.replayer.counters.reset()
         c0 = _cache_counts(cp)
         load0 = load_avg()
-        times, captured = [], 0
+        times, captured, drawn = [], 0, []
         for i in range(steps):
             fresh = len(d.traces)
             t0 = time.perf_counter()
-            d.step(toks[pos:pos + r], pos, params=prm if r == 1 else None)
+            got = d.step(toks[pos:pos + r], pos, params=prm if r == 1 else None)
             dt = (time.perf_counter() - t0) * 1e3
             if len(d.traces) != fresh or i == 0:  # a capture (bucket change) or the first replay: not timed
                 captured += 1
             else:
                 times.append(dt)
+            drawn.append([int(x) for x in got.reshape(-1).tolist()])  # the step's own readback (no extra one)
             pos += r
         st["pos"] = pos
         s = sorted(times)
@@ -111,6 +114,7 @@ def timing(a, m, st, cp, toks, a0, out):
             "ms_p10": round(s[len(s) // 10], 4), "ms_p90": round(s[(9 * len(s)) // 10], 4),
             "load": [load0, load_avg()], "cache": _delta(c0, _cache_counts(cp)), "parts": _block_parts(cp)}
         print(f"rows{r}", json.dumps(out["blocks"][f"rows{r}"]), flush=True)
+        out["blocks"][f"rows{r}"]["tokens"] = drawn  # the drawn (rows 1) / greedy (rows 3) tokens: arm comparisons
 
 
 def logits(a, m, st, cp, C, P, out):

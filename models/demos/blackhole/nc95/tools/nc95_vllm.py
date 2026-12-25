@@ -131,9 +131,17 @@ class NC95DeviceBackend:
                 from models.demos.blackhole.nc95.tt.fused.samp_ctl import SharedLaws
 
                 self.laws = SharedLaws(m.mesh, m.d.vocab, m.tp, lanes, depth)
+        # one B=1 decoder per lane (its start() runs the lane's first drafts; packed, only lane 0's steps)
         self.one = ([SpecDecoder(m, st, depth=depth, laws=self.laws, lane=i) for i, st in enumerate(self.states)]
                     if spec else None)
         self.multi = LaneSpecDecoder(m, self.states, depth=depth, laws=self.laws) if spec and lanes > 1 else None
+        # N54 S3b packed lanes (3-4): one lanes decoder per live count n on lanes 0..n-1 (multi_n[lanes] is self.multi)
+        self.packed = lanes > core.FLAT_MAX_LANES
+        self.multi_n = {}
+        if self.multi is not None:
+            self.multi_n = {n: LaneSpecDecoder(m, self.states[:n], depth=depth, laws=self.laws)
+                            for n in range(2, lanes) if self.packed}
+            self.multi_n[lanes] = self.multi
         self.plain = [Decoder(m, st) for st in self.states]
         self.serving = None
         self.cache, self.cache_mode, self.last_prefix = None, prefix_cache_mode(), None
@@ -142,12 +150,18 @@ class NC95DeviceBackend:
         if open_serving:
             from models.demos.blackhole.nc95.tt.serving import open_serving as _open
 
-            decs = [d for d in ((self.one or [None])[0], self.multi, self.plain[0]) if d is not None]
+            decs = [d for d in ((self.one or [None])[0], *self._multis(), self.plain[0]) if d is not None]
             # rollback: the prefix cache's overshoot rollback program is warmed too (N35)
             # N52 (NC95_TRACE_RESIDENT=1): every live count's sampled step recorded at the open (each lane's B=1
-            # decoder, the all-lanes one)
-            rec = [d for d in list(self.one or []) + [self.multi] if d is not None]
-            self.serving = _open(m, self.states, decs, seg=seg, rollback=self.cache_mode != "off", record=rec)
+            # decoder, the all-lanes one). Packed (N54 S3b, N52's key plan): lane 0's B=1 decoder step_s + chain_h,
+            # the other lanes' chain_h only (their start(); they never step alone), each live count's lanes decoder
+            # step_s: 4 + 4 keys at 4 lanes
+            if self.packed:
+                rec = [self.one[0], *[(d, "chain") for d in self.one[1:]], *self._multis()] if spec else []
+            else:
+                rec = [d for d in list(self.one or []) + [self.multi] if d is not None]
+            self.serving = _open(m, self.states, decs, seg=seg, rollback=self.cache_mode != "off", record=rec,
+                                 swaps=self.packed)
         # the prefill segment: the model's rule (NC95Device.prefill_seg: NC95_PREFILL_SEG, else the largest segment
         # whose worst-case transient fits the free DRAM after the states and decoders), as the n35_refs references
         self.seg = self.serving["seg"] if self.serving is not None else (seg or m.prefill_seg())
@@ -162,6 +176,9 @@ class NC95DeviceBackend:
             ops.on_change = self._state_changed
         if getattr(m, "paged_shared_blocks", None):  # N54 S2: idle lanes' blocks are reclaimable
             m.kv_idle_release = self._release_idle
+
+    def _multis(self):
+        return [self.multi_n[n] for n in sorted(getattr(self, "multi_n", None) or {})]
 
     def _release_idle(self, lane):
         """the shared pool takes idle `lane`'s blocks: its history to the host (prefix cache) or dropped. The copy
@@ -192,7 +209,7 @@ class NC95DeviceBackend:
         device-side next-step inputs for it are stale, and so is the lane's shared draft-law record (N45b), which is
         dropped through SharedLaws.drop, as tt/lanes.LaneDriver._state_changed does (N34): laws noted for another history must never be kept
         on an identical (drafts, params, position); the other lane's record stays"""
-        for d in ((self.one or [None])[lane], self.multi, self.plain[lane]):
+        for d in ((self.one or [None])[lane], self.multi, *self._multis(), self.plain[lane]):
             if getattr(d, "_dev_next", None) is not None:
                 d._dev_next = None
         if self.laws is not None:
@@ -355,16 +372,25 @@ class NC95DeviceBackend:
         """masks (N53): {lane: the allowed sets of its verify rows, tt/grammar row values} for the structured lanes"""
         self._phase = "decode"
         kw = {}
+        packed = getattr(self, "packed", False)
+        if packed:  # N54 S3b: the stepping lanes are 0..n-1 (the adapter packed them)
+            lanes = sorted(steps)
+            if lanes != list(range(len(lanes))):
+                raise core.NC95VLLMError(f"packed lanes: a step of lanes {lanes}, not 0..{len(lanes) - 1}")
         if len(steps) > 1:
             lanes = sorted(steps)
-            assert lanes == list(range(self.lanes)), lanes
+            if packed:
+                multi = self.multi_n[len(lanes)]
+            else:
+                multi = self.multi
+                assert lanes == list(range(self.lanes)), lanes
             t0s = [steps[l][0] for l in lanes]
             drafts = [steps[l][1] for l in lanes]
             ps = [steps[l][2] for l in lanes]
             params = [steps[l][3] for l in lanes]
             if masks:
                 kw["masks"] = [masks.get(l) for l in lanes]
-            em, nd = self.multi.step(t0s, drafts, ps, params=params if any(p is not None for p in params) else None, **kw)
+            em, nd = multi.step(t0s, drafts, ps, params=params if any(p is not None for p in params) else None, **kw)
             self.stats["spec_multi"] += 1
             return {l: (list(em[i]), list(nd[i])) for i, l in enumerate(lanes)}
         (lane, (t0, drafts, p, params)), = steps.items()
@@ -373,6 +399,51 @@ class NC95DeviceBackend:
         em, nd = self.one[lane].step(t0, drafts, p, params=params, **kw)
         self.stats["spec_b1"] += 1
         return {lane: (list(em), list(nd))}
+
+    def swap_lanes(self, a, b):
+        """N54 S3b packed lanes: lanes `a` and `b` trade what they hold, between steps (no step in flight; the adapter
+        is synchronous): the device states (model.swap_lane_states: GDP state + snapshots, small K / V, the prefill's
+        hidden, the pool's table rows), the prefix cache's records (PrefixCache.swap_lanes), a prompt under way. A lane
+        holding nothing (no pool blocks, no cache record, no prompt under way) takes no copy: the other's state is copied
+        one way. Both lanes' decoder inputs and draft laws are dropped (_state_changed). One eager section (N52)."""
+        from models.demos.blackhole.nc95.tt import residency as RS
+
+        if a == b:
+            return
+        t0 = time.perf_counter()
+        ea, eb = self._empty_lane(a), self._empty_lane(b)
+        copies = 0
+        with RS.section(self.m, "swap"):
+            if not (ea and eb):  # (two empty lanes: nothing to move)
+                dst, src = (a, b) if ea else (b, a)
+                copies = self.m.swap_lane_states(self.states[dst], self.states[src], one_way=ea or eb)
+        if self.cache is not None:
+            self.cache.swap_lanes(a, b)
+        la, lb = self.loading.pop(a, None), self.loading.pop(b, None)
+        if la is not None:
+            self.loading[b] = la
+        if lb is not None:
+            self.loading[a] = lb
+        self._state_changed(a)
+        self._state_changed(b)
+        sec = time.perf_counter() - t0
+        self.stats["swaps"] = self.stats.get("swaps", 0) + 1
+        self.stats["swap_s"] = round(self.stats.get("swap_s", 0.0) + sec, 4)
+        self.stats.setdefault("swap_events", []).append({"lanes": (a, b), "one_way": ea != eb, "copies": copies,
+                                                         "s": round(sec, 4), "during": self._phase})
+
+    def _empty_lane(self, lane):
+        """the lane holds nothing a swap must keep: no prompt under way, no blocks on the shared pool, no prefix-cache
+        record or lane point (its next prefill is cold and resets the state)"""
+        if lane in self.loading:
+            return False
+        pools = getattr(self.m, "_pools", None)
+        if pools is not None and lane in pools.pool.lanes:
+            return False
+        if self.cache is not None and (self.cache.lanes[lane] is not None or lane in self.cache.partial
+                                       or self.cache.store.lane_points(lane)):
+            return False
+        return True
 
     def plain_step(self, lane, t0, p, params, mask=None):
         """mask (N53): vLLM's allowed set of the row; the step then returns its logits and the draw is the host's

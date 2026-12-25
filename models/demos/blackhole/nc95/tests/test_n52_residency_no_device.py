@@ -595,7 +595,10 @@ def test_backend_eager_entry_points_in_sections():
     callers = {name for name, fn in inspect.getmembers(B, inspect.isfunction) if "core.hand_back(" in inspect.getsource(fn)}
     assert callers == {"_release_section"}
     assert ".start(" in inspect.getsource(B._prefill_section)
-    assert src.count("RS.section(") == 3
+    # N54 S3b packed lanes: a lane swap (eager copies between steps) is its own section
+    callers = {name for name, fn in inspect.getmembers(B, inspect.isfunction) if ".swap_lane_states(" in inspect.getsource(fn)}
+    assert callers == {"swap_lanes"} and 'RS.section(self.m, "swap")' in inspect.getsource(B.swap_lanes)
+    assert src.count("RS.section(") == 4
 
 
 def test_h_last_buffer_and_g_last(monkeypatch):

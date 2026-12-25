@@ -35,7 +35,8 @@
 #   defaults into that file (a separate view per setting).
 # vLLM arguments: --config-format hf --tokenizer VIEW --tokenizer-mode mistral (tekken v15; reasoning_effort
 #   low / high / max reaches the chat template; other values are a 400), --max-model-len (NC95_VLLM_MAX_MODEL_LEN*: 262080 at --max-num-seqs 1,
-#   131008 at 2), --max-num-seqs 1 (yours may set 2), --no-enable-prefix-caching (N34 reuses prefixes in the model),
+#   131008 at 2 without the paged pool), --max-num-seqs 1 (yours may set 2; 3 or 4 with NC95_KV_PAGED=1 and MTP: packed
+#   lanes on one shared pool), --no-enable-prefix-caching (N34 reuses prefixes in the model),
 #   --speculative-config '{"method": "mtp", "num_speculative_tokens": K}' (NC95_VLLM_MTP=0: none, --max-num-seqs 1
 #   only), --generation-config auto (unless you pass one), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice (NC95_VLLM_PARSERS=0: none), --host 127.0.0.1, and
 #   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all",
@@ -56,7 +57,7 @@
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
 # logprobs (vLLM's host sampler) and top_p < 1 / top_k (the model's host fallback) decode one token per step without
-# MTP, and at --max-num-seqs 2 such a request turns the other request's steps into ordinary decodes too.
+# MTP, and at --max-num-seqs 2-4 such a request turns the other requests' steps into ordinary decodes too.
 
 set -euo pipefail
 
@@ -137,8 +138,13 @@ if [[ "$mode" != offline ]]; then
         esac
     done
 fi
-if [[ "$max_num_seqs" != 1 && "$max_num_seqs" != 2 ]]; then
-    echo "nc95_vllm_serve.sh: --max-num-seqs must be 1 or 2, got '$max_num_seqs'" >&2
+if [[ ! "$max_num_seqs" =~ ^[1-4]$ ]]; then
+    echo "nc95_vllm_serve.sh: --max-num-seqs must be 1 to 4, got '$max_num_seqs'" >&2
+    exit 2
+fi
+# N54 S3b: 3-4 streams are packed lanes on the shared paged pool (4 flat 131k caches do not fit)
+if ((max_num_seqs > 2)) && [[ "${NC95_KV_PAGED:-0}" != 1 ]]; then
+    echo "nc95_vllm_serve.sh: --max-num-seqs $max_num_seqs needs the shared paged KV pool (NC95_KV_PAGED=1)" >&2
     exit 2
 fi
 if ((user_spec)); then
@@ -150,7 +156,7 @@ default_len=262080
 # stream may reach the B=1 length; without it two lanes hold 131k each, as before
 [[ "$max_num_seqs" == 2 && "${NC95_KV_PAGED:-0}" != 1 ]] && default_len=131008
 pool_note="KV caches per lane"
-[[ "${NC95_KV_PAGED:-0}" == 1 ]] && pool_note="paged KV pool (NC95_KV_PAGED=1; at max_num_seqs 2 one pool shared by the streams, vLLM's account = pool - 2558 rows per stream)"
+[[ "${NC95_KV_PAGED:-0}" == 1 ]] && pool_note="paged KV pool (NC95_KV_PAGED=1; at max_num_seqs 2-4 one pool shared by the streams, vLLM's account = pool - 2558 rows per stream)"
 # N54 S2 item 3: NC95_KV_POOL_TOKENS fixes the shared pool's rows (2048-row blocks); the default --max-model-len is then
 # the pool less every stream's reserve and the plugin's additions (tools/nc95_vllm_core.default_max_model_len, vLLM
 # block assumed 2048), capped at one stream's 262080
@@ -160,7 +166,7 @@ if [[ "${NC95_KV_PAGED:-0}" == 1 && "$max_num_seqs" != 1 && -n "${NC95_KV_POOL_T
         exit 2
     fi
     k_=${NC95_SPEC_DEPTH:-2}
-    pad_=$((2 * k_ - 2 > 511 ? 2 * k_ - 2 : 511))
+    pad_=$((3 * k_ - 1 > 511 ? 3 * k_ - 1 : 511))  # core.stream_reserve: max(PAD_ROWS, 3k - 1)
     pool_blocks_=$(((NC95_KV_POOL_TOKENS + 2047) / 2048))
     pool_len_=$((pool_blocks_ * 2048 - max_num_seqs * (2047 + pad_) - (max_num_seqs + 1) * 2048 - k_ - 1))
     default_len=$((pool_len_ < 262080 ? pool_len_ : 262080))
@@ -172,8 +178,8 @@ if [[ "$mtp" != 0 && "$mtp" != 1 ]]; then
     echo "nc95_vllm_serve.sh: NC95_VLLM_MTP must be 0 or 1, got '$mtp'" >&2
     exit 2
 fi
-if [[ "$mtp" == 0 && "$max_num_seqs" == 2 ]]; then
-    echo "nc95_vllm_serve.sh: --max-num-seqs 2 runs the MTP lanes (NC95_VLLM_MTP=1)" >&2
+if [[ "$mtp" == 0 && "$max_num_seqs" != 1 ]]; then
+    echo "nc95_vllm_serve.sh: --max-num-seqs $max_num_seqs runs the MTP lanes (NC95_VLLM_MTP=1)" >&2
     exit 2
 fi
 SPEC_CONFIG="{\"method\": \"mtp\", \"num_speculative_tokens\": $NC95_SPEC_DEPTH}"
@@ -273,7 +279,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
     "${parser_args[@]}" "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $compat_note; $parser_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $compat_note; $parser_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2-4 slow the other requests' steps too"
 case "$mode" in
     env)
         echo "$summary"

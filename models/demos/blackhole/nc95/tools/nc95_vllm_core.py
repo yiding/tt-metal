@@ -45,10 +45,18 @@ or one spilled to the host (KV + GDP H2D), else cold. A new request takes the fr
            continuation (its points up to the prompt stay), as does a plain request on an MTP server (its steps write
            no drafter rows) or a host-sampled step past vLLM's last draw.
 
-Lanes (B = --max-num-seqs, 1 or 2). A row's lane is chosen at its prefill (empty_slots); slot_remap moves slots.
+Lanes (B = --max-num-seqs, 1 to 4; 3-4 only on the shared paged pool). A row's lane is chosen at its prefill
+(empty_slots); slot_remap moves slots (vLLM's), lane swaps move lanes (the device's; packed, below).
   spec   greedy or device-sampled requests (temperature >= 0.05, top_p 1, top_k off): the MTP decoders. Two live spec
          lanes that need a step run one LaneSpecDecoder step (a lane whose queue already covers its verify rides along
          unless its queue is >= R); one lane runs its own SpecDecoder (tt/lanes.LaneDriver's rule).
+         Packed (N54 S3b, B = 3-4; note "2026-12-25 - nc95 n54 paged pool and four streams" §10.13): the device steps
+         one decoder per live count, on lanes 0..n-1. When any spec lane needs a step, every live spec lane steps
+         (forced ride-along) except one whose queue holds EOS (a step past it would leave the rows its snapshots roll
+         back to) or is 2R long or more (the cap that bounds a queue when vLLM offers fewer drafts than K); such a lane
+         answers from its queue and steps again when it needs to. Before the step, lanes swap so that the stepping set
+         is 0..n-1 (the backend swaps the device states, the prefix cache's records and the pool's table rows; a lane
+         holding nothing is a one-way copy).
   plain  everything else, one Decoder step per call: the model's own host fallback (top_p < 1, top_k), and requests vLLM
          samples on the host (penalties, logprobs): the step returns the head's fp32 logits. v1 limitation: such a
          request is slow, and at B = 2 it also turns every step of the other lane into an ordinary decode (the plugin's
@@ -86,12 +94,13 @@ PLACEHOLDER_TOKEN_ID = -1  # vllm_tt_plugin.spec_decode.PLACEHOLDER_TOKEN_ID
 VOCAB = 262144
 SPEC_METHOD = "mtp"
 ACCEPT_MODE = "argmax_ids"
-MAX_LANES = 2
+MAX_LANES = 4  # 3-4 on the shared paged pool only (NC95_KV_PAGED=1, packed lanes: N54 S3b)
+FLAT_MAX_LANES = 2  # without the shared pool
 LANE_MAX_CTX = 131072  # tt/model.LANE_MAX_CTX
 MAX_CTX = 262144
 HEADROOM = 64  # device rows past vLLM's max_model_len: the queue (< 2R) + one step's R rows + slack
 # N54 S2 (NC95_KV_PAGED=1): one KV pool shared by the lanes (tt/paged_pool.py; note "2026-12-25 - nc95 n54 paged pool
-# and four streams" §10.6). Every live stream may hold up to POOL_BLOCK_ROWS - 1 + max(PAD_ROWS, 2k - 2) rows more than
+# and four streams" §10.6). Every live stream may hold up to POOL_BLOCK_ROWS - 1 + max(PAD_ROWS, 3k - 1) rows more than
 # vLLM's tokens for it (its last block's unused rows; a prefill pass's pad rows past the prompt), so vLLM's account is
 # the pool less that reserve per stream (user 2026-12-25: "Yes reserve changes are fine.").
 POOL_BLOCK_ROWS = 2048  # tt/paged.BLOCK_ROWS
@@ -217,7 +226,8 @@ def kv_paged(environ: Mapping[str, str] | None = None) -> bool:
 
 def stream_reserve(k: int) -> int:
     """rows one live stream may hold past vLLM's tokens for it (paged_pool.stream_slack at bs 2048, the 8192 forms)"""
-    return POOL_BLOCK_ROWS - 1 + max(PAD_ROWS, max(0, 2 * int(k) - 2))
+    # decode lookahead past vLLM's rows: paged_pool.decode_rows_past_vllm at the packed lanes' longest queue (2k + 1)
+    return POOL_BLOCK_ROWS - 1 + max(PAD_ROWS, max(0, 3 * int(k) - 1))
 
 
 POOL_TOKENS_ENV = "NC95_KV_POOL_TOKENS"
@@ -300,6 +310,9 @@ def shared_pool_plan(max_model_len: int, seqs: int, k: int, vllm_block: int | No
 
 def max_ctx_for(max_model_len: int, lanes: int) -> int:
     """The model's per-lane cache rows for vLLM's max_model_len (HEADROOM rows past it, 32-aligned)."""
+    if lanes > FLAT_MAX_LANES and not kv_paged():
+        raise NC95VLLMError(f"{lanes} lanes need the shared paged KV pool (NC95_KV_PAGED=1): flat caches serve "
+                            f"{FLAT_MAX_LANES}")
     cap = LANE_MAX_CTX if lanes > 1 else MAX_CTX
     ctx = (int(max_model_len) + HEADROOM + 31) // 32 * 32
     if ctx > cap:
@@ -316,7 +329,10 @@ def spec_plan_decision(method: str | None, max_num_seqs: int, requested_k: int, 
         return {"reject": f"nc95's drafter is the checkpoint's MTP layer: --speculative-config "
                           f"'{{\"method\": \"mtp\", \"num_speculative_tokens\": {depth}}}', not method {method!r}"}
     if not 1 <= int(max_num_seqs) <= MAX_LANES:
-        return {"reject": f"nc95 serves --max-num-seqs 1 or 2, got {max_num_seqs}"}
+        return {"reject": f"nc95 serves --max-num-seqs 1 to {MAX_LANES}, got {max_num_seqs}"}
+    if int(max_num_seqs) > FLAT_MAX_LANES and not kv_paged():
+        return {"reject": f"--max-num-seqs {max_num_seqs} needs the shared paged KV pool (NC95_KV_PAGED=1); without it "
+                          f"nc95 serves 1 or {FLAT_MAX_LANES}"}
     if int(requested_k) != depth:
         return {"reject": f"the decoders are built for depth NC95_SPEC_DEPTH={depth}", "supported_k": (depth,)}
     return {"k": depth}
@@ -702,11 +718,13 @@ class NC95VLLMAdapter:
                  vocab: int = VOCAB, vllm_config: Any = None, prefix: str = "") -> None:
         # vllm_config / prefix: vLLM's registry admits a class only when __init__ takes vllm_config
         if not 1 <= lanes <= MAX_LANES:
-            raise NC95VLLMError(f"nc95 serves 1 or 2 lanes, got {lanes}")
+            raise NC95VLLMError(f"nc95 serves 1 to {MAX_LANES} lanes, got {lanes}")
         if lanes > 1 and not speculative:
-            raise NC95VLLMError("--max-num-seqs 2 needs the MTP speculative config (the B=2 path is the MTP lanes)")
+            raise NC95VLLMError(f"--max-num-seqs {lanes} needs the MTP speculative config (the B>1 path is the MTP "
+                                "lanes)")
         self.backend = backend
         self.n_lanes = lanes
+        self.packed = lanes > FLAT_MAX_LANES  # N54 S3b: spec lanes step on lanes 0..n-1 (module docstring)
         self.k = depth
         self.R = depth + 1
         self.speculative = speculative
@@ -775,7 +793,7 @@ class NC95VLLMAdapter:
                 f"prefill seg {getattr(self.backend, 'seg', None)}. "
                 "v1 limitation: requests vLLM samples on the host (penalties, logprobs) and the model's host fallback "
                 "(top_p < 1, top_k) decode one token per step without MTP; at B=2 a host-sampled request also turns "
-                "the other lane's steps into ordinary decodes")
+                "the other lanes' steps into ordinary decodes")
 
     # -- lanes
     def _lane(self, slot: int) -> LaneRequest:
@@ -805,6 +823,38 @@ class NC95VLLMAdapter:
         if lane not in free:
             raise NC95VLLMError(f"the backend chose lane {lane}, not a free one ({free})")
         return lane
+
+    def _swap_lanes(self, a: int, b: int) -> None:
+        """N54 S3b packed lanes: lanes `a` and `b` trade what they hold (the backend swaps the device states, the prefix
+        cache's records and the pool's table rows); the requests, the slot map, a prompt under way and the reuse
+        records follow."""
+        t = time.perf_counter()
+        self.backend.swap_lanes(a, b)
+        ra, rb = self.reqs[a], self.reqs[b]
+        self.reqs[a], self.reqs[b] = rb, ra
+        if rb is not None:
+            rb.lane = a
+        if ra is not None:
+            ra.lane = b
+        self.slot_lane = [b if x == a else a if x == b else x for x in self.slot_lane]
+        if self.partial is not None and self.partial.lane in (a, b):
+            self.partial.lane = b if self.partial.lane == a else a
+        rec_a, rec_b = self.records.pop(a, None), self.records.pop(b, None)
+        if rec_a is not None:
+            self.records[b] = rec_a
+        if rec_b is not None:
+            self.records[a] = rec_b
+        self.counters["lane_swaps"] += 1
+        logger.info("nc95 packed lanes: lanes %d and %d swapped in %.3f s", a, b, time.perf_counter() - t)
+
+    def _pack(self, lanes: Sequence[int]) -> None:
+        """the lanes that step now onto 0..n-1: each one at n or above trades places with a lane below n that does not
+        step (lowest with lowest)"""
+        n = len(lanes)
+        holes = [lane for lane in range(n) if lane not in lanes]
+        outs = sorted(lane for lane in lanes if lane >= n)
+        for h, o in zip(holes, outs):
+            self._swap_lanes(h, o)
 
     def apply_remap(self, remap: Sequence[int] | None) -> None:
         if remap is None:
@@ -1098,7 +1148,18 @@ class NC95VLLMAdapter:
                     req.queued_answers += 1
                     self.counters["queue_answers"] += 1
         spec_rows = [r for r in live if reqs[r].mode == "spec"]
-        if spec_need and self.n_lanes > 1 and len(spec_rows) == self.n_lanes:
+        if spec_need and self.packed:
+            for r in spec_rows:  # forced ride-along (module docstring: packed)
+                if r in spec_need:
+                    continue
+                q = reqs[r].queue
+                if EOS in q or len(q) >= 2 * self.R:
+                    self.counters["packed_out_eos" if EOS in q else "packed_out_cap"] += 1
+                    continue
+                spec_need[r] = True
+                self.counters["ride_along"] += 1
+            self._pack(sorted(reqs[r].lane for r in spec_need))
+        elif spec_need and self.n_lanes > 1 and len(spec_rows) == self.n_lanes:
             for r in spec_rows:  # ride along in the B-lane step while the queue stays short and holds no EOS
                 # (vLLM stops there; a step past it would leave the rows the lane's snapshots can roll back to)
                 if r not in spec_need and len(reqs[r].queue) < self.R and EOS not in reqs[r].queue:

@@ -63,7 +63,7 @@ def main():
         be = NC95DeviceBackend(m, a.lanes, a.depth, True, seg=None, open_serving=False)
         out["vllm"] = {"seg": be.seg, "info": be.seg_info, "rule_now": rule(m)}
         print("vllm", json.dumps(out["vllm"]), flush=True)
-        drop(m, [*(be.one or []), be.multi, *be.plain])
+        drop(m, [*(be.one or []), *(be._multis() or [be.multi]), *be.plain])
         # the n35_refs / n23_bench set on the same states: B=1 one SpecDecoder, B=2 the LaneDriver
         if a.lanes == 1:
             d = SpecDecoder(m, be.states[0], depth=a.depth)

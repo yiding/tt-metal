@@ -161,6 +161,12 @@ class FakeDevice:
         h.append(t)
         return t
 
+    def swap_lanes(self, a, b):
+        """N54 S3b packed lanes (3-4): the lanes' device histories trade places"""
+        self.log.append(("swap", a, b))
+        for x in (self.hist, self.seed, self.own):
+            x[a], x[b] = x[b], x[a]
+
     def release(self, lane, emitted=None, raw=None, verify=None, ahead=False, plain=False, delivered=None):
         self.log.append(("release", lane))
         self.handed = getattr(self, "handed", []) + [(lane, emitted, raw, verify, ahead, plain)]
@@ -409,11 +415,17 @@ def test_row_sampling():
     assert core.row_seed(sp(seed=-1), 0) is None and core.row_seed(sp(seed=42), 0) == 42
 
 
-def test_spec_plan_and_context():
+def test_spec_plan_and_context(monkeypatch):
+    # N54 S3b: 3-4 streams need the shared paged pool; without it (this test's arm) 3 is refused, 5 always is
+    monkeypatch.delenv("NC95_KV_PAGED", raising=False)
     assert core.spec_plan_decision("mtp", 1, 2, 2) == {"k": 2}
     assert core.spec_plan_decision("mtp", 2, 3, 2)["supported_k"] == (2,)
     assert "reject" in core.spec_plan_decision("eagle", 1, 2, 2)
     assert "reject" in core.spec_plan_decision("mtp", 3, 2, 2)
+    monkeypatch.setenv("NC95_KV_PAGED", "1")
+    assert core.spec_plan_decision("mtp", 3, 2, 2) == core.spec_plan_decision("mtp", 4, 2, 2) == {"k": 2}
+    assert "reject" in core.spec_plan_decision("mtp", 5, 2, 2)
+    monkeypatch.delenv("NC95_KV_PAGED")
     plan = core.NC95VLLMAdapter.spec_plan(SimpleNamespace(speculative_config=SimpleNamespace(method="mtp")), 2, K)
     assert isinstance(plan, SpecPlan) and plan.effective_k == K and plan.accept_modes == ("argmax_ids",)
     assert plan.supports_narrow_decode

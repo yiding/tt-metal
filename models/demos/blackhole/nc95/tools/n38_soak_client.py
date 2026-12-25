@@ -161,13 +161,27 @@ SCHEDULE = (
 )
 PROBE = ("p2k_a", "p2k_b", "p2k_c", "p2k_d")
 PROBE_MAX = 256
-DRAIN = {"id": "drain_d250k", "prompt": "d250k", "max": 16}
+# run 4 (forced idle release, from run 3's lane choices): the four PRESS docs run together (long replies: each on its own
+# lane); PRESS_WAIT (d250k, cold) is admitted by vLLM's account only after two of them end, takes over one of their lanes
+# and must take back the other idle one (free ~87 < ~122 blocks); DRAIN (d200k) goes to that emptied lane and must take
+# back more; FOLLOW asks again on the document the press phase released (read from the server log), which must
+# restore from the host and answer with its own code word
+DRAIN = {"id": "drain_d200k", "prompt": "d200k", "max": 16}
 # run 3 pool pressure, between the traffic and the drain: four long prompts at once (restored from the host store or
 # cold), a fifth that cannot fit while they run (waits, then is served), then the drain (takes idle lanes' blocks), then
 # a follow-up on a released document (restores from the host)
-PRESS = tuple({"id": f"press_{p}", "prompt": p, "max": 40} for p in ("d120k_a", "d120k_b", "d120k_c", "d100k"))
-PRESS_WAIT = {"id": "press_d200k_waits", "prompt": "d200k", "max": 40, "after_s": 5}
-FOLLOW = {"id": "press_followup_d120k_a", "prompt": "d120k_a", "max": 60, "reuse": True, "reuse_mode": "host"}
+PRESS = tuple({"id": f"press_{p}", "prompt": p, "max": 600, "body": {"ignore_eos": True}}
+              for p in ("d120k_a", "d120k_b", "d120k_c", "d100k"))
+PRESS_WAIT = {"id": "press_d250k_waits", "prompt": "d250k", "max": 40, "after_s": 5}
+FOLLOW = {"id": "press_followup", "prompt": "d120k_a", "max": 800, "expect": "code", "follow": True}
+RELEASE_RE = re.compile(r"(\d\d:\d\d:\d\d)[^\n]*nc95 shared KV pool: idle lane (\d+) released for another stream "
+                        r"\((\d+) rows to the host\) in ([0-9.]+) s during (\w+)")
+# the documents whose idle lanes the pool must take back, in this order (host model:
+# tests/test_n38_press_model_no_device): PRESS_WAIT takes over the first-ended PRESS lane and releases the second; DRAIN
+# goes to that emptied lane and releases PRESS_WAIT's (idle the longest; the later two PRESS replies still run or ended
+# after it). Each entry: the documents it may be.
+RELEASE_ORDER = (("d120k_a", "d120k_b"), ("d250k",))
+LINE_T_RE = re.compile(r"12-\d\d (\d\d):(\d\d):(\d\d)")
 # run 4: bsy's request again, alone (after the drain): its greedy tokens must equal those of bsy (which ran while two
 # branches copied out of its lane). Its prefill restores bsy's prompt point (the state at the prompt end: bitwise).
 BUSY_SOLO = {"id": "bsy_solo", "prompt": "bsy", "max": 600, "body": {"temperature": 0.0, "ignore_eos": True}}
@@ -337,6 +351,8 @@ def check(rec) -> list[str]:
             json.loads(rec.get("text") or "")
         except ValueError:
             why.append(f"content is not JSON: {(rec.get('text') or '')[:120]!r}")
+    if exp == "code" and rec.get("code") and rec["code"] not in (rec.get("text") or ""):
+        why.append(f"own code word {rec['code']} missing from the reply (finish {rec.get('finish')})")
     if exp == "logprobs" and n and rec.get("logprobs") != n:
         why.append(f"{rec.get('logprobs')} logprob entries for {n} tokens")
     why += code_problems(rec)[0]
@@ -428,7 +444,7 @@ class Run:
                        expect=e.get("expect", "ok"), body_extra=e.get("body") or {}, cancel=e.get("cancel"),
                        ignore_eos=bool((e.get("body") or {}).get("ignore_eos")), code=p.get("code"),
                        code_ok=p.get("code_ok") or [], restore_at=p.get("restore_at"), reuse=bool(e.get("reuse")),
-                       reuse_mode=e.get("reuse_mode"), branch=bool(e.get("branch")))
+                       reuse_mode=e.get("reuse_mode"), branch=bool(e.get("branch")), follow=bool(e.get("follow")))
         if self.dead:
             rec["error"] = "not sent: the server is down"
             self.finished(rec)
@@ -455,6 +471,18 @@ class Run:
             ths.append(th)
         for th in ths:
             th.join(self.a.timeout)
+
+    def follow_target(self):
+        """the PRESS document whose lane the pool released first (the server log's idle-release line: its rows match
+        the document's prompt plus its reply); None when none was released (the run then fails on that)"""
+        if not self.a.server_log:
+            return None
+        try:
+            text = open(self.a.server_log, errors="replace").read()
+        except OSError:
+            return None
+        rel = release_doc(releases(text), {e["prompt"]: (len(self.p[e["prompt"]]["tokens"]), e["max"]) for e in PRESS})
+        return next((d for d in rel if d is not None), None)
 
     def pressure(self):
         """PRESS at once, PRESS_WAIT a few s later (queued behind them), all to their end"""
@@ -578,7 +606,9 @@ class Run:
                 self.pressure()
             if self.dead is None:
                 self.doc(DRAIN, phase="drain")
-                self.doc(FOLLOW, phase="drain")
+                tgt = self.follow_target()
+                self.out["follow_target"] = tgt
+                self.doc({**FOLLOW, "prompt": tgt or FOLLOW["prompt"]}, phase="drain")
                 self.doc(BUSY_SOLO, phase="drain", seed=seed_for(BUSY_SEED, self.a.seed))
                 self.probes("end_warm")
                 self.out["end_probes"] = self.probes("end")
@@ -653,6 +683,61 @@ def copy_events(log_text: str) -> list[dict]:
         out.append({"lane": int(lane), "P": int(P), "start": x.get("start"), "d2h": d2h, "h2d": cp.get("kv_rows_h2d"),
                     "d2h_gb_s": round(d2h[0] / 1e3 / d2h[1], 2) if d2h and d2h[1] else None})
     return out
+
+
+def releases(log_text: str) -> list[dict]:
+    """the pool's idle-lane releases: time (UTC), lane, rows to the host, seconds, phase"""
+    return [{"t": t, "lane": int(l), "rows": int(r), "s": float(sec), "during": ph}
+            for t, l, r, sec, ph in RELEASE_RE.findall(log_text)]
+
+
+def release_doc(rel: list, docs: dict, tol: int = 2) -> list:
+    """per release, the document whose history it held, or None: rows (the lane's deepest point) are its prompt length
+    P (a prompt point) or P + its reply (the turn point; ignore_eos: max tokens, the last one pending) within tol.
+    docs: {document: (P, max tokens)}"""
+    out = []
+    for x in rel:
+        hit = [d for d, (P, mx) in docs.items() if abs(x["rows"] - P) <= tol or abs(x["rows"] - (P + mx)) <= tol]
+        out.append(hit[0] if len(hit) == 1 else None)
+    return out
+
+
+def release_rule(rel: list, recs) -> tuple[list, list]:
+    """run 4: the releases, mapped to the pressure / drain documents, follow RELEASE_ORDER (at least those)"""
+    docs = {r["prompt"]: (r["P"], r["max"]) for r in recs if r.get("phase") == "pressure" and r.get("P")}
+    got = release_doc(rel, docs)
+    f = []
+    if len(got) < len(RELEASE_ORDER) or any(g not in want for g, want in zip(got, RELEASE_ORDER)):
+        f.append(f"idle-lane releases {got} (rows {[x['rows'] for x in rel]}), want the order {list(RELEASE_ORDER)}")
+    return got, f
+
+
+def follow_check(log_text: str, recs) -> dict:
+    """run 4: the follow-up's own prefill (its prompt length, logged at or after its send, UTC seconds) restored from
+    the host"""
+    res = {"fails": []}
+    r = next((x for x in recs if x.get("follow")), None)
+    if r is None:
+        return res
+    P = (r.get("usage") or {}).get("prompt_tokens") or r.get("P")
+    sent = r.get("sent")
+    sent_s = None
+    if isinstance(sent, float) and sent > 1e9:
+        g = time.gmtime(sent)
+        sent_s = g.tm_hour * 3600 + g.tm_min * 60 + g.tm_sec
+    got = []
+    for line in log_text.splitlines():
+        m = PREFILL_RE.search(line)
+        if not m or int(m.group(3)) != P:
+            continue
+        t = LINE_T_RE.search(line)
+        ts = None if t is None else int(t.group(1)) * 3600 + int(t.group(2)) * 60 + int(t.group(3))
+        if sent_s is None or ts is None or ts >= sent_s:
+            got.append((m.group(4), int(m.group(5))))
+    res.update(prompt=r.get("prompt"), P=P, prefills=got)
+    if not got or got[-1][0] != "host":
+        res["fails"].append(f"follow-up {r.get('prompt')} did not restore from the host ({got})")
+    return res
 
 
 def branch_rules(reuse: dict, recs) -> list[str]:
@@ -818,6 +903,13 @@ def server_checks(log_text: str, at_start: float | None, at_end: float | None, r
         f.append(f"no prefix reuse where it must happen: {miss}")
     f += branch_rules(res["reuse"], recs)
     res["copies"] = copy_events(log_text)
+    res["releases"] = releases(log_text)
+    if any(r.get("phase") == "pressure" for r in recs):
+        res["release_docs"], rf = release_rule(res["releases"], recs)
+        f += rf
+    fc = follow_check(log_text, recs)
+    res["follow"] = {k: v for k, v in fc.items() if k != "fails"}
+    f += fc["fails"]
     ct = chat_turns(log_text, recs)
     res["chat_turns"] = ct["turns"]
     f += ct["fails"]
@@ -931,6 +1023,9 @@ def verdict(out, recs, srv, dead=None, stopped=None) -> dict:
         v["branches"] = (srv.get("reuse") or {}).get("branches")
         v["busy"] = srv.get("busy")
         v["copies"] = srv.get("copies")
+        v["releases"] = srv.get("releases")
+        v["release_docs"] = srv.get("release_docs")
+        v["follow"] = srv.get("follow")
         v["longest_gaps_s"] = srv.get("longest_gaps_s")
         v["captures"] = srv.get("captures")
         rr = srv.get("recordings") or {}
@@ -1025,6 +1120,9 @@ def report(a, run, stopped) -> int:
         r["warn"] = warnings(r)
         r["n_chunks"] = len(r.get("times") or [])
         r["max_gap_s"] = max_gap(r)
+        ts = r.get("times") or []
+        r["gaps_top"] = [(round(y - x, 3), time.strftime("%H:%M:%S", time.gmtime(x)) + f".{int(x % 1 * 1000):03d}")
+                         for x, y in sorted(zip(ts, ts[1:]), key=lambda q: q[0] - q[1])[:3]]
         for k in ("sent", "first", "end"):
             if isinstance(r.get(k), float) and r[k] > 1e9:
                 r[k] = round(r[k] - t0, 3)

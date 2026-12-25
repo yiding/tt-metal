@@ -26,12 +26,13 @@ LIMIT = 262_080
 class Fake:
     def __init__(self, log_path, codes, drift_gb=0.0, live_after=0, chunk_s=0.004, swap=False, cold=False,
                  empty_chat=False, die_after=None, recapture=False, hand_back_errors=0, pause=None, bad_restore=False,
-                 no_press=False, solo_diff=False, cold_branch=False):
+                 no_press=False, solo_diff=False, cold_branch=False, no_release=False):
         self.log_path, self.codes, self.drift_gb, self.live_after = log_path, codes, drift_gb, live_after
         self.chunk_s, self.swap, self.cold, self.empty_chat, self.die_after = chunk_s, swap, cold, empty_chat, die_after
         self.recapture, self.hand_back_errors, self.pause, self.bad_restore = recapture, hand_back_errors, pause, \
             bad_restore
         self.no_press, self.solo_diff, self.cold_branch = no_press, solo_diff, cold_branch
+        self.no_release = no_release
         self.seen = {}  # first prompt token -> times served (bsy, then bsy_solo)
         self.lock, self.n, self.requests, self.srv = threading.Lock(), 0, 0, None
         open(log_path, "w").close()
@@ -49,6 +50,8 @@ class Fake:
                                                    "evicted": [list(e) for e in evicted]}))
 
     def log(self, line):
+        if line.startswith("INFO "):  # the server's format: date and UTC time first (follow_check reads the time)
+            line = f"(EngineCore pid=1) INFO 12-25 {time.strftime('%H:%M:%S', time.gmtime())} [x.py:1] " + line[5:]
         with self.lock, open(self.log_path, "a") as f:
             f.write(line + "\n")
 
@@ -128,6 +131,12 @@ class Fake:
                     fake.recording("SpecDecoder#0@[0]", "a", 5, 2)
                 if fake.swap and code:
                     code = "AMBER-999"
+                rel = fake.codes.get(("release_on", b["prompt"][0])) if not chat and not fake.no_release else None
+                if rel is not None and nth < rel[2]:  # (d200k: not its traffic run)
+                    rel = None
+                if rel is not None:  # the pool takes back an idle lane for this prompt (run 4's forced releases)
+                    fake.log(f"INFO nc95 shared KV pool: idle lane {rel[0]} released for another stream ({rel[1]} rows "
+                             "to the host) in 0.400 s during prefill (copies 0.300 s, verify 0.000 s)")
                 mode = (fake.codes.get(('mode', b['prompt'][0])) or 'own') if reuse and not chat else 'own' if reuse else 'cold'
                 cps = ", 'copies': {'kv_rows_d2h': [42.0, 0.012], 'kv_rows_h2d': [42.0, 0.007]}" if mode == "copy" else ""
                 fake.log(f"INFO nc95 prefill: lane 0 slot 0, {P} tokens, spec (greedy), seed 1, 0.1 s, prefix "
@@ -179,7 +188,8 @@ class Fake:
 @pytest.fixture
 def prompts(tmp_path):
     ids = sorted({e["prompt"] for _, _, e in SC.entries()} | set(SC.PROBE) | {SC.DRAIN["prompt"]})
-    size = {"over": 262_400, "d250k": 249_004, "d200k": 199_533}
+    size = {"over": 262_400, "d250k": 249_004, "d200k": 199_533, "d120k_a": 3100, "d120k_b": 3400, "d120k_c": 3700,
+            "d100k": 4600}
     out, codes = [], {}
     for i, pid in enumerate(ids):
         code = None if pid == "over" else SC.code_word(pid)
@@ -187,8 +197,13 @@ def prompts(tmp_path):
         codes[1000 + i] = code or ""
         if pid in ("d32k_a_q2", "share_ext", "d120k_a"):
             codes[("reuse", 1000 + i)] = True
-        if pid == "d120k_a":
+        if pid in ("d120k_a", "d120k_b", "d120k_c", "d100k"):  # (from the host: their traffic run's image)
+            codes[("reuse", 1000 + i)] = True
             codes[("mode", 1000 + i)] = "host"
+        if pid == "d250k":  # PRESS_WAIT releases d120k_b's lane (prompt + its 600-token reply)
+            codes[("release_on", 1000 + i)] = (1, 3400 + 600, 1)
+        if pid == "d200k":  # the drain releases d250k's (prompt + 40)
+            codes[("release_on", 1000 + i)] = (0, 249_004 + 40, 2)
         if pid == "bsy":
             codes[("busy", 1000 + i)] = True
         if pid.startswith(("brs_b", "bsy_b")):  # run 3/4 branches: one own (brs) / copy then host
@@ -240,11 +255,14 @@ def test_the_whole_main_path_passes_on_a_good_server(tmp_path, prompts, monkeypa
     assert by["chatA.t4"]["expect"] == "json"
     assert json.loads(by["chatA.t4"]["text"]) == {"code": SC.code_word("chatA.t4"), "a": 1}
     assert by["d8k_a_logprobs"]["logprobs"] == 40
-    assert by["drain_d250k"]["phase"] == "drain" and v["step_1_live"]["ratio"] and v["step_4_live"]["ratio"]
+    assert by["drain_d200k"]["phase"] == "drain" and v["step_1_live"]["ratio"] and v["step_4_live"]["ratio"]
     assert d["server"]["counter_lines"] == len(d["requests"]) - 1 and len(d["requests"]) == 74  # (the 400 never ran)
-    assert set(v["reuse"]["expected"]) == {"d32k_a_q2_reuse", "share_ext", "press_followup_d120k_a"} | \
+    assert set(v["reuse"]["expected"]) == {"d32k_a_q2_reuse", "share_ext"} | \
         {f"chatA.t{i}" for i in range(2, 10)} | {"chatB.t2", "chatB.t3", "chatC.t2"}
-    assert v["reuse"]["expected"]["press_followup_d120k_a"]["ok"] and \
+    assert v["release_docs"] == ["d120k_b", "d250k"] and by["press_followup"]["prompt"] == "d120k_b"
+    assert v["follow"]["prefills"] and v["follow"]["prefills"][-1][0] == "host" and by["press_followup"]["expect"] == "code"
+    assert all(len(r["gaps_top"]) <= 3 for r in d["requests"]) and by["bsy"]["gaps_top"]
+    assert \
         set(v["branches"]) == {"brs_b1", "brs_b2", "brs_b3", "bsy_b1", "bsy_b2"}
     assert v["branches"]["bsy_b1"] == [["copy", 1530]] and v["busy"]["busy_at_send"] and v["busy"]["first_diff"] is None
     assert v["busy"]["ids"] == [600, 600] and v["busy"]["max_gap_after_send_s"] is not None
@@ -252,7 +270,7 @@ def test_the_whole_main_path_passes_on_a_good_server(tmp_path, prompts, monkeypa
                             "d2h_gb_s": 3.5}]
     assert by["bsy_b1"]["sent"] < by["bsy"]["end"] and by["bsy_solo"]["phase"] == "drain"
     assert v["pool_pressure"]["idle_release_blocks"] == 40 and v["pool_pressure"]["min_free_blocks"] == 250
-    assert v["preemptions"] == 0 and by["press_d200k_waits"]["phase"] == "pressure"
+    assert v["preemptions"] == 0 and by["press_d250k_waits"]["phase"] == "pressure"
     assert by["brs_b2"]["sent"] > by["brs"]["end"]
     assert v["reuse"]["expected"]["share_ext"]["prefills"] == [["own", 3000]]
     assert len(v["chat_turns"]) == 14 and all(t["mode"] == "spec" and t["tok_per_step"] for t in v["chat_turns"].values())
@@ -393,3 +411,11 @@ def test_a_cold_busy_branch_and_a_different_solo_reply_fail(tmp_path, prompts, m
     fails = d["verdict"]["fails"]
     assert any(f.startswith("branch bsy_b2 prefilled cold") for f in fails), fails
     assert any(f.startswith("bsy greedy tokens differ from bsy_solo at 0 of 600") for f in fails), fails
+
+
+def test_no_forced_release_fails(tmp_path, prompts, monkeypatch):
+    """run 4: the press / drain releases must happen in the planned order (tests/test_n38_press_model_no_device)"""
+    rc, d, _ = _run(tmp_path, prompts, monkeypatch, no_release=True)
+    assert rc == 1
+    assert any(f.startswith("idle-lane releases [] (rows []), want the order") for f in d["verdict"]["fails"]), \
+        d["verdict"]["fails"]

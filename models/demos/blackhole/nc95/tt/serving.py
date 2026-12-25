@@ -336,6 +336,20 @@ def _g0(m):
 UNIT_S = {}  # N52: warm_decoder's wall per decoder type and unit kind (s, summed over classes; open_serving's info)
 
 
+def spec_warm_pos(d, Sp: int) -> int:
+    """N52 (12-25, T1's PoolError): the host position at which the open warms / records a speculative decoder's key class
+    Sp. A step at p writes spec_rows_ahead(k) rows past p (target, drafter and chain rows: 2k for k >= 1), more than its
+    R = k + 1 verify rows, so p = Sp - max(R, spec_rows_ahead(k)): the step's last row is Sp - 1 (at Sp = smax: inside
+    the lane and the table's width). Checked to be the key class of Sp - R (the old warm position) in every mode."""
+    from models.demos.blackhole.nc95.tt.paged_pool import spec_rows_ahead
+
+    p = Sp - max(d.R, spec_rows_ahead(d.k))
+    if p < 0 or step_bucket(p + d.R, d.smax) != step_bucket(Sp, d.smax):
+        raise RuntimeError(f"nc95: no warm position for {type(d).__name__} key class {Sp} (smax {d.smax}, R {d.R}, "
+                           f"k {d.k}): p {p} keys class {step_bucket(max(p, 0) + d.R, d.smax)}")
+    return p
+
+
 def warm_decoder(m, d, sampled: bool = True) -> int:
     """every key bucket of decoder `d` (eager units); returns the steps run. Records the wall of each unit kind
     (UNIT_S; print-only, N52 open-time split)."""
@@ -352,7 +366,7 @@ def warm_decoder(m, d, sampled: bool = True) -> int:
         if isinstance(d, SpecDecoder):
             g0 = _g0(m)
             for Sp in buckets(d.smax, d.R):
-                p = Sp - d.R
+                p = spec_warm_pos(d, Sp)
                 drafts = t("start", d.start, g0, p)
                 if not d.dev:  # host-accept path: every commit variant (SpecDecoder's own warm-up)
                     for b in range(d.k):
@@ -373,7 +387,7 @@ def warm_decoder(m, d, sampled: bool = True) -> int:
                 n += 1
         elif isinstance(d, LaneSpecDecoder):
             for Sp in buckets(d.smax, d.R):
-                ps = [Sp - d.R] * d.B
+                ps = [spec_warm_pos(d, Sp)] * d.B
                 _, drafts = t("greedy", d.step, [tok] * d.B, [[tok] * d.k for _ in range(d.B)], ps)
                 if sampled and d.dev:  # (one unit since the N52 kind merge; the sampled words once)
                     t("sampled", d.step, [tok] * d.B, drafts, ps, params=[DEV_PARAMS] * d.B)
@@ -415,7 +429,8 @@ def record_resident(m, decoders) -> dict:
     capturing (`_exec`), so every key costs one extra eager unit (~25-35 ms) over a capture-only recording; capture
     does not execute the commands and warm_decoder already ran every program, so capture-only would be sound, but it
     needs a branch in decode.SpecDecoder._exec and lanes._Traced._exec for ~0.03 s per key (one or two keys per live
-    count in mode 2). The states are reset by the caller. Returns {decoder: {"keys": [...], "s": wall}}."""
+    count in mode 2). At spec_warm_pos (the step's rows end inside the lane); on a shared pool the caller runs it inside
+    warm_blocks. The states are reset by the caller. Returns {decoder: {"keys": [...], "s": wall}}."""
     from models.demos.blackhole.nc95.tt import residency as RS
 
     out = {}
@@ -429,7 +444,7 @@ def record_resident(m, decoders) -> dict:
             continue
         t0 = time.time()
         n0 = RS.state(m).stats["captures"]
-        p, tok = cls[0] - d.R, WARM_TOKEN
+        p, tok = spec_warm_pos(d, cls[0]), WARM_TOKEN
         if isinstance(d, SpecDecoder):
             drafts = d.start(_g0(m), p)
             _, drafts = d.step(tok, drafts, p, params=DEV_PARAMS)
@@ -766,12 +781,22 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     if RS.RESIDENT:  # N52: record at open (after the table's served address is final, before the fit record)
         t3 = time.time()
         m.serving = info  # residency active: the policy releases inside the decoders' first calls are skipped
+        rec_blocks = {}
         try:
-            with (cp.suspend() if cp is not None else contextlib.nullcontext()):  # N38: not traffic either
-                info["record"] = record_resident(m, flat if record is None else record)
-            for st in states:
-                m.reset_state(st)
-            m.masks.clear()
+            # N52 (12-25, T1): on a shared pool the recording runs as the warm does (warm_blocks: every lane's table row
+            # on the same lane_rows of blocks, kv_grow a no-op), not on handed-out blocks (each lane at its deepest
+            # class would hold a full lane until the reset: 4 x 262k on a 524k pool ran dry at the third lane). The
+            # captured units read the table by address at every dispatch (paged.h: kv_write, dsa_select, page_rows take
+            # PageView.args(), the address of paged.Pools.table, rewritten in place by TableMirror), so the traces
+            # follow the served table after warm_blocks restores it.
+            with warm_blocks(m, states, rec_blocks):
+                with (cp.suspend() if cp is not None else contextlib.nullcontext()):  # N38: not traffic either
+                    info["record"] = record_resident(m, flat if record is None else record)
+                for st in states:
+                    m.reset_state(st)
+                m.masks.clear()
+            if "warm_blocks" in rec_blocks:
+                info["record_blocks"] = rec_blocks["warm_blocks"]
         finally:
             m.serving = None
         info["record_s"] = round(time.time() - t3, 2)

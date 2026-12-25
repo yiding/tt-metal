@@ -15,6 +15,9 @@ unmasked logits' bits; every token is in its set. binding: steps whose token wit
 draws) was not permitted; must be > 0 per part, and 90 % of the masked steps on the narrow lane. Lanes: lane 0 == the run
 without the program, lane 1 differs from it. Every recording holds the mask program once, the run without a table none.
 
+With NC95_TRACE_RESIDENT=1 (N52) each traced run is repeated with its recordings kept across the prefills: same tokens, no
+key recorded twice (chain_h is first recorded here: the first start runs eagerly), no residency mismatch.
+
     python n53_card_check.py --out f.json        (under tt-hw + hwguard)
 """
 
@@ -29,6 +32,7 @@ from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
 from models.demos.blackhole.nc95.tools.n53_sim_decode import CORPUS, V, host_step, rows_of
 from models.demos.blackhole.nc95.tools.n53_step_arms import recordings
 from models.demos.blackhole.nc95.tt import grammar as GR
+from models.demos.blackhole.nc95.tt import residency as RS
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import sampling as S
 
@@ -80,20 +84,23 @@ def main():
 
         table = m.mask_table
 
-        def run(name, d, lanes, params, rows_fn, eager, closed=False):
+        def run(name, d, lanes, params, rows_fn, eager, closed=False, keep=False):
             """the decoder d over `lanes` for a.steps steps from fresh prefills; rows_fn(lane, history, drafts, step);
-            closed: without the mask table"""
-            m.release_traces()  # an eager run happens with no trace alive
+            closed: without the mask table; keep: the recordings of the run before stay"""
+            if not keep:
+                m.release_traces(force=True)  # an eager run happens with no trace alive
             d.use_trace = not eager
             m.mask_table = None if closed else table
+            seen = len(recs)
             gens, drafts, rec = [], [], {"legal": True, "host": True, "bits": True, "binding": 0, "masked": 0, "accepted": 0}
             for l in lanes:
-                m.reset_state(drv.states[l])
-                t0, g_last = m.prefill(prompts[l], drv.states[l], mtp=True, params=S.GREEDY)
-                gens.append([int(t0)])
-                drafts.append([int(t) for t in drv.one[l].start(g_last, len(prompts[l]))])
+                with RS.section(m, "prefill"):
+                    m.reset_state(drv.states[l])
+                    t0, g_last = m.prefill(prompts[l], drv.states[l], mtp=True, params=S.GREEDY)
+                    gens.append([int(t0)])
+                    drafts.append([int(t) for t in drv.one[l].start(g_last, len(prompts[l]))])
+                    del g_last
                 drv._state_changed(l)
-            seen = len(recs)
             for i in range(a.steps):
                 ps = [len(prompts[l]) + len(g) - 1 for l, g in zip(lanes, gens)]
                 hist = [prompts[l] + g for l, g in zip(lanes, gens)]
@@ -135,6 +142,19 @@ def main():
                   round(time.time() - t_all, 1), "s", flush=True)
             return rec
 
+        def kept(name, t, d, lanes, params, rows_fn):
+            """resident: the traced run t again, its recordings alive across the prefills"""
+            if not RS.active(m):
+                return True
+            keys = lambda: {(id(x), key) for x in m.decoders for key in x.traces}  # noqa: E731
+            had = keys()
+            u = run(name + " kept", d, lanes, params, rows_fn, False, keep=True)
+            st, now = RS.state(m).stats, keys()
+            new = sorted(str(key) for _, key in now - had)
+            out.setdefault("resident", {})[name] = {"recorded": u["recorded"], "new_keys": new, "stats": {q: st[q] for q in st}}
+            return (u["gen"] == t["gen"] and u["legal"] and had <= now and len(u["recorded"]) == len(new)
+                    and not st["mismatch"] and not st["capture_failed"])
+
         def note(name, ok, **kw):
             out["parts"][name] = {"ok": bool(ok), **kw}
             out["ok"] &= bool(ok)
@@ -153,7 +173,7 @@ def main():
         for name, q in (("greedy", S.GREEDY), ("sampled", prm)):
             fn = lambda l, h, dr, i: rows_of(h, dr, known[i % 4], narrow=i % 4 == 0)  # noqa: E731
             e, t = (run(name, drv.one[0], [0], [q], fn, eager) for eager in (True, False))
-            note(name, good(e, t), eager=e, traced=t)
+            note(name, good(e, t) and kept(name, t, drv.one[0], [0], [q], fn), eager=e, traced=t)
         plain, off = (run("lanes, no sets", drv.multi, [0, 1], [prm, p2], lambda l, h, dr, i: None, False, closed=c)
                       for c in (True, False))
         note("off", plain["gen"] == off["gen"] and once(plain, 0) and once(off, 1), closed=plain, open=off)
@@ -163,9 +183,12 @@ def main():
 
         e, t = (run("lanes", drv.multi, [0, 1], [prm, p2], narrow, eager) for eager in (True, False))
         note("lanes", good(e, t) and e["gen"][0] == plain["gen"][0] and e["gen"][1] != plain["gen"][1]
-             and e["binding"] >= 0.9 * e["masked"], eager=e, traced=t, plain=plain)
+             and e["binding"] >= 0.9 * e["masked"] and kept("lanes", t, drv.multi, [0, 1], [prm, p2], narrow), eager=e, traced=t, plain=plain)
         out["table"] = dict(m.mask_table.cache.stats)
         out["dram"] = R.dram_view(mesh)
+        out["trace_resident"] = RS.active(m)
+        if RS.RESIDENT and not RS.active(m):  # the arm asked for residency and did not run with it
+            out["ok"] = False
     finally:
         stack.close()
         R.close_mesh(mesh)

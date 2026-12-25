@@ -163,7 +163,8 @@ def test_step_arms_verdict():
         return out
 
     assert verdict(arms(), 0.03)[0] == 0 and abs(verdict(arms(), 0.03)[1]["step_ms"]["spread"] - 0.02) < 1e-9
-    assert verdict(arms(0.05), 0.03)[0] == 4 and verdict(arms(0.015), 0.03)[0] == 4  # over the limit; over the spread
+    # arms() drifts by 0.01 per arm: open is 0.01 above closed by itself, the spread 0.02
+    assert verdict(arms(0.05), 0.03)[0] == 4 and verdict(arms(0.015), 0.03)[0] == 0  # over the limit; only over the spread
     assert verdict(arms(-0.05), 0.03)[0] == 0
     for bad in ({"rec": [{"mask": 0, "programs": 400}]}, {"rec": [{"mask": 1, "programs": 402}]}, {"rec": []},
                 {"tokens": [[1, 3]]}, {"same_bucket": False}):

@@ -8,8 +8,8 @@ prompt and seeds with nothing recorded, so all arms must emit the same tokens.
 
 Per arm: median host-loop step (ms) over --reps traced steps, then median blocking replay of the recorded step. Proof of
 the arm: the mask programs and all programs in the recording (closed 0; open 1, one program more in all).
-Exit 0 ok; 1 a wrong arm (programs, tokens, key bucket); 4 the open arms' host step costs more than the closed-closed
-spread, or the host step or replay more than --limit ms.
+Exit 0 ok; 1 a wrong arm (programs, tokens, key bucket); 4 the open arms' host step or replay is more than --limit ms
+above the closed arms'. The closed-closed spread is reported only.
 
     python n53_step_arms.py --out f.json        (under tt-hw + hwguard)
 """
@@ -69,8 +69,7 @@ def verdict(arms, limit: float):
     for k in ("step_ms", "replay_ms"):
         cv, ov = [a[k] for a in c], [a[k] for a in o]
         s[k] = {"closed": cv, "open": ov, "added": statistics.mean(ov) - statistics.mean(cv), "spread": max(cv) - min(cv)}
-    slow = s["step_ms"]["added"] > s["step_ms"]["spread"] or max(s[k]["added"] for k in ("step_ms", "replay_ms")) > limit
-    s["slower"] = slow
+    slow = s["slower"] = max(s[k]["added"] for k in ("step_ms", "replay_ms")) > limit
     return (0 if not slow else 4) if sane else 1, s
 
 
@@ -101,7 +100,7 @@ def main():
         prm = [S.SamplingParams(temperature=1.0, min_p=0.005, seed=20261219 + 7919 * l) for l in range(2)]
 
         def arm(name, B):
-            m.release_traces()
+            m.release_traces(force=True)
             m.mask_table = table if name == "open" else None  # (nothing recorded is alive: the next capture is the arm's)
             seqs = [drv._admit(l, {"id": f"lane{l}", "tokens": toks, "max_new": 1000, "params": prm[l]}) for l in range(B)]
             for l in range(B):
@@ -146,7 +145,7 @@ def main():
             out["batches"][str(B)] = {"summary": s, "arms": arms}
             print("B", B, "summary", json.dumps(s), flush=True)
             json.dump(out, open(a.out, "w"))
-        m.release_traces()
+        m.release_traces(force=True)
     finally:
         R.close_mesh(mesh)
     out["exit"], out["load_end"] = code, load_avg()

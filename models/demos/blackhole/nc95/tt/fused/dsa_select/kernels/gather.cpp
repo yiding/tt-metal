@@ -3,7 +3,7 @@
 //
 // nc95 dsa_gather: the selected keys' rows of one tile-layout cache [1, 1, Smax, 256] (K or V; one RISC each) into
 // dense tiles out [1, R, 2048, 256] -- unit (r, j) = selected slots 32 j .. 32 j + 31 of row r (indices uint32
-// [1, 1, R, 2048] row-major; 0xFFFFFFFF = sentinel -> cache row 0, masked). A key row spans 8 column tiles x 2 faces:
+// [1, 1, R, 2048] row-major; 0xFFFFFFFF = sentinel -> a zero row (padding audit 12-25; was cache row 0), masked). A key row spans 8 column tiles x 2 faces:
 // 16 face-row pieces of 32 B; each is read as its aligned 64 B face-row pair into a scratch line (the NoC keeps the
 // source's offset modulo 64) and copied into place. The K-side RISC also writes the unit's additive mask tile of
 // mask [1, R, 1, 2048] fp32 (row 0: 0, or -inf for a sentinel; other rows 0).
@@ -61,7 +61,10 @@ void kernel_main() {
         for (uint32_t c0 = 0; c0 < 32; c0 += batch) {
             for (uint32_t b = 0; b < batch; ++b) {
                 const uint32_t id = ids[c0 + b];
-                const uint32_t key = id == 0xFFFFFFFFu ? 0 : id;
+                if (id == 0xFFFFFFFFu) {
+                    continue;  // padding audit 12-25: a sentinel's row is written as zeros below (no read)
+                }
+                const uint32_t key = id;
                 const uint32_t tr = key >> 5, q = key & 31;
                 const uint32_t off = ((q >> 4) * 2) * 512 + ((q & 15) & ~1u) * 32;  // aligned face-row pair
                 for (uint32_t ct = 0; ct < 8; ++ct) {
@@ -74,7 +77,8 @@ void kernel_main() {
             for (uint32_t b = 0; b < batch; ++b) {
                 const uint32_t c = c0 + b;
                 const uint32_t id = ids[c];
-                const uint32_t q = (id == 0xFFFFFFFFu ? 0 : id) & 31;
+                const bool sent = id == 0xFFFFFFFFu;
+                const uint32_t q = (sent ? 0 : id) & 31;
                 const uint32_t half = (q & 1) * 32;
                 const uint32_t dst_off = ((c >> 4) * 2) * 512 + (c & 15) * 32;
                 for (uint32_t ct = 0; ct < 8; ++ct) {
@@ -84,7 +88,7 @@ void kernel_main() {
                         volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                             tiles + ct * 2048 + dst_off + f * 512);
                         for (uint32_t w = 0; w < 8; ++w) {
-                            dst[w] = src[w];
+                            dst[w] = sent ? 0u : src[w];
                         }
                     }
                 }

@@ -1077,3 +1077,121 @@ def test_route_no_lat_variant_is_probe_only(monkeypatch):
     m = SimpleNamespace(mesh=None, tp=2, d=SimpleNamespace(blocks=()), layers={})
     with pytest.raises(ValueError, match="probe only"):
         CP.CachePath.__init__(CP.CachePath.__new__(CP.CachePath), m, EC.ExpertCacheConfig(slots=128))
+
+
+@pytest.mark.parametrize("resident", [True, False])
+def test_serving_open_warm_and_record_at_open_are_not_traffic(monkeypatch, resident):
+    """N38 + N52 join: open_serving's decode warm and N52's record at open (record_resident, real start + step calls)
+    run inside the cache's suspend(): an eager cached pass there must run no boundary (no slot upload) and observe
+    nothing. The fakes drive a real CachePath eager pass (remap + cut at cached layers 6, 7, 9) from inside the warm
+    and the record; any boundary / observation logged during them fails the test. Outside them the same pass does
+    run the boundary (the check is live)."""
+    from models.demos.blackhole.nc95.tt import residency as RS
+    from models.demos.blackhole.nc95.tt import serving as SV
+    from models.demos.blackhole.nc95.tt import runtime as RT
+    from models.demos.blackhole.nc95.tt.fused import moe_route
+
+    log = []
+    path, _ = _path_with_manager(monkeypatch, log)
+    monkeypatch.setattr(path, "read", lambda cut, cq: torch.zeros(moe_route.record_words(1, 10, 768), dtype=torch.int32),
+                        raising=False)
+    monkeypatch.setattr(path, "write", lambda cut, routed, cq: None, raising=False)
+    path.table = "table"
+
+    def eager_pass(tag):
+        log.append(("pass", tag))
+        for o in (6, 7, 9):
+            moe = SimpleNamespace(cache_layer=o, cache_row=o - 6)
+            path.remap(moe, 1, "lat")
+            path.cut(moe, 1)
+
+    calls = []
+    mesh = SimpleNamespace(set_program_cache_misses_allowed=lambda v: calls.append(("misses", v)))
+    m = SimpleNamespace(cache_path=path, mesh=mesh, max_ctx=4096, lanes=1, serve_seg=None, serving=None,
+                        release_traces=lambda force=False: None, row_mask=lambda F, x: None, samp_host=lambda: None,
+                        make_constants=lambda: {}, reset_state=lambda st: None, masks=SimpleNamespace(clear=lambda: None),
+                        prefill_seg=lambda: 64)
+    monkeypatch.setattr(SV, "serve_forms", lambda m, seg: [64])
+    monkeypatch.setattr(SV, "snap", lambda mesh: {"entries": 0, "dram_bytes": 0, "l1_small_bytes": 0})
+    monkeypatch.setattr(SV, "warm_prefill", lambda m, st, seg, info: None)
+    monkeypatch.setattr(SV, "warm_decoder", lambda m, d, sampled: eager_pass("warm"))
+    monkeypatch.setattr(SV, "warm_masks", lambda m, flat: 0)
+    monkeypatch.setattr(SV, "record_resident", lambda m, decs: eager_pass("record") or {})
+    monkeypatch.setattr(SV, "prefill_margin", lambda m, seg, info, rel: None)
+    monkeypatch.setattr(SV, "ring_record", lambda mesh: {})
+    monkeypatch.setattr(RT, "dram_view", lambda mesh: {"free_gb": 1.0, "largest_free_gb": 1.0, "allocated_gb": 0.0})
+    monkeypatch.setattr(RS, "RESIDENT", resident)
+    monkeypatch.setattr(RS, "region_mb", lambda mesh: (0.0, 192.0))
+    monkeypatch.setattr(RS, "table_offset", lambda mesh: 0)
+    monkeypatch.setattr(RS, "snapshot", lambda mesh: {})
+    monkeypatch.setattr(RS, "state", lambda m: SimpleNamespace(ref=None))
+    SV.open_serving(m, [{}], [SimpleNamespace()], seg=64, forbid=True)
+    passes = [e for e in log if e[0] == "pass"]
+    assert passes == [("pass", "warm")] + ([("pass", "record")] if resident else [])
+    assert not any(e[0] in ("boundary", "observe", "routed_done") for e in log), log
+    assert path.observing  # suspend ended
+    log.clear()
+    eager_pass("traffic")
+    assert ("boundary",) in log  # outside the open the same pass is traffic
+
+
+# N52's freed-block rule (residency.section): an entry block gone at a section's exit releases every trace unless the
+# backend named it freeable (NC95DeviceBackend._freeable: h_last, the embedding table). The N38 persistent buffers,
+# all made at the open and freed only at close, so none is ever freed or made again in a section (prefill, release):
+#   CachePath.table (slot table), CachePath.rows[T] (_Rows: record + host_lat per decode row count),
+#   CacheManager.slots (the K slots per cached layer, fill_slots), CacheManager.stager.positions (ExpertStager staging
+#   twins) + its SlotCopier, Streamer.buffers (the two full-layer bank buffers of the streamed prefill).
+_N38_DEVICE_ALLOC = ("deallocate", "allocate_tensor_on_device", "bank_buffer", "banked_twin", "to_device", "SlotCopier",
+                     "fill_slots", "ExpertStager", "Streamer", "_upload_table", "_Rows", "CacheManager", "StagedLat")
+_N38_OPEN_CLOSE = {  # (module, qualified function): the only places allowed to make / free those buffers
+    ("tt/stream.py", "Streamer.__init__"), ("tt/stream.py", "Streamer.close"),
+    ("tt/cache_manager.py", "ExpertStager.__init__"), ("tt/cache_manager.py", "ExpertStager.close"),
+    ("tt/cache_manager.py", "fill_slots"), ("tt/cache_manager.py", "CacheManager.__init__"),
+    ("tt/cache_manager.py", "CacheManager.close"),
+    ("tt/cache_path.py", "CachePath.__init__"), ("tt/cache_path.py", "CachePath.close"),
+    ("tt/cache_path.py", "CachePath._upload_table"), ("tt/cache_path.py", "_Rows.__init__"),  # called from __init__ only
+    ("tt/fused/xcache/__init__.py", "banked_twin"), ("tt/fused/xcache/__init__.py", "BankedTwin.deallocate"),
+    ("tt/fused/xcache/__init__.py", "SlotCopier.__init__"), ("tt/fused/xcache/__init__.py", "SlotCopier.close"),
+}
+
+
+def _calls_by_function(rel):
+    import ast
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / rel).read_text()
+    out = {}
+
+    def visit(node, prefix):
+        for ch in ast.iter_child_nodes(node):
+            if isinstance(ch, ast.ClassDef):
+                visit(ch, f"{ch.name}.")
+            elif isinstance(ch, ast.FunctionDef):
+                names = set()
+                for n in ast.walk(ch):
+                    if isinstance(n, ast.Call):
+                        f = n.func
+                        nm = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else None)
+                        if nm == "from_torch" and any(k.arg == "device" for k in n.keywords):
+                            nm = "to_device"  # a device tensor made from host data
+                        if nm:
+                            names.add(nm)
+                out[prefix + ch.name] = names
+            else:
+                visit(ch, prefix)
+
+    visit(ast.parse(src), "")
+    return out
+
+
+def test_n38_persistent_buffers_are_made_and_freed_only_at_open_and_close():
+    """The freed-block rule's precondition for N38 (list above): every function of the cache / stream modules that
+    makes or frees a device buffer is an open or close function, and the helpers that make them are called only from
+    those (so no streamed prefill pass, boundary, slot copy, staging write or cut makes or frees one in a section)."""
+    bad = []
+    for rel in ("tt/stream.py", "tt/cache_manager.py", "tt/cache_path.py", "tt/fused/xcache/__init__.py"):
+        for fn, names in _calls_by_function(rel).items():
+            hit = names & set(_N38_DEVICE_ALLOC)
+            if hit and (rel, fn) not in _N38_OPEN_CLOSE:
+                bad.append((rel, fn, sorted(hit)))
+    assert bad == [], bad

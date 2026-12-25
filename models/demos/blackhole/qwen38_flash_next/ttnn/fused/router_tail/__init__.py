@@ -21,9 +21,13 @@ the reader reads the first; the reader transposes each probabilities tile in pla
 only, one ``cb_probs_ready`` token per tile) for the sort's 32-bit copy into DST, and builds the [token, k] values
 tiles of the sum (zero padded) and the division from the sorted tile; the division and the bf16 typecast run on faces
 0 and 2 only (every k < top_k the writer reads), and all of these stages are row-local or elementwise.
+
+``QWEN38_ROUTER_TAIL_PACKED`` (default off) has a second program for the tree on bf16 logits, see ``PACKED_ENV``.
 """
 
 from __future__ import annotations
+
+import os
 
 import torch
 
@@ -111,6 +115,29 @@ CB_INDEX = {name: index for name, index, _dtype, _pages in CBS}
 # The softmax-first form's CBs and unpack modes: CBS up to cb_in_half, the first five fp32 unpack CBs.
 SOFTMAX_FIRST_CBS = CBS[: CB_INDEX["cb_in_half"] + 1]
 SOFTMAX_FIRST_UNPACK_TO_DEST_FP32 = UNPACK_TO_DEST_FP32[:5]
+# QWEN38_ROUTER_TAIL_PACKED, read whenever a program is built (every launch builds it, so both forms can run in one
+# process):
+# - "0" (default): the programs above;
+# - "1": the packed form (kernels/packed_*) of the tree, standalone and hosted by moe_dense: the same cores, comparisons
+#   and arithmetic, but the sort stays in the SFPU's registers and the softmax follows the last merge in DST;
+# - "router_tail": the packed form in the standalone program only.
+# It serves the tree on bf16 logits with the dims it is written for (``packed_serves``); everything else (fp32 logits,
+# the softmax-first form, other tree shapes) takes its program above. Bitwise, but for a row whose largest logit is
+# infinite: its scores are NaN here and infinite above.
+PACKED_ENV = "QWEN38_ROUTER_TAIL_PACKED"
+PACKED_USERS = {"": (), "0": (), "1": (NAME, "moe_dense"), "router_tail": (NAME,)}  # the programs that take the form
+PACKED_KERNELS = {name: fp.kernel_source(NAME, f"packed_{name}.cpp") for name in ("reader", "compute", "writer")}
+PACKED_EXPERTS, PACKED_TOP_K, PACKED_LEAVES = 512, 10, 4  # what packed_sfpu.h's softmax and the kernels' tree expect
+# (names, dtype, pages): cb_top and cb_top2 are one tile of memory with a consumer each, the reader and the writer.
+PACKED_CBS = (
+    (("cb_first",), ttnn.bfloat16, 2),  # the logits tiles the reader reads
+    (("cb_second",), ttnn.bfloat16, 2),  # the logits tiles the writer reads
+    (("cb_sorted",), ttnn.uint32, 2),  # a leaf's top 32: values and indices
+    (("cb_others",), ttnn.uint32, 2 * (PACKED_LEAVES - 1)),  # merge core: the other leaves' cb_sorted
+    (("cb_top", "cb_top2"), ttnn.uint32, 1),  # [k, token]: the bf16 score in the upper half, the index in the lower one
+    (("cb_scores",), ttnn.bfloat16, 1),  # rows staged for the NoC
+    (("cb_which",), ttnn.uint16, 1),  # rows staged for the NoC
+)
 READER_ARGS = ("logits_addr", "index_addr", "tile_row", "rows_in_tile", "token_mask")
 COMPUTE_ARGS = ("pass_mask", "token_mask")
 WRITER_ARGS = ("scores_addr", "indices_addr", "tile_row", "rows_in_tile", "token_mask", "logits_addr")
@@ -252,15 +279,39 @@ def logits_shards(logits) -> tuple[int, list[int]] | None:
     return tiles_per_shard, [value for core in cores[:shards] for value in noc[(core.x, core.y)]]
 
 
+def packed_users_from_env() -> tuple[str, ...]:
+    value = os.environ.get(PACKED_ENV, "0").strip().lower()
+    if value not in PACKED_USERS:
+        raise ValueError(f"{PACKED_ENV} must be 0, 1 or router_tail, got {value!r}")
+    return PACKED_USERS[value]
+
+
+def packed_serves(logits, top_k: int, user: str = NAME) -> bool:
+    """Whether the program ``user`` builds now takes the packed form: the switch asks for it and it is written for this
+    model's tree (``PACKED_ENV``)."""
+
+    return (
+        user in packed_users_from_env()
+        and TOPK_FIRST
+        and logits.dtype == ttnn.bfloat16
+        and (EXPERTS, top_k, _leaves()) == (PACKED_EXPERTS, PACKED_TOP_K, PACKED_LEAVES)
+    )
+
+
 def program_parts(
-    logits, index_template, scores, indices, *, rows: int, top_k: int, rectangle=None, sem_base: int = 0
+    logits, index_template, scores, indices, *, rows: int, top_k: int, rectangle=None, sem_base: int = 0, user=NAME
 ) -> tuple[list, list, list]:
     """``(kernels, cbs, semaphores)`` of the top-k program on the lane cores of ``rectangle``, for a hosting program.
 
     The standalone program is ``fp.program_descriptor(*program_parts(...))``. ``TOPK_FIRST``: the tree form, and
     ``sem_base`` is the id of its one semaphore (the leaves' count on each merge core); otherwise the softmax-first
-    form on the rectangle's first row (``sem_base`` unused)."""
+    form on the rectangle's first row (``sem_base`` unused). ``user``: the hosting program's name, for ``PACKED_ENV``.
+    """
 
+    if packed_serves(logits, top_k, user):
+        return _program_parts_packed(
+            logits, scores, indices, rows=rows, top_k=top_k, rectangle=rectangle, sem_base=sem_base
+        )
     form = _program_parts_topk_first if TOPK_FIRST else _program_parts_softmax_first
     return form(
         logits, index_template, scores, indices, rows=rows, top_k=top_k, rectangle=rectangle, sem_base=sem_base
@@ -381,6 +432,72 @@ def _program_parts_topk_first(
         [],
         [(core, [p, m, merge_inputs if leaf == 0 else 0, int(leaf != 0)]) for core, _t, _r, p, m, leaf, _merge in cores],
         compute_config,
+    )
+    return [reader, writer, compute], cbs, [fp.semaphore_descriptor(sem_base, grid)]
+
+
+def _program_parts_packed(
+    logits, scores, indices, *, rows: int, top_k: int, rectangle=None, sem_base: int = 0
+) -> tuple[list, list, list]:
+    """The packed form of ``program_parts`` (``PACKED_ENV``) on the tree form's cores. It makes the index tiles itself,
+    so it doesn't take the index template."""
+
+    plan = lanes_plan(rows)
+    if rectangle is None:
+        rectangle = placement.free_rectangle(logits.device(), *RECTANGLE)
+    columns = tree_cores(rectangle, len(plan))
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(columns[0][0], columns[-1][-1])])
+    shards = logits_shards(logits)
+    shard_args = [] if shards is None else [shards[0], *shards[1]]
+    from .. import gr_read  # the logical -> NoC map (memoized per mesh)
+
+    noc = gr_read.noc_map(logits.device())
+    leaf_tiles = WIDTH_TILES // PACKED_LEAVES
+    index = {name: i for i, name in enumerate(name for names, _dtype, _pages in PACKED_CBS for name in names)}
+    named = dict(
+        index,
+        top_k=top_k,
+        half=leaf_tiles // 2,
+        others=PACKED_LEAVES - 1,
+        logits_sharded=int(shards is not None),
+        sem_id=sem_base,
+    )
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=pages * fp.TILE_BYTES[dtype],
+            core_ranges=grid,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index[name], data_format=dtype, page_size=fp.TILE_BYTES[dtype])
+                for name in names
+            ],
+        )
+        for names, dtype, pages in PACKED_CBS
+    ]
+    # (core, [first logits tile, token_mask, leaf], the merge core's NoC x and y)
+    cores = [
+        (core, [leaf * leaf_tiles, token_mask, leaf], noc[(column[0].x, column[0].y)])
+        for column, (_pass_mask, token_mask) in zip(columns, plan)
+        for leaf, core in enumerate(column)
+    ]
+    reader = fp.reader_kernel(
+        PACKED_KERNELS["reader"],
+        grid,
+        fp.accessor_args(logits) + fp.accessor_args(scores),
+        [(c, [logits.buffer_address(), scores.buffer_address(), *role, *shard_args]) for c, role, _merge in cores],
+        named=named,
+    )
+    writer = fp.writer_kernel(
+        PACKED_KERNELS["writer"],
+        grid,
+        fp.accessor_args(logits) + fp.accessor_args(indices),
+        [
+            (c, [logits.buffer_address(), indices.buffer_address(), *role, *merge, *shard_args])
+            for c, role, merge in cores
+        ],
+        named=named,
+    )
+    compute = fp.compute_kernel(
+        PACKED_KERNELS["compute"], grid, [], [(c, role) for c, role, _merge in cores], named=named, fp32_dest=True
     )
     return [reader, writer, compute], cbs, [fp.semaphore_descriptor(sem_base, grid)]
 

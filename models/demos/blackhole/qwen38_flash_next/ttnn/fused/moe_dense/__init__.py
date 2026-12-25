@@ -8,6 +8,7 @@ The four depend only on the gathered hidden and the linears before them, so they
 cores:
 
   G1  the top-k: ``router_tail.program_parts`` unchanged, on the placement helper's 4 x 5 rectangle (its first row);
+      ``QWEN38_ROUTER_TAIL_PACKED=1`` has its packed form here too;
   G2  the shared eltwise: ``shared_expert``'s reader and compute unchanged on the five storage cores ``(0..4, 0)``;
       its writer is gr_read's multicast writer, which multicasts the core's intermediate tile into the down workers'
       in0 CB and raises their semaphore (and writes the sigmoid tile from core 0);
@@ -267,7 +268,7 @@ def moe_dense_program(
 ) -> "ttnn.ProgramDescriptor":
     # G1: the top-k on the rectangle's lane cores
     topk_kernels, topk_cbs, topk_semaphores = rt.program_parts(
-        logits, index_template, scores, indices, rows=rows, top_k=top_k, rectangle=plan.topk, sem_base=0
+        logits, index_template, scores, indices, rows=rows, top_k=top_k, rectangle=plan.topk, sem_base=0, user=NAME
     )
     # G2 + G3: the shared eltwise on the storage cores, multicasting the intermediate into the down linear's workers
     shared_kernels, shared_cbs, shared_semaphores = shared_groups(

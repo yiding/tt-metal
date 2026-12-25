@@ -73,6 +73,7 @@ def test_zone_build_only_adds_the_define(monkeypatch, zones, rows_out):
             T_("w1", (1, 4, 768, 4096)), T_("w2", (1, 4, 4096, 768)), 10, 16.0)
     monkeypatch.setattr(XI, "ZONES", False)
     monkeypatch.setattr(XI, "SWEEP", 0)
+    monkeypatch.setattr(XI, "LAT_EARLY", 0)
     XI.run(*args, rows_out=rows_out)
     (r0, w0, c0), cbs0, sems0 = got["desc"]
     io0 = got["io"]
@@ -302,6 +303,7 @@ def test_sweep_build_only_adds_the_define_to_reader_and_writer(monkeypatch, how)
             T_("w1", (1, 4, 768, 4096)), T_("w2", (1, 4, 4096, 768)), 10, 16.0)
     monkeypatch.setattr(XI, "ZONES", False)
     monkeypatch.setattr(XI, "SWEEP", 0)
+    monkeypatch.setattr(XI, "LAT_EARLY", 0)
     XI.run(*args, rows_out=True)
     (r0, w0, c0), cbs0, sems0 = got["desc"]
     if how == "env":
@@ -378,4 +380,104 @@ def test_sweep_default_is_on(monkeypatch):
         assert importlib.reload(XI).SWEEP == 0
     finally:
         monkeypatch.delenv("NC95_XIDX_SWEEP", raising=False)
+        importlib.reload(XI)
+
+
+_SWITCHES = ("XIDX_LAT_EARLY",)
+
+
+def _code(src: str, defs) -> str:
+    """the source without // comments, the #if [!]defined(<switch>) / #else / #endif blocks of the XI1 switches resolved
+    for the defined set defs"""
+    out, stack = [], []  # stack: [switch block?, keep]
+    for line in src.splitlines():
+        s = line.strip()
+        m = next((x for x in _SWITCHES if s in (f"#if defined({x})", f"#if !defined({x})")), None)
+        if m:
+            stack.append([True, (m in defs) == s.startswith("#if defined")])
+            continue
+        if s.startswith("#if"):
+            stack.append([False, True])
+        elif s == "#else" and stack and stack[-1][0]:
+            stack[-1][1] = not stack[-1][1]
+            continue
+        elif s == "#endif" and stack:
+            if stack.pop()[0]:
+                continue
+        if all(k for _, k in stack):
+            out.append(line.split("//")[0])
+    return "\n".join(out)
+
+
+
+def test_lat_early_reads_the_latent_rows_behind_the_route_and_pushes_them_with_the_first_w1_unit():
+    """XI1 latent overlap (XIDX_LAT_EARLY): an A core issues the latent reads right after the route reads on their own
+    transaction id, waits for the route reads only (their trid), and pushes cb_lat after the first w1 unit's (global)
+    barrier, or alone when the card has no group; off: the old reader. The W_j fill stays in the reader either way."""
+    from pathlib import Path
+
+    from models.demos.blackhole.nc95.tt.fused import experts_idx as XI
+
+    kd = Path(XI.__file__).parent / "kernels"
+    src = (kd / "reader.cpp").read_text()
+    assert "XIDX_LAT_EARLY" not in (kd / "writer.cpp").read_text() + (kd / "compute.cpp").read_text()
+    lat_read = "noc_async_read(LAT.get_noc_addr(k, f * 512), l1 + k * bf16_tile_bytes + f * 512, lat_face_bytes);"
+    for wf in (set(),):
+        off, on = _code(src, wf), _code(src, wf | {"XIDX_LAT_EARLY"})
+        for code in (off, on):
+            assert code.count(lat_read) == 1 and code.count("CircularBuffer(cb_lat).reserve_back(LT);") == 1
+        assert "trid" not in off and off.count("CircularBuffer(cb_lat).push_back(LT);") == 1
+        i_ws = on.index("noc_async_read(WS.get_noc_addr(i)")
+        i_lat, i_rb = on.index(lat_read), on.index("noc_async_read_barrier_with_trid(trid_route);")
+        assert on.index("noc_async_read_set_trid(trid_route);") < i_ws < on.index("noc_async_read_set_trid(trid_lat);") \
+            < i_lat < on.index("noc_async_read_set_trid(0);") < i_rb
+        assert "trid_lat = 1, trid_route = 2" in on
+        assert on.index("if (is_a) {") < i_lat  # A cores only
+        assert on[:i_rb].count("noc_async_read_barrier();") == 0  # nothing waits for the latent rows before the route
+        assert i_rb < on.index("CircularBuffer(cb_ctl).push_back(1);")
+        w1 = on.index("CircularBuffer(cb_w1).reserve_back(LT);")
+        first_push = on.index("CircularBuffer(cb_lat).push_back(LT);")
+        assert on.count("CircularBuffer(cb_lat).push_back(LT);") == 2  # first w1 unit, or no group (nu = 0)
+        assert w1 < on.index("noc_async_read_barrier();", w1) < first_push < on.index("CircularBuffer(cb_w1).push_back(LT);",
+                                                                                     w1)
+        tail = on[on.rindex("if (lat_pending)"):]
+        assert tail.index("noc_async_read_barrier();") < tail.index("CircularBuffer(cb_lat).push_back(LT);")
+
+
+@pytest.mark.parametrize("how", ["env", "arg"])
+def test_lat_early_build_only_adds_the_define_to_the_reader(monkeypatch, how):
+    got = {}
+    XI, T_ = _xidx_fakes(monkeypatch, got)
+    args = (T_("lat", (1, 1, 6, 768)), T_("ids", (1, 1, 1, 60)), T_("ws", (1, 1, 60, 1)),
+            T_("w1", (1, 4, 768, 4096)), T_("w2", (1, 4, 4096, 768)), 10, 16.0)
+    for k, v in (("ZONES", False), ("SWEEP", 0), ("LAT_EARLY", 0)):
+        monkeypatch.setattr(XI, k, v)
+    XI.run(*args, rows_out=True)
+    (r0, w0, c0), cbs0, sems0 = got["desc"]
+    if how == "env":
+        monkeypatch.setattr(XI, "LAT_EARLY", 1)
+        XI.run(*args, rows_out=True)
+    else:
+        XI.run(*args, rows_out=True, lat_early=1)
+    (r, w, c), cbs, sems = got["desc"]
+    assert cbs == cbs0 and sems == sems0 and r[:3] == r0[:3] and list(w) == list(w0) and c == c0
+    assert "defines" not in r0[3] and r[3]["defines"] == [("XIDX_LAT_EARLY", "1")]
+    monkeypatch.setattr(XI, "LAT_EARLY", 1)
+    XI.run(*args, rows_out=True, lat_early=0)  # the argument wins over the env
+    assert list(got["desc"][0]) == [r0, w0, c0]
+
+
+def test_lat_early_default_is_on(monkeypatch):
+    """XI1: the latent overlap is the default (q3 stage 1, 12-25); NC95_XIDX_LAT_EARLY=0 gives the old reader back"""
+    import importlib
+
+    from models.demos.blackhole.nc95.tt.fused import experts_idx as XI
+
+    try:
+        monkeypatch.delenv("NC95_XIDX_LAT_EARLY", raising=False)
+        assert importlib.reload(XI).LAT_EARLY == 1
+        monkeypatch.setenv("NC95_XIDX_LAT_EARLY", "0")
+        assert importlib.reload(XI).LAT_EARLY == 0
+    finally:
+        monkeypatch.delenv("NC95_XIDX_LAT_EARLY", raising=False)
         importlib.reload(XI)

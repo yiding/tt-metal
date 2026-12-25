@@ -227,6 +227,41 @@ def test_prof_mode_packs_programs_with_weight_names_and_segments(tmp_path, monke
     assert gr["ctx"]["resid"]["programs"] == "per stream" and gr["ctx"]["ds_linear"]["programs"] == "batched"
 
 
+def test_prof_mode_records_base_ids_and_csv_ranges(tmp_path, monkeypatch):
+    """NX1: every measured step keeps its programs' base ids (pack order) and the byte range of the device CSV its read
+    appended (TT_METAL_PROFILER_DIR/.logs/profile_log_device.csv), so tools/nx1_zones can join zones to programs"""
+    box = []
+    _install(monkeypatch, box, support=6000)
+    logs = tmp_path / "prof" / ".logs"
+    logs.mkdir(parents=True)
+    monkeypatch.setenv("TT_METAL_PROFILER_DIR", str(tmp_path / "prof"))
+    inner = N4.read_programs
+    reads = []
+
+    def read_programs(mesh):
+        rows = inner(mesh)
+        reads.append(len(reads))
+        with open(logs / "profile_log_device.csv", "a") as f:
+            f.write(f"read {reads[-1]} rows {len(rows)}\n")
+        return rows
+
+    monkeypatch.setattr(N4, "read_programs", read_programs)
+    rc, r = _run(tmp_path, "prof", ["--points", "ctx:1", "ctx:2"])
+    assert rc == 0
+    text = (logs / "profile_log_device.csv").read_bytes()
+    last = -1
+    for p in r["points"]:
+        for s in p["steps"]:
+            a, b = s["csv"]
+            assert a > last and b > a
+            last = a
+            line = text[a:b].decode()
+            assert line.startswith("read ") and line.count("\n") == 1 and f"rows {len(s['programs'])}" in line
+            n = p["n"]
+            plan = len(_program_plan(_model(), n))
+            assert s["base_ids"] == [1000 + 100 * n + j for j in range(plan)] * 2  # pack order: chip, then start
+
+
 def test_prof_mode_stops_on_marker_capacity(tmp_path, monkeypatch):
     box = []
     _install(monkeypatch, box, support=100, overflow=True)

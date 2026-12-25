@@ -19,6 +19,7 @@
 #include "../../kernels/gdp_dm.h"
 #include "cbs.h"
 #include "../../kernels/gdp_qk_once.h"  // N47 q / k once per dv pair
+#include "../../kernels/gdp_zone.h"  // DP12 / NX1 measurement zones (off by default)
 
 using namespace gdp;
 using namespace gdp_dm;
@@ -33,6 +34,7 @@ constexpr uint32_t ct = SP::ct, dvl = SP::dvl, stl = SP::stl;
 }  // namespace
 
 void kernel_main() {
+    GZONE("g-wr-all")
     uint32_t a = 0;
     const uint32_t win_addr = get_arg_val<uint32_t>(a++);
     const uint32_t s_addr = get_arg_val<uint32_t>(a++);
@@ -78,6 +80,7 @@ void kernel_main() {
     const uint32_t g0 = (d == 0 || gdp_qk::on) ? 0 : q_tiles + k_tiles;
 
     // window / history
+    GZB("g-wr-win")
     CircularBuffer(cb_x3).wait_front(ct);
     CircularBuffer(cb_wscr).reserve_back(ct);
     const uint32_t x3_l1 = CircularBuffer(cb_x3).get_read_ptr();
@@ -107,8 +110,10 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     CircularBuffer(cb_x3).pop_front(ct);
+    GZE
 
     if constexpr (gdp_qk::on) {  // N47: this half's normalised q / k rows into the other half's CBs
+        GZONE("g-wr-qkx")
         constexpr uint32_t fb = fp32_tile_bytes;
         // compute pushes q, k_0, k_1, k_2 in order (slots it does not compute without a pack)
         const uint32_t nk = d == 0 ? head_tiles : k_tiles;
@@ -140,6 +145,7 @@ void kernel_main() {
 
     // the state after each row
     for (uint32_t t = 0; t < rows; ++t) {
+        GZONE("g-wr-st")  // row t's state (snapshot / final) written, after the compute's row
         CircularBuffer(cb_outs).wait_front(stl);
         const uint32_t l1 = CircularBuffer(cb_outs).get_read_ptr();
         for (uint32_t p = 0; p < stl; ++p) {
@@ -159,6 +165,7 @@ void kernel_main() {
     if constexpr (dvs == 2) {
         // g hand-off: this half's g tiles into slots d*dvl.. of both halves' cb_g (same L1 address on every core: the
         // CB's first and only use), then semaphore 1 of the other half + 1; wait for the other half's, reset
+        GZONE("g-wr-gx")
         CircularBuffer(cb_gx).wait_front(dvl);
         const uint32_t gx = CircularBuffer(cb_gx).get_read_ptr();
         CircularBuffer(cb_g).reserve_back(dv_tiles);
@@ -176,9 +183,10 @@ void kernel_main() {
         CircularBuffer(cb_gx).pop_front(dvl);
     }
 
-    CircularBuffer(cb_out).wait_front(dvl);
+    GZB("g-wr-owait") CircularBuffer(cb_out).wait_front(dvl); GZE
     const uint32_t ol = CircularBuffer(cb_out).get_read_ptr();
     if (lanes > 1 && row0 != 0) {  // lanes mode, lane > 0: rows 0..rows-1 -> the lane-0 core's cb_rx rows row0..
+        GZONE("g-wr-lsend")
         const uint32_t rx = CircularBuffer(cb_rx).get_write_ptr();  // same address on every core
         for (uint32_t j = 0; j < dvl; ++j) {
             for (uint32_t f = 0; f < 2; ++f) {
@@ -194,7 +202,7 @@ void kernel_main() {
     } else {
         if (lanes > 1) {  // lanes mode, lane 0: the other lanes' rows from cb_rx into the output tiles
             volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
-            noc_semaphore_wait(sp, lanes - 1);
+            GZB("g-wr-lwait") noc_semaphore_wait(sp, lanes - 1); GZE
             noc_semaphore_set(sp, 0);
             const uint32_t rx = CircularBuffer(cb_rx).get_write_ptr();
             for (uint32_t j = 0; j < dvl; ++j) {
@@ -202,6 +210,7 @@ void kernel_main() {
             }
             noc_async_read_barrier();
         }
+        GZONE("g-wr-out")
         for (uint32_t j = 0; j < dvl; ++j) {
             const uint32_t t = head * dv_tiles + d * dvl + j;
             noc_async_write(ol + j * bf16_tile_bytes, O.get_noc_addr(t), bf16_tile_bytes);

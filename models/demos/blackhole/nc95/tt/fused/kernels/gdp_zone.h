@@ -20,3 +20,18 @@
 #define GZB(name)
 #define GZE
 #endif
+
+// rb1 measurement only (GDP_READ_ZONES with GDP_ZONES; NC95_GDP_READ_ZONES=1): the reader's read groups get their own
+// transaction ids (1 gates, 2 conv inputs, 3 state, 4 z / o_norm), all still issued back to back; before the call's
+// barrier the reader waits for them one by one in zones (each end: that group and every earlier-waited one landed) and
+// records one timestamped word, RZ_INFO: head | d << 8 | row0 << 12 | first state page << 20 | state tiles << 32 |
+// noc << 40 | first conv page << 44 (bank = page % NUM_DRAM_BANKS for interleaved DRAM). Each use alone on one line.
+#if defined(GDP_READ_ZONES) && defined(GDP_ZONES) && !defined(UCK_CHLKC_PACK)
+#define RZ_TRID(t) noc_async_read_set_trid(t);
+#define RZ_WAIT(name, t) { DeviceZoneScopedN(name); noc_async_read_barrier_with_trid(t); }
+#define RZ_INFO(name, v) DeviceTimestampedData(name, (v));
+#else
+#define RZ_TRID(t)
+#define RZ_WAIT(name, t)
+#define RZ_INFO(name, v)
+#endif

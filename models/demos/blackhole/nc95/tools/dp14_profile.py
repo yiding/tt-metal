@@ -207,6 +207,11 @@ class Packer:
             trace.append([r.get("trace_id", -1), r.get("trace_counter", -1)])
         return progs, trace
 
+    @staticmethod
+    def base_ids(rows):
+        """each program's runtime base id, in pack's order (NX1: the zone rows' run host ID >> DEVICE_ID_BITS)"""
+        return [r["base_id"] for r in sorted(rows, key=lambda r: (r["chip"], r["start"]))]
+
     def labels(self):
         ks = [k for k, _ in sorted(self.keys.items(), key=lambda kv: kv[1])]
         return [list(k[:6]) for k in ks], [k[6] for k in ks]
@@ -259,6 +264,19 @@ class Driver:
         return em
 
 
+def device_csv() -> str | None:
+    """the device profiler's CSV (TT_METAL_PROFILER_DIR/.logs/profile_log_device.csv): every ReadDeviceProfiler
+    appends the markers it read (tt_metal profiler.cpp dumpDeviceResultsToCSV, synchronous), so the file's size before
+    and after a step's read brackets that step's rows (tools/nx1_zones)"""
+    d = os.environ.get("TT_METAL_PROFILER_DIR")
+    return os.path.join(d, ".logs", "profile_log_device.csv") if d else None
+
+
+def device_csv_size() -> int:
+    p = device_csv()
+    return os.path.getsize(p) if p and os.path.exists(p) else 0
+
+
 def plan_points(points) -> list:
     """[(arm, n)] in run order; ctx before near8k, each arm's counts ascending (the lanes are added one by one)"""
     want = list(points or POINTS)
@@ -294,8 +312,11 @@ def measure_point(a, drv, clock, counters, delta, prof, packer, support, read_pr
         st = {"ms": round(ms, 3), "emitted": em, "pos": drv.positions(), "d": delta(c0, counters(m, be)),
               "split": split}
         if prof:
+            c0 = device_csv_size()
             rows = read_programs(m.mesh)
+            st["csv"] = [c0, device_csv_size()]  # NX1: this step's rows of the device CSV (byte range; zone parse)
             st["programs"], st["trace"] = packer.pack(rows)
+            st["base_ids"] = packer.base_ids(rows)
             st["capacity"] = capacity(rows, support)
         rec["steps"].append(st)
     rec["load_end"] = load_avg()

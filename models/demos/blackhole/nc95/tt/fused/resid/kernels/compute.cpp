@@ -34,6 +34,7 @@
 #include "live_rows.h"
 #include "../../kernels/row_sum.h"
 #include "cbs.h"
+#include "resid_zone.h"  // NX1 measurement zones (off by default)
 
 using namespace ckernel;
 using namespace resid;
@@ -135,10 +136,13 @@ void kernel_main() {
     for (uint32_t r = 0; r < reads; ++r)
         for (uint32_t s = 0; s < NS; ++s) fr[r][s] = get_arg_val<uint32_t>(a++);
 
+    QZONE("rs-c-all")
     compute_kernel_hw_startup(cb_s, cb_s, cb_sn);
-    CircularBuffer(cb_s).wait_front(NS * SP * K);
+    // the reader pushes S, y, z and the weights after one read barrier: this wait is for all of them together
+    QZB("rs-c-in") CircularBuffer(cb_s).wait_front(NS * SP * K); QZE
     uint32_t src = cb_s;
     if constexpr (do_write) {
+        QZONE("rs-c-write")
         CircularBuffer(cb_y).wait_front(YP * K);
         if constexpr (has_z) {
             CircularBuffer(cb_z).wait_front(K);
@@ -195,6 +199,7 @@ void kernel_main() {
     }
 
     if constexpr (fold1) {
+        QZONE("rs-c-fold")
         CircularBuffer(cb_y).wait_front(K);
         if constexpr (has_z) {
             CircularBuffer(cb_z).wait_front(K);
@@ -238,6 +243,7 @@ void kernel_main() {
 
     // mixes and partial sums of squares of every read, then (after the exchange) the normed outputs
     for (uint32_t r = 0; r < reads; ++r) {
+        QZONE("rs-c-mix")  // read r's mix, squares and partial row sums
         CircularBuffer(cb_mix).reserve_back(K);
         CircularBuffer(cb_sq).reserve_back(K);
         for (uint32_t k = 0; k < K; ++k) {
@@ -300,7 +306,8 @@ void kernel_main() {
 
     for (uint32_t r = 0; r < reads; ++r) {
         // the statistic: sum of every core's partial, / D, + eps, rsqrt, split; broadcast over the columns
-        CircularBuffer(cb_gat).wait_front((r + 1) * G);
+        QZB("rs-c-gwait") CircularBuffer(cb_gat).wait_front((r + 1) * G); QZE
+        QZB("rs-c-stat")
         CircularBuffer(cb_rh).reserve_back(1);
         CircularBuffer(cb_rl).reserve_back(1);
         tile_regs_acquire();
@@ -338,7 +345,9 @@ void kernel_main() {
         CircularBuffer(cb_rsf).push_back(1);
         CircularBuffer(cb_rh).pop_front(1);
         CircularBuffer(cb_rl).pop_front(1);
+        QZE
 
+        QZONE("rs-c-norm")
         CircularBuffer(cb_rsf).wait_front(1);
         CircularBuffer(cb_mix).wait_front((r + 1) * K);
         CircularBuffer(cb_nw).wait_front((r + 1) * K);

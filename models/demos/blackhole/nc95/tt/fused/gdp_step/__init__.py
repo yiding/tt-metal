@@ -190,6 +190,8 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         defines.append(("GDP_DEBUG", "1"))
     if os.environ.get("NC95_GDP_ZONES") == "1":  # DP12 measurement only: compute profiler zones (kernels/gdp_zone.h)
         defines.append(("GDP_ZONES", "1"))
+    if os.environ.get("NC95_GDP_READ_ZONES") == "1":  # rb1 measurement only: per-group read ids + zones (reader.cpp)
+        defines.append(("GDP_READ_ZONES", "1"))
     if os.environ.get("NC95_GDP_POISON_GALL") == "1":  # N44 check build only: the gate tiles no core reads -> NaN
         defines.append(("GDP_POISON_GALL", "1"))
     split = qk_split() and dvs == 2  # N47

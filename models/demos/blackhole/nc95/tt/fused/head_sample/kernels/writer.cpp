@@ -33,7 +33,8 @@
 //     walks them and rescans the slice only past the last listed column (the draw falls beyond a full list).
 //   SAMP_LOOP: pass 1 skips blocks of 8 logits below the row's cut with one compare each (samp_scan.h).
 //   With either, a row with SAMP_CAP kept columns in this slice is dense and goes on with the pre-I3 scan.
-//   SAMP_ZONES: profiler zones (measurement only).
+//   SAMP_ZONES: profiler zones (measurement only; NX1 added s-all, s-lwait (the reader's next batch) and s-mwait (the
+//     owner waiting for the other cores); every invocation on one line).
 #if defined(SAMP_LIST)
 #define SAMP_CAP SAMP_LIST
 #else
@@ -48,9 +49,11 @@
 #include "api/debug/kernel_profiler.hpp"
 #define SZB(name) { DeviceZoneScopedN(name);
 #define SZE }
+#define SZONE(name) DeviceZoneScopedN(name);
 #else
 #define SZB(name)
 #define SZE
+#define SZONE(name)
 #endif
 
 namespace {
@@ -150,6 +153,7 @@ inline uint32_t weight(const OutRow& r, volatile tt_l1_ptr uint32_t* pg, uint32_
 }  // namespace
 
 void kernel_main() {
+    SZONE("s-all")
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t qc_addr = get_arg_val<uint32_t>(1);
     const uint32_t g0 = get_arg_val<uint32_t>(2);
@@ -267,7 +271,7 @@ void kernel_main() {
     SZB("s-pass1")
     for (uint32_t b = 0; b < ng; b += batch) {
         const uint32_t nb = ng - b < batch ? ng - b : batch;
-        CircularBuffer(cb_lg).wait_front(b + nb);
+        SZB("s-lwait") CircularBuffer(cb_lg).wait_front(b + nb); SZE
         for (uint32_t i = b; i < b + nb; ++i) {
             volatile tt_l1_ptr uint32_t* pg = w(base + i * page_words * 4);
             for (uint32_t o = 0; o < O; ++o) {
@@ -414,7 +418,7 @@ void kernel_main() {
         return;
     }
     volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem));
-    noc_semaphore_wait(sp, cores - 1);
+    SZB("s-mwait") noc_semaphore_wait(sp, cores - 1); SZE
     noc_semaphore_set(sp, 0);
     volatile tt_l1_ptr uint32_t* parts = w(part);
     for (uint32_t o = 0; o < O; ++o) {  // own row into slot 0

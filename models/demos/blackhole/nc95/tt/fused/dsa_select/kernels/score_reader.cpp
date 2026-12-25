@@ -25,6 +25,14 @@
 // the lane-major step tile; 0 = rows 0..rows-1 as before). The positions stay the call's own tile (rows 0..rows-1).
 // Rows row0.. are moved to rows 0.. of the L1 query faces (an exact copy; rows >= rows of those faces are not used:
 // every output row depends on its own query row only, and only rows < rows are written).
+// LANES (DS3, with SCORE_RT and PAGED): one program scores up to lanes_max lanes of the same rows count, wadd and smax
+// on one shared index-key pool. Runtime args: 0 q, 1 ik, 2 w, 3 core index, 4 cores, 5 lanes, 6 table address,
+// 7 page bytes, 8 lbs, then lanes_max slots of (pos address, base address, table row, row0) (unused slots zero; the
+// arg count is fixed). Every core reads every lane's positions and base, derives each lane's live key tiles exactly as
+// the one-lane form, and takes the same core split (lane_cores below, mirrored by dsa_select.lane_cores): each lane
+// gets a contiguous group of at least one core, in proportion to its key tiles and at most one core per min_tiles
+// tiles; within the group the lane's tiles are dealt as in the one-lane form. A key tile's arithmetic does not depend
+// on the core that does it, so every lane's scores and search length are those of its one-lane call.
 
 #include <cstdint>
 
@@ -62,9 +70,135 @@ inline void zero(uint32_t addr, uint32_t bytes) {
         p[i] = 0;
     }
 }
+#ifdef LANES
+constexpr uint32_t lanes_max = get_named_compile_time_arg_val("lanes_max");
+
+// cores per lane (dsa_select.lane_cores): need = ceil(nt / min_tiles); n = max(1, min(need, cores * nt / total)); while
+// the sum exceeds cores, take one from the lane with the most cores per tile (n > 1; lowest index on ties); while cores
+// are left, give one to the lane with the most tiles per core (n < need; lowest index on ties).
+inline void lane_cores(const uint32_t* nt, uint32_t lanes, uint32_t cores, uint32_t* n) {
+    uint32_t need[lanes_max];
+    uint32_t total = 0, used = 0;
+    for (uint32_t l = 0; l < lanes; ++l) {
+        total += nt[l];
+        need[l] = (nt[l] + min_tiles - 1) / min_tiles;
+    }
+    for (uint32_t l = 0; l < lanes; ++l) {
+        uint32_t v = cores * nt[l] / total;
+        v = v > need[l] ? need[l] : v;
+        n[l] = v == 0 ? 1 : v;
+        used += n[l];
+    }
+    while (used > cores) {
+        uint32_t best = lanes;
+        for (uint32_t l = 0; l < lanes; ++l) {  // most cores per tile: n_l / nt_l largest
+            if (n[l] > 1 && (best == lanes || n[l] * nt[best] > n[best] * nt[l])) {
+                best = l;
+            }
+        }
+        --n[best];
+        --used;
+    }
+    while (used < cores) {
+        uint32_t best = lanes;
+        for (uint32_t l = 0; l < lanes; ++l) {  // most tiles per core: nt_l / n_l largest
+            if (n[l] < need[l] && (best == lanes || nt[l] * n[best] > nt[best] * n[l])) {
+                best = l;
+            }
+        }
+        if (best == lanes) {
+            break;
+        }
+        ++n[best];
+        ++used;
+    }
+}
+#endif
 }  // namespace
 
 void kernel_main() {
+#ifdef LANES
+    static_assert(lanes_max <= 4, "the scratch layout holds 4 lanes");
+    const uint32_t q_addr = get_arg_val<uint32_t>(0);
+    const uint32_t ik_addr = get_arg_val<uint32_t>(1);
+    const uint32_t w_addr = get_arg_val<uint32_t>(2);
+    const uint32_t core = get_arg_val<uint32_t>(3);
+    const uint32_t cores = get_arg_val<uint32_t>(4);
+    const uint32_t lanes = get_arg_val<uint32_t>(5);
+    constexpr auto q_args = TensorAccessorArgs<0>();
+    constexpr auto ik_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
+    constexpr auto w_args = TensorAccessorArgs<ik_args.next_compile_time_args_offset()>();
+    constexpr auto pos_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    constexpr auto base_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
+    const auto q = TensorAccessor(q_args, q_addr);
+    const auto ik = TensorAccessor(ik_args, ik_addr);
+    const auto wt = TensorAccessor(w_args, w_addr);
+    constexpr uint32_t wadd = get_named_compile_time_arg_val("wadd");
+    constexpr uint32_t smax = get_named_compile_time_arg_val("smax");
+    constexpr uint32_t min_bucket = get_named_compile_time_arg_val("min_bucket");
+
+    // scratch (8 KB): weight face at 0, lane l's position face at 1024 (l + 1), its base row at 5120 + 64 l
+    cb_reserve_back(cb_scratch, 1);
+    const uint32_t scratch = get_write_ptr(cb_scratch);
+    noc_async_read(wt.get_noc_addr(0), scratch, 1024);
+    for (uint32_t l = 0; l < lanes; ++l) {
+        const uint32_t s0 = 9 + 4 * l;
+        const auto pos = TensorAccessor(pos_args, get_arg_val<uint32_t>(s0));
+        const auto basep = TensorAccessor(base_args, get_arg_val<uint32_t>(s0 + 1));
+        noc_async_read(pos.get_noc_addr(0), scratch + 1024 * (l + 1), 1024);
+        noc_async_read(basep.get_noc_addr(0), scratch + 5120 + 64 * l, 64);
+    }
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint32_t* ww = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+    uint32_t pl[lanes_max][rows];
+    uint32_t nts[lanes_max], bnds[lanes_max], wlens[lanes_max];
+    for (uint32_t l = 0; l < lanes; ++l) {
+        volatile tt_l1_ptr uint32_t* pw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + 1024 * (l + 1));
+        volatile tt_l1_ptr uint32_t* bw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + 5120 + 64 * l);
+        uint32_t pmax = 0;
+        for (uint32_t r = 0; r < rows; ++r) {
+            pl[l][r] = f2u(pw[r * 16]);
+            pmax = pl[l][r] > pmax ? pl[l][r] : pmax;
+        }
+        const uint32_t need = f2u(bw[0]) + wadd;
+        uint32_t sp = min_bucket;
+        while (sp < need) {
+            sp *= 2;
+        }
+        sp = sp > smax ? smax : sp;
+        wlens[l] = ((sp > topk ? sp : topk) + topk - 1) / topk * topk;
+        uint32_t bl = (pmax + 1 + bound_q - 1) & ~(bound_q - 1);
+        bl = bl < topk ? topk : bl;
+        bl = bl > sp ? sp : bl;
+        bnds[l] = bl;
+        nts[l] = bl / 32;
+    }
+    uint32_t ncl[lanes_max];
+    lane_cores(nts, lanes, cores, ncl);
+    uint32_t lane = lanes, ci = 0, first = 0;
+    for (uint32_t l = 0; l < lanes; ++l) {
+        if (lane == lanes && core < first + ncl[l]) {
+            lane = l;
+            ci = core - first;
+        }
+        first += ncl[l];
+    }
+    uint32_t p[rows];
+    uint32_t c0 = 0, nc = 0, bound = 0, wlen = 0, nl = 0, row0 = 0;
+    if (lane < lanes) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            p[r] = pl[lane][r];
+        }
+        bound = bnds[lane];
+        wlen = wlens[lane];
+        nl = ncl[lane];
+        row0 = get_arg_val<uint32_t>(9 + 4 * lane + 3);
+        const uint32_t nt = nts[lane];
+        const uint32_t base = nt / nl, extra = nt % nl;  // nl <= ceil(nt / min_tiles): every core of the group works
+        c0 = ci * base + (ci < extra ? ci : extra);
+        nc = base + (ci < extra ? 1 : 0);
+    }
+#else
     const uint32_t q_addr = get_arg_val<uint32_t>(0);
     const uint32_t ik_addr = get_arg_val<uint32_t>(1);
     const uint32_t w_addr = get_arg_val<uint32_t>(2);
@@ -138,6 +272,7 @@ void kernel_main() {
         nc = base + (core < extra ? 1 : 0);
     }
 
+#endif
     // mailboxes: compute (nc), writer (c0, nc, bound, positions)
     cb_reserve_back(cb_meta_c, 1);
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta_c))[0] = nc;
@@ -151,6 +286,11 @@ void kernel_main() {
         mw[3 + r] = p[r];
     }
     mw[3 + rows_max] = wlen;
+#ifdef LANES
+    mw[4 + rows_max] = lane < lanes ? lane : 0xFFFFFFFFu;  // all ones: an idle core (no lane, nothing to write)
+    mw[5 + rows_max] = ci;
+    mw[6 + rows_max] = nl;
+#endif
     cb_push_back(cb_meta_w, 1);
     if (nc == 0) {
         return;
@@ -163,7 +303,12 @@ void kernel_main() {
 #endif
     constexpr uint32_t cb_pt = get_named_compile_time_arg_val("cb_pt");
     cb_reserve_back(cb_pt, 1);
+#ifdef LANES
+    const nc95_paged::Table pt = nc95_paged::load(get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(9 + 4 * lane + 2),
+                                                  get_arg_val<uint32_t>(7), get_write_ptr(cb_pt), get_arg_val<uint32_t>(8));
+#else
     const nc95_paged::Table pt = nc95_paged::load_args(pt_arg, get_write_ptr(cb_pt));
+#endif
 #endif
 
     // index query: faces 0-1 of each of the 16 tiles (rows 0..15), faces 2-3 zero

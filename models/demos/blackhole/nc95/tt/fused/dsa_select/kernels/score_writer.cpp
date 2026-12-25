@@ -12,6 +12,9 @@
 // ceil_topk of the device-computed bucket); w_tiles is then the tensor's full width (unused here).
 // Compile-time args: TensorAccessorArgs out, bound. Named: rows, kb, w_tiles. Runtime args: 0 out, 1 bound
 // addresses, 2 core index, 3 cores.
+// LANES (DS3): runtime args 0 core index, 1 cores, then lanes_max slots of (out address, bound address); the reader's
+// mailbox names this core's lane, its index in the lane's core group and the group size (the -inf fill and the bound
+// word are the group's); an idle core writes nothing.
 
 #include <cstdint>
 
@@ -30,17 +33,29 @@ inline uint32_t bf16_rne(uint32_t u) { return (u + 0x7FFFu + ((u >> 16) & 1u)) >
 }  // namespace
 
 void kernel_main() {
+    cb_wait_front(cb_meta_w, 1);
+    volatile tt_l1_ptr uint32_t* mw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta_w));
+#ifdef LANES
+    const uint32_t lane = mw[4 + rows_max];
+    if (lane == 0xFFFFFFFFu) {  // an idle core
+        cb_pop_front(cb_meta_w, 1);
+        return;
+    }
+    const uint32_t out_addr = get_arg_val<uint32_t>(2 + 2 * lane);
+    const uint32_t bound_addr = get_arg_val<uint32_t>(3 + 2 * lane);
+    const uint32_t core = mw[5 + rows_max];
+    const uint32_t ncores = mw[6 + rows_max];
+#else
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t bound_addr = get_arg_val<uint32_t>(1);
     const uint32_t core = get_arg_val<uint32_t>(2);
     const uint32_t ncores = get_arg_val<uint32_t>(3);
+#endif
     constexpr auto out_args = TensorAccessorArgs<0>();
     constexpr auto bound_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     const auto out = TensorAccessor(out_args, out_addr);
     const auto bnd = TensorAccessor(bound_args, bound_addr);
 
-    cb_wait_front(cb_meta_w, 1);
-    volatile tt_l1_ptr uint32_t* mw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta_w));
     const uint32_t c0 = mw[0], nc = mw[1], bound = mw[2];
 #ifdef SCORE_RT
     const uint32_t wend = mw[3 + rows_max] / 32;  // run-time width (tiles)

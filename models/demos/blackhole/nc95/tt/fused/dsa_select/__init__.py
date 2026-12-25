@@ -127,6 +127,142 @@ def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None, rt=None, pv=Non
     return out, bound
 
 
+# DS3: one score program for every lane of a step on the shared pool (score_lanes). 0 = one score call per lane.
+SCORE_LANES = os.environ.get("NC95_DSA_SCORE_LANES", "1") != "0"
+LANES_MAX = 4  # runtime-arg slots (fixed count: one program hash for 2-4 lanes, inventory A13)
+
+
+def lane_cores(nts, cores: int, min_tiles: int = MIN_TILES) -> list[int]:
+    """The score_lanes core split (score_reader.cpp lane_cores, the same integer steps): lane l's live key tiles nts[l]
+    -> its core count. need = ceil(nt / min_tiles); n = max(1, min(need, cores * nt // total)); while the sum exceeds
+    cores, one less for the lane with the most cores per tile (n > 1, lowest index on ties); while cores are left, one
+    more for the lane with the most tiles per core (n < need, lowest index on ties). Lane l's cores follow lanes < l."""
+    L = len(nts)
+    need = [(t + min_tiles - 1) // min_tiles for t in nts]
+    total = sum(nts)
+    n = []
+    for l in range(L):
+        v = min(need[l], cores * nts[l] // total)
+        n.append(1 if v == 0 else v)
+    used = sum(n)
+    while used > cores:
+        best = L
+        for l in range(L):
+            if n[l] > 1 and (best == L or n[l] * nts[best] > n[best] * nts[l]):
+                best = l
+        n[best] -= 1
+        used -= 1
+    while used < cores:
+        best = L
+        for l in range(L):
+            if n[l] < need[l] and (best == L or nts[l] * n[best] > nts[best] * n[l]):
+                best = l
+        if best == L:
+            break
+        n[best] += 1
+        used += 1
+    return n
+
+
+def lane_assignment(nts, cores: int, min_tiles: int = MIN_TILES) -> list[tuple[int, int, int, int] | None]:
+    """Per core (score_reader.cpp's LANES setup): (lane, index in the lane's group, first key tile, key tiles), or None
+    for an idle core."""
+    n = lane_cores(nts, cores, min_tiles)
+    out = []
+    for core in range(cores):
+        lane, start = None, 0
+        for l, k in enumerate(n):
+            if lane is None and core < start + k:
+                lane = l
+                break
+            start += k
+        if lane is None:
+            out.append(None)
+            continue
+        ci, nl, nt = core - start, n[lane], nts[lane]
+        base, extra = divmod(nt, nl)
+        out.append((lane, ci, ci * base + min(ci, extra), base + (1 if ci < extra else 0)))
+    return out
+
+
+def lane_tiles(positions, base: int, wadd: int, smax: int, min_bucket: int) -> int:
+    """A lane's live key tiles as score_reader.cpp derives them (SCORE_RT): positions = its rows' positions, base = row 0
+    of its RT base tile."""
+    need = base + wadd
+    sp = min_bucket
+    while sp < need:
+        sp *= 2
+    sp = min(sp, smax)
+    bound = -(-(max(positions) + 1) // BOUND_Q) * BOUND_Q
+    bound = min(max(bound, TOPK), sp)
+    return bound // 32
+
+
+def score_lanes(qi, wts, ik, lanes, cores: int | None = None):
+    """DS3: the scores of 2..LANES_MAX lanes in one program. lanes = [(pos_f, rt, pv, row0, rows)] with the same rows,
+    rt's (add, smax) and page table for every lane, one shared index-key pool `ik`; each lane as score(qi, wts, ik,
+    pos_f, rt=rt, pv=pv, row0=row0, rows=rows). Cores are split between lanes (lane_cores); a key tile's arithmetic is
+    the one-lane call's, so every lane's (scores, search length) equal its score() call. Returns [(scores, bound)]."""
+    mesh = qi.device()
+    L = len(lanes)
+    assert 2 <= L <= LANES_MAX, L
+    R = int(lanes[0][4])
+    _, (_, wadd, smax), pv0, _, _ = lanes[0]
+    assert FIXED_W and not _DEBUG
+    for pos_f, rt, pv, row0, rows in lanes:
+        assert rt is not None and pv is not None and int(rows) == R and tuple(rt[1:]) == (wadd, smax), (rows, rt)
+        assert pv.table.buffer_address() == pv0.table.buffer_address() and pv.page_bytes == pv0.page_bytes
+        assert pv.lbs == pv0.lbs and pv.rows >= smax and row0 + R <= 16 and row0 + R <= int(tuple(qi.shape)[-2])
+        assert F.accessor_args(pos_f) == F.accessor_args(lanes[0][0]) and F.accessor_args(rt[0]) == F.accessor_args(lanes[0][1][0])
+    assert 1 <= R <= ROWS_MAX and smax % 32 == 0 and smax >= TOPK, (R, smax)
+    assert tuple(qi.shape)[-1] == 512 and tuple(ik.shape)[-1] == 128
+    from models.demos.blackhole.nc95.tt.decode import MIN_BUCKET
+
+    W = -(-smax // TOPK) * TOPK
+    outs = [F.allocate((1, 1, R, W), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh) for _ in range(L)]
+    bounds = [F.allocate((1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh) for _ in range(L)]
+    work = F.grid_cores(mesh, cores)
+    crs = F.core_ranges(work, mesh)
+    n = len(work)
+    named_r = {"rows": R, "sp_tiles": smax // 32, "kb": KB, "topk": TOPK, "min_tiles": MIN_TILES, "bound_q": BOUND_Q,
+               "wadd": int(wadd), "smax": int(smax), "min_bucket": int(MIN_BUCKET), "cb_pt": CB_PT,
+               "lanes_max": LANES_MAX}
+    ct_r = (F.accessor_args(qi) + F.accessor_args(ik) + F.accessor_args(wts) + F.accessor_args(lanes[0][0])
+            + F.accessor_args(lanes[0][1][0]))
+    slots = []
+    for pos_f, rt, pv, row0, _ in lanes:
+        slots += [pos_f.buffer_address(), rt[0].buffer_address(), pv.lane, int(row0)]
+    slots += [0] * (4 * (LANES_MAX - L))
+    head = [qi.buffer_address(), ik.buffer_address(), wts.buffer_address()]
+    tail = [L, pv0.table.buffer_address(), pv0.page_bytes, pv0.lbs] + slots
+    rd = F.reader(F.kernel_source(NAME, "score_reader.cpp"), crs, ct_r,
+                  [(w.core, head + [w.index, n] + tail) for w in work], named=named_r,
+                  defines=[("SCORE_RT", "1"), ("PAGED", "1"), ("LANES", "1")])
+    wslots = [v for o, b in zip(outs, bounds) for v in (o.buffer_address(), b.buffer_address())]
+    wslots += [0] * (2 * (LANES_MAX - L))
+    wr = F.writer(F.kernel_source(NAME, "score_writer.cpp"), crs, F.accessor_args(outs[0]) + F.accessor_args(bounds[0]),
+                  [(w.core, [w.index, n] + wslots) for w in work],
+                  named={"rows": R, "kb": KB, "w_tiles": W // 32}, defines=[("SCORE_RT", "1"), ("LANES", "1")])
+    cp = F.compute(F.kernel_source(NAME, "score_compute.cpp"), crs, named={"kb": KB}, fp32_dest=True,
+                   unpack_to_dest_fp32=(CB_RAW, CB_W), full_sync=True)
+    bf, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
+    cbs = [
+        F.cb(CB_Q, bf, 2048, 16, crs),
+        F.cb(CB_K, bf, 2048, 2 * KB * 4, crs),
+        F.cb(CB_W, f32, 4096, 4, crs),
+        F.cb(CB_RAW, f32, 4096, KB * 4, crs),
+        F.cb(CB_S, f32, 4096, 2 * KB, crs),
+        F.cb(CB_META_C, u32, 64, 1, crs),
+        F.cb(CB_META_W, u32, 128, 1, crs),
+        F.cb(CB_SCRATCH, u32, 8192, 1, crs),
+        F.cb(CB_STAGE, bf, ROWS_MAX * KB * 128 + 64, 1, crs),
+        F.cb(CB_PT, u32, pv0.page_bytes, 1, crs),
+    ]
+    io = [qi, ik, wts] + [x for pos_f, rt, _, _, _ in lanes for x in (pos_f, rt[0])] + [pv0.table] + outs + bounds
+    F.run(io, F.program([rd, cp, wr], cbs))
+    return list(zip(outs, bounds))
+
+
 def gather(idx, k_cache, v_cache, cores: int | None = None):
     """idx uint32 ROW_MAJOR [1, 1, R, 2048]; k/v caches bf16 TILE [1, 1, Smax, 256]. Returns (kg, vg bf16 TILE
     [1, R, 2048, 256], mask fp32 TILE [1, R, 1, 2048])."""

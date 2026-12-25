@@ -10,7 +10,10 @@ Lanes sit in one pool with PERMUTED, interleaved blocks (BlockPool order = seed)
 bucket (N52 run-time width), row offsets l * R not tile aligned. Cases (lanes x rows, lane contexts):
   b2 / b3 / b4: 2-4 lanes x 3 verify rows; d4: 4 lanes x 1 row (the MTP draft / chain form);
   long: a lane at ~250k keys beside one at ~1k (--long; ~0.3 GB of pool per card).
-Every lane's score output (search length + the scores below it) is also compared between the two forms. --fake-topk (the simulator:
+Every lane's score output (search length + the scores below it) is also compared between the two forms. DS3 cases
+(s2 / s3 / s4 / e4 / slong / slong4: lanes of one max context) run every lane's score in one program
+(dsa_select.score_lanes) in the new form; the old form's per-lane score calls are the reference. A lane's pool holds
+only the blocks its keys reach (max(2048, position + rows) rounded up), so the 262k lanes fit the simulator. --fake-topk (the simulator:
 ttsim lacks topk_large_indices, tensix_sfpconfig instr_mod1=8): the top-k returns host-made ids per lane (random
 logical rows below the lane's position, a sentinel tail), the same for both forms; the cards run the real top-k.
 Controls: every lane's rows differ from every other lane's (the comparison can fail), and the new form with lanes
@@ -38,6 +41,13 @@ CASES = {  # lane rows > 2048 (the select path needs a run-time width above the 
     "b4": (3, [(2560, 2545), (4096, 2100), (2560, 1000), (3072, 3000)]),
     "d4": (1, [(2560, 2047), (4096, 3000), (2560, 10), (3072, 2049)]),
     "long": (3, [(262144, 249000), (2560, 1000)]),
+    # DS3 (one score program for every lane): lanes of one max context (one smax), so score_lanes applies
+    "s2": (3, [(8192, 3000), (8192, 8189)]),
+    "s3": (3, [(8192, 7000), (8192, 2100), (8192, 100)]),
+    "s4": (3, [(8192, 2545), (8192, 4100), (8192, 1000), (8192, 8000)]),
+    "e4": (1, [(8192, 2047), (8192, 5000), (8192, 10), (8192, 2049)]),
+    "slong": (3, [(262144, 249000), (262144, 1000)]),
+    "slong4": (3, [(262144, 8400), (262144, 33000), (262144, 122900), (262144, 249900)]),
 }
 
 
@@ -60,17 +70,28 @@ def main():
     from models.demos.blackhole.nc95.tt.fused import sparse_attend as SA
     from models.demos.blackhole.nc95.tt.ops import Ops
 
-    rec = {"scores": [], "ids": []}
+    rec = {"scores": [], "ids": [], "lanes_calls": 0}
     real_score, real_topk = DS.score, DS.topk
+    real_score_lanes = getattr(DS, "score_lanes", None)
 
-    def score_rec(*args, **kw):
-        sc, bd = real_score(*args, **kw)
+    def keep(sc, bd):
         per = []
         for x, y in zip(ttnn.get_device_tensors(sc), ttnn.get_device_tensors(bd)):
             n = int(ttnn.to_torch(y).reshape(-1)[0])  # the search length: columns past it are not written (N52 rt)
             per.append(torch.cat([torch.tensor([n]), ttnn.to_torch(x)[..., :n].reshape(-1).view(torch.int16).to(torch.int64)]))
         rec["scores"].append(per)
+
+    def score_rec(*args, **kw):
+        sc, bd = real_score(*args, **kw)
+        keep(sc, bd)
         return sc, bd
+
+    def score_lanes_rec(*args, **kw):
+        res = real_score_lanes(*args, **kw)
+        rec["lanes_calls"] += 1
+        for sc, bd in res:
+            keep(sc, bd)
+        return res
 
     def topk_fake(scores, bound):
         ids = rec["ids"][rec["k"] % len(rec["ids"])]
@@ -79,6 +100,8 @@ def main():
                                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     DS.score = score_rec
+    if real_score_lanes is not None:
+        DS.score_lanes = score_lanes_rec
     if a.fake_topk:
         DS.topk = topk_fake
 
@@ -109,9 +132,12 @@ def main():
             R, lanes = CASES[name]
             B = len(lanes)
             ts = time.time()
-            pool = P.BlockPool(sum(-(-S // a.bs) for S, _ in lanes) + 3, a.bs, order=a.seed)
-            for l, (S, _) in enumerate(lanes):
-                pool.assign(l, S)
+            held = [min(S, -(-max(2048, p0 + R) // a.bs) * a.bs) for S, p0 in lanes]
+            if max(S for S, _ in lanes) * B <= 65536:  # small: every lane holds its whole context (the swap control)
+                held = [S for S, _ in lanes]
+            pool = P.BlockPool(sum(h // a.bs for h in held) + 3, a.bs, order=a.seed)
+            for l, h in enumerate(held):
+                pool.assign(l, h)
             NBr = pool.nblocks * a.bs
             width = P.table_width(max(-(-S // a.bs) for S, _ in lanes))
             tab = torch.tensor(pool.table_rows(width), dtype=torch.int32).view(1, 1, P.TABLE_ROWS, width)
@@ -143,9 +169,11 @@ def main():
                 rec["ids"].append(ids)
             sts, lp = states(table)
             applies = D.lane_rows_applies(sts, lp, layer.topk)
-            rec["scores"] = []
+            one_score = bool(getattr(D, "score_lanes_applies", lambda *_: False)(sts, lp))
+            rec["scores"], rec["lanes_calls"] = [], 0
             new = layer.lanes_attend_rows(q, qi, wts, sts, lp)
             sc_new, rec["scores"], rec["k"] = rec["scores"], [], 0
+            lanes_calls = rec["lanes_calls"]
             outs = []
             for l, (s, dp) in enumerate(zip(sts, lp.lanes)):
                 sl = lambda t: ttnn.slice(t, [0, 0, l * R, 0], [1, 1, (l + 1) * R, int(tuple(t.shape)[-1])])  # noqa: E731
@@ -161,20 +189,27 @@ def main():
                         for l in range(B)]
             distinct = all(not torch.equal(n_c[0][:, :, i * R:(i + 1) * R], n_c[0][:, :, j * R:(j + 1) * R])
                            for i in range(B) for j in range(i + 1, B))
-            sts_sw, lp_sw = states(table_sw)
-            neg = layer.lanes_attend_rows(q, qi, wts, sts_sw, lp_sw)
-            neg_differs = not all(torch.equal(x, y) for x, y in zip(cards(neg, B * R), n_c))
+            neg = None
+            neg_differs = None  # lanes 0 and 1 hold different block counts: a swapped table would read unheld blocks
+            if held[0] == held[1]:
+                sts_sw, lp_sw = states(table_sw)
+                neg = layer.lanes_attend_rows(q, qi, wts, sts_sw, lp_sw)
+                neg_differs = not all(torch.equal(x, y) for x, y in zip(cards(neg, B * R), n_c))
             c = {"case": name, "lanes": B, "rows": R, "contexts": lanes, "applies": applies, "equal": eq,
-                 "per_lane": per_lane, "scores_equal": scores_equal, "fake_topk": a.fake_topk, "lanes_distinct": distinct, "swapped_differs": neg_differs,
+                 "per_lane": per_lane, "scores_equal": scores_equal, "score_lanes": one_score,
+                 "score_lanes_calls": lanes_calls, "fake_topk": a.fake_topk, "lanes_distinct": distinct, "swapped_differs": neg_differs,
                  "s": round(time.time() - ts, 1)}
-            c["ok"] = applies and all(eq) and scores_equal and distinct and neg_differs
+            c["ok"] = (applies and all(eq) and scores_equal and distinct and neg_differs is not False
+                       and lanes_calls == (1 if one_score else 0) and (one_score or not name.startswith(("s", "e"))))
             ok_all &= c["ok"]
             out["cases"].append(c)
             print(json.dumps(c), flush=True)
-            for t in [new, old, neg, q, qi, wts, kvp, ik, table, table_sw] + outs:
+            for t in [new, old] + ([neg] if neg is not None else []) + [q, qi, wts, kvp, ik, table, table_sw] + outs:
                 ttnn.deallocate(t)
     finally:
         DS.score, DS.topk = real_score, real_topk
+        if real_score_lanes is not None:
+            DS.score_lanes = real_score_lanes
         RT.close_mesh(mesh)
     out.update(ok=ok_all, wall_s=round(time.time() - t0, 1), load_end=load_avg())
     json.dump(out, open(a.out, "w"), indent=1)

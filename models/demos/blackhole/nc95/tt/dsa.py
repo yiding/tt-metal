@@ -391,6 +391,10 @@ class DSALayer:
         R = lp.rows
         qb, qib, wf = ops.bf16(q), ops.bf16(qi), ops.f32(wts)
         plan = sparse_attend.call_plan(len(lp.lanes), R)  # DSL2: lanes sharing a sparse_sdpa call
+        scored = None
+        if score_lanes_applies(sts, lp):  # DS3: every lane's score in one program
+            scored = DS.score_lanes(qib, wf, sts[0]["ik"], [(lp.lanes[l].pos_f, lp.lanes[l].rt, sts[l]["pv"], l * R, R)
+                                                            for l in range(len(lp.lanes))])
         idxs = []
         for row0, rows, lanes in plan:
             shared = None
@@ -399,8 +403,11 @@ class DSALayer:
                                                         ttnn.ROW_MAJOR_LAYOUT, q.device(), ttnn.DRAM_MEMORY_CONFIG)
             for l in lanes:
                 s, dp = sts[l], lp.lanes[l]
-                scores, bound = DS.score(qib, wf, s["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None, pv=s["pv"],
-                                         row0=l * R, rows=R)
+                if scored is not None:
+                    scores, bound = scored[l]
+                else:
+                    scores, bound = DS.score(qib, wf, s["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None,
+                                             pv=s["pv"], row0=l * R, rows=R)
                 idx = DS.topk(scores, bound)
                 ttnn.deallocate(scores)
                 if shared is None:
@@ -665,6 +672,21 @@ def lane_rows_applies(sts, lp, topk: int) -> bool:
     if not all("pv" in s and fused_attn_applies(s, R) and selects(dp, topk) for s, dp in zip(sts, lp.lanes)):
         return False
     return all(s["kvp"] is sts[0]["kvp"] and s["ik"] is sts[0]["ik"] for s in sts)
+
+
+def score_lanes_applies(sts, lp) -> bool:
+    """DS3 (dsa_select.SCORE_LANES): inside lanes_attend_rows, every lane's score in one program when each lane has the
+    run-time width (N52) with the same (add, smax), one page table and at most LANES_MAX lanes. Else one score call per
+    lane (as after DSL1)."""
+    from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
+
+    if not (DS.SCORE_LANES and RT_WIDTH and 2 <= len(lp.lanes) <= DS.LANES_MAX):
+        return False
+    rts = [dp.rt for dp in lp.lanes]
+    if any(rt is None for rt in rts) or any(tuple(rt[1:]) != tuple(rts[0][1:]) for rt in rts):
+        return False
+    t0 = sts[0]["pv"].table
+    return all(s["pv"].table is t0 for s in sts)
 
 
 def attn_mm_max_keys() -> int:

@@ -150,6 +150,12 @@ class NC95DeviceBackend:
         if open_serving:
             from models.demos.blackhole.nc95.tt.serving import open_serving as _open
 
+            # N38 soak: every lane's plain decoder gets its host-draw logits tile now, before the open's fit check
+            # (open_serving makes plain[0]'s; the others' "h" step otherwise keeps a fresh 16.7 MB output, placed
+            # while serving)
+            for d in self.plain[1:]:
+                if hasattr(d, "host_logits_buf") and getattr(d, "samp", None) is not None:
+                    d.host_logits_buf()
             decs = [d for d in ((self.one or [None])[0], *self._multis(), self.plain[0]) if d is not None]
             # rollback: the prefix cache's overshoot rollback program is warmed too (N35)
             # N52 (NC95_TRACE_RESIDENT=1): every live count's sampled step recorded at the open (each lane's B=1

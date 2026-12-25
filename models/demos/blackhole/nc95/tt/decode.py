@@ -314,6 +314,11 @@ class Decoder:
             m.release_traces()  # before any eager run (module docstring; skipped when resident, N52)
             pair, h = self._run(Sp, kind)  # the real step, eager (compiles the bucket's programs)
             out = self._token(pair, kind, params, pos0)
+            # N38 soak: the eager step's outputs are read; drop them before the capture. Alive at the capture they
+            # are in the table residency keeps after it (State.ref), and freed when this returns: the next eager
+            # section sees an entry block gone and releases every trace (soak run 1: the plain lanes' logits 2 MB /
+            # bank + the hidden 24 KB / bank, freed_unexpected 4, 10 re-recordings)
+            del pair, h
             t0 = time.time()
             with RS.capturing(self, key) as cap:  # N38 + N52: one handle per key (a SegmentedTrace with the cache on)
                 tid, (tpair, _) = SG.tracer(m).capture(lambda: self._run(Sp, kind), label=str(key),
@@ -579,8 +584,10 @@ class SpecDecoder:
         if DEBUG:
             print("spec eager+capture", key, flush=True)
         out = fn()  # the real run, eager
-        if out is not None:
+        got = out is not None
+        if got:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
+        del out  # N38 soak: not alive at the capture (Decoder.step)
         t0 = time.time()
         with RS.capturing(self, key) as cap:
             tid, tout = SG.tracer(self.m).capture(fn, label=str(key), on_begin=lambda t: setattr(cap, "tid", t))
@@ -589,7 +596,7 @@ class SpecDecoder:
         self.trace_mb[str(key)] = trace_mb(self.m.mesh)
         if DEBUG:
             print("spec trace region MB", key, self.trace_mb[str(key)], flush=True)
-        return _Host(out_host) if out is not None else None
+        return _Host(out_host) if got else None
 
     def _tokens(self, out):
         h = out.t if isinstance(out, _Host) else ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()

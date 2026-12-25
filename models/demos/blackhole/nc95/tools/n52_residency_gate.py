@@ -1,0 +1,190 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N52 residency gate (cards): served chats through the real backend (NC95DeviceBackend, open_serving, misses
+forbidden, prefix cache on), one arm per process; the arm is the environment (NC95_TRACE_RESIDENT / _CHECK).
+
+  lanes 1: a chat of --turns turns on lane 0 (turn n+1 = turn n's prompt + its reply + new user tokens: a cached
+           continuation), each reply --new tokens of sampled speculative decode, then released
+  lanes 2: lane 0 turn 1 alone, lane 1 admitted (turn 1 of another chat), both, lane 0 released and re-admitted with
+           its turn 2, both, lane 1 released and re-admitted with its turn 2, both
+Per reply: tokens, prefill wall, every step's wall (the first step after a prefill is the warm-up today). Residency
+record (tt/residency.State.stats): sections, mismatches, captures, evictions, checked replays; captures per reply.
+
+Arm proof (exit 3 when it fails): resident arms ran sections (> 0) with residency active and, from the second reply
+on, captured nothing new (every first step a replay); the off arm ran no section. --negctl (resident arm only): the
+states' h_last buffers are dropped after the open, so every prefill leaves a new block: the gate then requires a
+mismatch on every prefill section (the check fires) and the same tokens (the fallback releases, today's behaviour).
+
+Compare arms: tokens bitwise per (lane, turn), first-step walls (n52_residency_gate --cmp a.json b.json).
+Prompts above 2048 keys by default (ctx8k; lane 1 its first 6000 tokens), so with NC95_DSA_RT_WIDTH=1 every turn
+stays in one key class and a resident arm captures nothing after the first reply.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tt import model as M
+from models.demos.blackhole.nc95.tt import residency as RS
+from models.demos.blackhole.nc95.tt import runtime as R
+
+BENCH = "/data/q38fn-ws/validation/nc95-n22/bench_prompts.json"
+
+
+def cmp(fa, fb):
+    a, b = json.load(open(fa)), json.load(open(fb))
+    ra = {(r["lane"], r["turn"]): r for r in a["replies"]}
+    rb = {(r["lane"], r["turn"]): r for r in b["replies"]}
+    same = sorted(ra) == sorted(rb) and all(ra[k]["tokens"] == rb[k]["tokens"] for k in ra)
+    for k in sorted(ra):
+        x, y = ra[k], rb.get(k, {})
+        print(f"lane {k[0]} turn {k[1]}: tokens {'equal' if x['tokens'] == y.get('tokens') else 'DIFFER'}; first step "
+              f"{x['first_step_ms']} ({a['arm']}) vs {y.get('first_step_ms')} ({b['arm']}) ms; prefill "
+              f"{x['prefill_s']} vs {y.get('prefill_s')} s")
+    print("tokens bitwise" if same else "TOKENS DIFFER", a["arm"], "vs", b["arm"])
+    return 0 if same else 1
+
+
+def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--cmp":
+        return cmp(sys.argv[2], sys.argv[3])
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--lanes", type=int, default=1)
+    ap.add_argument("--max-ctx", type=int, default=262144)
+    ap.add_argument("--depth", type=int, default=2)
+    ap.add_argument("--a-id", default="ctx8k")
+    ap.add_argument("--c-id", default="ctx8k")
+    ap.add_argument("--c-plen", type=int, default=6000, help="lane 1's first prompt: the first n tokens of --c-id")
+    ap.add_argument("--plen", type=int, default=0, help="truncate the first prompts (simulator)")
+    ap.add_argument("--turns", type=int, default=4)
+    ap.add_argument("--new", type=int, default=24)
+    ap.add_argument("--extra", type=int, default=40, help="new user tokens per turn")
+    ap.add_argument("--blocks", default="all")
+    ap.add_argument("--trace-mb", type=int, default=64)
+    ap.add_argument("--negctl", action="store_true")
+    a = ap.parse_args()
+    corpus = json.load(open(BENCH))
+    tok = {c["id"]: c["tokens"] for c in corpus}
+    A, C = tok[a.a_id], tok[a.c_id][: a.c_plen or None]
+    if a.plen:
+        A, C = A[: a.plen], C[: a.plen]
+    pad = [t for c in corpus for t in c["tokens"]][5000:]
+    blocks = None if a.blocks == "all" else [int(x) for x in a.blocks.split(",")]
+    arm = "res" if RS.RESIDENT else "off"
+    out = {"args": vars(a), "arm": arm, "check": RS.CHECK, "load_start": load_avg(), "replies": [],
+           "env": {k: v for k, v in os.environ.items() if k.startswith("NC95")}}
+    t0 = time.time()
+    mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
+    from models.demos.blackhole.nc95.tools.nc95_vllm import NC95DeviceBackend
+    from models.demos.blackhole.nc95.tt import sampling as S
+
+    ok = False
+    try:
+        m = M.NC95Device(mesh, max_ctx=a.max_ctx, blocks=blocks, load_mtp=True, load_head=True, lanes=a.lanes)
+        be = NC95DeviceBackend(m, a.lanes, a.depth, True, seg=None, open_serving=True)
+        out["open_s"] = round(time.time() - t0, 1)
+        out["region_mb"] = RS.region_mb(mesh)
+        if a.negctl:
+            assert RS.RESIDENT, "--negctl: resident arm only"
+            for st in be.states:
+                buf = st.pop("h_last_buf", None)
+                if st.get("h_last") is buf:
+                    st.pop("h_last", None)
+        prm = [S.SamplingParams(temperature=1.0, min_p=0.005, seed=11 + 11 * l) for l in range(a.lanes)]
+        chats = {0: {"prompt": list(A), "turn": 0}, 1: {"prompt": list(C), "turn": 0}}
+        live = {}
+        rs = RS.state(m)
+        npad = [0]
+
+        def admit(lane):
+            ch = chats[lane]
+            if ch["turn"]:
+                ch["prompt"] = ch["prompt"] + ch["reply"] + pad[npad[0]: npad[0] + a.extra]
+                npad[0] += a.extra
+            ch["turn"] += 1
+            c0 = rs.stats["captures"]
+            mm0 = rs.stats["mismatch"]
+            tb = time.time()
+            t, _, nxt = be.prefill(lane, ch["prompt"], prm[lane], True, False)
+            live[lane] = {"P": len(ch["prompt"]), "out": [int(t)], "drafts": nxt, "steps_ms": [],
+                          "prefill_s": round(time.time() - tb, 3), "captures0": c0, "mismatch0": mm0}
+
+        def steps(lanes, n):
+            for _ in range(n):
+                req = {l: (live[l]["out"][-1], live[l]["drafts"], live[l]["P"] + len(live[l]["out"]) - 1, prm[l])
+                       for l in lanes}
+                ts = time.time()
+                res = be.spec_step(req)
+                ms = 1e3 * (time.time() - ts)
+                for l, (em, nd) in res.items():
+                    live[l]["out"] += em
+                    live[l]["drafts"] = nd
+                    live[l]["steps_ms"].append(round(ms, 2))
+
+        def done(lane):
+            s = live.pop(lane)
+            o = s["out"]
+            be.release(lane, emitted=o[:-1], raw=o)
+            ch = chats[lane]
+            ch["reply"] = o[:-1]
+            out["replies"].append({"lane": lane, "turn": ch["turn"], "P": s["P"], "tokens": o, "prefill_s": s["prefill_s"],
+                                   "steps_ms": s["steps_ms"], "first_step_ms": s["steps_ms"][0] if s["steps_ms"] else None,
+                                   "captures": rs.stats["captures"] - s["captures0"],
+                                   "mismatch": rs.stats["mismatch"] - s["mismatch0"]})
+
+        nsteps = max(1, a.new // (a.depth + 1))
+        if a.lanes == 1:
+            for _ in range(a.turns):
+                admit(0)
+                steps([0], nsteps)
+                done(0)
+        else:
+            admit(0)
+            steps([0], 3)
+            admit(1)
+            steps([0, 1], nsteps)
+            done(0)
+            admit(0)
+            steps([0, 1], nsteps)
+            done(1)
+            admit(1)
+            steps([0, 1], nsteps)
+            done(0)
+            done(1)
+        out["residency"] = dict(rs.stats)
+        out["traces"] = {f"{type(d).__name__}@{i}": [str(k) for k in d.traces] for i, d in enumerate(m.decoders)
+                         if getattr(d, "traces", None)}
+        st = rs.stats
+        if arm == "off":
+            proof = {"no_sections": st["sections"] == 0}
+        elif a.negctl:
+            pre = [r for r in out["replies"]]
+            proof = {"sections": st["sections"] > 0, "every_reply_mismatch": all(r["mismatch"] >= 1 for r in pre)}
+        else:
+            later = [r for r in out["replies"] if r["turn"] > 1]
+            proof = {"sections": st["sections"] > 0, "no_mismatch": st["mismatch"] == 0,
+                     "later_replies_capture_nothing": bool(later) and all(r["captures"] == 0 for r in later)}
+            if RS.CHECK:
+                proof["checked_replays"] = st["checked_replays"] > 0
+        out["proof"] = proof
+        ok = all(proof.values())
+        m.release_traces(force=True)
+    finally:
+        out["pass"] = ok
+        out["wall_s"] = round(time.time() - t0, 1)
+        out["load_end"] = load_avg()
+        json.dump(out, open(a.out, "w"), indent=1, default=str)
+        R.close_mesh(mesh)
+    first = [(r["lane"], r["turn"], r["first_step_ms"], r["captures"], r["mismatch"]) for r in out["replies"]]
+    print("N52 residency gate", arm, "check" if RS.CHECK else "", "negctl" if a.negctl else "", "PASS" if ok else "FAIL",
+          out.get("proof"), "first steps (lane, turn, ms, captures, mismatch)", first, out["wall_s"], "s", flush=True)
+    return 0 if ok else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

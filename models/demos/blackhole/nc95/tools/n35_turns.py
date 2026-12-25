@@ -44,17 +44,26 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from n35_serve_gate import completion, hand_back_errors, log_lines, post, seed_for  # noqa: E402
 
-PREFILL = re.compile(r"nc95 prefill: lane (\d+) slot \d+, (\d+) tokens, .*?, seed (\S+), ([0-9.]+) s, prefix (.*)$")
+# the core's line (tools/nc95_vllm_core.py prefill_forward): "... prefix {dict}" or "prefix None", and after a chunked
+# prompt ", N chunks" (N54 run 5, 12-25: `prefix (.*)$` took "{...}, 13 chunks" whole, parse_prefix gave {} and every
+# chunked turn read as "no prefill line matched")
+PREFILL = re.compile(r"nc95 prefill: lane (\d+) slot \d+, (\d+) tokens, .*?, seed (\S+), ([0-9.]+) s, "
+                     r"prefix (None|\{.*\})(?:, (\d+) chunks)?$")
 
 
 def server_prefills(path, since):
-    """{seed: (lane, tokens, prefill_s, prefix text)} from the server log after line `since`"""
+    """{seed: (lane, tokens, prefill_s, prefix text, chunks or None)} from the server log after line `since`"""
     out = {}
     for ln in log_lines(path)[since:]:
         m = PREFILL.search(ln.rstrip())
         if m and m.group(3) != "None":
-            out[int(m.group(3))] = (int(m.group(1)), int(m.group(2)), float(m.group(4)), m.group(5))
+            out[int(m.group(3))] = prefill_tuple(m)
     return out
+
+
+def prefill_tuple(m):
+    """(lane, tokens, prefill_s, prefix text, chunks or None: None = a whole prompt) of a PREFILL match"""
+    return int(m.group(1)), int(m.group(2)), float(m.group(4)), m.group(5), (int(m.group(6)) if m.group(6) else None)
 
 
 def lcp(a, b):
@@ -95,10 +104,16 @@ def expected_start(cache, seg, earlier, cur, lane=None):
 
 
 def parse_prefix(text):
+    """the prefix dict of a prefill line's prefix text ({} for None or unparseable); a trailing ", N chunks" (a line
+    text kept whole by an older version of this tool) is dropped first"""
+    if not text:
+        return {}
+    text = re.sub(r", \d+ chunks$", "", text.strip())
     try:
-        return ast.literal_eval(text)
+        d = ast.literal_eval(text)
     except (ValueError, SyntaxError):
         return {}
+    return d if isinstance(d, dict) else {}
 
 
 def check_turn(cache, api, rec, prev, between):
@@ -173,7 +188,8 @@ def main():
     ap.add_argument("--turns", type=int, default=4)
     ap.add_argument("--max-new", type=int, default=160)
     ap.add_argument("--user-tokens", type=int, default=300)
-    ap.add_argument("--user-from", default="ctx32k")
+    ap.add_argument("--user-from", help="the prompt id whose tokens make the user text (default: ctx32k when the "
+                    "--prompts file has it, else the first --convs prompt)")
     ap.add_argument("--greedy", action="store_true")
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--concurrency", type=int, default=1)
@@ -201,6 +217,14 @@ def main():
         ap.error("--server-log is required for the cache check (prefill starts) unless --cache 0")
 
     P = {p["id"]: p for p in json.load(open(a.prompts))}
+    # N54 run 5 (12-25): the default ctx32k is not in prompts_s5.json, a KeyError before any request was sent
+    for c in a.convs:
+        if c not in P:
+            ap.error(f"--convs {c}: not in --prompts {a.prompts}")
+    if a.user_from is None:
+        a.user_from = "ctx32k" if "ctx32k" in P else a.convs[0]
+    elif a.user_from not in P:
+        ap.error(f"--user-from {a.user_from}: not in --prompts {a.prompts}")
     src = P[a.user_from]["tokens"][1:]  # without BOS
     hist = {c: list(P[c]["tokens"]) for c in a.convs}
     msgs = {}
@@ -260,9 +284,9 @@ def main():
                             for ln in log_lines(a.server_log)[since:]:
                                 m = PREFILL.search(ln.rstrip())
                                 if m and int(m.group(2)) == P_len:
-                                    s = (int(m.group(1)), P_len, float(m.group(4)), m.group(5))
+                                    s = prefill_tuple(m)
                     if s is not None:
-                        rec.update({"lane": s[0], "prefill_s": s[2], "prefix": s[3]})
+                        rec.update({"lane": s[0], "prefill_s": s[2], "prefix": s[3], "prefill_chunks": s[4]})
                         rec["prefix_d"] = parse_prefix(s[3])
                     if pids:
                         rec["expected_start"] = expected_start(a.cache, a.seg, before, pids, rec.get("lane"))
@@ -299,6 +323,7 @@ def main():
         summ[c] = {"first_ttft_s": turns[c][0].get("ttft_s"),
                    "follow_ttft_median_s": statistics.median(follow) if follow else None,
                    "prefix": [t.get("prefix") for t in turns[c]], "lanes": [t.get("lane") for t in turns[c]],
+                   "prefill_chunks": [t.get("prefill_chunks") for t in turns[c]],
                    "expected_start": [t.get("expected_start") for t in turns[c]],
                    "cache_fail": [t.get("cache_fail") for t in turns[c] if t.get("cache_fail")]}
     if a.compare:

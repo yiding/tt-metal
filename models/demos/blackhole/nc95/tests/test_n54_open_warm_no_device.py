@@ -319,9 +319,26 @@ def test_four_lanes_record_the_packed_key_plan_on_a_pool_of_two_lanes(monkeypatc
     monkeypatch.setattr(Dc, "Decoder", plain)
     monkeypatch.setattr(LN, "LaneSpecDecoder", lambda m_, states, depth=2, laws=None, **k: lanes_decoder(m, cover, states, runs))
     monkeypatch.setattr(samp_ctl, "SharedLaws", lambda *a, **k: SimpleNamespace(drop=lambda lane: None))
-    monkeypatch.setenv(NV.PREFIX_CACHE_ENV, "0")  # (the cache's own open: rollback warm / staging, tested elsewhere)
+    # the prefix cache on, as the server opens: the cache object attached and m.kv_idle_release set where the backend
+    # sets it (after the open). STUBBED: the cache's device programs at the open, i.e. the row-range staging pair
+    # (open_kv_staging) and the overshoot rollback warm (warm_rollback); they need device fakes this harness lacks and
+    # T1 covers them on the cards. The stubs record that they ran once and that no idle-release hook was attached yet.
+    from models.demos.blackhole.nc95.tt import prefix_cache as PC
+    from models.demos.blackhole.nc95.tt import serving as SV
+
+    monkeypatch.delenv(NV.PREFIX_CACHE_ENV, raising=False)
+    stubbed = []
+    monkeypatch.setattr(SV, "open_kv_staging",
+                        lambda m_, states: stubbed.append(("staging", m_.kv_idle_release)) or {"stub": True})
+    monkeypatch.setattr(SV, "warm_rollback",
+                        lambda m_, states: stubbed.append(("rollback", m_.kv_idle_release)) or 0)
+    m.kv_idle_release = None
     be = NV.NC95DeviceBackend(m, 4, 2, True, seg=SEG)
+    assert be.cache_mode == "on" and isinstance(be.cache, PC.PrefixCache) and len(be.cache.lanes) == 4
+    assert m.kv_idle_release == be._release_idle
+    assert stubbed == [("staging", None), ("rollback", None)], stubbed
     info = be.serving
+    assert info["kv_staging"] == {"stub": True} and info["rollback_warm"] == 0
     rec = info["record"]
     assert be.packed and sorted(be.multi_n) == [2, 3, 4]
     assert {k: len(v["keys"]) for k, v in rec.items()} == {

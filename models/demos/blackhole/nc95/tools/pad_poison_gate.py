@@ -42,11 +42,21 @@ set, written back: no program, no allocation); after the write the lane's ik row
 back (kv_rows) and must be exactly zero (the row mask). The dtypes at the mask multiply are recorded. With --poison
 none and --ref the run must equal the reference (the pad rows reach no real row, no state, no block 0).
 
+Fill coverage (verdict fill_full): the allocator's free blocks are read (GetMemoryView) before the fill and while the
+fill holds everything; what is still free must be only holes below the alignment. The first fill of each kind reads
+every written page back on every card (readback_ok). (The first gate's fixed size ladder left a page-sized hole per
+bank and the last row of each interleaved tensor partly unwritten; pz1 21:32, the planted leak was not reached.)
+
 Planted leak (--leak 2): NC95_GDP_LEAK_TEST=2, gdp_step's reader takes its zero line (the P / z padding rows' source)
-from a fresh DRAM tile that nothing writes: free memory at every replay, so only the DRAM fill puts NaN there. Finite
-garbage in the padding rows does not leak (finite x 0-mask = 0 on the SFPU, k x 0 = 0 on the FPU); NaN does (the SFPU
-0-mask gives NaN, then k^T delta carries it into the state). With --poison nan the gate must report a difference.
---leak 1: the zero line keeps L1 leftovers (whatever the programs before it left: informational).
+from a fixed address of free DRAM (bank 0, the middle of the largest free block when the program is first built:
+gdp_step.leak_addr), which only the fill writes. Every DRAM fill records whether that address was free and filled,
+the first one reads it back (verdict leak_reached). Finite garbage in the padding rows does not leak (finite x 0-mask
+= 0 on the SFPU, k x 0 = 0 on the FPU); NaN does (the SFPU 0-mask gives NaN, then k^T delta carries it into the
+state). With --poison nan the gate must report a MATERIAL difference (tokens, emitted counts, ends or a state digest;
+compare.material). --leak 3: the same from free L1 (circular buffers of the programs before gdp_step, its own
+included, may overwrite it: informational). --leak 1: the zero line keeps L1 leftovers (informational).
+
+The comparison reads this run's result through JSON first, as the reference was read (a tuple is a list there).
 
 Exit 0 when every part ran and (with --ref) the run equals the reference; 3 otherwise.
 """
@@ -66,14 +76,82 @@ from models.demos.blackhole.nc95.tools import n52_target_ref as RF
 from models.demos.blackhole.nc95.tools.common import load_avg
 
 POISON = {"none": None, "nan": float("nan"), "inf": float("inf"), "big": 3.0e38}
-# (rows, columns) of the bf16 tile tensors that fill free memory, largest first (DRAM: 256 MB .. 64 KB per tensor per
-# card; L1: 4 MB .. one 2 KB tile, interleaved over the banks)
-LADDER = {"DRAM": [(32768, 4096), (4096, 4096), (512, 4096), (64, 4096), (32, 1024)],
-          "L1": [(2048, 1024), (256, 1024), (32, 1024), (32, 128), (32, 32)]}
+# the fill: bf16 ROW_MAJOR tensors of nb * k rows of one page each (nb = the allocator's bank count), so every bank gets
+# exactly k pages and no bank's share of an allocation stays unwritten; pages of PAGE bytes while the largest free
+# block per bank holds one, then smaller powers of two down to the alignment (the holes a page cannot use)
+PAGE = 2048
+ALIGN = {"DRAM": 64, "L1": 16}
+# what a caught leak must change: tokens (gen / raw), emitted counts, ends, or any state digest
+MATERIAL = ("gen", "raw", "emitted_per_step", "end")
 FOLLOW_TAILS = {"own1": 1, "copy": 5, "lane": 16, "host": 7}
 
 
 # --------------------------------------------------------------------------------------------- poison
+
+
+def next_alloc(big: int, align: int) -> tuple[int, int] | None:
+    """the next fill allocation for a largest free block of `big` bytes per bank: (pages per bank k, page bytes); None
+    when no aligned page fits"""
+    if big >= PAGE:
+        return 1 << ((big // PAGE).bit_length() - 1), PAGE
+    if big < align:
+        return None
+    return 1, 1 << (big.bit_length() - 1)
+
+
+def fill_free(dev, kind: str, value, check: bool = False) -> dict:
+    """every free byte of `kind` <- value: allocate (next_alloc) until no page fits, write, (check: read every page
+    back), measure what the allocator still calls free while all is held, free all. dev: free_blocks(kind) ->
+    [(address, bytes per bank)], banks(kind), alloc_rm(kind, rows, page_bytes) -> handle | None (with .addr, .per_bank),
+    write(t, value), sync(), readback_ok(t, value) -> bool, free(t), leak(kind) -> address | None"""
+    before = dev.free_blocks(kind)
+    free0 = sum(n for _, n in before)
+    nb, held, written, tries = dev.banks(kind), [], 0, 0
+    leak = dev.leak(kind)
+    out = {"kind": kind, "banks": nb, "free_mb_per_bank": round(free0 / 2**20, 4)}
+    try:
+        while True:
+            blocks = dev.free_blocks(kind)
+            big = max((n for _, n in blocks), default=0)
+            nxt = next_alloc(big, ALIGN[kind])
+            if nxt is None:
+                break
+            k, page = nxt
+            t = dev.alloc_rm(kind, nb * k, page)
+            while t is None and k > 1:  # (a block the allocator would not hand out at this size: halve)
+                k //= 2
+                t = dev.alloc_rm(kind, nb * k, page)
+            if t is None:
+                tries += 1
+                if tries > 4:
+                    out["stuck"] = {"big": big, "page": page}
+                    break
+                continue
+            dev.write(t, value)
+            held.append(t)
+            written += k * page
+        dev.sync()
+        after = dev.free_blocks(kind)
+        resid = sum(n for _, n in after)
+        unfilled = sum(n for _, n in after if n >= ALIGN[kind])
+        out.update(written_mb_per_bank=round(written / 2**20, 4), residual_bytes_per_bank=resid, unfilled_bytes=unfilled,
+                   covered=1.0 if free0 == 0 else round(1 - resid / free0, 9), allocations=len(held),
+                   holes=[{"addr": a, "bytes": n, "why": f"< {ALIGN[kind]} B alignment" if n < ALIGN[kind] else "not filled"}
+                          for a, n in after][:16])
+        if check:
+            out["readback_ok"] = all(dev.readback_ok(t, value) for t in held)
+        if leak is not None:
+            cov = [t for t in held if t.addr <= leak < t.addr + t.per_bank]
+            free_before = any(a <= leak and leak + PAGE <= a + n for a, n in before)
+            out["leak"] = {"addr": leak, "free_before_fill": free_before, "covered": bool(cov)}
+            if not free_before and hasattr(dev, "used_blocks"):
+                out["leak"]["owner"] = [(a, n) for a, n in dev.used_blocks(kind) if a <= leak < a + n][:2]
+            if check and cov:
+                out["leak"]["readback_ok"] = dev.readback_ok(cov[0], value)
+    finally:
+        for t in held:
+            dev.free(t)
+    return out
 
 
 class Poisoner:
@@ -81,7 +159,9 @@ class Poisoner:
 
     def __init__(self, dev, value, *, dram_every: int = 16, scratch: bool = True):
         self.dev, self.value, self.dram_every, self.scratch = dev, value, int(dram_every), scratch
-        self.stats = {"calls": {}, "l1_mb": 0.0, "dram_mb": 0.0, "pool_blocks": 0, "scratch_lanes": 0, "s": 0.0}
+        self.stats = {"calls": {}, "l1_mb": 0.0, "dram_mb": 0.0, "pool_blocks": 0, "scratch_lanes": 0, "s": 0.0,
+                      "coverage": {}, "coverage_min": {}, "unfilled_max": {},
+                      "leak_fills": []}
         self.steps = 0
 
     @property
@@ -89,22 +169,18 @@ class Poisoner:
         return self.value is not None
 
     def fill(self, kind: str) -> float:
-        """free `kind` memory (L1 / DRAM) <- value; returns MB written per card"""
-        held, mb = [], 0.0
-        try:
-            for shape in LADDER[kind]:
-                while True:
-                    t = self.dev.alloc(kind, shape)
-                    if t is None:
-                        break
-                    self.dev.write(t, shape, self.value)
-                    held.append(t)
-                    mb += shape[0] * shape[1] * 2 / 2**20
-            self.dev.sync()
-        finally:
-            for t in held:
-                self.dev.free(t)
-        return mb
+        """free `kind` memory (L1 / DRAM) <- value (fill_free); returns MB written per bank. The first fill of each
+        kind reads every written page back (both cards) and records coverage + the planted leak's address."""
+        first = kind not in self.stats["coverage"]
+        r = fill_free(self.dev, kind, self.value, check=first)
+        if first:
+            self.stats["coverage"][kind] = r
+        cov = self.stats["coverage_min"].get(kind)
+        self.stats["coverage_min"][kind] = r["covered"] if cov is None else min(cov, r["covered"])
+        self.stats["unfilled_max"][kind] = max(self.stats["unfilled_max"].get(kind, 0), r["unfilled_bytes"])
+        if r.get("leak") is not None:
+            self.stats["leak_fills"].append(r["leak"])
+        return r["written_mb_per_bank"]
 
     def before(self, kind: str, lane: int | None = None, first_chunk: bool = False):
         """kind: chunk / step / join_leave"""
@@ -148,22 +224,62 @@ class Device:
                                              mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
         return self.host[key]
 
-    def alloc(self, kind, shape):
+    def _bt(self, kind):
+        return self.ttnn.BufferType.DRAM if kind == "DRAM" else self.ttnn.BufferType.L1
+
+    def free_blocks(self, kind) -> list:
+        from models.demos.blackhole.nc95.tt.fused import gdp_step
+
+        return gdp_step.free_blocks(self.mesh, self._bt(kind))
+
+    def used_blocks(self, kind) -> list:
+        v = self.ttnn.get_memory_view(self.mesh, self._bt(kind))
+        return sorted((int(b["address"]), int(b["size"])) for b in v.block_table if b.get("allocated") == "yes")
+
+    def banks(self, kind) -> int:
+        return int(self.ttnn.get_memory_view(self.mesh, self._bt(kind)).num_banks)
+
+    def leak(self, kind):
+        """the planted leak's TABLE address in this kind of memory, if a leak build chose one (gdp_step.LEAK_ADDR)"""
+        from models.demos.blackhole.nc95.tt.fused import gdp_step
+
+        a = gdp_step.LEAK_ADDR.get("2" if kind == "DRAM" else "3")
+        return None if a is None else a - gdp_step.table_offset(self.mesh, self._bt(kind))
+
+    def alloc_rm(self, kind, rows, page):
         ttnn = self.ttnn
         try:
-            return ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, *shape]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
-                                                  self.cfg[kind])
-        except Exception:  # noqa: BLE001 (out of memory for this size: the ladder's next)
+            t = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rows, page // 2]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT,
+                                               self.mesh, self.cfg[kind])
+        except Exception:  # noqa: BLE001 (does not fit: the caller halves)
             return None
+        nb = self.banks(kind)
+        h = type("Fill", (), {})()
+        from models.demos.blackhole.nc95.tt.fused import gdp_step
 
-    def write(self, t, shape, value):
-        self.ttnn.copy_host_to_device_tensor(self._host(shape, value), t)
+        h.t, h.shape, h.per_bank = t, (rows, page // 2), -(-rows // nb) * page
+        h.addr = int(t.buffer_address()) - gdp_step.table_offset(self.mesh, self._bt(kind))  # (table address)
+        return h
+
+    def write(self, h, value):
+        self.ttnn.copy_host_to_device_tensor(self._host(h.shape, value, rm=True), h.t)
+
+    def readback_ok(self, h, value) -> bool:
+        """every element of the held fill tensor equals value (bitwise), on every card"""
+        import torch
+
+        want = torch.tensor(value, dtype=torch.bfloat16).view(torch.int16)
+        for x in self.ttnn.get_device_tensors(h.t):
+            y = self.ttnn.to_torch(x).contiguous().view(torch.int16)
+            if not bool((y == want).all()):
+                return False
+        return True
 
     def sync(self):
         self.ttnn.synchronize_device(self.mesh)
 
-    def free(self, t):
-        self.ttnn.deallocate(t)
+    def free(self, h):
+        self.ttnn.deallocate(h.t)
 
     def poison_pool(self, value) -> int:
         """the shared pool's free blocks and the null block <- value, every DSA state; returns blocks written"""
@@ -524,10 +640,12 @@ def compare(ref: dict, out: dict) -> dict:
         elif x != y:
             diff.append(path)
 
+    out = json.loads(json.dumps({k: out.get(k) for k in ("result", "digests")}, default=str))  # as the ref was read
     for key in ("result", "digests"):  # the parts this run has (a --parts subset compares that subset)
         mine = out.get(key) or {}
         walk({k: (ref.get(key) or {}).get(k) for k in mine}, mine, key)
-    return {"same": not diff, "n": len(diff), "diff": diff[:40]}
+    material = [d for d in diff if d.startswith("digests") or any(f"/{k}" in d for k in MATERIAL)]
+    return {"same": not diff, "n": len(diff), "diff": diff[:40], "material": material[:40], "n_material": len(material)}
 
 
 def main(argv=None) -> int:
@@ -536,9 +654,9 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--poison", choices=list(POISON), default="nan")
     ap.add_argument("--ref", help="the --poison none run's json: compare against it")
-    ap.add_argument("--leak", choices=["0", "1", "2"], default="0",
-                    help="planted leak NC95_GDP_LEAK_TEST: 2 = gdp_step's zero line from a fresh DRAM tile nothing "
-                         "writes (the gate must fail with poison on), 1 = from L1 leftovers")
+    ap.add_argument("--leak", choices=["0", "1", "2", "3"], default="0",
+                    help="planted leak NC95_GDP_LEAK_TEST: 2 / 3 = gdp_step's zero line from a fixed free DRAM / L1 "
+                         "address only the fill reaches (the gate must fail with poison on), 1 = from L1 leftovers")
     ap.add_argument("--dram-every", type=int, default=16, help="decode steps between DRAM + pool fills (0: never)")
     ap.add_argument("--no-scratch", action="store_true", help="do not poison stale verify scratch (snap / hist)")
     ap.add_argument("--no-kv-digest", action="store_true")
@@ -643,6 +761,16 @@ def main(argv=None) -> int:
         nb = out["null_block"]
         out["verdict"]["null_zero"] = ("open" in nb and all(p in nb for p in a.parts)
                                        and all(not r["bad"] and r["checked"] > 0 for r in nb.values()))
+    if pz is not None and pz.on:  # the fill reached every free byte (all but sub-alignment holes) and read back
+        st = pz.stats
+        out["verdict"]["fill_full"] = (set(st["coverage"]) == {"DRAM", "L1"}
+                                       and all(c.get("readback_ok") for c in st["coverage"].values())
+                                       and all(v == 0 for v in st["unfilled_max"].values()))
+    if a.leak in ("2", "3"):  # the planted leak's address was free and filled at every fill of its kind, and read back
+        lf = pz.stats["leak_fills"] if pz is not None else []
+        first = (pz.stats["coverage"].get("DRAM" if a.leak == "2" else "L1") or {}).get("leak") or {} if pz else {}
+        out["verdict"]["leak_reached"] = bool(lf) and all(x["free_before_fill"] and x["covered"] for x in lf) \
+            and bool(first.get("readback_ok"))
     if a.pad_nan:
         ps = out.get("pad_plant") or {}
         out["verdict"]["pad_rows_zero"] = bool(ps.get("passes")) and not ps.get("bad") and not ps.get("unpaged")

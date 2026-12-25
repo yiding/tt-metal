@@ -194,9 +194,10 @@ void kernel_main() {
     const uint32_t zero_l1 = CircularBuffer(cb_zero).get_write_ptr();
 #ifndef GDP_LEAK_TEST
     fill_words(zero_l1, 2 * bf16_face_bytes / 4, 0);
-#elif GDP_LEAK_TEST == 2
-    {  // check build (NC95_GDP_LEAK_TEST=2): the zero line read from a fresh DRAM tile nothing writes (a planted leak)
-        const InterleavedAddrGen<true> LZ = {.bank_base_address = get_arg_val<uint32_t>(a), .page_size = bf16_tile_bytes};
+#elif GDP_LEAK_TEST == 2 || GDP_LEAK_TEST == 3
+    {  // check build (NC95_GDP_LEAK_TEST=2 / 3): the zero line read from free DRAM / L1 (bank 0 at a fixed address that
+       // nothing allocates; only a fill reaches it): a planted leak
+        const InterleavedAddrGen<GDP_LEAK_TEST == 2> LZ = {.bank_base_address = get_arg_val<uint32_t>(a), .page_size = bf16_tile_bytes};
         noc_async_read(LZ.get_noc_addr(0), zero_l1, 2 * bf16_face_bytes);
         noc_async_read_barrier();
     }

@@ -42,6 +42,64 @@ DVS = int(os.environ.get("NC95_GDP_DVS", "2"))
 WIN_PAD_ZERO = True
 
 
+# padding audit check builds only (NC95_GDP_LEAK_TEST): the address the planted leak reads its zero line from, chosen
+# once per buffer type at the first build and fixed (every call and every trace recording reads the same address):
+# the middle of the largest free block of DRAM (2) or L1 (3), bank 0: tensors take DRAM bottom-up, program binaries
+# top-down (the top page was taken by the leak build's own binary on the simulator, leaksim 21:55), L1 buffers
+# top-down and circular buffers from the bottom. Nothing is allocated there: it is free memory, which only a fill
+# reaches (the gate records, per fill, that it was free and filled).
+LEAK_ADDR = {}
+
+
+_OFFSET = {}
+
+
+def table_offset(mesh, buffer_type) -> int:
+    """get_memory_view's block table lists bank-relative addresses, Tensor.buffer_address() absolute ones: the offset,
+    from one scratch tile's new table block (as tt/residency.table_offset; the scratch is freed again)"""
+    key = (id(mesh), str(buffer_type))
+    if key not in _OFFSET:
+        def used():
+            v = ttnn.get_memory_view(mesh, buffer_type)
+            return {(int(b["address"]), int(b["size"])) for b in v.block_table if b.get("allocated") == "yes"}
+
+        mc = ttnn.DRAM_MEMORY_CONFIG if buffer_type == ttnn.BufferType.DRAM else ttnn.L1_MEMORY_CONFIG
+        before = used()
+        t = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, mc)
+        new = sorted(used() - before)
+        addr = int(ttnn.get_device_tensors(t)[0].buffer_address())
+        ttnn.deallocate(t)
+        if len(new) != 1:
+            raise RuntimeError(f"gdp_step: table offset: {len(new)} new blocks for one scratch tile")
+        _OFFSET[key] = addr - new[0][0]
+    return _OFFSET[key]
+
+
+def free_blocks(mesh, buffer_type) -> list:
+    """the allocator's free blocks [(address, size)] (bytes per bank; TABLE addresses, see table_offset) of one buffer
+    type, ascending"""
+    v = ttnn.get_memory_view(mesh, buffer_type)
+    out = [(int(b["address"]), int(b["size"])) for b in v.block_table if b.get("allocated") == "no"]
+    return sorted(out)
+
+
+def leak_addr(mesh, mode: str) -> int:
+    """the planted leak's fixed absolute address (see LEAK_ADDR; the table address + table_offset)"""
+    if mode not in LEAK_ADDR:
+        page = 2048
+        bt = ttnn.BufferType.DRAM if mode == "2" else ttnn.BufferType.L1
+        a, n = max(free_blocks(mesh, bt), key=lambda b: b[1])
+        addr = (a + n // 2) // page * page
+        assert addr >= a and addr + page <= a + n, (mode, a, n, addr)
+        bt = ttnn.BufferType.DRAM if mode == "2" else ttnn.BufferType.L1
+        off = table_offset(mesh, bt)
+        assert any(b <= addr and addr + page <= b + m for b, m in free_blocks(mesh, bt))
+        LEAK_ADDR[mode] = addr + off
+        print(f"nc95 gdp_step: planted leak {mode} reads {'DRAM' if mode == '2' else 'L1'} bank 0 at {addr + off:#x}"
+              f" (table {addr:#x}, offset {off:#x}; free block {a:#x} + {n})", flush=True)
+    return LEAK_ADDR[mode]
+
+
 def pad_defines() -> list:
     return [("GDP_WIN_PAD_ZERO", "1")] if WIN_PAD_ZERO else []
 
@@ -206,13 +264,13 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
     if os.environ.get("NC95_GDP_POISON_GALL") == "1":  # N44 check build only: the gate tiles no core reads -> NaN
         defines.append(("GDP_POISON_GALL", "1"))
     leak = os.environ.get("NC95_GDP_LEAK_TEST", "0")  # padding audit check builds only: a planted leak (reader.cpp)
-    leak_buf = None
-    if leak in ("1", "2"):  # 1: the zero line keeps L1 leftovers; 2: it is read from a fresh DRAM tile nothing writes
+    leak_at = None
+    if leak in ("1", "2", "3"):  # 1: the zero line keeps L1 leftovers; 2 / 3: read from free DRAM / L1 (leak_addr)
         defines.append(("GDP_LEAK_TEST", leak))
-        if leak == "2":
-            leak_buf = fp.allocate([1, 1, 32, 32], BF16, ttnn.TILE_LAYOUT, mesh)
+        if leak in ("2", "3"):
+            leak_at = leak_addr(mesh, leak)
     elif leak != "0":
-        raise ValueError(f"NC95_GDP_LEAK_TEST={leak!r}: 0, 1 or 2")
+        raise ValueError(f"NC95_GDP_LEAK_TEST={leak!r}: 0, 1, 2 or 3")
     split = qk_split() and dvs == 2  # N47
     if split:
         defines.append(("GDP_QK_SPLIT", "1"))
@@ -234,7 +292,7 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
 
     reader = fp.reader_kernel(READER, crs, r_cta,
                               [(c, [*r_addr(l), h, *cols(h), l * rows, d, *fold_rt(l, h, d),
-                                    *([leak_buf.buffer_address()] if leak_buf is not None else [])])
+                                    *([leak_at] if leak_at is not None else [])])
                                for (l, h, d), c in zip(lhd, cores)],
                               defines)
     writer = fp.writer_kernel(

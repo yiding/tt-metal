@@ -97,7 +97,7 @@ class FT:
 
 
 def _ft(rows, w):
-    return FT([torch.full((1, 1, rows, w), -7, dtype=torch.int16) for _ in range(CARDS)])
+    return FT([torch.full((1, 1, rows, w), -7, dtype=torch.int32) for _ in range(CARDS)])
 
 
 @pytest.fixture
@@ -160,7 +160,7 @@ def test_verify_refuses_a_chunk_past_the_gathered_source(fakes):
     compare (the src slices of a save)"""
     T = _transfers(fakes, 1)
     pair = T.staging.pairs[0]
-    src = {nm: [[torch.zeros(1, 1, 64, W, dtype=torch.int16)] * CARDS] for nm in ("kv", "ik")}
+    src = {nm: [[torch.zeros(1, 1, 64, W, dtype=torch.int32)] * CARDS] for nm in ("kv", "ik")}
     for x in (pair.kv, pair.ik):
         for c in x.cards:
             c.zero_()
@@ -195,7 +195,7 @@ class StrictOps(PooledOps):
             if n <= lo:
                 continue
             idx = torch.tensor([self.pool.row(lane, g) for g in range(lo, n)], dtype=torch.long)
-            val = torch.tensor([-1 if t is None else int(t) for t in seq[lo:n]], dtype=torch.int16)
+            val = torch.tensor([-1 if t is None else int(t) for t in seq[lo:n]], dtype=torch.int32)
             for t in (self.kvp[j], self.ik[j]):
                 for x in t.cards:
                     x[0, 0, idx, :] = val[:, None]
@@ -431,4 +431,94 @@ def test_the_served_sequence_reads_only_held_rows(fakes):
     assert d.mode == "host"
     assert ops.pool.stats["idle_release"] >= 3 and ops.pool.stats["dry"] == 0
     assert all(r["ok"] for r in ops.T.verify) and {r["what"] for r in ops.T.verify} >= {"save", "restore"}
+    ops.pool.check()
+
+
+# ---------------------------------------------------------------------------------- 3 and 4 streams (S3)
+
+
+@pytest.mark.parametrize("lanes", [3, 4])
+def test_streams_decoding_together_take_an_idle_lane_and_read_only_held_rows(fakes, lanes):
+    """S3 (3-4 streams on one pool, scaled): lane 0 ends a long chat (idle); the other lanes prefill and then decode
+    together, one spec step each in turn, until their growth takes lane 0's blocks during a decode step (A to the
+    host, VERIFY on). A ends while the others still decode; A's follow-up restores from the host on lane 0 (taking
+    another idle lane's blocks), then continues its own lane. Every save / restore checked against the history,
+    every live lane's rows read back (replica) after each round."""
+    room = 2048
+    ops, cache = _strict(fakes, lanes=lanes, nblocks=1 + 64, room=room)  # 4,096 rows for all streams
+    toks = _toks(12000, 93 + lanes)
+    A = toks[:1500]
+    cache.prefill(0, A, mtp=True)
+    ga = [ops.st[0]["pending"]]
+    v = ops.decode(0, [5000, 5001, 5002])
+    ga += [5000, 5001, 5002]
+    cache.end_turn(0, ga, ga, v)
+    ops.pool.set_idle(0)
+    em_a = ga
+    others = list(range(1, lanes))
+    gens = {}
+    for l in others:
+        cache.prefill(l, toks[2000 * l: 2000 * l + 700], mtp=True)
+        gens[l] = [ops.st[l]["pending"]]
+    rounds = 0
+    while not ops.released:
+        for l in others:
+            p = ops.st[l]["pos"]
+            v = ops.decode(l, [6000 + (p + i) % 900 for i in range(K + 1)])
+            gens[l] += [6000 + (p + i) % 900 for i in range(K + 1)]
+            gens[l + 100] = v
+        for l in others:
+            _replica(ops, l, _live(ops, l), f"round {rounds}")
+        rounds += 1
+        assert rounds < 400
+    assert ops.released[0][0] == 0 and cache.lanes[0] is None and 0 not in ops.pool.lanes
+    assert all(l not in ops.pool.idle for l in others)  # the decoding lanes are never taken
+    for l in others[1:]:  # all but one stream end: their lanes go idle (history kept)
+        cache.end_turn(l, gens[l], gens[l], gens[l + 100])
+        ops.pool.set_idle(l)
+    a2 = A + em_a + toks[11000:11030]
+    _, _, d = cache.prefill(0, a2, mtp=True)
+    assert (d.mode, d.start) == ("host", len(A) + len(em_a) - 1)
+    _replica(ops, 0, _live(ops, 0), "A2 from the host")
+    g2 = [ops.st[0]["pending"]]
+    v = ops.decode(0, [7000, 7001, 7002])
+    g2 += [7000, 7001, 7002]
+    cache.end_turn(0, g2, g2, v)
+    ops.pool.set_idle(0)
+    ops.pool.set_busy(0)
+    _, _, d = cache.prefill(0, a2 + g2 + toks[11100:11110], mtp=True)
+    assert d.mode == "own"
+    l = others[0]  # the stream still decoding kept its rows throughout
+    _replica(ops, l, _live(ops, l), "still decoding")
+    assert ops.pool.stats["dry"] == 0 and all(r["ok"] for r in ops.T.verify)
+    assert {r["what"] for r in ops.T.verify} >= {"save", "restore"}
+    ops.pool.check()
+
+
+@pytest.mark.parametrize("lanes", [3, 4])
+def test_a_lane_moved_to_a_free_slot_reads_and_saves_its_rows_through_the_new_row(fakes, lanes):
+    """S3 packed slots at the pool and row-path level: the stream in the last slot moves to the slot a finished stream
+    left (SharedBlockPool.move); its rows are read and saved (VERIFY on) through the new table row, the old row holds
+    nothing, and a read through the old row is refused. (The prefix cache's lane records do not move yet: the S3b
+    host part relabels them; a cache-level move test comes with it.)"""
+    ops, cache = _strict(fakes, lanes=lanes, nblocks=1 + 64, room=2048)
+    toks = _toks(9000, 31 + lanes)
+    for l in range(lanes):
+        cache.prefill(l, toks[1000 * l: 1000 * l + 300 + 50 * l], mtp=True)
+        _step(ops, l)
+    src, dst = lanes - 1, 1
+    hist = list(ops.st[src]["kv"])
+    live = _live(ops, src)
+    cache.forget(dst)
+    ops.reset(dst)  # the stream in slot 1 ended (its blocks back)
+    assert dst not in ops.pool.lanes
+    ops.pool.move(src, dst)
+    ops.st[dst], ops.st[src] = ops.st[src], ops.st[dst]
+    assert ops.rows_of(dst, live, "moved")[: len(hist[:live])] == [int(t) for t in hist[:live]]
+    with pytest.raises(ValueError, match=f"lane {src}, which holds 0 blocks"):
+        ops.rows_of(src, 1, "old row")
+    img = ops.T.save_kv(ops.states[dst], live)  # the spill path through the new row, VERIFY on
+    assert all(r["ok"] for r in ops.T.verify)
+    assert img.tensors.chunks[0][0][0, 0, :min(C, live), 0].tolist() == [int(t) for t in hist[:min(C, live)]]
+    ops.grow(dst, live + S.spec_rows_ahead(K))  # the moved stream goes on growing in its new slot
     ops.pool.check()

@@ -144,9 +144,10 @@ def steps(be, seqs: dict, n: int, eos: int) -> int:
     return n
 
 
-def prefill(be, lane, tokens, cold=False):
-    """the server's prefill of a whole prompt on `lane` (chunks of seg rows, then the final pass); cold: the cache's
-    copy mode off for this prefill (nothing else reachable: the branch prefills cold)"""
+def prefill(be, lane, tokens, cold=False, chunked=True):
+    """the server's prefill of a whole prompt on `lane` (chunks of seg rows, then the final pass; chunked False: one
+    call, as the pool-off server prefills whole prompts); cold: the cache's copy mode off for this prefill (nothing
+    else reachable: the branch prefills cold)"""
     from models.demos.blackhole.nc95.tt.sampling import GREEDY
 
     c = be.cache
@@ -156,7 +157,7 @@ def prefill(be, lane, tokens, cold=False):
     try:
         P, seg = len(tokens), be.seg
         stop = seg
-        while stop < P:
+        while chunked and stop < P:
             be.prefill_chunk(lane, tokens, stop)
             stop += seg
         t0, _, nxt = be.prefill(lane, tokens, GREEDY, True, False)
@@ -170,15 +171,16 @@ def prefill(be, lane, tokens, cold=False):
 
 
 def run_arm(be, m, a, arm, S, B) -> dict:
+    ch = not getattr(a, "no_pool", False)
     from models.demos.blackhole.nc95.tools.common import EOS
 
     clean(be, m, range(a.lanes))
     t0 = time.time()
-    src = prefill(be, 0, S)
+    src = prefill(be, 0, S, chunked=ch)
     steps(be, {0: src}, a.before, EOS)
     br = None
     if arm in ("copy", "cold"):
-        br = prefill(be, 1, B, cold=arm == "cold")
+        br = prefill(be, 1, B, cold=arm == "cold", chunked=ch)
         steps(be, {0: src, 1: br}, a.after, EOS)
     else:
         steps(be, {0: src}, a.after, EOS)

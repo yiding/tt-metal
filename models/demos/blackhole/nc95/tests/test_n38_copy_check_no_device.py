@@ -96,6 +96,9 @@ def test_cold_branch_turns_copy_mode_off_for_that_prefill_only():
     be3 = _Be()
     CC.prefill(be3, 0, list(range(8392)))
     assert be3.seen == [("chunk", 8192, True), ("final", 8392, True)]
+    be4 = _Be()
+    CC.prefill(be4, 0, list(range(8392)), chunked=False)  # --no-pool: one call, as the pool-off server
+    assert be4.seen == [("final", 8392, True)]
 
 
 def test_the_drafter_row_may_differ_only_when_rewritten():

@@ -34,7 +34,9 @@ def _call(RS, form, rows=3):
 def _fakes(monkeypatch, got):
     RS = _resid_fakes(monkeypatch, got)
     monkeypatch.setattr(RS.fp, "semaphore_descriptor", lambda i, crs, initial=0: ("sem", i, initial))
-    monkeypatch.setattr(RS, "rect_cores", lambda mesh, n: (RECT_CORES[:n], (1, 2, 9, 5)))
+    monkeypatch.setattr(RS, "rect_cores", lambda mesh, n, at=(0, 0): (RECT_CORES[:n], (1, 2, 9, 5)))
+    monkeypatch.setattr(RS, "RECT", False)
+    monkeypatch.setattr(RS, "RECT_AT", (0, 0))
     for k in ("ZONES", "T1", "C3"):
         monkeypatch.setattr(RS, k, False)
     return RS
@@ -112,6 +114,31 @@ def test_rect_cores_widest_rectangle_and_checks(monkeypatch):
     monkeypatch.setattr(RS, "noc_coords", lambda m: bad)
     with pytest.raises(AssertionError, match="holds other cores"):
         RS.rect_cores(mesh, 32)
+
+
+def test_rect_cores_origin(monkeypatch):
+    from models.demos.blackhole.nc95.tt.fused import resid as RS
+
+    mesh = _Mesh(13, 10)
+    monkeypatch.setattr(RS, "noc_coords", lambda m: _noc(13, 10, gap_after=20))
+    for at, (x0, y0) in (((0, 0), (0, 0)), ((-1, 0), (5, 0)), ((0, -1), (0, 6)), ((-1, -1), (5, 6)), ((2, 3), (2, 3))):
+        cs, rect = RS.rect_cores(mesh, 32, at)
+        assert [(c.x, c.y) for c in cs] == [(x0 + x, y0 + y) for y in range(4) for x in range(8)], at
+        assert rect == (x0 + 1, y0 + 2, x0 + 8, y0 + 5)
+    with pytest.raises(AssertionError, match="leaves the"):
+        RS.rect_cores(mesh, 32, (6, 0))
+
+
+def test_rect_without_c3_moves_only_the_cores(monkeypatch):
+    got = {}
+    RS = _fakes(monkeypatch, got)
+    _call(RS, "w2")
+    (r0, w0, c0), cbs0, sems0 = got["desc"]
+    monkeypatch.setattr(RS, "RECT", True)
+    _call(RS, "w2")
+    (r, w, c), cbs, sems = got["desc"]
+    assert [c_ for c_, _ in w[3]] == RECT_CORES[: len(w[3])] and w[4] == w0[4] and sems == sems0 and cbs == cbs0
+    assert [a for _, a in w[3]][0][:7] == [a for _, a in w0[3]][0][:7] and len(w[3][0][1]) == len(w0[3][0][1])
 
 
 def test_c3_writer_uses_no_path_reserving_multicast():

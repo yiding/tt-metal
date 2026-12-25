@@ -39,6 +39,11 @@ ZONES = os.environ.get("NC95_RESID_ZONES", "0") == "1"
 # kernels/writer.cpp). (T2, stateful row-part reads, was dropped: no gain at 1-3 rows, +0.7..1.9 us at 12.)
 T1 = os.environ.get("NC95_RESID_T1", "1") == "1"
 C3 = os.environ.get("NC95_RESID_C3", "1") == "1"
+# RB1 placement study (bench knobs, defaults = today's program): RECT_AT the rectangle's logical origin "x,y" (a negative
+# value: flush with the far edge, -1 = right / bottom); RECT puts a program WITHOUT C3 on the same rectangle cores
+# (to separate the placement from the exchange)
+RECT_AT = tuple(int(v) for v in os.environ.get("NC95_RESID_RECT_AT", "0,0").split(","))
+RECT = os.environ.get("NC95_RESID_RECT", "0") == "1"
 _NOC = {}
 
 
@@ -79,7 +84,7 @@ def cores_for(mesh, n):
     return [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
 
 
-def rect_cores(mesh, n):
+def rect_cores(mesh, n, at=(0, 0)):
     """C3: n cores on a logical rectangle w x h (the widest w <= grid.x dividing n with h <= grid.y), row-major, and
     the multicast rectangle (NoC 0 numbers x0, y0, x1, y1). Every grid Tensix inside that NoC rectangle must be one of
     the n cores (non-Tensix columns inside it are masked by firmware on BH), and both NoCs must use the same numbers."""
@@ -87,7 +92,11 @@ def rect_cores(mesh, n):
     gx, gy = int(grid.x), int(grid.y)
     w = next((w for w in range(min(gx, n), 0, -1) if n % w == 0 and n // w <= gy), None)
     assert w is not None, f"resid C3: no rectangle of {n} cores in the {gx} x {gy} grid"
-    cs = [ttnn.CoreCoord(x, y) for y in range(n // w) for x in range(w)]
+    h = n // w
+    x0 = at[0] if at[0] >= 0 else gx - w
+    y0 = at[1] if at[1] >= 0 else gy - h
+    assert 0 <= x0 and x0 + w <= gx and 0 <= y0 and y0 + h <= gy, f"resid C3: {w} x {h} at {at} leaves the {gx} x {gy} grid"
+    cs = [ttnn.CoreCoord(x0 + x, y0 + y) for y in range(h) for x in range(w)]
     noc = noc_coords(mesh)
     assert all(noc[(c.x, c.y)][:2] == noc[(c.x, c.y)][2:] for c in cs), "resid C3: NoC 0 and NoC 1 numbers differ"
     xs = [noc[(c.x, c.y)][0] for c in cs]
@@ -174,8 +183,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     write = y is not None
     nr = len(reads)
     assert write or nr > 0 and nr <= 2
-    if C3:
-        cs, rect = rect_cores(mesh, N)
+    if C3 or RECT:
+        cs, rect = rect_cores(mesh, N, RECT_AT)
     else:
         cs = cores_for(mesh, N)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])

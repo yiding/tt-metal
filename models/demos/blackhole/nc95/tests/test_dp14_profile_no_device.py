@@ -252,6 +252,23 @@ def test_reconcile_with_the_time_output(tmp_path, monkeypatch):
     assert v["unexplained_ms"] == pytest.approx(13.2 - res[0]["span_ms"], abs=1e-3)
 
 
+def test_solo_points_run_one_stream_alone(tmp_path, monkeypatch):
+    """DS3: solo:N (named only) releases every lane, then loads CTX_IDS[N - 1] alone into lane 0; after the others"""
+    box = []
+    _install(monkeypatch, box)
+    rc, r = _run(tmp_path, "time", ["--points", "solo:4", "ctx:2", "solo:2", "solo:3"])
+    assert rc == 0 and r["error"] is None
+    assert [p["point"] for p in r["points"]] == ["ctx:2", "solo:2", "solo:3", "solo:4"]
+    assert [p["ids"] for p in r["points"]] == [["t8k", "t32k"], ["t32k"], ["t120k"], ["t250k"]]
+    assert all(p["n"] == 1 for p in r["points"][1:])
+    be = box[0]
+    assert [c for c in be.calls if c[0] == "release"] == [("release", 1), ("release", 0), ("release", 0), ("release", 0)]
+    assert [c[2] for c in be.calls if c[0] == "prefill"] == [9, 20, 20, 33, 41]
+    assert DP.plan_points(["solo:3"]) == [("solo", 3)]
+    with pytest.raises(ValueError):
+        DP.plan_points(["solo:1"])
+
+
 def test_arguments_are_checked():
     with pytest.raises(SystemExit):
         DP.main(["--mode", "time", "--prompts", "x", "--out", "y", "--points", "near8k:2"])  # no --near-prompts

@@ -12,6 +12,8 @@ Points (one open, in this order; --points picks a subset):
   near8k:2..4  the same live counts with every stream near 8k: lanes 1..3 released after ctx:4 and loaded with the
                other three documents cut to ~8k (--near-prompts; lane 0 keeps decoding t8k), so the context cost
                separates from the stream count
+  solo:2..4    (DS3, named with --points only; after the others) one stream alone: every lane released, then t32k /
+               t120k / t250k loaded into lane 0 (the B=1 step at a long context)
 A prompt loads whole before its point (its chunks back to back, no decode between them: the decode profile, not the
 chunked-prefill schedule). Each point: --warm steps (the expert cache settles on the new mix), then the measured steps.
 
@@ -53,6 +55,8 @@ from models.demos.blackhole.nc95.tools.common import load_avg
 CTX_IDS = ("t8k", "t32k", "t120k", "t250k")
 NEAR_IDS = ("n8_t32k", "n8_t120k", "n8_t250k")
 POINTS = ("ctx:1", "ctx:2", "ctx:3", "ctx:4", "near8k:2", "near8k:3", "near8k:4")
+# DS3: one stream alone at a long context (named only: not in the default set); solo:N = CTX_IDS[N - 1] alone
+SOLO = ("solo:2", "solo:3", "solo:4")
 SUPPORT_ENV = "TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT"
 DEFAULT_SUPPORT = 1000  # tt-metal's default (profiler_state_manager.cpp)
 PROFILER_BYTES_PER_PROGRAM = 48  # 2 uint32 x (2 program-id + 4 guaranteed markers) per RISC
@@ -258,10 +262,10 @@ class Driver:
 def plan_points(points) -> list:
     """[(arm, n)] in run order; ctx before near8k, each arm's counts ascending (the lanes are added one by one)"""
     want = list(points or POINTS)
-    bad = [p for p in want if p not in POINTS]
+    bad = [p for p in want if p not in POINTS + SOLO]
     if bad:
-        raise ValueError(f"unknown points {bad} (known: {' '.join(POINTS)})")
-    return [(p.split(":")[0], int(p.split(":")[1])) for p in POINTS if p in want]
+        raise ValueError(f"unknown points {bad} (known: {' '.join(POINTS + SOLO)})")
+    return [(p.split(":")[0], int(p.split(":")[1])) for p in POINTS + SOLO if p in want]
 
 
 def measure_point(a, drv, clock, counters, delta, prof, packer, support, read_programs):
@@ -328,7 +332,7 @@ def main(argv=None) -> int:
     ap.add_argument("--prompts", required=True, help="tools/n38_target_prompts output (t8k t32k t120k t250k)")
     ap.add_argument("--near-prompts", help="n8_t32k n8_t120k n8_t250k (the near8k points)")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--points", nargs="*", help=f"subset of {' '.join(POINTS)} (default all)")
+    ap.add_argument("--points", nargs="*", help=f"subset of {' '.join(POINTS + SOLO)} (default: {' '.join(POINTS)})")
     ap.add_argument("--warm", type=int, default=48, help="steps before a point's measured steps")
     ap.add_argument("--reps", type=int, default=64, help="time: measured steps per point")
     ap.add_argument("--steps", type=int, default=4, help="prof: measured steps per point (each read alone)")
@@ -343,7 +347,7 @@ def main(argv=None) -> int:
     pts = plan_points(a.points)
     if any(arm == "near8k" for arm, _ in pts) and not a.near_prompts:
         ap.error("the near8k points need --near-prompts")
-    if max(n for _, n in pts) > a.lanes:
+    if max(1 if arm == "solo" else n for arm, n in pts) > a.lanes:
         ap.error(f"a point needs more than --lanes {a.lanes} lanes")
     prompts = load_prompts(a)
     prof = a.mode == "prof"
@@ -382,10 +386,13 @@ def main(argv=None) -> int:
         drv = Driver(a, m, be, prompts)
         c_all = TR.counters(m, be)
         for arm, n in pts:
-            ids = CTX_IDS[:n] if arm == "ctx" else ("t8k",) + NEAR_IDS[: n - 1]
+            if arm == "solo":
+                ids = (CTX_IDS[n - 1],)
+            else:
+                ids = CTX_IDS[:n] if arm == "ctx" else ("t8k",) + NEAR_IDS[: n - 1]
             while drv.lanes and [s["id"] for s in drv.lanes] != list(ids[: len(drv.lanes)]):
-                drv.release_top()  # leaving ctx: the near8k lanes 1..3 take other prompts
-            while len(drv.lanes) < n:
+                drv.release_top()  # leaving ctx: the near8k lanes 1..3 take other prompts (solo: every lane)
+            while len(drv.lanes) < len(ids):
                 drv.admit(ids[len(drv.lanes)])
             rec = measure_point(a, drv, clock, TR.counters, TR.delta, prof, packer, support, read_programs)
             rec["arm"], rec["point"] = arm, f"{arm}:{n}"

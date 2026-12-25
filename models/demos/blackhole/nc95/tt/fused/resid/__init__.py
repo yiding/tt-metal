@@ -35,8 +35,9 @@ LIVE_ROWS = os.environ.get("NC95_RESID_LIVE_ROWS", "1") != "0"
 # zone-free build (the writer then gets no defines, as before)
 ZONES = os.environ.get("NC95_RESID_ZONES", "0") == "1"
 # Resid bundle switches (default off until gated; the NX1 zone build note): T1 the 1.0 tile filled after the inputs'
-# push
+# push; T2 the row-major part reads with one address / stateful set-up per row
 T1 = os.environ.get("NC95_RESID_T1", "0") == "1"
+T2 = os.environ.get("NC95_RESID_T2", "0") == "1"
 _NOC = {}
 
 
@@ -224,6 +225,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         defs.append(("RESID_ZONES", "1"))
     if T1:
         defs.append(("RESID_ONES_LATE", "1"))
+    if T2:
+        defs.append(("RESID_ROWS_FAST", "1"))
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=[("RESID_ZONES", "1")]) if ZONES else \
         fp.writer_kernel(WRITER, crs, w_cta, w_rt)

@@ -251,14 +251,29 @@ case "$parsers" in
        parser_note="parsers OFF (NC95_VLLM_PARSERS=0, test launch: thinking in content, no tool calls)" ;;
     *) echo "nc95_vllm_serve.sh: NC95_VLLM_PARSERS must be 0 or 1, got '$parsers'" >&2; exit 2 ;;
 esac
-export NC95_VLLM_LLM_KWARGS="{\"config_format\": \"hf\", \"tokenizer\": \"$VIEW\", \"tokenizer_mode\": \"mistral\", \"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$spec_kwargs, \"additional_config\": $TT_CONFIG}"
+# N54 S3a (user 2026-12-25): with the paged pool (NC95_KV_PAGED=1) vLLM chunks prompts, one prompt under way (the
+# class declares supports_chunked_prefill + prefill_reads_whole_sequence, tools/nc95_vllm_core.capabilities): chunks
+# of 8192 tokens (the prefill pass) while other requests run, one decode step of the running requests after every
+# chunk, a step budget of one context. Chunked prefill needs resident decode traces (N52, NC95_TRACE_RESIDENT=1),
+# turned on here with the pool; the model refuses the launch without them.
+chunk_args=()
+chunk_kwargs=""
+chunk_note="whole prompts (no chunked prefill)"
+if [[ "${NC95_KV_PAGED:-0}" == 1 ]]; then
+    export NC95_TRACE_RESIDENT=1
+    TT_CONFIG="${TT_CONFIG%\}\}}, \"decode_interleave_prefill_steps\": 1, \"decode_interleave_decode_steps\": 1}}"
+    chunk_args=(--enable-chunked-prefill --long-prefill-token-threshold 8192 --max-num-batched-tokens "$MAX_MODEL_LEN")
+    chunk_kwargs=", \"enable_chunked_prefill\": true, \"long_prefill_token_threshold\": 8192, \"max_num_batched_tokens\": $MAX_MODEL_LEN"
+    chunk_note="chunked prefill (8192-token chunks while other requests run, 1 decode step per chunk; resident decode traces)"
+fi
+export NC95_VLLM_LLM_KWARGS="{\"config_format\": \"hf\", \"tokenizer\": \"$VIEW\", \"tokenizer_mode\": \"mistral\", \"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$spec_kwargs$chunk_kwargs, \"additional_config\": $TT_CONFIG}"
 serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mode mistral
     --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$max_num_seqs" --no-enable-prefix-caching "${spec_args[@]}"
-    "${gen_args[@]}"
+    "${chunk_args[@]}" "${gen_args[@]}"
     "${parser_args[@]}" "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $compat_note; $parser_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $compat_note; $parser_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
 case "$mode" in
     env)
         echo "$summary"

@@ -270,7 +270,7 @@ def test_backend_marks_busy_at_prefill_idle_at_release_and_releases_through_the_
                         kv_finish=lambda st: log.append(("finish", st["lane"])))
     be = nv.NC95DeviceBackend.__new__(nv.NC95DeviceBackend)
     be.m, be.states, be.spec, be.laws, be.one, be.multi = m, [{"lane": 0}, {"lane": 1}], True, None, None, None
-    be.plain = [None, None]
+    be.plain, be.loading = [None, None], {}
     be.stats = {"hand_back": {}, "hand_back_errors": 0, "prefill": 0}
     lanes = [SimpleNamespace(), None]
     be.cache = SimpleNamespace(lanes=lanes, store=SimpleNamespace(lane_points=lambda lane: []),
@@ -330,7 +330,7 @@ def test_backend_logs_each_release_with_its_seconds_and_phase(monkeypatch):
     nv = pytest.importorskip("models.demos.blackhole.nc95.tools.nc95_vllm")
     be = nv.NC95DeviceBackend.__new__(nv.NC95DeviceBackend)
     be.m, be.laws, be.one, be.multi, be.plain = SimpleNamespace(), None, None, None, [None, None]
-    be.stats = {}
+    be.stats, be.loading = {}, {}
     be.cache = SimpleNamespace(release_idle=lambda lane: 805)
     be._phase = "decode"
     assert be._release_idle(0) == 805

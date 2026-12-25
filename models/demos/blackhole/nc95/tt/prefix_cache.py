@@ -61,6 +61,9 @@ class LaneState:
     verify: tuple | None = None
 
 
+_KEEP = object()
+
+
 @dataclass
 class Partial:
     """N54 S3a: a prompt under way on a lane (chunked prefill): the state covers tokens[:pos] (pos: the last pass end)."""
@@ -156,10 +159,14 @@ class PrefixCache:
             self.forget(lane)
             raise
 
-    def advance(self, lane: int, stop: int | None = None):
+    def advance(self, lane: int, stop: int | None = None, params=_KEEP):
         """N54 S3a: run the next passes of the prompt under way on `lane` (those ending at or below `stop`; None: to the
-        end). Returns (t0, g_last, Decision) when the prompt is done, else None. Raises as begin (the lane forgotten)."""
+        end). params: the first token's sampling (the chunk that ends the prompt brings the request's; default: the
+        ones given to begin). Returns (t0, g_last, Decision) when the prompt is done, else None. Raises as begin (the
+        lane forgotten)."""
         assert lane in self.partial, ("advance without a prompt under way", lane)
+        if params is not _KEEP:
+            self.partial[lane].params = params
         self.last_decision = self.partial[lane].d
         try:
             return self._run(lane, stop)

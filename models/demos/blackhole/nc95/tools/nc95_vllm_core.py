@@ -5,8 +5,12 @@
 (`tools/nc95_vllm.py` NC95DeviceBackend on the cards; the no-device tests drive the same class with a fake one).
 
 The plugin's model interface (vllm-tt-plugin docs MODEL_INTERFACE / SPEC_DECODE_CONTRACT):
-  prefill_forward   whole prompt per row (prefix caching and chunked prefill are off); returns the first token (device
-                    sampling) or the last row's logits (vLLM's host sampler);
+  prefill_forward   whole prompt per row (vLLM's prefix caching is off); returns the first token (device sampling) or
+                    the last row's logits (vLLM's host sampler). N54 S3a, with the paged pool (NC95_KV_PAGED=1):
+                    chunked prefill, one prompt under way (PartialPrompt): every row carries its whole sequence
+                    (sequence_lens); an intermediate chunk [s, e) runs the passes of the whole prompt's plan that end
+                    at or below e (backend.prefill_chunk; its output row is discarded), the chunk that ends the prompt
+                    runs the rest and answers as an unchunked prefill;
   decode_forward    an ordinary [B, 1] decode or an argmax_ids verify [B, 1 + K] (K = NC95_SPEC_DEPTH);
   propose_draft_tokens  after every commit (ordinary decodes included): the drafts of the next verify.
 
@@ -119,6 +123,59 @@ BASE_CAPABILITIES = {
     # (plugin q38fn/nc95-n53-plugin) on the MTP verifies, which wait for them (sample_deferred_decode)
     "supports_device_grammar": True,
 }
+
+
+TRACE_RESIDENT_ENV = "NC95_TRACE_RESIDENT"  # N52: decode traces survive a prefill (tt/residency.py)
+
+
+def chunked_prefill(environ: Mapping[str, str] | None = None) -> bool:
+    """N54 S3a (user 2026-12-25, nc95 server only): with the paged pool (NC95_KV_PAGED=1) vLLM chunks prompts, one
+    prompt under way at a time (the plugin's prefill_reads_whole_sequence rule; docs/SCHEDULING.md)"""
+    return kv_paged(environ)
+
+
+def capabilities(environ: Mapping[str, str] | None = None) -> dict:
+    """the class's declarations, read once at import: BASE_CAPABILITIES, plus chunked prefill with the paged pool"""
+    caps = dict(BASE_CAPABILITIES)
+    if chunked_prefill(environ):
+        caps["supports_chunked_prefill"] = True
+        # every prefill row carries its whole sequence (sequence_lens): a chunk runs passes of the whole prompt's plan
+        caps["prefill_reads_whole_sequence"] = True
+    return caps
+
+
+def residency_built() -> bool:
+    """N52's trace residency (tt/residency.py) is in this tree"""
+    return os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt", "residency.py"))
+
+
+def require_trace_residency(caps: Mapping[str, Any], environ: Mapping[str, str] | None = None,
+                            built: bool | None = None) -> None:
+    """N54 S3a: chunked prefill needs N52's resident decode traces; without them every chunk would release the
+    decode traces and the next two decode steps re-capture them (165 + 349 ms at B=1), each chunk again"""
+    environ = os.environ if environ is None else environ
+    if not caps.get("supports_chunked_prefill"):
+        return
+    if not (residency_built() if built is None else built):
+        raise NC95VLLMError("chunked prefill (NC95_KV_PAGED=1) needs resident decode traces (N52, tt/residency.py), "
+                            "which this tree does not have")
+    if environ.get(TRACE_RESIDENT_ENV, "0") != "1":
+        raise NC95VLLMError(f"chunked prefill (NC95_KV_PAGED=1) needs resident decode traces: set {TRACE_RESIDENT_ENV}=1 "
+                            "(tools/nc95_vllm_serve.sh does with the paged pool); without them every chunk would "
+                            "re-capture the decode traces")
+
+
+@dataclass
+class PartialPrompt:
+    """N54 S3a: the prompt under way (chunked prefill). Its lane is taken (no other prompt is admitted on it) but holds
+    no running request until the chunk that ends the prompt; `done` is the position vLLM has scheduled up to."""
+
+    slot: int
+    lane: int
+    prompt: list[int]
+    done: int
+    chunks: int = 1
+    started: float = 0.0
 
 
 class NC95VLLMError(ValueError):
@@ -638,7 +695,7 @@ class NC95VLLMAdapter:
         release(lane); close()
     """
 
-    model_capabilities = dict(BASE_CAPABILITIES)
+    model_capabilities = capabilities()
     decode_input_update_contract = 1
 
     def __init__(self, backend: Any, *, lanes: int, depth: int, speculative: bool, max_model_len: int,
@@ -656,6 +713,8 @@ class NC95VLLMAdapter:
         self.max_model_len = max_model_len
         self.vocab = vocab
         self.model_capabilities = dict(type(self).model_capabilities)
+        require_trace_residency(self.model_capabilities)
+        self.partial: PartialPrompt | None = None  # N54 S3a: the prompt under way (one at a time)
         self.slot_lane: list[int | None] = [None] * lanes
         self.reqs: list[LaneRequest | None] = [None] * lanes
         self.last_moves: dict | None = None
@@ -727,15 +786,18 @@ class NC95VLLMAdapter:
             raise NC95VLLMError(f"slot {slot} has no request: no prefill admitted it")
         return self.reqs[lane]
 
+    def _free(self, lane: int) -> bool:
+        return self.reqs[lane] is None and (self.partial is None or self.partial.lane != lane)
+
     def _free_lane(self) -> int:
-        for lane, req in enumerate(self.reqs):
-            if req is None:
+        for lane in range(self.n_lanes):
+            if self._free(lane):
                 return lane
         raise NC95VLLMError(f"no free lane ({self.n_lanes} busy)")
 
     def _choose_lane(self, prompt: Sequence[int], spec: bool) -> int:
         """the free lane to admit `prompt` on: the backend's choice (the longest cached start), else the first free"""
-        free = [lane for lane, req in enumerate(self.reqs) if req is None]
+        free = [lane for lane in range(self.n_lanes) if self._free(lane)]
         if not free:
             raise NC95VLLMError(f"no free lane ({self.n_lanes} busy)")
         pick = getattr(self.backend, "choose_lane", None)
@@ -753,6 +815,8 @@ class NC95VLLMAdapter:
             raise NC95VLLMError(f"slot_remap must permute the {self.n_lanes} slots, got {remap}")
         self.last_moves = {old: new for new, old in enumerate(remap) if old != new}
         self.slot_lane = [self.slot_lane[old] for old in remap]
+        if self.partial is not None:  # the prompt under way's slot moves with the permutation too
+            self.partial.slot = remap.index(self.partial.slot)
         for slot, lane in enumerate(self.slot_lane):
             if lane is not None and self.reqs[lane] is not None:
                 self.reqs[lane].slot = slot
@@ -782,32 +846,78 @@ class NC95VLLMAdapter:
         ends = _vector(prompt_lens, "prompt_lens", rows)
         starts = [0] * rows if start_pos is None else _vector(start_pos, "start_pos", rows)
         slots = list(range(rows)) if empty_slots is None else _vector(empty_slots, "empty_slots", rows)
+        seq_lens = kwargs.get("sequence_lens")
+        chunked = bool(self.model_capabilities.get("supports_chunked_prefill"))
+        if seq_lens is not None and not self.model_capabilities.get("prefill_reads_whole_sequence"):
+            raise NC95VLLMError("sequence_lens without prefill_reads_whole_sequence declared")
+        totals = list(ends) if seq_lens is None else _vector(seq_lens, "sequence_lens", rows)
         if len(set(slots)) != rows:
             raise NC95VLLMError(f"empty_slots {slots} must name {rows} distinct slots")
         host = sampling_params is None
         out = torch.zeros((rows, 1, self.vocab), dtype=torch.float32) if host else torch.zeros((rows, 1), dtype=torch.int32)
+        if chunked and rows > 1 and (self.partial is not None or any(e < t for e, t in zip(ends, totals))):
+            raise NC95VLLMError(f"{rows} prefill rows with a prompt under way (prefill_reads_whole_sequence: one "
+                                "prefilling request at a time; docs/SCHEDULING.md)")
         for r in range(rows):
-            if starts[r] != 0 or not 0 < ends[r] <= tokens.shape[1]:
-                raise NC95VLLMError(f"row {r}: prefill span [{starts[r]}, {ends[r]}) (the whole prompt from 0 only)")
             slot = slots[r]
             if not 0 <= slot < self.n_lanes:
                 raise NC95VLLMError(f"row {r}: slot {slot} outside the {self.n_lanes} lanes")
-            if self.slot_lane[slot] is not None:
-                raise NC95VLLMError(f"row {r}: slot {slot} still holds a request (no release_request)")
-            if ends[r] + 1 > self.max_model_len:
-                raise NC95VLLMError(f"row {r}: a {ends[r]}-token prompt leaves no room in max_model_len "
+            P, end, start = totals[r], ends[r], starts[r]
+            if not 0 < end <= P <= tokens.shape[1] or not 0 <= start < end:
+                raise NC95VLLMError(f"row {r}: prefill span [{start}, {end}) of a {P}-token sequence "
+                                    f"(tokens {tuple(tokens.shape)})")
+            if P + 1 > self.max_model_len:
+                raise NC95VLLMError(f"row {r}: a {P}-token prompt leaves no room in max_model_len "
                                     f"{self.max_model_len}")
-            prompt = [int(t) for t in tokens[r, : ends[r]].tolist()]
+            pa = self.partial
+            if pa is not None and pa.slot == slot and start == 0:
+                # the request under way restarts from 0 (vLLM preempted it and recomputes): the rows already written
+                # stay on the lane as its own continuation (PrefixCache.abort), so the restart continues them
+                logger.info("nc95 chunked prefill: slot %d restarts from 0 (preempted at %d of %d tokens)", slot,
+                            pa.done, len(pa.prompt))
+                self._abort_partial()
+                pa = None
+            if pa is not None and pa.slot != slot:
+                raise NC95VLLMError(f"row {r}: a prefill on slot {slot} while slot {pa.slot}'s prompt is under way "
+                                    f"({pa.done} of {len(pa.prompt)} tokens; one prompt at a time)")
+            if pa is None and start != 0:
+                raise NC95VLLMError(f"row {r}: prefill span [{start}, {end}) continues no prompt under way (a chunk "
+                                    "from 0 starts one)" if chunked else
+                                    f"row {r}: prefill span [{start}, {end}) (the whole prompt from 0 only)")
+            if pa is None and end < P and not chunked:
+                raise NC95VLLMError(f"row {r}: a chunk [{start}, {end}) of {P} tokens: chunked prefill is not declared")
+            prompt = [int(t) for t in tokens[r, :P].tolist()]
+            if pa is not None:
+                if start != pa.done or prompt != pa.prompt:
+                    raise NC95VLLMError(f"row {r}: chunk [{start}, {end}) does not continue the prompt under way on "
+                                        f"slot {slot} (scheduled to {pa.done}"
+                                        f"{'' if prompt == pa.prompt else ', other tokens'})")
+            elif self.slot_lane[slot] is not None:
+                raise NC95VLLMError(f"row {r}: slot {slot} still holds a request (no release_request)")
+            if end < P:  # an intermediate chunk: the passes ending at or below `end`; its output row is discarded
+                if pa is None:
+                    lane = self._choose_lane(prompt, self.speculative)
+                    pa = self.partial = PartialPrompt(slot, lane, prompt, 0, 0, time.perf_counter())
+                t = time.perf_counter()
+                self.backend.prefill_chunk(pa.lane, prompt, end)
+                pa.done, pa.chunks = end, pa.chunks + 1
+                self.counters["prefill_chunks"] += 1
+                logger.info("nc95 chunked prefill: lane %d slot %d, chunk %d to %d of %d tokens, %.3f s", pa.lane, slot,
+                            pa.chunks, end, P, time.perf_counter() - t)
+                continue
             api_seed = row_seed(sampling_params, r)
             seed = api_seed if api_seed is not None else secrets.randbits(63)
             rs = row_sampling(sampling_params, r, seed, self.vocab)
             mode = "spec" if self.speculative and rs.speculates else "plain"
             if host and self.speculative and self.device_grammar_enabled:
                 mode = "pending"  # N53: vLLM samples a structured request's first token; its decode may speculate
-            lane = self._choose_lane(prompt, mode != "plain")
+            lane = self._choose_lane(prompt, mode != "plain") if pa is None else pa.lane
             req = LaneRequest(lane=lane, slot=slot, prompt=prompt, mode=mode, kind=rs.kind, params=rs.params,
                               seed=None if host else seed)
-            started = time.perf_counter()
+            started = time.perf_counter() if pa is None else pa.started
+            if pa is not None:
+                self.partial = None  # the backend's prefill below ends the prompt under way on its lane
+                self.counters["prefill_chunked"] += 1
             t0, logits, nxt = self.backend.prefill(lane, prompt, rs.params, mode != "plain", host)
             self.counters[f"prefill_{mode}_{rs.kind}"] += 1
             if host:
@@ -822,9 +932,10 @@ class NC95VLLMAdapter:
             self.reqs[lane] = req
             self.slot_lane[slot] = lane
             # the API seed: a seeded request's device draws are keyed by its tile row, i.e. by this lane too
-            logger.info("nc95 prefill: lane %d slot %d, %d tokens, %s (%s), seed %s, %.3f s, prefix %s", lane, slot,
+            logger.info("nc95 prefill: lane %d slot %d, %d tokens, %s (%s), seed %s, %.3f s, prefix %s%s", lane, slot,
                         len(prompt), mode, rs.kind, api_seed, time.perf_counter() - started,
-                        getattr(self.backend, "last_prefix", None))
+                        getattr(self.backend, "last_prefix", None),
+                        "" if pa is None else f", {pa.chunks + 1} chunks")
         return out
 
     # -- decode
@@ -909,6 +1020,9 @@ class NC95VLLMAdapter:
         drafts: dict[int, list[int]] = {}
         row_kind: dict[int, RowSampling] = {}
         for r in live:
+            if self.partial is not None and self.partial.slot == r:
+                raise NC95VLLMError(f"row {r}: a decode of slot {r}, whose prompt is under way "
+                                    f"({self.partial.done} of {len(self.partial.prompt)} tokens)")
             req = self._lane(r)
             if not 0 <= valid[r] <= self.k:
                 raise NC95VLLMError(f"row {r}: num_valid_drafts {valid[r]} outside [0, {self.k}]")
@@ -1080,6 +1194,10 @@ class NC95VLLMAdapter:
         slot = int(slot)
         if not 0 <= slot < self.n_lanes:
             raise NC95VLLMError(f"slot {slot} outside the {self.n_lanes} lanes")
+        if self.partial is not None and self.partial.slot == slot:  # aborted / preempted with its prompt under way
+            logger.info("nc95 chunked prefill: slot %d released with its prompt under way (%d of %d tokens)", slot,
+                        self.partial.done, len(self.partial.prompt))
+            self._abort_partial()
         lane = self.slot_lane[slot]
         if lane is None:
             return
@@ -1092,6 +1210,11 @@ class NC95VLLMAdapter:
                                  verify=req.verify, ahead=req.host_step_open, plain=req.mode == "plain",
                                  delivered=list(req.toks[: req.committed]))
             logger.info("nc95 request done: %s", req.summary())
+
+    def _abort_partial(self) -> None:
+        pa, self.partial = self.partial, None
+        self.counters["prefill_aborted"] += 1
+        self.backend.abort_prefill(pa.lane)
 
     def release_persistent_capture(self) -> None:
         if self.closed:

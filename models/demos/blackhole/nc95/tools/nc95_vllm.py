@@ -114,6 +114,7 @@ class NC95DeviceBackend:
         from models.demos.blackhole.nc95.tt.sampling import SamplingParams
 
         self.m, self.lanes, self.k, self.spec, self.seg = m, lanes, depth, spec, seg
+        self.loading: dict = {}  # N54 S3a: lane -> the prompt under way on it (chunked prefill) with its copy-log marks
         # top_p < 1: the host fallback kind ("h"), whose logits host_logits() captures
         self.logits_params = SamplingParams(temperature=1.0, top_p=0.5, seed=0)
         self.grammar = bool(grammar)  # N53: the device mask table (8 MB per card), only when the capability is declared
@@ -193,24 +194,48 @@ class NC95DeviceBackend:
         return core.choose_lane(self.cache, prompt, free, self.spec,  # the prefill's mtp (below)
                                 prefer_empty=bool(getattr(self.m, "paged_shared_blocks", None)))
 
-    def _prefill(self, lane, prompt, spec, params):
+    def _prefill(self, lane, prompt, spec, params, stop=None):
+        """the prompt's passes on `lane`: all of them (stop None; the result (t0, g_last)), or (N54 S3a, chunked
+        prefill) those ending at or below `stop` (the result None while the prompt is under way). A prompt under way on
+        the lane (self.loading) continues; else one starts."""
+        ld = self.loading.get(lane)
         if self.cache is None:
-            self.m.reset_state(self.states[lane])
-            self._state_changed(lane)
-            self.last_prefix = None
-            return self.m.prefill(prompt, self.states[lane], seg=self.seg, mtp=spec, params=params)
+            if ld is None:
+                self.m.reset_state(self.states[lane])
+                self._state_changed(lane)
+                self.last_prefix = None
+            # chunks: the drafter rows with the server's MTP (the request's mode is known at the last chunk only)
+            mtp = spec if ld is None and stop is None else self.spec
+            t0, g_last = self.m.prefill(prompt, self.states[lane], seg=self.seg, mtp=mtp, params=params, stop=stop)
+            if t0 is None:
+                return None
+            self.loading.pop(lane, None)
+            return t0, g_last
         # mtp: the server's, not the request's: the drafter rows of every saved point and of the lane stay whole
         T = getattr(self.cache.ops, "T", None)  # N48: this prefill's host <-> device copies, for the prefill log line
-        n0 = len(T.timings) if T is not None else 0
-        s0 = len(T.shared) if T is not None and hasattr(T, "shared") else 0
+        if ld is not None:
+            n0, s0 = ld["n0"], ld["s0"]
+        else:
+            n0 = len(T.timings) if T is not None else 0
+            s0 = len(T.shared) if T is not None and hasattr(T, "shared") else 0
         try:
-            t0, g_last, d = self.cache.prefill(lane, prompt, mtp=self.spec, params=params)
+            if ld is None:
+                r = self.cache.begin(lane, prompt, mtp=self.spec, params=params, stop=stop)
+            else:
+                r = self.cache.advance(lane, stop=stop, params=params)
         except Exception as e:  # noqa: BLE001 (vLLM ends every request on a step exception: contained, retried once)
             d = self.cache.last_decision
             if d is None or d.mode == "cold" or d.start == 0:
                 raise  # cold plans are warmed at the open: a cold failure is not retried
             self._retry_cold(lane, prompt, d, e)
-            t0, g_last, d = self.cache.prefill(lane, prompt, mtp=self.spec, params=params, cold=True)
+            # (a chunk: the cold prompt runs every pass up to this chunk's end, the later chunks continue it)
+            r = self.cache.begin(lane, prompt, mtp=self.spec, params=params, cold=True, stop=stop)
+        if r is None:
+            if ld is None:
+                self.loading[lane] = {"n0": n0, "s0": s0}
+            return None
+        t0, g_last, d = r
+        self.loading.pop(lane, None)
         self.last_prefix = {"mode": d.mode, "start": d.start, "drafter": d.drafter}
         if T is not None and len(T.timings) > n0:
             kv = {}
@@ -249,6 +274,36 @@ class NC95DeviceBackend:
 
     _phase = "open"  # what the backend runs when the pool takes an idle lane: "prefill" / "decode"
 
+    def prefill_chunk(self, lane, prompt, stop):
+        """N54 S3a: an intermediate chunk of `prompt` (the whole sequence) on `lane`: the passes of its plan ending at
+        or below `stop` (none when stop is below the next pass end). The lane's decoders are not touched; a decode of
+        the other lanes may run between chunks. N52: one eager section, as prefill."""
+        from models.demos.blackhole.nc95.tt import residency as RS
+
+        self._phase = "prefill"
+        if lane not in self.loading:
+            self._state_changed(lane)  # a new sequence on the lane: no decoder's device inputs continue it
+            self.m.kv_busy(self.states[lane])  # N54 S2: never reclaimed while its prompt loads or it decodes
+        self.stats["prefill_chunks"] = self.stats.get("prefill_chunks", 0) + 1
+        with RS.section(self.m, "prefill_chunk"):
+            r = self._prefill(lane, prompt, self.spec, None, stop=stop)
+        if r is not None:
+            raise RuntimeError(f"nc95: chunk to {stop} of {len(prompt)} tokens ended the prompt")
+        if lane not in self.loading:  # the cache-off path keeps no partial record: mark the lane as loading
+            self.loading[lane] = {"n0": 0, "s0": 0}
+
+    def abort_prefill(self, lane):
+        """N54 S3a: the prompt under way on `lane` ends unfinished (aborted, or preempted: vLLM recomputes it). The
+        rows its passes wrote stay as the lane's own continuation (PrefixCache.abort); the lane goes idle."""
+        if self.loading.pop(lane, None) is None:
+            return
+        rows = 0 if self.cache is None else self.cache.abort(lane)
+        self._state_changed(lane)
+        self.stats["prefill_aborts"] = self.stats.get("prefill_aborts", 0) + 1
+        logger.info("nc95 chunked prefill: lane %d aborted with %d rows written (kept as its own continuation)", lane,
+                    rows)
+        self._lane_idle(lane)
+
     def prefill(self, lane, prompt, params, spec, logits):
         """N52: one eager section (tt/residency.section: allocation-neutral or every trace is released)"""
         from models.demos.blackhole.nc95.tt import residency as RS
@@ -276,8 +331,9 @@ class NC95DeviceBackend:
         return out
 
     def _prefill_section(self, lane, prompt, params, spec, logits):
-        self._state_changed(lane)  # a new sequence on the lane: no decoder's device inputs continue it
-        self.m.kv_busy(self.states[lane])  # N54 S2: never reclaimed while its prompt loads or it decodes
+        if lane not in self.loading:
+            self._state_changed(lane)  # a new sequence on the lane: no decoder's device inputs continue it
+            self.m.kv_busy(self.states[lane])  # N54 S2: never reclaimed while its prompt loads or it decodes
         self.stats["prefill"] += 1
         if logits:
             with host_logits() as got:
@@ -393,6 +449,28 @@ class NC95DeviceBackend:
             self.serving = None
 
 
+def require_resident_prefill_fit(m: Any, seg: int) -> tuple[float, float] | None:
+    """N54 S3a open check (coordinator 2026-12-25): with chunked prefill a prompt's passes run between decode steps, so
+    the device embedding table must stay resident through them (an eviction per chunk would move it: ~25 ms upload a
+    chunk and every trace re-captured). Measured after every pool, decoder and the trace region (the serving open's
+    budgets): the largest free DRAM block with the table resident must hold one `seg`-row pass (prefill_need_mb), the
+    rule NC95Device._prefill_evicts applies per prefill. Else the launch is refused with both numbers (no silent
+    fallback to one table upload per chunk). Returns (largest free MB, need MB), or None with no resident table."""
+    from models.demos.blackhole.nc95.tt.model import EMB_EVICT, PREFILL_SEG_FRAC, prefill_need_mb
+
+    emb = getattr(m, "emb_dev", None)
+    if emb is None or not emb.resident or not EMB_EVICT:
+        return None
+    rb, _ = m._budgets()
+    largest, need = rb / PREFILL_SEG_FRAC, prefill_need_mb(seg)
+    if need > largest:
+        raise core.NC95VLLMError(
+            f"chunked prefill: the largest free DRAM block with the embedding table resident is {largest:.1f} MB per "
+            f"card after the open, below the {need:.1f} MB one {seg}-row prefill pass needs; every chunk would evict "
+            "and re-upload the table (free memory elsewhere: fewer resident layers, a smaller pool or trace region)")
+    return largest, need
+
+
 def require_spawned_engine() -> None:
     parent = multiprocessing.parent_process()
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "").strip() or "fork"
@@ -413,7 +491,7 @@ def launch_speculative_config() -> Any:
 class NC95ForCausalLM(core.NC95VLLMAdapter):
     """nc95 (NemoChonk-Nano-95B-A7B) on two p150 cards (TP2) under vLLM."""
 
-    model_capabilities = {**core.BASE_CAPABILITIES, "fabric_config": dict(FABRIC_CONFIG)}
+    model_capabilities = {**core.capabilities(), "fabric_config": dict(FABRIC_CONFIG)}
 
     @classmethod
     def initialize_vllm_model(cls, hf_config: Any, mesh_device: Any, max_batch_size: int, max_seq_len: int,
@@ -459,6 +537,10 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
                         plan["blocks"], plan["rows"], plan["budget"], plan["reserve"])
         backend = NC95DeviceBackend(m, lanes, depth, spec,
                                     grammar=cls.model_capabilities.get("supports_device_grammar", False))
+        if cls.model_capabilities.get("supports_chunked_prefill"):
+            fit = require_resident_prefill_fit(m, backend.seg)
+            logger.info("nc95: chunked prefill: %s", "no resident embedding table" if fit is None else
+                        f"largest free block with the table resident {fit[0]:.1f} MB >= one pass {fit[1]:.1f} MB")
         model = cls(backend, lanes=lanes, depth=depth, speculative=spec, max_model_len=int(max_seq_len))
         model.serving = backend.serving
         logger.info("nc95: prefill segment %s rows (%s)", backend.seg, backend.seg_info)

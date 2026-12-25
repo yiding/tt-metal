@@ -94,13 +94,31 @@ def _serve_line(paged: bool, seqs: int, pool: int | None = None) -> str:
     return next(x for x in p.stdout.splitlines() if x.startswith("serve:"))
 
 
+# N54 S3a (user 2026-12-25): with the pool on, and only then, the launcher adds chunked prefill (8192-token chunks, a
+# one-context step budget) and the 1:1 decode interleave; before S3a the pool changed nothing but the default length
+CHUNK_FLAGS = "--enable-chunked-prefill --long-prefill-token-threshold 8192 --max-num-batched-tokens {n}"
+INTERLEAVE = ', "decode_interleave_prefill_steps": 1, "decode_interleave_decode_steps": 1'
+
+
+def _without_chunking(line: str) -> str:
+    n = re.search(r"--max-model-len (\d+)", line).group(1)
+    flags = " " + CHUNK_FLAGS.format(n=n)
+    assert line.count(flags) == 1, line
+    line = line.replace(flags, "")
+    q = re.sub(r'([",\s])', r"\\\1", INTERLEAVE)  # printf %q of the --additional-config JSON
+    assert line.count(q) == 1, line
+    return line.replace(q, "")
+
+
 def test_the_launch_command_changes_only_with_the_pool_on():
     off1, off2 = _serve_line(False, 1), _serve_line(False, 2)
     assert "--max-model-len 262080" in off1 and "--max-model-len 131008" in off2  # today's defaults
+    assert "chunked" not in off1 + off2 and "interleave" not in off1 + off2
     on2 = _serve_line(True, 2)
-    assert "--max-model-len 262080" in on2
-    assert re.sub(r"--max-model-len \d+", "", on2) == re.sub(r"--max-model-len \d+", "", off2)  # nothing else differs
-    assert _serve_line(True, 1) == off1
+    assert "--max-model-len 262080" in on2 and "--max-num-batched-tokens 262080" in on2
+    # nothing else differs: the default length and the approved chunked-prefill flags
+    assert re.sub(r"--max-model-len \d+", "", _without_chunking(on2)) == re.sub(r"--max-model-len \d+", "", off2)
+    assert _without_chunking(_serve_line(True, 1)) == off1
 
 
 # ---------------------------------------------------------------------------------- item 3: a fixed pool
@@ -153,4 +171,5 @@ def test_the_launcher_default_length_is_the_pools():
         line = _serve_line(True, 2, pool)
         assert f"--max-model-len {core.default_max_model_len(pool, 2, 2)} " in line + " ", (pool, line)
     assert _serve_line(False, 2, 524_288) == _serve_line(False, 2)  # no pool switch: the variable changes nothing
-    assert _serve_line(True, 1, 524_288) == _serve_line(False, 1)  # one stream: the S1 lane, as before
+    # one stream: the S1 lane, as before (plus S3a's chunked-prefill flags, which come with the pool)
+    assert _without_chunking(_serve_line(True, 1, 524_288)) == _serve_line(False, 1)

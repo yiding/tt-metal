@@ -51,6 +51,7 @@ def _backend(lanes=2):
     be.one, be.multi, be.plain, be.laws = [None] * lanes, None, [None] * lanes, None
     be.stats = {"prefill": 0, "hand_back": {}, "hand_back_errors": 0, "prefill_retries": 0}
     be.last_prefix = None
+    be.loading = {}  # set in __init__ (N54 S3a)
     ops.on_change = be._state_changed
     return ops, cache, be
 

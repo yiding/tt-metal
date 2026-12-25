@@ -590,11 +590,12 @@ def test_backend_eager_entry_points_in_sections():
     assert 'RS.section(self.m, "release")' in inspect.getsource(B.release)
     src = inspect.getsource(B)
     callers = {name for name, fn in inspect.getmembers(B, inspect.isfunction) if "self._prefill(" in inspect.getsource(fn)}
-    assert callers == {"_prefill_section"}
+    assert callers == {"_prefill_section", "prefill_chunk"}  # N54 S3a: a chunk of a prompt, its own section
+    assert 'RS.section(self.m, "prefill_chunk")' in inspect.getsource(B.prefill_chunk)
     callers = {name for name, fn in inspect.getmembers(B, inspect.isfunction) if "core.hand_back(" in inspect.getsource(fn)}
     assert callers == {"_release_section"}
     assert ".start(" in inspect.getsource(B._prefill_section)
-    assert src.count("RS.section(") == 2
+    assert src.count("RS.section(") == 3
 
 
 def test_h_last_buffer_and_g_last(monkeypatch):

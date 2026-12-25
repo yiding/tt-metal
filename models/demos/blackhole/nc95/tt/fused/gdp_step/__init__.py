@@ -35,6 +35,17 @@ DVS = int(os.environ.get("NC95_GDP_DVS", "2"))
 # rows (bitwise). NC95_GDP_QKW=xfer (default) | none (each half does all 16 q / k tiles, the N19 form). Needs dvs 2.
 
 
+# Window padding (2026-12-25, padding audit): the writer zeroes the scratch tile's rows 3..31 before the window write,
+# so the window tensor's tile padding is zero rather than L1 leftovers (writer only, kernels/writer.cpp
+# GDP_WIN_PAD_ZERO). Bitwise on every live row (win_pad_check); no environment switch. WIN_PAD_ZERO = False only for
+# the check tools (the 916bb15e writer).
+WIN_PAD_ZERO = True
+
+
+def pad_defines() -> list:
+    return [("GDP_WIN_PAD_ZERO", "1")] if WIN_PAD_ZERO else []
+
+
 def qk_split() -> bool:
     v = os.environ.get("NC95_GDP_QKW", "xfer")
     if v not in ("xfer", "none"):
@@ -220,7 +231,7 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         WRITER, crs, w_cta,
         [(c, [*w_addr(l), h, *cols(h)[:3], l * rows, B, *(xy(0, h, d) if B > 1 else zero4), d,
               *(xy(l, h, 1 - d) if dvs > 1 else zero4), *sh_rt]) for (l, h, d), c in zip(lhd, cores)],
-        defines)
+        defines + pad_defines())
     compute = fp.compute_kernel(COMPUTE, crs, [rows, dbt, H, dvs], [(c, [h, d]) for (l, h, d), c in zip(lhd, cores)],
                                 defines=defines, fp32_dest=True, unpack_to_dest_fp32=FP32_COPY_CBS)
     cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(rows, dbt, dvs)]

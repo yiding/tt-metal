@@ -81,10 +81,33 @@ void kernel_main() {
 
     // window / history
     GZB("g-wr-win")
-    CircularBuffer(cb_x3).wait_front(ct);
     CircularBuffer(cb_wscr).reserve_back(ct);
-    const uint32_t x3_l1 = CircularBuffer(cb_x3).get_read_ptr();
     const uint32_t scr_l1 = CircularBuffer(cb_wscr).get_write_ptr();
+#ifdef GDP_WIN_PAD_ZERO
+    // The window tile written below is this scratch tile: rows 0..2 from X3, rows 3..31 (the [1, 1, 3, C] tensor's
+    // tile padding) zero here, not this L1's leftovers from earlier programs (any bytes, non-finite bf16 included).
+    // gdp_prefill's pre2 multiplies the whole window tile by a 0/1 matrix whose padding coefficients are 0 (the FPU
+    // gives exactly 0 for a zero operand, so the leftovers never reached a live row; win_pad_check), but the window's
+    // padding is now zero by construction. Before the X3 wait: the reader's reads hide it. The first owned tile is
+    // filled by the RISC, the others copied from its zero bottom faces (1 KB) on the NoC.
+    {
+        uint32_t z = 0;
+        for (uint32_t g = g0; g < ct; ++g) {
+            if (!gdp_qk::owns_tile(g, d)) {
+                continue;
+            }
+            const uint32_t t = scr_l1 + g * bf16_tile_bytes;
+            if (z == 0) {
+                fill_words(t, bf16_tile_bytes / 4, 0);
+                z = t + 2 * bf16_face_bytes;
+            } else {
+                zero_rows_from_bf16(t, 3, z);
+            }
+        }
+    }
+#endif
+    CircularBuffer(cb_x3).wait_front(ct);
+    const uint32_t x3_l1 = CircularBuffer(cb_x3).get_read_ptr();
     for (uint32_t g = g0; g < ct; ++g) {
         if (!gdp_qk::owns_tile(g, d)) {
             continue;

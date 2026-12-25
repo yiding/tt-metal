@@ -116,10 +116,10 @@ class NC95DeviceBackend:
         self.m, self.lanes, self.k, self.spec, self.seg = m, lanes, depth, spec, seg
         # top_p < 1: the host fallback kind ("h"), whose logits host_logits() captures
         self.logits_params = SamplingParams(temperature=1.0, top_p=0.5, seed=0)
-        self.states = [m.new_state(mtp=spec) for _ in range(lanes)]
         self.grammar = bool(grammar)  # N53: the device mask table (8 MB per card), only when the capability is declared
-        if self.grammar and spec:
-            m.open_masks()
+        if self.grammar and spec:  # before the states: the first paged state allocates N54's pool, whose sizing must
+            m.open_masks()  # find the table already placed (the recordings live in the trace region, reserved at mesh open)
+        self.states = [m.new_state(mtp=spec) for _ in range(lanes)]
         # N45b: with two lanes, the lanes decoder and each lane's B=1 decoder share one lane-major draft-law store, so
         # a request's draft laws survive a switch between them (tt/lanes.LaneDriver's rule, NC95_SHARED_LAWS=0: off)
         self.laws = None

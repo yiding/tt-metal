@@ -79,6 +79,17 @@ def test_two_lanes_share_one_law_store(wired):
     assert len(_of(Plain)) == 2
 
 
+@pytest.mark.parametrize("spec,grammar,want", [(True, True, ["masks", "state", "state"]), (True, False, ["state"] * 2),
+                                               (False, True, ["state"] * 2)])
+def test_mask_table_is_placed_before_the_states(wired, spec, grammar, want):
+    """N53 x N54: the first paged state allocates the KV pool, so the mask table comes first and its sizing sees it"""
+    log = []
+    m = SimpleNamespace(new_state=lambda mtp: log.append("state") or {"mtp": mtp}, prefill_seg=lambda: 2048, mesh="mesh",
+                        d=SimpleNamespace(vocab=131072), tp=2, open_masks=lambda: log.append("masks"))
+    nv.NC95DeviceBackend(m, 2, 2, spec, open_serving=False, grammar=grammar)
+    assert log == want
+
+
 @pytest.mark.parametrize("lanes,spec,shared", [(2, True, False), (1, True, True), (2, False, True)])
 def test_no_store_otherwise(wired, lanes, spec, shared):
     be = wired(lanes, spec, shared)

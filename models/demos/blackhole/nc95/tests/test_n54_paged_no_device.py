@@ -224,3 +224,26 @@ def test_paged_lanes_are_handed_out_once_and_given_back(monkeypatch):
     m.release_state({"lane": 0})
     assert m._paged_lane(None).lane == 0
     assert set(made[0].pool.lanes) == {0, 1} and 0 not in made[0].pool.free
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_flat_and_paged_states_carry_the_residency_buffer(monkeypatch, paged):
+    """N52 x N54: with residency on, a state of either layout gets h_last_buf when it is made (before any capture)"""
+    from models.demos.blackhole.nc95.tt import model as M
+
+    class _L:
+        def new_state(self, **kw):
+            return kw
+
+    m = M.NC95Device.__new__(M.NC95Device)
+    gdp, dsa, mtp = _L(), _L(), _L()
+    m.layers, m.mtp = {0: {"kind": "gdp", "mixer": gdp}, 1: {"kind": "dsa", "mixer": dsa}}, {"dsa": mtp}
+    m.d, m.mesh, m._pools, m._dsa_slot = type("D", (), {"dim": 64}), None, "pools", {id(dsa): 0, id(mtp): 1}
+    m._paged_lane = lambda lane: _PV(None, 1, 512)
+    monkeypatch.setattr(P, "PAGED", paged)
+    monkeypatch.setattr(M.ttnn, "allocate_tensor_on_device", lambda *a: "buf")
+    for resident in (False, True):
+        monkeypatch.setattr(M.RS, "RESIDENT", resident)
+        st = m.new_state()
+        assert st.get("h_last_buf") == ("buf" if resident else None) and ("lane" in st) == paged
+        assert ("paged" in st["mtp"]) == paged and st["layers"][0] == {}

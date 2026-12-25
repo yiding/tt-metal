@@ -413,7 +413,8 @@ def test_h_last_buffer_and_g_last(monkeypatch):
     src = inspect.getsource(M.NC95Device._prefill_fixed)
     assert 'ttnn.copy(hl, st["h_last_buf"])' in src and "ttnn.deallocate(hl)" in src
     assert 'old is not st.get("h_last_buf")' in src
-    assert 'st["h_last_buf"] = ttnn.allocate_tensor_on_device' in inspect.getsource(M.NC95Device.new_state)
+    assert 'st["h_last_buf"] = ttnn.allocate_tensor_on_device' in inspect.getsource(M.NC95Device._residency_buffers)
+    assert "return st" not in inspect.getsource(M.NC95Device.new_state)  # flat and paged (N54) states both take it
     from models.demos.blackhole.nc95.tt import decode as D
 
     st = inspect.getsource(D.SpecDecoder.start)

@@ -238,7 +238,7 @@ def main():
         oh[0, 0, R - 1, 0] = 1.0  # row a = R - 1 (all accepted) -> Hc
         onehot = ttnn.from_torch(oh, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep,
                                  memory_config=DRAM)
-        smax = int(tuple(st["mtp"]["ik"].shape)[-2])
+        smax = m.mtp["dsa"].smax(st["mtp"])  # (N54: a paged state's lane rows)
         key_ar = m.key_arange(smax)
         head = lambda h: m.ops.linear(h, m.W["head"], dtype=ttnn.float32)  # noqa: E731
 

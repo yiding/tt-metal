@@ -312,7 +312,12 @@ class SharedBlockPool:
             cands.sort(key=lambda p: (not p.clean, self._gain(p) == 0, p.last_use))
             idle = sorted((t, l) for l, t in self.idle.items() if l != lane)
             if idle and (not cands or not cands[0].clean):
-                self._release_idle(idle[0][1])
+                # N38 soak: why this lane (logged with the release: the blocks needed, free, idle lanes oldest first)
+                self.last_reclaim = {"need": int(n), "free": len(self.free), "idle": [l for _, l in idle], "for": lane}
+                try:
+                    self._release_idle(idle[0][1])
+                finally:
+                    self.last_reclaim = None
                 continue
             if not cands:
                 self.stats["dry"] += 1

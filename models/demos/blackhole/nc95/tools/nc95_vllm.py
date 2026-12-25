@@ -204,10 +204,15 @@ class NC95DeviceBackend:
         cp = sum(float(x[2]) for x in tm if x[0] != "kv_rows_verify")
         self.stats["idle_releases"] = self.stats.get("idle_releases", 0) + 1
         ev = self.stats.setdefault("idle_release_events", [])
+        # N38 soak: the pool's reason (paged_pool._reclaim: blocks needed, free before, idle lanes oldest first)
+        pool = getattr(getattr(self.m, "_pools", None), "pool", None)
+        why = getattr(pool, "last_reclaim", None) or {}
         ev.append({"lane": lane, "rows": rows, "s": round(sec, 3), "copy_s": round(cp, 3), "verify_s": round(ver, 3),
-                   "during": self._phase})
+                   "during": self._phase, "why": dict(why)})
         logger.info("nc95 shared KV pool: idle lane %d released for another stream (%d rows to the host) in %.3f s "
-                    "during %s (copies %.3f s, verify %.3f s)", lane, rows, sec, self._phase, cp, ver)
+                    "during %s (copies %.3f s, verify %.3f s)%s", lane, rows, sec, self._phase, cp, ver,
+                    f"; need {why['need']} blocks, {why['free']} free, idle lanes oldest first {why['idle']}"
+                    if why else "")
         return rows
 
     def _state_changed(self, lane):

@@ -51,10 +51,12 @@ def test_step_bucket_classes(mode, smax):
         assert Dc.step_bucket(n, smax) == b
         mode(1)
         assert Dc.step_bucket(n, smax) == (smax if b > TOPK else b)
+        mode(2)
+        assert Dc.step_bucket(n, smax) == smax
 
 
 def test_step_bucket_small_smax_and_select_off(mode, monkeypatch):
-    for v in (1,):
+    for v in (1, 2):
         mode(v)
         assert Dc.step_bucket(300, 2048) == 512  # smax <= topk: the dense buckets stay
         monkeypatch.setattr(DSA, "SELECT", False)
@@ -68,14 +70,16 @@ def test_warm_list_classes(mode, smax):
     assert Sv.buckets(smax, 3) == _pow2_buckets(smax)
     mode(1)
     assert Sv.buckets(smax, 3) == [256, 512, 1024, 2048, smax]
-    for v in (0, 1):  # every position's class is warmed
+    mode(2)
+    assert Sv.buckets(smax, 3) == [smax]
+    for v in (0, 1, 2):  # every position's class is warmed
         mode(v)
         warm = set(Sv.buckets(smax, 3))
         for p in list(range(0, 9000, 13)) + [smax - 3]:
             assert Dc.step_bucket(p + 3, smax) in warm
 
 
-@pytest.mark.parametrize("v", [1])
+@pytest.mark.parametrize("v", [1, 2])
 def test_trace_keys_per_kind(mode, v):
     """keys per kind at 1 x 262144 (11 at mode 0) and per lane-class tuple at 4 lanes x 131072"""
     mode(0)
@@ -96,6 +100,10 @@ def test_selects(mode):
     mode(1)
     assert not DSA.selects(DSA.DevPos(None, None, 1024, "pf", rt), TOPK)  # mode 1: dense stays dense
     assert DSA.selects(DSA.DevPos(None, None, 262144, "pf", rt), TOPK)
+    mode(2)
+    assert DSA.selects(DSA.DevPos(None, None, 1024, "pf", rt), TOPK)
+    assert not DSA.selects(DSA.DevPos(None, None, 1024, "pf"), TOPK)  # no run-time base: the host Sp decides
+    assert not DSA.selects(DSA.DevPos(None, None, 1024, "pf", ("b", 3, 2048)), TOPK)  # smax <= topk
 
 
 # ------------------------------------------------------------------------------------------- DevPos run-time base
@@ -119,6 +127,9 @@ def test_devpos_rt(mode):
     assert dp.rt == ("pos_f3", 3, 262144) and dp.mask is None and dp.Sp == 262144
     dc = cin.devpos(_key_ar(262144), 262144, base=(vin.pos_f, 3))  # a chain row: the step's verify base
     assert dc.rt == ("pos_f3", 3, 262144) and dc.pos_f == "pos_f1"
+    mode(2)
+    dp = vin.devpos(_key_ar(262144), 262144)
+    assert dp.mask is None and DSA.selects(dp, TOPK)
 
 
 def test_lanepos_rt(mode):
@@ -172,7 +183,7 @@ def test_kernel_bucket_is_decode_bucket(smax):
             assert cap == Sp
             if Sp > TOPK:  # mode 1's select bucket: today's FIXED_W search length and score cap
                 assert wl == -(-Sp // TOPK) * TOPK
-            else:  # <= topk keys: one top-k chunk
+            else:  # mode 2 at <= topk keys: one top-k chunk
                 assert wl == TOPK
 
 
@@ -216,3 +227,56 @@ def test_score_signature_and_cost():
     assert "rt" in sig.parameters and sig.parameters["rt"].default is None
     # the full-width score tensor at 524288 keys, R = 4 rows (the largest per call): 4 MB transient
     assert 4 * (-(-524288 // TOPK) * TOPK) * 2 == 4 << 20
+
+
+# ------------------------------------------------------------------------------------------- mode 2 (one key for every length)
+def test_mode2_every_devpos_with_a_base_selects_and_builds_no_mask(mode, monkeypatch):
+    built = []
+    monkeypatch.setattr(Dc, "causal_mask", lambda key_ar, pos_f, Sp: built.append(Sp) or ("mask", Sp))
+    monkeypatch.setattr(Dc, "DEVPOS_MASK", "auto")
+    vin = _inputs(3)
+    mode(2)
+    for n in (1, 300, 2000, 2048, 5000):
+        Sp = Dc.step_bucket(n, 262144)
+        dp = vin.devpos(_key_ar(262144), Sp)
+        assert Sp == 262144 and dp.mask is None and DSA.selects(dp, TOPK)
+    # tools that pass a host bucket <= topk get the select path too (their DevPos carries the run-time base)
+    dp = vin.devpos(_key_ar(262144), 512)
+    assert dp.mask is None and DSA.selects(dp, TOPK) and not built
+    mode(1)  # mode 1 keeps the dense mask below topk
+    dp = vin.devpos(_key_ar(262144), 512)
+    assert dp.mask == ("mask", 512) and not DSA.selects(dp, TOPK) and built == [512]
+
+
+def test_tf_rows_rt_switch_checks():
+    import torch
+
+    from models.demos.blackhole.nc95.tools import n43_tf_rows as T
+
+    x, y = torch.randn(4, 8), torch.randn(4, 8)
+    st = {"chain": {"fused_calls": 0, "chain_calls": 0, "new_programs": 9, "replays": 2},
+          "fused": {"fused_calls": 2, "chain_calls": 0, "new_programs": 3, "replays": 2},
+          "again": {"fused_calls": 0, "chain_calls": 0, "new_programs": 0, "replays": 2}}
+    pos = [0, 1, 2, 3]
+    runs = lambda f, g: {("1:s", "chain"): (pos, x), ("1:s", "fused"): (pos, f), ("1:s", "again"): (pos, g)}  # noqa: E731
+    assert T.switch_checks(runs(y, x.clone()), st, ["1:s"], "rt")["ok"]
+    assert not T.switch_checks(runs(y, x.clone()), st, ["1:s"])["ok"]  # the N43 checks: no gather in the chain arm
+    # a dead switch: the mode 0 arm ran the select path, or the mode 2 arm none
+    for arm, key, v in (("chain", "fused_calls", 1), ("fused", "fused_calls", 0), ("again", "fused_calls", 1)):
+        assert not T.switch_checks(runs(y, x.clone()), {**st, arm: {**st[arm], key: v}}, ["1:s"], "rt")["ok"]
+    assert not T.switch_checks(runs(x.clone(), x.clone()), st, ["1:s"], "rt")["ok"]
+
+
+def test_short_oracle_rows_stay_below_the_top_k():
+    """the mode 2 accuracy corpus (validation/nc95-n52/oracle_short): every decoded step's bucket <= 2048 at mode 0"""
+    import json
+
+    from models.demos.blackhole.nc95.tools import n43_tf_rows as T
+
+    p = Path("/data/q38fn-ws/validation/nc95-n52/oracle_short/corpus.json")
+    if not p.exists():
+        pytest.skip("no oracle_short corpus on this machine")
+    for c in json.load(open(p)):
+        for R in (1, 3):
+            for _, steps in T.plan(c["rows"], R):
+                assert steps and max(steps) + R <= TOPK

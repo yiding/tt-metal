@@ -110,6 +110,8 @@ class LaneInputs:
             if _dsa.RT_WIDTH:
                 rt = (base[0].pos_f[l], base[1], smax) if base is not None else (self.pos_f[l], self.rows, smax)
             need = mask_needed(self.m.d.idx_topk, Sp) if mask is None else mask
+            if mask is None and rt is not None and _dsa.selects(DevPos(None, None, Sp, self.pos_f[l], rt), self.m.d.idx_topk):
+                need = False
             dps.append(DevPos(self.pos_i[l], causal_mask(key_ar, self.pos_f[l], Sp) if need else None, Sp, self.pos_f[l], rt))
         return LanePos(dps, self.rows)
 

@@ -102,9 +102,10 @@ def test_every_mask_reader_is_the_dense_branch():
     for _, i, line in readers:
         assert re.match(r"(outs\.append\()?(o = )?self\.attend\(", line), line
         prev = "\n".join(src[i - 3:i])
-        # N52: the select condition is dsa.selects(<pos>, self.topk) (SELECT, pos_f, Sp > topk)
+        # N52: the select condition is dsa.selects(<pos>, self.topk) (SELECT, pos_f, Sp > topk, or the run-time width
+        # mode 2's rt DevPos, whose mask the DevPos builders skip: test_n52_rt_width_no_device)
         assert re.search(r"if (isinstance\(pos, DevPos\) and )?selects\((dp|pos), self\.topk\)", prev), prev
         assert re.search(r"^\s*(else:|elif isinstance\(pos, DevPos\):)\s*$", src[i - 1]), src[i - 1]
     assert DSA.DSALayer.__init__.__code__.co_names.count("idx_topk") == 1  # topk = d.idx_topk (mask_needed's topk)
     sel = inspect.getsource(DSA.selects)
-    assert "if not SELECT or dp.pos_f is None:" in sel and "return dp.Sp > topk" in sel
+    assert "if not SELECT or dp.pos_f is None:" in sel and "return dp.Sp > topk or (RT_WIDTH >= 2 and dp.rt is not None" in sel

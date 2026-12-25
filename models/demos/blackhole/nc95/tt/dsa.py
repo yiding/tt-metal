@@ -33,9 +33,10 @@ SELECT = os.environ.get("NC95_DSA_SELECT", "1") != "0"
 # compiled per key bucket Sp (today). 1 = every bucket > topk is one trace key: the score tensor is ceil2048(smax)
 # wide and the score kernel computes the step's bucket on the device from DevPos.rt (a base position tensor + rows),
 # then writes ceil2048(that) as the top-k search length (bitwise mode 0: same search length, same active top-k splits
-# and merge tree).
+# and merge tree). 2 = as 1 and every decode / verify DevPos takes the select path, also at <= topk keys (one key for
+# every length; the top-k's -inf picks are sentinels the attention masks; not bitwise the dense path).
 RT_WIDTH = int(os.environ.get("NC95_DSA_RT_WIDTH", "0"))
-assert RT_WIDTH in (0, 1), ("NC95_DSA_RT_WIDTH", RT_WIDTH)
+assert RT_WIDTH in (0, 1, 2), ("NC95_DSA_RT_WIDTH", RT_WIDTH)
 # N7: prefill rows (host int positions) through indexer_score_dsa + topk_large_indices + sparse_sdpa (core ops) when
 # some row of the call has more than topk causal keys (`prefill_select`); 0 = the composed masked-dense chunks.
 # Default 1 since N7 (card gates 12-19: N1-corpus TF vs N4 s6 KL ratio 1.016 [0.994, 1.040]).
@@ -641,10 +642,10 @@ class DevPos:
 
 
 def selects(dp, topk: int) -> bool:
-    """a decode / verify DevPos takes the select path (N5b): Sp > topk"""
+    """a decode / verify DevPos takes the select path (N5b): Sp > topk, or (RT_WIDTH 2) any run-time width DevPos"""
     if not SELECT or dp.pos_f is None:
         return False
-    return dp.Sp > topk
+    return dp.Sp > topk or (RT_WIDTH >= 2 and dp.rt is not None and dp.rt[2] > topk)
 
 
 class LanePos:

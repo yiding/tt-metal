@@ -28,6 +28,9 @@ def main():
     ap.add_argument("--bases", type=int, nargs="+", default=[2045, 2046, 3000, 4093, 4094, 6000])
     ap.add_argument("--rows", type=int, nargs="+", default=[1, 3])
     ap.add_argument("--chain", action="store_true", help="also a 1-row unit at base + 2 with add = R (chain rows)")
+    ap.add_argument("--short", action="store_true",
+                    help="(mode 2) also buckets <= 2048: the rt form against the compiled form at 2048; with --topk, "
+                         "every causal key selected and the rest a contiguous sentinel tail")
     ap.add_argument("--topk", action="store_true", help="also the top-k (card only; ttsim lacks it)")
     ap.add_argument("--ties", type=int, nargs="*", default=[], help="(card) tie-heavy top-k widths W to compare")
     ap.add_argument("--min-bucket", type=int, default=None, help="must match NC95_MIN_BUCKET (default: decode's)")
@@ -53,21 +56,22 @@ def main():
         for Rr in a.rows:
             for b in a.bases:
                 units.append((Rr, b, Rr, [b + r for r in range(Rr)]))
-                if a.chain:
-                    units.append((1, b, Rr, [b + 2]))  # a chain row: its own position, the step's base + R
+                if a.chain and Rr > 1:  # a chain row: its own position (inside the step's rows), the step's base + R
+                    units.append((1, b, Rr, [b + Rr - 1]))
         for Rr, base, add, pos in units:
             if max(pos) >= a.smax or base + add > a.smax:
                 continue
             Sp = bucket(base + add, a.smax)
-            if Sp < DS.TOPK:
+            if Sp < DS.TOPK and not a.short:
                 continue  # the dense path (mode 1 never selects there)
+            Sc = max(Sp, DS.TOPK)  # the compiled form's bucket (its score asserts >= topk)
             qi = (torch.randn(Rr, 512, generator=g) * 0.2).bfloat16()
             wts = torch.randn(Rr, 4, generator=g) * 0.05
             qi_d, w_d = up(qi.view(1, 1, Rr, 512), ttnn.bfloat16), up(wts.view(1, 1, Rr, 4), ttnn.float32)
             pos_d = up(torch.tensor(pos, dtype=torch.float32).view(1, 1, Rr, 1), ttnn.float32)
             base_d = up(torch.tensor([base + r for r in range(max(Rr, 1))], dtype=torch.float32).view(1, 1, -1, 1),
                         ttnn.float32)
-            s0, b0 = DS.score(qi_d, w_d, ik_d, pos_d, Sp)
+            s0, b0 = DS.score(qi_d, w_d, ik_d, pos_d, Sc)
             s1, b1 = DS.score(qi_d, w_d, ik_d, pos_d, 0, rt=(base_d, add, a.smax))
             W0 = int(tuple(s0.shape)[-1])
             sc0, sc1 = host(s0).view(Rr, -1), host(s1).view(Rr, -1)
@@ -75,7 +79,16 @@ def main():
             same = bool(torch.equal(sc0[:, :n0].view(torch.int16), sc1[:, :n0].view(torch.int16))) if n0 == n1 else False
             item = {"rows": Rr, "base": base, "add": add, "pos": pos, "Sp": Sp, "W0": W0, "W1": int(tuple(s1.shape)[-1]),
                     "len0": n0, "len1": n1, "scores_bitwise": same}
-            if a.topk:
+            if a.topk and Sp <= DS.TOPK:  # mode 2's short rows: all causal keys, then the sentinel tail
+                i1 = host(DS.topk(s1, b1)).to(torch.int64).view(Rr, -1) & 0xFFFFFFFF
+                good_sel = []
+                for r_, p_ in enumerate(pos):
+                    live = i1[r_][i1[r_] != 0xFFFFFFFF]
+                    tail_ok = bool((i1[r_][len(live):] == 0xFFFFFFFF).all())
+                    good_sel.append(tail_ok and sorted(live.tolist()) == list(range(p_ + 1)))
+                item["topk_all_causal_then_sentinels"] = all(good_sel)
+                item["topk_order_equal"] = item["topk_all_causal_then_sentinels"]
+            elif a.topk:
                 i0, i1 = (host(DS.topk(s, b)).to(torch.int64).view(Rr, -1) & 0xFFFFFFFF for s, b in ((s0, b0), (s1, b1)))
                 item["topk_order_equal"] = bool(torch.equal(i0, i1))
                 item["topk_set_equal"] = bool(torch.equal(i0.sort(-1).values, i1.sort(-1).values))

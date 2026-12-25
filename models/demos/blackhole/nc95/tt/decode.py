@@ -96,12 +96,12 @@ def bucket(nkeys: int, smax: int) -> int:
 def step_bucket(nkeys: int, smax: int) -> int:
     """N52: a decoder's key bucket class (its trace key and DevPos.Sp): bucket() with NC95_DSA_RT_WIDTH 0; with 1
     every bucket past the top-k (the select path) -> smax (one class: the score kernel reads the step's bucket from
-    DevPos.rt at run time)."""
+    DevPos.rt at run time); with 2 every bucket -> smax (the select path at every length)."""
     b = bucket(nkeys, smax)
     topk = _dsa_select_topk()
     if smax <= topk or not _dsa.SELECT:
         return b
-    if _dsa.RT_WIDTH and b > topk:
+    if _dsa.RT_WIDTH >= 2 or (_dsa.RT_WIDTH == 1 and b > topk):
         return smax
     return b
 
@@ -223,7 +223,8 @@ class StepInputs:
             smax = int(tuple(key_ar.shape)[-1])
             rt = (*(base or (self.pos_f, self.rows)), smax)
         if mask is None:
-            mask = mask_needed(self.m.d.idx_topk, Sp)
+            mask = mask_needed(self.m.d.idx_topk, Sp) and not (rt is not None and _dsa.selects(
+                DevPos(None, None, Sp, self.pos_f, rt), self.m.d.idx_topk))
         return DevPos(self.pos_i, causal_mask(key_ar, self.pos_f, Sp) if mask else None, Sp, self.pos_f, rt)
 
 

@@ -138,3 +138,57 @@ def test_spec_ctl_kernel_layout_matches_fits():
             if spec_ctl.fits(lanes, k + 1, k):
                 assert lanes * k <= 31 and 32 + lanes <= 48 and 48 + lanes * k <= 64  # words
                 assert lanes * (k + 1) <= 16  # face-0 rows, idx page words
+
+
+# --- 4. experts_idx: 12 rows in one program, 13..16 in 8-row pieces --------------------------------------------------
+
+
+def test_experts_idx_rows_and_kernel_limits():
+    from models.demos.blackhole.nc95.tt.fused import experts_idx, line_gather
+
+    assert experts_idx.MAX_ROWS == 12 and line_gather.MAX_ROWS >= 12
+    kd = FUSED / "experts_idx" / "kernels"
+    reader, writer, cbs = ((kd / n).read_text() for n in ("reader.cpp", "writer.cpp", "cbs.h"))
+    max_slots = int(re.search(r"max_slots = (\d+);", cbs).group(1))
+    map_offset = int(re.search(r"map_offset = (\d+);", reader).group(1))
+    assert "T <= 16" in reader and "T <= 16" in writer
+    for k in (6, 8, 10):  # nc95 routes 10 experts per row (S = 120 at 12 rows)
+        T = experts_idx.MAX_ROWS
+        S = T * k
+        assert S <= max_slots and (2 * S + 63) // 64 * 64 <= map_offset, (T, k)
+
+
+def test_moe_runs_twelve_rows_in_one_program(monkeypatch):
+    """moe.experts_slots: <= 12 rows -> one experts_idx program (with rows / gather as at <= 8); 13..16 -> 8-row
+    pieces as before"""
+    from models.demos.blackhole.nc95.tt import moe
+    from models.demos.blackhole.nc95.tt.fused import experts_idx
+
+    calls = []
+    monkeypatch.setattr(experts_idx, "run", lambda lat, ids, w, *a, **kw: calls.append((lat.rows, kw)) or "out")
+    monkeypatch.setattr(moe, "_sparse_cfg", lambda *a, **kw: None)
+    monkeypatch.setattr(moe.ttnn, "slice", lambda t, a, b: _T(b[2] - a[2]) if hasattr(t, "rows") else t)
+    monkeypatch.setattr(moe.ttnn, "deallocate", lambda t: None)
+    monkeypatch.setattr(moe.ttnn, "concat", lambda ts, dim: "cat")
+
+    class _T:
+        def __init__(self, rows):
+            self.rows = rows
+            self.shape = (1, 1, rows, 3072)
+
+    class D:
+        expert_hidden, latent, relu2_clamp = 1024, 3072, 16.0
+
+    class Ops:
+        tp = 2
+
+    m = object.__new__(moe.MoELayer)
+    m.ops, m.d, m.k, m.cfg, m.banked, m.w1, m.w2 = Ops(), D(), 10, {}, True, None, None
+    for c in (1, 8, 9, 12):
+        calls.clear()
+        assert m.experts_slots(_T(c), None, None, rows=True) == "out"
+        assert [r for r, _ in calls] == [c] and calls[0][1]["rows_out"] is True
+    for c, pieces in ((13, [8, 5]), (16, [8, 8])):
+        calls.clear()
+        assert m.experts_slots(_T(c), None, None) == "cat"
+        assert [r for r, _ in calls] == pieces

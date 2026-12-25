@@ -12,7 +12,7 @@ send each relu^2'd compact column (row s = slot s) to the LT cores of its k quar
 m, k quarter q) (w2 over KQ = HT / Q k tiles); the q > 0 cores send their weighted partial to the q = 0 core of m,
 which sums the quarters in order and writes the output. The A cores are B cores 0..NA-1.
 
-lat bf16 [1, 1, T, L] (T <= 8), ids uint16 row-major [1, 1, 1, S], ws fp32 [1, 1, S, 1] (moe_route), w1 bfp4
+lat bf16 [1, 1, T, L] (T <= MAX_ROWS), ids uint16 row-major [1, 1, 1, S], ws fp32 [1, 1, S, 1] (moe_route), w1 bfp4
 [1, E, L, H], w2 bfp4 [1, E, H, L] (interleaved tiles). Returns fp32 [1, 1, T, L] (this card's experts; the tile's
 padding rows T..31 are written as zeros).
 """
@@ -32,7 +32,9 @@ READER, COMPUTE, WRITER = (f"{KDIR}/{n}.cpp" for n in ("reader", "compute", "wri
 BF16, FP32, BF4, U32 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat4_b, ttnn.uint32
 Q = int(os.environ.get("NC95_XIDX_Q", "4"))  # k quarters of the second product (B cores = LT * Q)
 NA_COLS = int(os.environ.get("NC95_XIDX_NA", "2"))  # hidden columns per A core
-MAX_ROWS = 8
+# N54 S3b: 12 rows = 4 spec lanes x R 3 verify rows in one program (was 8; the kernels take T <= 16 and S <= 128
+# slots, ids <= 512 B; every CB size and compile arg derives from T, so T <= 8 programs are unchanged)
+MAX_ROWS = 12
 # N11 item 2: math fidelity of both expert matmuls. HiFi3 is bitwise HiFi4 here (bf4 weights fit the high srcA bits;
 # the third phase covers the bf16 activations' low bits) and ~1% faster; HiFi2 / LoFi are not exact (err 1% vs 0.13%)
 # and only ~1.3% faster: the kernel is not math-bound (N11 card probe).

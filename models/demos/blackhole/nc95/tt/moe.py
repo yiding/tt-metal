@@ -48,13 +48,14 @@ ROUTE_FUSED = os.environ.get("NC95_MOE_ROUTE_FUSED", "1") != "0"
 # (tt/fused/relu2, slot_sum, resid.norm; N6a item 3); 0 = the composed ops
 SMALL_FUSED = os.environ.get("NC95_MOE_SMALL_FUSED", "1") != "0"
 FUSED_ROWS = 16
-# calls with <= 8 rows: the indexed experts (sparse_matmul pair + relu2 + slot sum) as one program that reads only the
-# valid on-card slots' experts (tt/fused/experts_idx, N6c); 0 = the composed chain above
+# calls with <= experts_idx.MAX_ROWS (12; N54 S3b, was 8) rows: the indexed experts (sparse_matmul pair + relu2 +
+# slot sum) as one program that reads only the valid on-card slots' experts (tt/fused/experts_idx, N6c); 0 = the
+# composed chain above
 EXPERTS_FUSED = os.environ.get("NC95_MOE_EXPERTS_FUSED", "1") != "0"
 # N16: routed expert weights relaid at load into the banked layout (tt/fused/xlayout: w1 one-column units, w2 (column,
 # k quarter) units, each one contiguous run in one DRAM bank) that experts_idx and moe_grouped read with one NoC read
 # per unit; the interleaved cache tensors are freed. Needs both fused expert paths (the composed sparse_matmul paths
-# read the interleaved layout): indexed calls of 9..16 rows run experts_idx in 8-row pieces (rows are independent),
+# read the interleaved layout): indexed calls of 13..16 rows run experts_idx in 8-row pieces (rows are independent),
 # indexed calls of 17..25 rows take the fused grouped path. 0 = interleaved (as before).
 BANKED = os.environ.get("NC95_XBANKED", "1") != "0"
 # N18: the MoE all-reduce adds folded into the neighbouring fused programs (same fp32 add order, bitwise): the latent
@@ -299,17 +300,15 @@ class MoELayer:
         if key not in self.cfg:
             self.cfg[key] = (_sparse_cfg(1, H, IDX_BW[0]), _sparse_cfg(1, L, IDX_BW[1]))
         c1, c2 = self.cfg[key]
-        if EXPERTS_FUSED and c <= 8:
-            from models.demos.blackhole.nc95.tt.fused import experts_idx
+        from models.demos.blackhole.nc95.tt.fused import experts_idx
 
+        if EXPERTS_FUSED and c <= experts_idx.MAX_ROWS:
             from models.demos.blackhole.nc95.tt.fused import line_gather
 
             # N49 / B1 stage 2: the TP2 all-gather inside the experts program (Ops.all_reduce passes it through)
             gather = bool(rows) and line_gather.XIDX and line_gather.admit(c, ops.tp)
             return experts_idx.run(lat, ids, w, w1, w2, k, self.d.relu2_clamp, rows_out=rows, gather=gather)
-        if self.banked:  # 9..16 rows: experts_idx on 8-row pieces (each row only reads its own k slots)
-            from models.demos.blackhole.nc95.tt.fused import experts_idx
-
+        if self.banked:  # 13..16 rows: experts_idx on 8-row pieces (each row only reads its own k slots)
             outs = []
             for r0 in range(0, c, 8):
                 r1 = min(c, r0 + 8)

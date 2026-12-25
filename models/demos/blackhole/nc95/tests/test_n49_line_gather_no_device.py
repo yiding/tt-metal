@@ -166,7 +166,8 @@ def test_xidx_writer_gather_order():
 
 
 @pytest.mark.parametrize("xidx,rows,T,want", [(True, True, 1, True), (True, True, 8, True), (False, True, 1, False),
-                                               (True, False, 1, False)])
+                                               (True, False, 1, False),
+                                               (True, True, 9, True), (True, True, 12, True)])  # N54 S3b: <= 12 rows
 def test_moe_asks_xidx_gather(monkeypatch, xidx, rows, T, want):
     from models.demos.blackhole.nc95.tt import moe as M
     from models.demos.blackhole.nc95.tt.fused import experts_idx
@@ -186,9 +187,9 @@ def test_moe_asks_xidx_gather(monkeypatch, xidx, rows, T, want):
     assert calls == [(rows, want)]
 
 
-@pytest.mark.parametrize("T", [9, 12, 16])
+@pytest.mark.parametrize("T", [13, 16])
 def test_moe_banked_rows_stay_ungathered(monkeypatch, T):
-    """9..16 rows: the banked 8-row pieces (experts_idx per piece, TILE, concatenated): never the gather, the rows
+    """13..16 rows (N54 S3b: 9..12 rows are one experts_idx program, test_moe_asks_xidx_gather): the banked 8-row pieces (experts_idx per piece, TILE, concatenated): never the gather, the rows
     form is not taken either (TILE [1, 1, T, L]), so Ops.all_reduce gathers it (the CCL path)"""
     from models.demos.blackhole.nc95.tt import moe as M
     from models.demos.blackhole.nc95.tt.fused import experts_idx

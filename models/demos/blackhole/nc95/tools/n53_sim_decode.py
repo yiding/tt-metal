@@ -4,10 +4,12 @@
 """N53 integration check (simulator-sized): the masked speculative steps of SpecDecoder / LaneSpecDecoder on a block
 subset under a synthetic grammar (the allowed set is a function of the token history).
 
-  greedy   the masked greedy tokens == one-token host decode (logits read back, masked, argmax), eager and traced;
+  greedy   every eager step == the host's: per row the argmax of the read-back masked logits, accepted while the draft
+           equals it; traced == eager;
   sampled  every emitted token is in its row's set; traced == eager; every eager step == the host mirror
            (sampling.spec_mirror) on the masked logits and draft laws read back from the device;
-  lanes    (--lanes 2) a structured lane next to a plain one: both == the same requests run alone / without masks;
+  lanes    (--lanes 2) a structured lane (narrow sets on every row, ~130 tokens) next to a plain one: the plain lane ==
+           the run without masks, the structured lane's tokens are all in their sets, both lanes == the host mirror;
   cuts     rows whose set is unknown are never reached (at most j tokens before the first unknown row j);
   warm     after one plain sampled run, MaskTable.warm and a state reset (which settles the last step's folded GDP
            commit), as a serving open does, no masked run (greedy too) adds a program: `new_programs` must be 0.
@@ -31,20 +33,21 @@ CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
 V = 262144
 
 
-def synth(hist, cut_every=0):
-    """the synthetic grammar: allowed set after `hist` (tokens); some states are unconstrained, some narrow"""
+def synth(hist, narrow=False):
+    """the synthetic grammar: allowed set after `hist` (tokens); some states are unconstrained, some narrow
+    (narrow: all)"""
     h = S.hash32(hist[-1], len(hist), 53)
-    if h % 5 == 0:
+    if h % 5 == 0 and not narrow:
         return None
     rng = np.random.default_rng(h)
-    b = rng.random(V) < (0.9 if h % 5 < 4 else 0.0005)
+    b = rng.random(V) < (0.9 if h % 5 < 4 and not narrow else 0.0005)
     b[h % V] = True
     return np.packbits(b, bitorder="little").view(np.int32).copy()
 
 
-def rows_of(hist, drafts, known):
+def rows_of(hist, drafts, known, narrow=False):
     """the verify rows' sets for the first `known` rows, UNKNOWN after"""
-    return [synth(hist + list(drafts[:j])) if j < known else GR.UNKNOWN for j in range(len(drafts) + 1)]
+    return [synth(hist + list(drafts[:j]), narrow) if j < known else GR.UNKNOWN for j in range(len(drafts) + 1)]
 
 
 def main():
@@ -66,7 +69,7 @@ def main():
     mesh = R.open_mesh(a.tp, trace_region_size=a.trace_mb << 20)
     import ttnn
 
-    from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
+    from models.demos.blackhole.nc95.tt.decode import SpecDecoder
     from models.demos.blackhole.nc95.tt.fused import head_sample
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
@@ -96,19 +99,25 @@ def main():
 
         head_sample.residual = spy
 
-        def mirror(p, params, rows):
+        def mirror(p, params, rows, lane=0):
             """the step's (emitted, accepted) from the read-back masked logits and draft laws; and whether every
             disallowed column of a constrained row is -inf and no other is"""
             lg, q, qb, dr = grabbed["lg"], grabbed["q"], grabbed["qbuf"], grabbed["dr"]
             Wp, Wq, ds, clean = [], [], [], True
             for r in range(k + 1):
-                x = lg[r]
+                x = lg[lane * (k + 1) + r]
                 row = None if rows[r] is None or rows[r] is GR.UNKNOWN else rows[r]
                 ban = (torch.zeros(V, dtype=torch.bool) if row is None else
                        torch.from_numpy(np.unpackbits(row.view(np.uint8), bitorder="little") == 0))
                 clean &= bool((torch.isneginf(x) == ban).all())
-                Wp.append(S.weights_t(x, params))
-            for j in range(k):
+                Wp.append(x if params.greedy else S.weights_t(x, params))
+            if params.greedy:
+                em = []
+                for r in range(k + 1):
+                    em.append(int(Wp[r].argmax()))
+                    if r == k or dr[lane * k + r] != em[-1]:
+                        return em, clean
+            for j in range(lane * k, lane * k + k):
                 ok = qb[8 * j] != 0 and dr[j] < V
                 Wq.append(S.weights(S.f32_bits(q[j].numpy()), qb[8 * j + 4], params) if ok else None)
                 ds.append(dr[j])
@@ -180,24 +189,11 @@ def main():
             if "n" not in base:
                 run_spec(prm, "trace", [None])
                 warm(k + 1, [st])
-            r = {mode: run_spec(S.GREEDY, mode, [1, k + 1, k + 1]) for mode in ("eager", "trace")}
-            n = max(len(x["gen"]) for x in r.values())
-            fresh = new_programs()  # (before the host reference's own programs)
-            dec = Decoder(m, st, use_trace=False)
-            m.reset_state(st)
-            ref = [m.prefill(prompt, st, mtp=False)[0]]
-            for i in range(n - 1):
-                dec.inp.set(m.emb[torch.tensor([ref[-1]])].float(), P + i)
-                from models.demos.blackhole.nc95.tt.decode import bucket
-
-                lg, _ = dec._run(bucket(P + i + 1, dec.smax), "h")
-                x, mk = R.to_host(lg, mesh, dim=-1).reshape(-1).clone(), synth(prompt + ref)
-                if mk is not None:
-                    x[torch.from_numpy(np.unpackbits(mk.view(np.uint8), bitorder="little") == 0)] = float("-inf")
-                ref.append(int(x.argmax()))
-            m.decoders.remove(dec)
-            ok = all(x["gen"] == ref[: len(x["gen"])] and x["legal"] for x in r.values())
-            note("greedy", ok and fresh == 0, new_programs=fresh, ref=ref, **r)
+            r = {mode: run_spec(S.GREEDY, mode, [1, k + 1, k + 1], check=True if mode == "eager" else None)
+                 for mode in ("eager", "trace")}
+            ok = (r["eager"]["gen"] == r["trace"]["gen"] and all(x["legal"] for x in r.values())
+                  and all(e == e2 and c for e, e2, c in r["eager"]["mirror"]))
+            note("greedy", ok and new_programs() == 0, new_programs=new_programs(), **r)
         if a.lanes > 1:
             from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder
 
@@ -209,7 +205,7 @@ def main():
                 if name == "mask_eager":
                     warm(a.lanes * (k + 1), states)
                 d = LaneSpecDecoder(m, states, depth=k, use_trace=mode == "trace")
-                gens, drafts, legal = [], [], True
+                gens, drafts, legal, mir = [], [], True, []
                 for l, s in enumerate(states):
                     m.reset_state(s)
                     t0, g_last = m.prefill(prompt[: P - 3 * l], s, mtp=True, params=S.GREEDY)
@@ -221,18 +217,25 @@ def main():
                     ps = [P - 3 * l + len(gens[l]) - 1 for l in range(2)]
                     hist = prompt[: P - 3] + gens[1]
                     on = masked and i < a.steps - 1  # the last step: the structured lane's grammar has ended
-                    mk = [None, rows_of(hist, drafts[1], k + 1 if i % 3 else 1)] if on else None
+                    mk = [None, rows_of(hist, drafts[1], k + 1 if i % 3 else 1, narrow=True)] if on else None
+                    grabbed["on"] = mode == "eager"
                     em, drafts = d.step([g[-1] for g in gens], drafts, ps, params=[prm, p2], masks=mk)
+                    grabbed["on"] = False
+                    if mode == "eager":
+                        for l, q in enumerate((prm, p2)):
+                            e2, clean = mirror(ps[l], q, (mk and mk[l]) or [None] * (k + 1), lane=l)
+                            mir.append([em[l], e2, clean])
                     if on:
-                        legal &= all(GR.allows(synth(hist + em[1][:j]), t) for j, t in enumerate(em[1]))
+                        legal &= all(GR.allows(synth(hist + em[1][:j], True), t) for j, t in enumerate(em[1]))
                     for l in range(2):
                         gens[l] += em[l]
                 print("lanes run", name, gens, legal, "after", round(time.time() - t_start), "s", flush=True)
-                res[name] = {"gen": gens, "legal": legal, "traces": sorted({str(x[0]) for x in d.traces})}
+                res[name] = {"gen": gens, "legal": legal, "mirror": mir, "traces": sorted({str(x[0]) for x in d.traces})}
                 d.release()
                 m.decoders.remove(d)
             ok = (res["mask_eager"]["gen"] == res["mask_trace"]["gen"] and res["mask_eager"]["gen"][0] == res["none"]["gen"][0]
-                  and res["mask_eager"]["gen"][1] != res["none"]["gen"][1] and all(x["legal"] for x in res.values()))
+                  and res["mask_eager"]["gen"][1] != res["none"]["gen"][1] and all(x["legal"] for x in res.values())
+                  and all(e == e2 and c for e, e2, c in res["mask_eager"]["mirror"]))
             note("lanes", ok and new_programs() == 0, new_programs=new_programs(), **res)
         out["table"] = dict(m.mask_table.cache.stats)
     finally:

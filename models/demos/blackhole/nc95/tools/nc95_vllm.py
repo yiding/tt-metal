@@ -377,7 +377,8 @@ class NC95DeviceBackend:
         """N54 S2: the shared pool's counters (idle_release with its blocks / rows / seconds, sync_spill, dry), or None"""
         if not getattr(self.m, "paged_shared_blocks", None) or getattr(self.m, "_pools", None) is None:
             return None
-        return dict(self.m._pools.pool.stats)
+        pool = self.m._pools.pool
+        return {**pool.stats, "extents": pool.extent_summary()}
 
     def close(self):
         from models.demos.blackhole.nc95.tt.serving import close_serving

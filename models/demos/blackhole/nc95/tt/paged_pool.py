@@ -152,6 +152,7 @@ class SharedBlockPool:
         self.gen: dict[int, int] = {}  # bumped at every admit / finish of the lane (TableMirror's moved-block check)
         self.points: dict[int, PoolPoint] = {}
         self.idle: dict[int, int] = {}  # live lanes with no running request -> tick when they went idle
+        self.run_lengths: list[int] = []  # blocks per extent of every finished stream (the order real use produces)
         self.copies: list[tuple[int, int, int]] = []  # (src block, dst block, rows): copy on write, before the next pass
         self.in_flight = False
         self.dirty = True
@@ -454,6 +455,8 @@ class SharedBlockPool:
         if rows is not None and -(-int(rows) // self.bs) > len(self.lanes[lane]):
             raise PoolError(f"nc95 paged: lane {lane} keeps {rows} rows on {len(self.lanes[lane])} blocks")
         ids = self.lanes.pop(lane)
+        if len(self.run_lengths) < 4096:
+            self.run_lengths.extend(self.runs_of(ids))
         self.base.pop(lane, None)
         self.idle.pop(lane, None)
         self.gen[lane] = self.gen.get(lane, 0) + 1
@@ -532,6 +535,26 @@ class SharedBlockPool:
         self.in_flight = False
 
     # -- invariants
+    @staticmethod
+    def runs_of(ids) -> list[int]:
+        """lengths of the runs of consecutive block ids in a lane's list"""
+        out = []
+        for i, b in enumerate(ids):
+            if i and b == ids[i - 1] + 1:
+                out[-1] += 1
+            else:
+                out.append(1)
+        return out
+
+    def extent_summary(self) -> dict:
+        """blocks per extent over finished streams and the live lanes: count, median, shortest, longest"""
+        r = list(self.run_lengths) + [x for ids in self.lanes.values() for x in self.runs_of(ids)]
+        if not r:
+            return {"runs": 0}
+        r.sort()
+        return {"runs": len(r), "median": r[len(r) // 2], "min": r[0], "max": r[-1],
+                "single_block_runs": sum(1 for x in r if x == 1)}
+
     def extents(self, lane: int) -> int:
         """runs of consecutive block ids in the lane's list"""
         ids = self.lanes.get(lane, [])

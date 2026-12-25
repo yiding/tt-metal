@@ -665,3 +665,18 @@ def test_without_idle_release_kept_histories_run_the_pool_dry():
         except S.PoolDry:
             dry += 1
     assert dry > 0
+
+
+def test_extent_summary_counts_runs_of_finished_and_live_streams():
+    pool = S.SharedBlockPool(40, BS, 2048)
+    pool.admit(0)
+    pool.admit(1)
+    for end in range(BS, 8 * BS + 1, BS):  # two streams growing in turns
+        pool.ensure(0, end)
+        pool.ensure(1, end)
+    runs0 = S.SharedBlockPool.runs_of(pool.lanes[0])
+    assert sum(runs0) == 8
+    pool.finish(0)
+    s = pool.extent_summary()
+    assert s["runs"] == len(runs0) + len(S.SharedBlockPool.runs_of(pool.lanes[1])) and s["min"] >= 1
+    assert S.SharedBlockPool.runs_of([3, 4, 5, 9, 10, 2]) == [3, 2, 1]

@@ -13,12 +13,17 @@ record (tt/residency.State.stats): sections, mismatches, captures, evictions, ch
 
 Arm proof (exit 3 when it fails; `res_proof`, also --reproof x.json on a saved record): resident arms ran sections
 (> 0) with residency active, no mismatch, no failed capture, every key captured at most once per open (no eviction)
-and nothing captured from the third reply on (start()'s chain key is first recorded at the second start); the off arm
+and nothing captured from the third reply on (B=1; lanes: in the last reply) (start()'s chain key is first recorded at
+its decoder's second start); the off arm
 ran no section.
 --evict (resident arm with a small --trace-mb, e.g. 28 at B=2): the LRU must evict (> 0), no mismatch, no failed
-capture; the "later replies capture nothing" rule does not apply (evicted keys are captured again). --negctl (resident arm only): the
-states' h_last buffers are dropped after the open, so every prefill leaves a new block: the gate then requires a
-mismatch on every prefill section (the check fires) and the same tokens (the fallback releases, today's behaviour).
+capture; the "later replies capture nothing" rule does not apply (evicted keys are captured again).
+--negctl TURN (resident arm only): inside lane 0's prefill section of turn TURN one extra DRAM buffer is allocated
+and kept, so that section ends with a block it did not start with: the gate requires a mismatch in that reply and in
+no other (the kept buffer is part of every later section's entry table) and the same tokens as off (the fallback
+releases every trace, today's behaviour). (The earlier control, the h_last buffers dropped after the open, fired only
+at the first prefill: from the second on the fresh h_last is re-made where the previous one was, inside a block
+allocated at entry, which is neutral and safe; r2 b1_neg, 12-25.)
 
 Compare arms: tokens bitwise per (lane, turn), first-step walls (n52_residency_gate --cmp a.json b.json).
 Prompts above 2048 keys by default (ctx8k; lane 1 its first 6000 tokens), so with NC95_DSA_RT_WIDTH=1 every turn
@@ -65,7 +70,9 @@ def res_proof(out, evict=False):
         proof["evicted"] = st["evicted"] > 0
     else:
         keys = sum(len(v) for v in out["traces"].values())
-        later = out["replies"][2:]
+        # B=1: from the third reply on. Lanes: a lane's second start is the first that records its decoder's chain
+        # key, and reply windows overlap, so the last reply (the last admission) only.
+        later = out["replies"][2:] if out["args"].get("lanes", 1) == 1 else out["replies"][-1:]
         proof["no_eviction"] = st["evicted"] == 0
         proof["each_key_captured_once"] = st["captures"] == keys
         proof["third_reply_on_captures_nothing"] = bool(later) and all(r["captures"] == 0 for r in later)
@@ -96,7 +103,10 @@ def main():
     ap.add_argument("--extra", type=int, default=40, help="new user tokens per turn")
     ap.add_argument("--blocks", default="all")
     ap.add_argument("--trace-mb", type=int, default=64)
-    ap.add_argument("--negctl", action="store_true")
+    ap.add_argument("--negctl", type=int, default=0, metavar="TURN",
+                    help="negative control: inside lane 0's prefill section of turn TURN, one extra DRAM buffer is "
+                         "allocated and kept (a block that was not there at entry): the check must fire in that "
+                         "reply only")
     ap.add_argument("--evict", action="store_true", help="the eviction arm's proof (with a small --trace-mb)")
     a = ap.parse_args()
     corpus = json.load(open(BENCH))
@@ -120,12 +130,21 @@ def main():
         be = NC95DeviceBackend(m, a.lanes, a.depth, True, seg=None, open_serving=True)
         out["open_s"] = round(time.time() - t0, 1)
         out["region_mb"] = RS.region_mb(mesh)
+        kept = []
         if a.negctl:
             assert RS.RESIDENT, "--negctl: resident arm only"
-            for st in be.states:
-                buf = st.pop("h_last_buf", None)
-                if st.get("h_last") is buf:
-                    st.pop("h_last", None)
+            import ttnn
+
+            orig = be._prefill_section
+
+            def leaky(lane, *args, **kw):
+                r = orig(lane, *args, **kw)
+                if lane == 0 and chats[0]["turn"] == a.negctl:  # inside the section: a block alive at its exit
+                    kept.append(ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 1024]), ttnn.bfloat16,
+                                                               ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG))
+                return r
+
+            be._prefill_section = leaky
         prm = [S.SamplingParams(temperature=1.0, min_p=0.005, seed=11 + 11 * l) for l in range(a.lanes)]
         chats = {0: {"prompt": list(A), "turn": 0}, 1: {"prompt": list(C), "turn": 0}}
         live = {}
@@ -198,8 +217,11 @@ def main():
         if arm == "off":
             proof = {"no_sections": st["sections"] == 0}
         elif a.negctl:
-            pre = [r for r in out["replies"]]
-            proof = {"sections": st["sections"] > 0, "every_reply_mismatch": all(r["mismatch"] >= 1 for r in pre)}
+            hit = [r for r in out["replies"] if r["lane"] == 0 and r["turn"] == a.negctl]
+            rest = [r for r in out["replies"] if not (r["lane"] == 0 and r["turn"] == a.negctl)]
+            proof = {"sections": st["sections"] > 0, "kept_one": len(kept) == 1,
+                     "mismatch_in_that_reply": len(hit) == 1 and hit[0]["mismatch"] >= 1,
+                     "no_mismatch_elsewhere": all(r["mismatch"] == 0 for r in rest) and st["mismatch"] == 1}
         else:
             proof = res_proof(out, a.evict)
         out["proof"] = proof

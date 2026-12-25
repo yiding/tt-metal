@@ -15,6 +15,10 @@ misses forbidden, the lazy constants made: NC95Device.make_constants) those rele
   binaries or semaphores, which tt-metal's trace tracker does not see) -> logged, every trace released (force; today's
   behaviour), counted (`stats["mismatch"]`; gates fail on any). Cost: two table reads per section (~4-5 ms each, 5.4k
   DRAM blocks at 262k).
+- Recorded, not enforced: entry blocks no longer allocated at exit (`stats["freed"]`): a persistent buffer freed in
+  a section (and perhaps re-made elsewhere, inside another freed block) would pass the containment check; the buffers
+  traces read are allocated before any capture and only the embedding table is ever moved (forced release), so a
+  count above 0 is a lead to read, not a failure (r2 12-25 did not record it).
 - NC95_TRACE_CHECK=1 (debug / gates): also before every replay, against the table after the last section or capture
   (raises on a new block).
 - Region budget: the opened trace region (read from the allocator, not a constant). Before a capture, the least
@@ -176,12 +180,17 @@ def section(m, name: str):
         return
     s = state(m)
     before = snapshot(m.mesh)
+    allowed0 = s.allowed_all()
     try:
         yield
     finally:
         after = snapshot(m.mesh)
         s.stats["sections"] += 1
         new = extra(before, after, s.allowed_all())
+        gone = extra(after, before, allowed0)  # entry blocks not allocated at exit (not capture outputs): recorded only
+        if gone:
+            s.stats["freed"] = s.stats.get("freed", 0) + 1
+            s.stats["freed_last"] = {"section": name, "blocks": {bt: bs[:8] for bt, bs in gone.items()}}
         if new:
             s.stats["mismatch"] += 1
             rec = {"section": name, "blocks": {bt: bs[:16] for bt, bs in new.items()},

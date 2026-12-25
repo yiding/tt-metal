@@ -146,6 +146,42 @@ def test_section_on_exception_still_checks(monkeypatch, resident):
     assert d.released == 1
 
 
+def test_chat_sections_negative_control(monkeypatch, resident):
+    """r2 b1_neg (12-25) and its replacement. A 4-turn chat's prefill sections, each against its own entry table:
+    - h_last without the state's buffer: absent at the first entry (new block: caught), then freed at each prefill
+      start and re-made where it was (inside a block allocated at entry): neutral, not caught (reading 1: the layout
+      returns to the same state; nothing a trace uses moved);
+    - the new control: one extra buffer kept in turn 3's section: caught there and only there (later entries hold it)."""
+    m = _model()
+    d = _Dec(m)
+    base = [(0, 1000)]
+    H, X = (5000, 24576), (90000, 65536)
+    entry_exit = [  # (entry, exit) per turn
+        (base, base + [H]),  # turn 1: h_last appears
+        (base + [H], base + [H]),  # turn 2: freed and re-made at the same place
+        (base + [H], base + [H, X]),  # turn 3: the kept extra buffer
+        (base + [H, X], base + [H, X]),  # turn 4
+    ]
+    seen = []
+    for t, (a, b) in enumerate(entry_exit, 1):
+        tb = lambda blocks: {"DRAM": sorted(blocks), "L1": [], "L1_SMALL": []}  # noqa: E731
+        _tables(monkeypatch, [tb(a), tb(b), tb(b)])
+        mm0 = RS.state(m).stats["mismatch"]
+        with RS.section(m, "prefill"):
+            pass
+        seen.append(RS.state(m).stats["mismatch"] - mm0)
+    assert seen == [1, 0, 1, 0] and d.released == 2
+    # with the turn-1 cause gone (the state's buffer allocated at open), only the chosen turn fires
+    seen = []
+    for t, (a, b) in enumerate(entry_exit[1:], 2):
+        _tables(monkeypatch, [{"DRAM": sorted(a), "L1": [], "L1_SMALL": []}, {"DRAM": sorted(b), "L1": [], "L1_SMALL": []}] * 2)
+        mm0 = RS.state(m).stats["mismatch"]
+        with RS.section(m, "prefill"):
+            pass
+        seen.append(RS.state(m).stats["mismatch"] - mm0)
+    assert seen == [0, 1, 0]
+
+
 def test_inactive_section_reads_nothing(monkeypatch):
     monkeypatch.setattr(RS, "RESIDENT", False)
     monkeypatch.setattr(RS, "snapshot", lambda mesh: pytest.fail("no table read when residency is off"))

@@ -190,7 +190,11 @@ def main():
             ctl = Ctl(mesh, B, Rr, k, p_i, [dev(torch.zeros(1, 1, B * Rr, 1)) for _ in range(B)],
                       [dev(torch.zeros(1, 1, 1, 1)) for _ in range(B)],
                       [dev(torch.zeros(1, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT) for _ in range(B)])
-            for rows in ([list(range(Rr))] if B == 1 else [[0, Rr - 1], [Rr - 1, 1], [1, 0]]):
+            # B = 2: the original three cases; B > 2 (N54 S3b): every lane's row rotated over 0..R-1 (each lane
+            # sees a full commit, R - 1 = unchanged, and its neighbours different rows)
+            multi = ([[0, Rr - 1], [Rr - 1, 1], [1, 0]] if B == 2
+                     else [[(c + l) % Rr for l in range(B)] for c in range(Rr)])
+            for rows in ([list(range(Rr))] if B == 1 else multi):
                 for ar in (rows if B == 1 else [rows]):
                     acc = [ar] if B == 1 else ar
                     # expected: host-row commit on a copy (a == R - 1: unchanged)

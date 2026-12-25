@@ -10,10 +10,12 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "cbs.h"
+#include "route_zone.h"
 
 using namespace mroute;
 
 void kernel_main() {
+    RZONE("r-rd-all")
     constexpr uint32_t G = get_compile_time_arg_val(0);
     constexpr uint32_t T = get_compile_time_arg_val(1);
     const uint32_t lg_addr = get_arg_val<uint32_t>(0);
@@ -24,6 +26,7 @@ void kernel_main() {
     constexpr auto b_args = TensorAccessorArgs<lg_args.next_compile_time_args_offset()>();
     const auto LG = TensorAccessor(lg_args, lg_addr);
     const auto B = TensorAccessor(b_args, b_addr);
+    RZB("r-rd-in")
     CircularBuffer(cb_lg).reserve_back(G);
     CircularBuffer(cb_bias).reserve_back(G);
     const uint32_t l = CircularBuffer(cb_lg).get_write_ptr(), lb = CircularBuffer(cb_bias).get_write_ptr();
@@ -42,11 +45,15 @@ void kernel_main() {
     noc_async_read_barrier();
     CircularBuffer(cb_lg).push_back(G);
     CircularBuffer(cb_bias).push_back(G);
+    RZE
     if (!merge) {
         // the merge core wrote row t's k-th key (fp32 bits) to word t of this core's cb_thr page, then semaphore 2
         volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+        RZB("r-rd-thrwait")
         noc_semaphore_wait(sp, 1);
+        RZE
         noc_semaphore_set(sp, 0);
+        RZONE("r-rd-mask")
         CoreLocalMem<volatile uint32_t> thr(CircularBuffer(cb_thr).get_write_ptr());
         CircularBuffer(cb_mask).reserve_back(1);
         CoreLocalMem<volatile uint32_t> m(CircularBuffer(cb_mask).get_write_ptr());

@@ -42,6 +42,8 @@ CORES = int(os.environ.get("NC95_ROUTE_CORES", "16"))
 # N38 timing tool only (the record's cost split): the multi-core ROUTE_REMAP writer skips the lat read and repack (the
 # record's lat rows stay zero). Wrong misses for the cache; CachePath allows it with the probe only (no misses).
 REMAP_NO_LAT = os.environ.get("NC95_ROUTE_REMAP_NO_LAT", "0") == "1"
+# RT1 measurement only: profiler zones in the multi-core kernels (kernels/route_zone.h; off = the zone-free build)
+ZONES = os.environ.get("NC95_ROUTE_ZONES", "0") == "1"
 MC_READER, MC_COMPUTE, MC_WRITER = (f"{KDIR}/mc_{n}.cpp" for n in ("reader", "compute", "writer"))
 
 
@@ -155,9 +157,10 @@ def run_mc(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float, de
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     defs = [("ROUTE_DENSE", "1")] if dense else []
     wt = w if dense else ws  # the writer's w accessor (not read without ROUTE_DENSE)
+    zd = [("ROUTE_ZONES", "1")] if ZONES else []
     reader = fp.reader_kernel(MC_READER, crs, [G, T] + fp.accessor_args(logits) + fp.accessor_args(bias_rep),
                               [(c, [logits.buffer_address(), bias_rep.buffer_address(), i * G, int(i == 0)])
-                               for i, c in enumerate(cs)])
+                               for i, c in enumerate(cs)], **({"defines": zd} if zd else {}))
     ids_bytes = (2 * S + 31) // 32 * 32
     w_cta = [T, G, C, e_local, k, ids_bytes, WST, ET]
     for t in (wt, ids, ws, card_off):
@@ -171,9 +174,9 @@ def run_mc(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float, de
     writer = fp.writer_kernel(MC_WRITER, crs, w_cta,
                               [(c, [wt.buffer_address(), ids.buffer_address(), ws.buffer_address(),
                                     card_off.buffer_address(), i] + coords + r_rta) for i, c in enumerate(cs)],
-                              defines=wdefs)
+                              defines=wdefs + zd)
     compute = fp.compute_kernel(MC_COMPUTE, crs, [T, G, ET], [(c, [f32bits(scale), int(i == 0)]) for i, c in enumerate(cs)],
-                                defs, fp32_dest=True, unpack_to_dest_fp32=MC_UNPACK_FP32)
+                                defs + zd, fp32_dest=True, unpack_to_dest_fp32=MC_UNPACK_FP32)
     cbs = [fp.cb_descriptor(i, dt, b, n, crs) for i, dt, b, n in mc_cb_table(T, ET, G, C, WST, dense)] + r_cbs
     sems = [fp.semaphore_descriptor(i, crs) for i in (0, 1, 2)]
     io = [logits, bias_rep, card_off] + ([w] if dense else []) + [ids, ws] + r_io

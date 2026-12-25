@@ -22,6 +22,8 @@
 // record (uint32 row-major [1, 1, 1, RW]), as writer.cpp's ROUTE_REMAP:
 //   words [0, S) global ids, [S, 2S) fp32 weights (gw of the slot, every slot),
 //   [2S, 2S + T * LT * 16) lat bf16 row-major [T, 32 * LT] (two bf16 per word), the rest zero.
+// RT1 P2: the lat rows are copied right after the read barrier (before the wait for the compute's gw) with plain
+// pipelined loads and coalesced stores; only the record words not written by the glue or the lat copy are zeroed.
 // Extra compile-time args: TensorAccessorArgs of table, record, lat (after the card offset's). Extra runtime args (every
 // core, read by the merge core): 5 + 4C table address, table row (the layer's cached ordinal), record address, lat
 // address. ROUTE_LT = lat tiles.
@@ -140,6 +142,9 @@ void kernel_main() {
     constexpr uint32_t LT = ROUTE_LT;
     constexpr uint32_t S = T * KK;
     constexpr uint32_t rec_bytes = ((2 * S + T * LT * 16) * 4 + 31) / 32 * 32;
+    // the first record word no store below covers: words [0, 2S) are the slot glue's, then (not in the probe build)
+    // the lat rows; the rest is zeroed
+    uint32_t rec_zero0 = 2 * S;
     constexpr uint32_t ra = 5 + 4 * C;
     const uint32_t tab_row = get_arg_val<uint32_t>(ra + 1);
     constexpr auto tab_args = TensorAccessorArgs<off_args.next_compile_time_args_offset()>();
@@ -159,6 +164,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < LT; ++i) {  // rows 0..15 of each lat tile: faces 0 and 1 (the first 1 KB)
         noc_async_read(LAT.get_noc_addr(i), lat_l1 + i * 1024, 1024);
     }
+    rec_zero0 += T * LT * 16;
 #endif
 #endif
     CircularBuffer(cb_wall).reserve_back(ET);
@@ -216,7 +222,7 @@ void kernel_main() {
     RZB("r-wr-fill")
     zero_l1(ws_l1, WST * fp32_tile_bytes);  // landed by the read barrier before the slot glue
 #if defined(ROUTE_REMAP)
-    gdp_dm::fill_words(rec_l1, rec_bytes / 4, 0);
+    gdp_dm::fill_words(rec_l1 + rec_zero0 * 4, rec_bytes / 4 - rec_zero0, 0);
 #endif
     RZE
 
@@ -247,6 +253,33 @@ void kernel_main() {
     noc_async_read_barrier();
     RZE
     const uint32_t off = CoreLocalMem<volatile uint32_t>(off_l1)[0];
+#if defined(ROUTE_REMAP) && !defined(ROUTE_REMAP_NO_LAT)
+    {
+        // lat rows (landed by the read barrier above), while the compute finishes gw: word (t, i, c) <- tile i,
+        // face c / 8, row t, word c % 8 (8 words = 16 bf16 of one face row). Plain loads issued 16 ahead of the stores
+        // (L1 loads pipeline), the 16 stores sequential (the store queue coalesces them into 16-byte blocks).
+        RZONE("r-wr-lat")
+        const uint32_t* lat = reinterpret_cast<const uint32_t*>(lat_l1);
+        uint32_t* rec_lat = reinterpret_cast<uint32_t*>(rec_l1) + 2 * S;
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t i = 0; i < LT; ++i) {
+                const uint32_t* src = lat + i * 256 + t * 8;
+                uint32_t* dst = rec_lat + (t * LT + i) * 16;
+                uint32_t a[16];
+#pragma GCC unroll 8
+                for (uint32_t c = 0; c < 8; ++c) {
+                    a[c] = src[c];
+                    a[8 + c] = src[128 + c];
+                }
+#pragma GCC unroll 16
+                for (uint32_t c = 0; c < 16; ++c) {
+                    dst[c] = a[c];
+                }
+            }
+        }
+        asm volatile("" ::: "memory");
+    }
+#endif
 
     RZB("r-wr-gwwait")
     CircularBuffer(cb_gw).wait_front(1);
@@ -258,7 +291,6 @@ void kernel_main() {
 #if defined(ROUTE_REMAP)
         CoreLocalMem<volatile uint16_t> tab(tab_l1);
         CoreLocalMem<volatile uint32_t> rec(rec_l1);
-        CoreLocalMem<volatile uint32_t> lat(lat_l1);
 #endif
         RZB("r-wr-glue")
         for (uint32_t t = 0; t < T; ++t) {
@@ -281,20 +313,6 @@ void kernel_main() {
             }
         }
         RZE
-#if defined(ROUTE_REMAP) && !defined(ROUTE_REMAP_NO_LAT)
-        RZONE("r-wr-lat")
-        // lat rows: word (t, i, c) <- tile i, face c / 8, row t, word c % 8 (8 words = 16 bf16 of one face row)
-        for (uint32_t t = 0; t < T; ++t) {
-            for (uint32_t i = 0; i < LT; ++i) {
-                const uint32_t dst = 2 * S + (t * LT + i) * 16;
-                const uint32_t src = i * 256 + t * 8;
-                for (uint32_t c = 0; c < 8; ++c) {
-                    rec[dst + c] = lat[src + c];
-                    rec[dst + 8 + c] = lat[src + 128 + c];
-                }
-            }
-        }
-#endif
     }
     RZB("r-wr-out")
     noc_async_write(ids_l1, IDS.get_noc_addr(0), ids_bytes);

@@ -168,7 +168,7 @@ def check_report(output, processor):
     ), report
 
 
-@pytest.mark.parametrize("slow", [False, True], ids=["fast", "slow"])
+@pytest.mark.parametrize("slow", [False, True], ids=["fast_dispatch", "slow_dispatch"])
 @pytest.mark.parametrize("processor", ["dm", "compute"])
 def test_report_and_reopen(processor, slow):
     output, code = run_child("reopen", processor, "sync", slow)
@@ -187,7 +187,7 @@ def test_waits(wait, slow):
     assert code == 0 and "CLOSED" in output
 
 
-@pytest.mark.parametrize("slow", [False, True], ids=["fast", "slow"])
+@pytest.mark.parametrize("slow", [False, True], ids=["fast_dispatch", "slow_dispatch"])
 def test_plain_hang_is_not_reported(slow):
     output, code = run_child("hang", "dm", "sync", slow)
     assert "HANGING" in output

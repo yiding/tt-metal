@@ -34,8 +34,10 @@ SELECT = os.environ.get("NC95_DSA_SELECT", "1") != "0"
 # wide and the score kernel computes the step's bucket on the device from DevPos.rt (a base position tensor + rows),
 # then writes ceil2048(that) as the top-k search length (bitwise mode 0: same search length, same active top-k splits
 # and merge tree). 2 = as 1 and every decode / verify DevPos takes the select path, also at <= topk keys (one key for
-# every length; the top-k's -inf picks are sentinels the attention masks; not bitwise the dense path).
-RT_WIDTH = int(os.environ.get("NC95_DSA_RT_WIDTH", "0"))
+# every length; the top-k's -inf picks are sentinels the attention masks; not bitwise the dense path). Default 2 (user
+# 12-25, after N38 + N54; m2.sh ctx1k host step at least -0.24 ms plain, -0.20 spec, -0.34 B=2; replay -0.24 / -0.81 /
+# -1.47; gates passed; reference epoch R3).
+RT_WIDTH = int(os.environ.get("NC95_DSA_RT_WIDTH", "2"))
 assert RT_WIDTH in (0, 1, 2), ("NC95_DSA_RT_WIDTH", RT_WIDTH)
 # N7: prefill rows (host int positions) through indexer_score_dsa + topk_large_indices + sparse_sdpa (core ops) when
 # some row of the call has more than topk causal keys (`prefill_select`); 0 = the composed masked-dense chunks.

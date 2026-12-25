@@ -74,6 +74,7 @@ def test_devpos_and_lanepos_build_the_mask_only_when_read(monkeypatch):
     monkeypatch.setattr(Ln, "causal_mask", fake_mask)
     monkeypatch.setattr(Dc, "DEVPOS_MASK", "auto")
     monkeypatch.setattr(DSA, "SELECT", True)
+    monkeypatch.setattr(DSA, "RT_WIDTH", 0)  # the bucketed DevPos (mode 0); modes 1 / 2: test_n52_rt_width_no_device
     inp = object.__new__(Dc.StepInputs)
     inp.m, inp.rows, inp.pos_i, inp.pos_f = _M, 3, ["p0", "p1", "p2"], "pf"
     dp = inp.devpos("ar", 8192)

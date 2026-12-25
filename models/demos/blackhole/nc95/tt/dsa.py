@@ -182,6 +182,9 @@ class DSALayer:
         front = getattr(pos, "front", 0)
         for name, x in (("k", k), ("v", v), ("ik", ki)):
             if rmask is not None:
+                # padding audit: a bf16 multiply gives 0 * NaN / inf = 0 (FPU, or the LLK's 16-bit-dest rule); an fp32 one
+                # is the IEEE SFPU product (NaN), which would carry a pad row's non-finite value into the cache
+                assert x.dtype == ttnn.bfloat16 and rmask.dtype == ttnn.bfloat16, (name, x.dtype, rmask.dtype)
                 x = ttnn.multiply(x, rmask)  # x * 1.0 / 0.0: real rows exact
             if front:  # N34: a continuation's front rows are history: the fill rewrites them with the cache's values
                 from models.demos.blackhole.nc95.tt.fused import kv_write
@@ -235,6 +238,8 @@ class DSALayer:
             assert pos % 32 == 0, f"prefill chunks start tile-aligned (pos {pos})"
             names = [("ik", ki)] + ([("k", k), ("v", v)] if pos < small else [])
             for name, x in names:
+                if rmask is not None:  # padding audit: bf16 only (see write_cache)
+                    assert x.dtype == ttnn.bfloat16 and rmask.dtype == ttnn.bfloat16, (name, x.dtype, rmask.dtype)
                 xm = ttnn.multiply(x, rmask) if rmask is not None else None  # N32: pad rows -> zero rows
                 x = x if xm is None else xm
                 if front:

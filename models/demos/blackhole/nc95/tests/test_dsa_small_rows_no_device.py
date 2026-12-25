@@ -24,14 +24,14 @@ from models.demos.blackhole.nc95.tt.fused import kv_write
 
 
 class _T:
-    def __init__(self, name, rows, w=256):
-        self.name, self.shape = name, (1, 1, rows, w)
+    def __init__(self, name, rows, w=256, dtype=DS.ttnn.bfloat16):
+        self.name, self.shape, self.dtype = name, (1, 1, rows, w), dtype
 
 
 @pytest.fixture
 def rec(monkeypatch):
     log = []
-    monkeypatch.setattr(DS.ttnn, "multiply", lambda x, m: _T(x.name + "*m", x.shape[-2], x.shape[-1]))
+    monkeypatch.setattr(DS.ttnn, "multiply", lambda x, m: _T(x.name + "*m", x.shape[-2], x.shape[-1], x.dtype))
     monkeypatch.setattr(DS.ttnn, "slice", lambda *a, **k: log.append(("slice",)) or _T("s", 0))
     monkeypatch.setattr(DS.ttnn, "fill_cache", lambda c, x, b, update_idx: log.append(("fill", c.name, x.name, int(update_idx))))
     monkeypatch.setattr(DS.ttnn, "fill_implicit_tile_padding", lambda x, v: log.append(("padzero", x.name)))
@@ -55,7 +55,7 @@ def _st(small=2048, smax=262144):
 
 def _write(L, st, pos, T, front=0, mask=True):
     k, v, ki = _T("k", T), _T("v", T), _T("ki", T, 128)
-    p = PrefillPos(pos, T, 2048, rowmask=object() if mask else None, front=front)
+    p = PrefillPos(pos, T, 2048, rowmask=_T("m", T, 1) if mask else None, front=front)
     L._write_rows_kvp(st, p, k, v, ki)
 
 
@@ -150,3 +150,14 @@ def test_prefix_cache_refused_below_topk(monkeypatch):
     NV.refuse_short_cache_continuations(M(), {"layers": {3: {"n": 2048}}})
     monkeypatch.setattr(SV, "PREFILL_SELECT", 1)
     NV.refuse_short_cache_continuations(M(), {"layers": {3: {"n": 1024}}})
+
+
+def test_pad_rows_are_zeroed_by_a_bf16_multiply_only(rec):
+    """padding audit: the row mask zeroes a fixed form's pad rows with x * 0. In bf16 that is 0 for any x (FPU, or the
+    LLK's 16-bit-dest rule); an fp32 multiply is the IEEE SFPU product, so 0 * NaN / inf would reach the caches. The
+    write refuses an fp32 input instead of passing a non-finite pad row on."""
+    L, st = _layer(), _st()
+    k, v, ki = _T("k", 256, dtype=DS.ttnn.float32), _T("v", 256), _T("ki", 256, 128)
+    p = PrefillPos(32, 256, 2048, rowmask=_T("m", 256, 1), front=0)
+    with pytest.raises(AssertionError):
+        L._write_rows_kvp(st, p, k, v, ki)

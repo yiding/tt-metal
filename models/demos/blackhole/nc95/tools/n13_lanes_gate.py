@@ -9,6 +9,18 @@
          B=1 decoder (traced); tokens per lane and per-lane acceptance.
 - mem:   per-card DRAM after allocating the lane states (and at the end).
 
+N54 S3b (3-4 packed lanes on the shared paged pool; NC95_KV_PAGED=1 with arm_run_s2.py's shared arm), --lanes 3 / 4
+with --pair naming one prompt per lane:
+- tf arms bK (K = 3, 4): the first K prompts as lanes 0..K-1 vs each alone at B=1, bitwise (as b2).
+- smoke (MTP on only: a spec-off driver would hold 4 more lane states): the prompts through the packed LaneDriver with
+  --max-new-each staggering the ends, so a live lane above the hole moves down (model.swap_lane_states) mid-reply;
+  each prompt's tokens vs its B=1 run alone; every swap timed (synchronized) and listed.
+- swap: the device swap itself on known contents: every lane prefilled with its prompt, the lane tensors read back,
+  then a full swap (both lanes' tensors exchanged, the others untouched, table rows and positions exchanged), the swap
+  back (all as before), and a one-way move onto an emptied lane (its tensors = the source's, the source's table row
+  moved with it); compared bitwise on every card.
+New arguments are left out of the output's args at their defaults (the R2 lanes.json comparison is unchanged).
+
     /data/tools/tt-hw -n nc95-n13 .../paged/hwguard.sh 3600 python models/demos/blackhole/nc95/tools/n13_lanes_gate.py \
         --prompts .../bench_prompts.json --out gate.json
 """
@@ -23,11 +35,26 @@ from models.demos.blackhole.nc95.tools.common import load_avg
 from models.demos.blackhole.nc95.tt import runtime as R
 
 
+NEW_DEFAULTS = {"lanes": 2, "max_new_each": None, "smoke_off": None}
+
+
+def arm_lanes(arm):
+    """N54 S3b: the lanes of tf arm bK (K >= 3), else None"""
+    if arm.startswith("b") and arm[1:].isdigit() and int(arm[1:]) >= 3:
+        return int(arm[1:])
+    return None
+
+
+def out_args(a):
+    """the run's args as before S3b at the new arguments' defaults (cmp.py compares every key against R2)"""
+    return {k: v for k, v in vars(a).items() if k not in NEW_DEFAULTS or v != NEW_DEFAULTS[k]}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompts", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--pair", nargs=2, default=["long", "code"])
+    ap.add_argument("--pair", nargs="+", default=["long", "code"], help="one prompt per lane (2 at the default lanes)")
     ap.add_argument("--parts", nargs="*", default=["tf", "smoke"])
     ap.add_argument("--tf-steps", type=int, default=300, help="teacher-forced tokens per lane (per rows setting)")
     ap.add_argument("--tf-rows", type=int, nargs="*", default=[1, 3])
@@ -37,10 +64,30 @@ def main():
     ap.add_argument("--max-new", type=int, default=160)
     ap.add_argument("--max-ctx", type=int, default=8192)
     ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
+    # N54 S3b (left out of the output's args at these defaults: NEW_DEFAULTS)
+    ap.add_argument("--lanes", type=int, default=2, help="lane states (3-4: packed lanes on the shared paged pool)")
+    ap.add_argument("--max-new-each", type=int, nargs="+", default=None,
+                    help="smoke: max_new per prompt (staggered ends make the packed driver move lanes)")
+    ap.add_argument("--smoke-off", type=int, default=None, choices=[0, 1],
+                    help="smoke with MTP off too (default: at 2 lanes only)")
     a = ap.parse_args()
+    if a.lanes < 2 or len(a.pair) != a.lanes:
+        ap.error(f"--pair names one prompt per lane: {len(a.pair)} prompts for --lanes {a.lanes}")
+    for arm in a.tf_arms:
+        k = arm_lanes(arm)
+        if k is not None and k > a.lanes:
+            ap.error(f"tf arm {arm} needs {k} lanes (--lanes {a.lanes})")
+    if a.smoke_off is None:
+        a.smoke_off = None if a.lanes == 2 else 0
+    if a.lanes > 2 and "smoke" in a.parts and a.smoke_off:
+        ap.error("--smoke-off: the spec-off driver's states do not fit beside 3-4 lanes on the pool")
+    if a.max_new_each is not None and len(a.max_new_each) != a.lanes:
+        ap.error(f"--max-new-each: one value per lane ({a.lanes})")
+    if "swap" in a.parts and a.lanes < 3:
+        ap.error("the swap part needs 3-4 lanes (packed lanes; a one-way move needs an emptied third lane)")
     P = {p["id"]: p for p in json.load(open(a.prompts))}
     reqs = [P[i] for i in a.pair]
-    out = {"args": vars(a), "load_start": load_avg()}
+    out = {"args": out_args(a), "load_start": load_avg()}
     t_all = time.time()
     mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
     import ttnn
@@ -55,9 +102,9 @@ def main():
     try:
         from models.demos.blackhole.nc95.tt import paged
 
-        if paged.PAGED and "smoke" in a.parts:  # N54: the smoke's spec-off driver holds 2 more lane states
+        if paged.PAGED and "smoke" in a.parts and a.lanes == 2:  # N54: the smoke's spec-off driver holds 2 more lane states
             NC95Device.paged_lanes = 4
-        m = NC95Device(mesh, max_ctx=a.max_ctx, lanes=2)
+        m = NC95Device(mesh, max_ctx=a.max_ctx, lanes=a.lanes)
         out["model_load_s"] = m.load_s
         drv = LaneDriver(m, spec=True)
         drv_off = None
@@ -131,7 +178,8 @@ def main():
                     seqs.append((toks, Pl))
                     ns.append(min(a.tf_steps, len(toks) - Pl) // rows * rows)
                 n = min(ns)
-                ref = [tf_b1(seqs[l], l, rows, n) for l in range(2)]
+                nref = max([2] + [arm_lanes(x) or 0 for x in a.tf_arms])
+                ref = [tf_b1(seqs[l], l, rows, n) for l in range(nref)]
                 arms = {}
                 for arm in a.tf_arms:
                     if arm == "b1again":  # B=1 again (other lane slot): run-to-run / history floor
@@ -139,9 +187,11 @@ def main():
                     elif arm == "lanes1":  # each seq alone through the lanes path (B=1 list)
                         arms[arm] = [tf_lanes([seqs[0]], rows, n)[0], None]
                     elif arm == "b2":
-                        arms[arm] = tf_lanes(seqs, rows, n)
+                        arms[arm] = tf_lanes(seqs[:2], rows, n)
                     elif arm == "b2same":  # seq 0 in both lanes
                         arms[arm] = tf_lanes([seqs[0], seqs[0]], rows, n)
+                    elif arm_lanes(arm):  # N54 S3b: bK, the first K prompts as lanes 0..K-1
+                        arms[arm] = tf_lanes(seqs[: arm_lanes(arm)], rows, n)
                 for arm, gs in arms.items():
                     for l, g in enumerate(gs):
                         if g is None:
@@ -255,16 +305,33 @@ def main():
             for b in bis:
                 print("bisect", b, flush=True)
 
+        swap_t = []  # N54 S3b: every model.swap_lane_states call, synchronized and timed
+        if a.lanes > 2:
+            swap_orig = m.swap_lane_states
+
+            def swap_timed(sa, sb, one_way=False):
+                ttnn.synchronize_device(mesh)
+                t0_ = time.time()
+                c_ = swap_orig(sa, sb, one_way=one_way)
+                ttnn.synchronize_device(mesh)
+                swap_t.append({"lanes": [sa["lane"], sb["lane"]], "one_way": bool(one_way), "copies": c_,
+                               "s": round(time.time() - t0_, 4)})
+                return c_
+
+            m.swap_lane_states = swap_timed
+        mn = a.max_new_each or [a.max_new] * len(reqs)
+        sx = "b2" if a.lanes == 2 else "lanes"  # (the 2-lane keys as before)
+
         if "smoke" in a.parts:
             sm = {}
-            for mode in ("off", "on"):
+            for mode in (("off", "on") if a.smoke_off is None or a.smoke_off else ("on",)):
                 if mode == "off" and drv_off is None:
                     m.release_traces()  # no allocation while a captured trace is alive (tt/decode.py)
                     drv_off = LaneDriver(m, spec=False)
                 d = drv if mode == "on" else drv_off
                 b1 = {}
                 for l, q in enumerate(reqs):  # B=1 alone on lane l's state (the lane's B=1 decoder)
-                    req = {"id": q["id"], "tokens": q["tokens"], "max_new": a.max_new}
+                    req = {"id": q["id"], "tokens": q["tokens"], "max_new": mn[l]}
                     seq = d._admit(l, req)
                     while not d._done(seq):
                         p = seq["P"] + len(seq["gen"]) - 1
@@ -276,24 +343,41 @@ def main():
                         d._emit(seq, e)
                     b1[q["id"]] = seq
                 t0 = time.time()
-                res2 = {s["id"]: s for s in d.run([{"id": q["id"], "tokens": q["tokens"], "max_new": a.max_new} for q in reqs])}
+                n_sw, n_log = len(d.swaps), len(d.log)
+                swap_t.clear()
+                res2 = {s["id"]: s for s in d.run([{"id": q["id"], "tokens": q["tokens"], "max_new": mn[i]}
+                                                    for i, q in enumerate(reqs)])}
                 wall = time.time() - t0
                 r = {}
                 for q in reqs:
                     g1, g2 = b1[q["id"]]["gen"], res2[q["id"]]["gen"]
-                    r[q["id"]] = {"n_b1": len(g1), "n_b2": len(g2), "same": g1 == g2,
+                    r[q["id"]] = {"n_b1": len(g1), f"n_{sx}": len(g2), "same": g1 == g2,
                                   "first_div": next((j for j, (x, y) in enumerate(zip(g1, g2)) if x != y), None),
-                                  "steps_b1": len(b1[q["id"]]["steps"]), "steps_b2": len(res2[q["id"]]["steps"]),
-                                  "b2_steps_paired": sum(s["mode"] == "B" for s in res2[q["id"]]["steps"])}
+                                  "steps_b1": len(b1[q["id"]]["steps"]), f"steps_{sx}": len(res2[q["id"]]["steps"]),
+                                  f"{sx}_steps_paired": sum(s["mode"] == "B" for s in res2[q["id"]]["steps"])}
+                    if a.lanes > 2:  # the slots it moved to (packed lanes) and the live counts it stepped with
+                        r[q["id"]]["moves"] = res2[q["id"]].get("moves", [])
+                        r[q["id"]]["final_lane"] = res2[q["id"]]["lane"]
                     if mode == "on":
                         e1 = [s["emitted"] for s in b1[q["id"]]["steps"]]
                         e2 = [s["emitted"] for s in res2[q["id"]]["steps"]]
-                        r[q["id"]].update({"acc_b1": sum(e1) / len(e1) - 1, "acc_b2": sum(e2) / len(e2) - 1,
+                        r[q["id"]].update({"acc_b1": sum(e1) / len(e1) - 1, f"acc_{sx}": sum(e2) / len(e2) - 1,
                                            "emitted_same": e1 == e2})
-                r["wall_s_b2"] = wall
+                r[f"wall_s_{sx}"] = wall
+                if a.lanes > 2:
+                    lc = {}
+                    for rec_ in d.log[n_log:]:
+                        lc[str(len(rec_["lanes"]))] = lc.get(str(len(rec_["lanes"])), 0) + 1
+                    r["live_count_steps"] = lc
+                    r["swaps"] = [list(x) for x in d.swaps[n_sw:]]
+                    r["swap_times"] = list(swap_t)
                 sm[mode] = r
                 print("smoke", mode, json.dumps(r), flush=True)
             out["smoke"] = sm
+
+        if "swap" in a.parts:  # N54 S3b: the device swap on known contents (module docstring)
+            out["swap"] = swap_check(m, drv, reqs, ttnn, swap_t)
+            print("swap", json.dumps({k: v for k, v in out["swap"].items() if k != "steps"}), flush=True)
         out["dram_end"] = R.dram_view(mesh)
         m.release_traces()
     finally:
@@ -301,6 +385,77 @@ def main():
     out["wall_s"] = time.time() - t_all
     out["load_end"] = load_avg()
     json.dump(out, open(a.out, "w"), indent=1)
+
+
+def lane_host(m, st, ttnn):
+    """every lane tensor of `st` (model.lane_tensors), every card's shard, on the host"""
+    return [[ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(x)] for x in m.lane_tensors(st)]
+
+
+def _bits(t):
+    if not t.is_floating_point():
+        return t
+    return t.contiguous().view({1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[t.element_size()])
+
+
+def same_host(x, y):
+    """bitwise (NaN patterns included): every tensor, every card"""
+    return len(x) == len(y) and all(len(u) == len(v) and all(
+        a_.dtype == b_.dtype and a_.shape == b_.shape and torch.equal(_bits(a_), _bits(b_)) for a_, b_ in zip(u, v))
+        for u, v in zip(x, y))
+
+
+def swap_check(m, drv, reqs, ttnn, swap_t):
+    """N54 S3b: lanes 0..B-1 prefilled with their prompts (distinct contents), read back; then
+      full   swap(0, 2): lane 0 = old 2, lane 2 = old 0, lanes 1 / 3 untouched; table rows and positions exchanged
+      back   swap(0, 2) again: every lane as read back
+      oneway lane 3 emptied (reset: its blocks back to the pool), move 1 -> 3 one way: lane 3 = old 1, lane 0 / 2
+             untouched, lane 3's table row = old lane 1's, lane 1 holds no blocks
+    Each step: ok + timings (the swap_t records). Pass: every ok."""
+    st, B = drv.states, drv.B
+    pool = m._pools.pool if getattr(m, "_pools", None) is not None else None
+    if pool is None or not getattr(m, "paged_shared_blocks", None):
+        return {"ok": False, "error": "the swap needs the shared paged pool (NC95_KV_PAGED=1, arm_run_s2.py shared)"}
+    for l in range(B):
+        m.reset_state(st[l])
+        m.prefill([int(t) for t in reqs[l]["tokens"]], st[l], mtp=drv.spec)
+    ttnn.synchronize_device(m.mesh)
+    h0 = [lane_host(m, st[l], ttnn) for l in range(B)]
+    tbl0 = {l: list(pool.lanes.get(l, [])) for l in range(B)}
+    pos0 = [st[l]["pos"] for l in range(B)]
+    distinct = all(not same_host(h0[i], h0[j]) for i in range(B) for j in range(i + 1, B))
+    steps = []
+
+    def rec(name, ok, **kw):
+        steps.append(dict(kw, step=name, ok=bool(ok), swap=swap_t[-1] if swap_t else None))
+
+    m.swap_lane_states(st[0], st[2])
+    h1 = [lane_host(m, st[l], ttnn) for l in range(B)]
+    rec("full", same_host(h1[0], h0[2]) and same_host(h1[2], h0[0]) and same_host(h1[1], h0[1])
+        and same_host(h1[3 % B], h0[3 % B]),
+        tables=pool.lanes.get(0) == tbl0[2] and pool.lanes.get(2) == tbl0[0] and pool.lanes.get(1) == tbl0[1],
+        pos=[st[l]["pos"] for l in range(B)] == [pos0[2], pos0[1], pos0[0]] + pos0[3:])
+    del h1
+    m.swap_lane_states(st[0], st[2])
+    h2 = [lane_host(m, st[l], ttnn) for l in range(B)]
+    rec("back", all(same_host(h2[l], h0[l]) for l in range(B)),
+        tables=all(pool.lanes.get(l, []) == tbl0[l] for l in range(B)), pos=[st[l]["pos"] for l in range(B)] == pos0)
+    del h2
+    dst = B - 1
+    m.reset_state(st[dst])
+    emptied = not pool.lanes.get(dst)
+    m.swap_lane_states(st[dst], st[1], one_way=True)
+    h3 = [lane_host(m, st[l], ttnn) for l in range(B)]
+    rec("oneway", same_host(h3[dst], h0[1]) and all(same_host(h3[l], h0[l]) for l in range(B) if l not in (1, dst)),
+        tables=pool.lanes.get(dst) == tbl0[1] and not pool.lanes.get(1), emptied=emptied,
+        pos=st[dst]["pos"] == pos0[1])
+    for x in steps:
+        x["ok"] = x["ok"] and x.get("tables", True) and x.get("pos", True) and x.get("emptied", True)
+    for l in range(B):
+        m.reset_state(st[l])
+    mb = sum(t.numel() * t.element_size() for t in (x[0] for x in h0[0])) / 1e6
+    return {"ok": distinct and all(x["ok"] for x in steps), "distinct": distinct, "tensors": len(h0[0]),
+            "mb_per_card": round(mb, 2), "pos": pos0, "steps": steps}
 
 
 if __name__ == "__main__":

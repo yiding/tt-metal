@@ -13,9 +13,15 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#ifdef PAGED
+#include "../../kernels/paged.h"
+#endif
 
 namespace {
 constexpr uint32_t cb_g = get_named_compile_time_arg_val("cb_g");  // 16 input tiles (32 KB) + 32 rows (32 KB)
+#ifdef PAGED
+constexpr uint32_t cb_pt = get_named_compile_time_arg_val("cb_pt");  // N54: this RISC's table row
+#endif
 constexpr uint32_t tile_bytes = 2048, face_bytes = 512, row_bytes = 1024;
 }  // namespace
 
@@ -29,6 +35,14 @@ void kernel_main() {
     const uint32_t pos = get_arg_val<uint32_t>(6);
     const uint32_t T = get_arg_val<uint32_t>(7);
     const uint32_t lo = get_arg_val<uint32_t>(8);
+#ifdef PAGED
+    // N54: runtime args 9..12 = table address, lane row, table page bytes, lbs
+    cb_reserve_back(cb_pt, 1);
+    const nc95_paged::Table pt = nc95_paged::load_args(9, get_write_ptr(cb_pt));
+    auto crow = [&](uint32_t g) { return nc95_paged::row(pt, g); };
+#else
+    auto crow = [](uint32_t g) { return g; };
+#endif
     constexpr auto v_args = TensorAccessorArgs<0>();
     constexpr auto k_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
     constexpr auto kvp_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
@@ -66,7 +80,7 @@ void kernel_main() {
         const uint32_t r0 = u * 32;
         const uint32_t n = T - r0 < 32 ? T - r0 : 32;
         for (uint32_t i = r0 < lo ? lo - r0 : 0; i < n; ++i) {
-            noc_async_write(rows + i * row_bytes, KVP.get_noc_addr(pos + r0 + i), row_bytes);
+            noc_async_write(rows + i * row_bytes, KVP.get_noc_addr(crow(pos + r0 + i)), row_bytes);
         }
     }
     noc_async_write_barrier();

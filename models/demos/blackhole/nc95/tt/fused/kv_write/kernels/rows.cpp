@@ -11,11 +11,14 @@
 // not written: the small tile K / V caches of the first 2048 keys).
 
 #include "api/dataflow/dataflow_api.h"
+#ifdef PAGED
+#include "../../kernels/paged.h"
+#endif
 #include "api/dataflow/circular_buffer.h"
 
 namespace {
 constexpr uint32_t T_max = get_compile_time_arg_val(0);
-constexpr uint32_t cb_buf = 0, cb_pos = 1;
+constexpr uint32_t cb_buf = 0, cb_pos = 1, cb_pt = 2;
 constexpr uint32_t tile_bytes = 2048, face_bytes = 512, row_bytes = 32;
 
 inline uint32_t row_offset(uint32_t r, uint32_t half) { return ((r >> 4) * 2 + half) * face_bytes + (r & 15) * row_bytes; }
@@ -29,6 +32,17 @@ void kernel_main() {
     const uint32_t Wt = get_arg_val<uint32_t>(4);
     const uint32_t row0 = get_arg_val<uint32_t>(5);
     const uint32_t limit = get_arg_val<uint32_t>(6);
+#ifdef PAGED
+    // N54: runtime args 7..10 = table address (0: a flat cache), lane row, table page bytes, lbs
+    const uint32_t pt_addr = get_arg_val<uint32_t>(7);
+    nc95_paged::Table pt{};
+    if (pt_addr) {
+        pt = nc95_paged::load_args(7, CircularBuffer(cb_pt).get_write_ptr());
+    }
+    auto ctr = [&](uint32_t tr) { return pt_addr ? nc95_paged::tile_row(pt, tr) : tr; };
+#else
+    auto ctr = [](uint32_t tr) { return tr; };
+#endif
     const InterleavedAddrGen<true> IN = {.bank_base_address = in_addr, .page_size = tile_bytes};
     const InterleavedAddrGen<true> CA = {.bank_base_address = cache_addr, .page_size = tile_bytes};
     const InterleavedAddrGen<true> PO = {.bank_base_address = pos_addr, .page_size = 4};
@@ -46,7 +60,7 @@ void kernel_main() {
     const uint32_t tr0 = p >> 5, r0 = p & 31;
     const uint32_t ntiles = (r0 + T > 32) ? 2 : 1;
     for (uint32_t k = 0; k < ntiles; ++k) {
-        noc_async_read(CA.get_noc_addr((tr0 + k) * Wt + j), l1 + (1 + k) * tile_bytes, tile_bytes);
+        noc_async_read(CA.get_noc_addr(ctr(tr0 + k) * Wt + j), l1 + (1 + k) * tile_bytes, tile_bytes);
     }
     noc_async_read_barrier();
     for (uint32_t t = 0; t < T; ++t) {
@@ -62,7 +76,7 @@ void kernel_main() {
         }
     }
     for (uint32_t k = 0; k < ntiles; ++k) {
-        noc_async_write(l1 + (1 + k) * tile_bytes, CA.get_noc_addr((tr0 + k) * Wt + j), tile_bytes);
+        noc_async_write(l1 + (1 + k) * tile_bytes, CA.get_noc_addr(ctr(tr0 + k) * Wt + j), tile_bytes);
     }
     noc_async_write_barrier();
 }

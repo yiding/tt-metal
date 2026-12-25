@@ -10,11 +10,14 @@
 // Runtime args: input address, cache address, position address, column tile j, row0, col0 (bytes).
 
 #include "api/dataflow/dataflow_api.h"
+#ifdef PAGED
+#include "../../kernels/paged.h"
+#endif
 #include "api/dataflow/circular_buffer.h"
 
 namespace {
 constexpr uint32_t T = get_compile_time_arg_val(0);
-constexpr uint32_t cb_buf = 0, cb_pos = 1;
+constexpr uint32_t cb_buf = 0, cb_pos = 1, cb_pt = 2;
 constexpr uint32_t tile_bytes = 2048, face_bytes = 512, row_bytes = 32, page_bytes = 1024;
 
 inline uint32_t row_offset(uint32_t r, uint32_t half) { return ((r >> 4) * 2 + half) * face_bytes + (r & 15) * row_bytes; }
@@ -27,6 +30,13 @@ void kernel_main() {
     const uint32_t j = get_arg_val<uint32_t>(3);
     const uint32_t row0 = get_arg_val<uint32_t>(4);
     const uint32_t col0 = get_arg_val<uint32_t>(5);
+#ifdef PAGED
+    // N54: runtime args 6..9 = table address, lane row, table page bytes, lbs (the packed cache is always paged)
+    const nc95_paged::Table pt = nc95_paged::load_args(6, CircularBuffer(cb_pt).get_write_ptr());
+    auto crow = [&](uint32_t g) { return nc95_paged::row(pt, g); };
+#else
+    auto crow = [](uint32_t g) { return g; };
+#endif
     const InterleavedAddrGen<true> IN = {.bank_base_address = in_addr, .page_size = tile_bytes};
     const InterleavedAddrGen<true> CA = {.bank_base_address = cache_addr, .page_size = page_bytes};
     const InterleavedAddrGen<true> PO = {.bank_base_address = pos_addr, .page_size = 4};
@@ -46,7 +56,7 @@ void kernel_main() {
                 d[w] = s[w];
             }
         }
-        noc_async_write(out + t * 64, CA.get_noc_addr(p + t, col0 + j * 64), 64);
+        noc_async_write(out + t * 64, CA.get_noc_addr(crow(p + t), col0 + j * 64), 64);
     }
     noc_async_write_barrier();
 }

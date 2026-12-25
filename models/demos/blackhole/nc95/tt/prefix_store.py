@@ -154,14 +154,16 @@ class HostStore:
         e = self.lookup_entry(tokens, max_h=max_h, kinds=kinds, lane=lane)
         return None if e is None else e.point
 
-    def lookup_entry(self, tokens, *, max_h=None, kinds=("grid", "prompt", "turn"), lane=None) -> Entry | None:
+    def lookup_entry(self, tokens, *, max_h=None, kinds=("grid", "prompt", "turn"), lane=None,
+                     others: bool = False) -> Entry | None:
+        """others (N38 copy-out): also points held only by another lane's rows (PrefixCache copies them out on demand)"""
         self.stats.lookups += 1
         limit = len(tokens) - 1 if max_h is None else min(max_h, len(tokens) - 1)
         keys = ChainKeys(tokens, self.seg)
         for h in sorted({h for h, _ in self.entries if h <= limit}, reverse=True):
             k = (h, keys.key(h))
             e = self.entries.get(k)
-            if e is None or e.point.kind not in kinds or not self._reachable(e, lane):
+            if e is None or e.point.kind not in kinds or not self._reachable(e, lane, others):
                 continue
             self.entries.move_to_end(k)
             self.stats.hits += 1
@@ -169,8 +171,12 @@ class HostStore:
         return None
 
     @staticmethod
-    def _reachable(e: Entry, lane) -> bool:
-        return e.kv is not None or (lane is not None and e.point.where == f"lane:{lane}")
+    def _reachable(e: Entry, lane, others: bool = False) -> bool:
+        """a host image, the rows of `lane` itself, or (others) any lane's rows. N38: a point may be both (a lane's
+        rows and an image copied out of them while the lane kept running): its lane reads the rows, others the image"""
+        if e.kv is not None or (lane is not None and e.point.where == f"lane:{lane}"):
+            return True
+        return others and e.point.where.startswith("lane:")
 
     class _Pin:
         def __init__(self, e):
@@ -198,13 +204,18 @@ class HostStore:
         above (N35): only the lane's points with h > above (a lane-mode prefill keeps rows < above and rewrites the
         rest); the others stay the lane's."""
         mine = [(k, e) for k, e in self.entries.items() if e.point.where == f"lane:{lane}" and e.point.h > above]
+        # N38: a point that already has an image (copied out while the lane ran) goes to the host with it, kept or not
+        own = [(k, e) for k, e in mine if e.kv is not None]
+        for _, e in own:
+            e.point.where = "host"
+        mine = [(k, e) for k, e in mine if e.kv is None]
         keep = [(k, e) for k, e in mine if kv is not None and e.point.h <= kv.rows]
         kept = {k for k, _ in keep}
         for k, _ in mine:
             if k not in kept:
                 self._drop(k)
         if not keep:
-            return 0
+            return len(own)
         if not self.reserve(self._image_cost(kv), keep=tuple(k for k, _ in keep)):
             for k, _ in keep:
                 self._drop(k)
@@ -215,7 +226,46 @@ class HostStore:
         for _, e in keep:
             e.kv, e.point.where = kv, "host"
             kv.refs += 1
-        return len(keep)
+        return len(keep) + len(own)
+
+    def attach_image(self, lane: int, kv: KVImage) -> int:
+        """N38 copy-out: `kv` holds rows [0, kv.rows) of `lane`'s history, copied while the lane keeps it (the lane's
+        rows are read only). The lane's points with h <= kv.rows and no image yet share it and stay the lane's
+        (where "lane:<lane>": that lane reads its own rows; every other lane restores from the image). Returns the
+        number of points it serves; 0 when it does not fit (nothing attached, the image not stored)."""
+        mine = [(k, e) for k, e in self.entries.items()
+                if e.point.where == f"lane:{lane}" and e.kv is None and e.point.h <= kv.rows]
+        if not mine or not self.reserve(self._image_cost(kv), keep=tuple(k for k, _ in mine)):
+            if mine:
+                self.stats.rejected += 1
+            return 0
+        if not kv.stored:
+            kv.stored = True
+            self.used += kv.nbytes
+        for _, e in mine:
+            e.kv = kv
+            kv.refs += 1
+        return len(mine)
+
+    def detach_image(self, e: Entry):
+        """N38: a lane-held point gives up its copied-out image (the image goes when no other point holds it)"""
+        assert e.point.where.startswith("lane:") and e.kv is not None, e.point
+        kv, e.kv = e.kv, None
+        kv.refs -= 1
+        if kv.refs == 0:
+            self.used -= kv.nbytes
+            kv.stored = False
+            kv.tensors = None
+            self.stats.images_freed += 1
+
+    def unlane(self, k):
+        """the lane's rows of point `k` are about to be rewritten: a point with an image (N38) becomes a host point,
+        any other is dropped"""
+        e = self.entries[k]
+        if e.kv is not None:
+            e.point.where = "host"
+        else:
+            self._drop(k)
 
     def drop_lane(self, lane: int):
         self.spill_lane(lane, None)

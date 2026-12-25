@@ -44,6 +44,8 @@ W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "6"))  # cb_w2 depth in slot
 # N20: verify-row expert dedup: the valid slots of one call that route to the same expert share one w1 / w2 read (and
 # one h / o tile matmul; each slot keeps its own row, so bitwise the per-slot program). 0: one read per slot.
 DEDUP = int(os.environ.get("NC95_XIDX_DEDUP", "1"))
+# XI1 measurement only: profiling zones in the three kernels (kernels/xidx_zone.h); off = the build unchanged
+ZONES = os.environ.get("NC95_XIDX_ZONES", "0") == "1"
 
 
 def f32bits(v: float) -> int:
@@ -119,10 +121,13 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
         w_rt.append((c, wa))
         c_rt.append((c, [is_a, nA if is_a else 0, q]))
     assert NA <= NB
+    zd = [("XIDX_ZONES", "1")] if ZONES else []
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, named=[("banked", int(banked)),
-                                                              ("dedup", int(DEDUP if dedup is None else dedup))])
+                                                              ("dedup", int(DEDUP if dedup is None else dedup))],
+                              **({"defines": zd} if zd else {}))
     fid = getattr(ttnn.MathFidelity, fidelity or FIDELITY)
-    compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid)
+    compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid,
+                                **({"defines": zd} if zd else {}))
     tb = fp.TILE_BYTES
     table = ((0, BF16, LT), (1, BF4, W1_SLOTS * LT), (2, BF16, 2), (3, BF16, 2 * CT), (4, BF16, 2 * CT), (5, BF16, KQ * CT),
              (6, BF4, W2_SLOTS * KQ), (7, FP32, 2), (8, FP32, k), (9, FP32, k), (10, FP32, 1), (11, FP32, max(Qs - 1, 1)),
@@ -130,13 +135,14 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     cbs = [fp.cb_descriptor(i, dt, tb[dt], n, crs) for i, dt, n in table]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
     if not gather:
-        writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=[("XIDX_OUT_RM", "1")] if rows_out else ())
+        wdefs = [("XIDX_OUT_RM", "1")] if rows_out else ()
+        writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=list(wdefs) + zd if zd else wdefs)
         fp.run_program([lat, w1t, w2t, ids, ws, out], fp.program_descriptor([reader, writer, compute], cbs, sems))
         out.update_tensor_topology(lat.tensor_topology())
         return out
     noc_of = [noc[(t.x, t.y)] for t in links]
     every = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in list(cs) + links])
-    defs = [("XIDX_OUT_RM", "1"), ("XIDX_GATHER", "1"), ("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))]
+    defs = [("XIDX_OUT_RM", "1"), ("XIDX_GATHER", "1"), ("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))] + zd
 
     def build(rank, connections):
         # every core gets the gather args (only the owners, q == 0, use them); owner m's link: (m * 128) // GH

@@ -21,6 +21,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "cbs.h"
+#include "xidx_zone.h"
 
 using namespace xidx;
 
@@ -40,6 +41,7 @@ constexpr bool out_rm = XIDX_OUT_RM != 0;  // N39: output as row-major fp32 [1, 
 }  // namespace
 
 void kernel_main() {
+    XZONE("x-wr-all")
     uint32_t a = 0;
     const uint32_t out_addr = get_arg_val<uint32_t>(a++);
     const uint32_t is_a = get_arg_val<uint32_t>(a++);
@@ -77,6 +79,7 @@ void kernel_main() {
             const uint32_t n = n0 + c;
             CircularBuffer(cb_hc).reserve_back(CT);
             CoreLocalMem<volatile uint32_t> hc(CircularBuffer(cb_hc).get_write_ptr());
+            XZB("x-wr-hc")
             for (uint32_t u = 0; u < nu; ++u) {  // the group's h tile: row t(s) of each of its slots
                 CircularBuffer(cb_hs).wait_front(1);
                 CoreLocalMem<volatile uint32_t> hs(CircularBuffer(cb_hs).get_read_ptr());
@@ -92,11 +95,15 @@ void kernel_main() {
                 }
                 CircularBuffer(cb_hs).pop_front(1);
             }
+            XZE
             CircularBuffer(cb_hc).push_back(CT);
 
+            XZB("x-wr-hrw")
             CircularBuffer(cb_hr).wait_front(CT);
+            XZE
             const uint32_t src = CircularBuffer(cb_hr).get_read_ptr();
             const uint32_t dst = h_base + (n % KQ) * CT * bf16_tile_bytes;
+            XZB("x-wr-xchg")
             for (uint32_t d = 0; d < LT; ++d) {
                 const uint32_t x = get_arg_val<uint32_t>(dst_base + 4 * d + 2 * noc_index),
                                y = get_arg_val<uint32_t>(dst_base + 4 * d + 2 * noc_index + 1);
@@ -108,6 +115,7 @@ void kernel_main() {
                                y = get_arg_val<uint32_t>(dst_base + 4 * d + 2 * noc_index + 1);
                 noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(sem_h)), 1);
             }
+            XZE
             CircularBuffer(cb_hr).pop_front(CT);
         }
     }
@@ -116,13 +124,16 @@ void kernel_main() {
     CircularBuffer(cb_h).reserve_back(KQ * CT);
     {
         volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_h));
+        XZB("x-wr-hw")
         noc_semaphore_wait(sp, KQ);
+        XZE
         noc_semaphore_set(sp, 0);
     }
     CircularBuffer(cb_h).push_back(KQ * CT);
     // P_j rows t < T (zero off this card), then each valid slot's partial row
     CircularBuffer(cb_p).reserve_back(KK);
     CoreLocalMem<volatile uint32_t> p(CircularBuffer(cb_p).get_write_ptr());
+    XZB("x-wr-pfill")
     for (uint32_t j = 0; j < KK; ++j) {
         for (uint32_t t = 0; t < T; ++t) {
             for (uint32_t f = 0; f < 2; ++f) {
@@ -133,6 +144,8 @@ void kernel_main() {
             }
         }
     }
+    XZE
+    XZB("x-wr-os")
     for (uint32_t u = 0; u < nu; ++u) {  // per group and compact tile of its slots (the compute's o tile order)
         const uint32_t i1 = ctl[2 + nv + u + 1];
         uint32_t i = ctl[2 + nv + u];
@@ -153,10 +166,14 @@ void kernel_main() {
             CircularBuffer(cb_os).pop_front(1);
         }
     }
+    XZE
     CircularBuffer(cb_p).push_back(KK);
 
     if (q == 0) {
+        XZB("x-wr-outw")
         CircularBuffer(cb_out).wait_front(1);
+        XZE
+        XZONE("x-wr-out")
         const uint32_t src = CircularBuffer(cb_out).get_read_ptr();
         if constexpr (out_rm) {  // row t: column tile m's 32 values at byte m * 128 of page t
 #ifdef XIDX_GATHER
@@ -199,7 +216,10 @@ void kernel_main() {
         noc_async_write_barrier();
         CircularBuffer(cb_out).pop_front(1);
     } else {
+        XZB("x-wr-partw")
         CircularBuffer(cb_part).wait_front(1);
+        XZE
+        XZONE("x-wr-send")
         const uint32_t dst = CircularBuffer(cb_rcv).get_write_ptr() + (q - 1) * fp32_tile_bytes;
         noc_async_write(CircularBuffer(cb_part).get_read_ptr(), get_noc_addr(owner_x, owner_y, dst), fp32_tile_bytes);
         noc_async_write_barrier();

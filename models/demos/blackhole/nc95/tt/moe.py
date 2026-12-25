@@ -77,8 +77,9 @@ CACHED_SHARED_FIRST = os.environ.get("NC95_EXPERT_CACHE_SHARED_FIRST", "1") != "
 # run before the mixer (they read the block input xs, as the mixer does), the expert cut follows them, and the device
 # window is the mixer + its residual write + the cached experts; after the resume cut: + host_lat, the shared expert
 # (which then hides resid.run's launch), the latent norm / up. Same programs, independent of each other: bitwise.
-# 0 (default until the card gate) = today's order.
-CACHED_PRE_MIXER = os.environ.get("NC95_EXPERT_CACHE_PRE_MIXER", "0") == "1"
+# Default on since job 3b (12-25, 14 cached layers: +470 / +521 us per step against the cache off, rows1 / rows3, vs
+# +856 / +952 without A; tokens and cache decisions identical); 0 = the mixer first (the A/B and old order).
+CACHED_PRE_MIXER = os.environ.get("NC95_EXPERT_CACHE_PRE_MIXER", "1") != "0"
 
 
 def _relu2_bf16(ops, x, clamp, w_next=None):

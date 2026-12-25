@@ -13,6 +13,7 @@ build's arguments unchanged, the 2-CQ open only with the cache on. Imports ttnn;
 
 from __future__ import annotations
 
+import inspect
 import itertools
 from types import SimpleNamespace
 
@@ -1137,7 +1138,10 @@ def test_cached_call_is_the_call_paths_condition(monkeypatch) -> None:
     assert not moe.cached_call(1)
     import os
 
-    assert MO.CACHED_PRE_MIXER is (os.environ.get("NC95_EXPERT_CACHE_PRE_MIXER", "0") == "1")
+    # A is the default since job 3b; only "0" turns it off
+    assert MO.CACHED_PRE_MIXER is (os.environ.get("NC95_EXPERT_CACHE_PRE_MIXER", "1") != "0")
+    src = inspect.getsource(MO)
+    assert 'os.environ.get("NC95_EXPERT_CACHE_PRE_MIXER", "1") != "0"' in src
 
 
 def test_n38_open_log_splits_the_open_and_the_trace_region_per_key(monkeypatch) -> None:

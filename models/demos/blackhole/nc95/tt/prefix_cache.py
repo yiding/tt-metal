@@ -212,6 +212,17 @@ class PrefixCache:
             pend = toks[pos] if len(toks) > pos else None
             self._save(lane, ChainKeys(toks, self.seg), pos, "turn", pend)
 
+    def release_idle(self, lane: int) -> int:
+        """N54 S2: the shared pool takes the blocks of `lane` (idle: no running request). Its points go to one host
+        image (N48's spill, as when the lane takes another history) or are dropped; its continuation is forgotten, so
+        a follow-up restores from the host (or prefills cold). Returns the rows copied (0: nothing kept)."""
+        mine = self.store.lane_points(lane)
+        rows = max((e.point.h for e in mine), default=0)
+        s0 = self.stats["spills"]
+        self._release_lane(lane)
+        self.stats["idle_releases"] = self.stats.get("idle_releases", 0) + 1
+        return rows if self.stats["spills"] > s0 else 0
+
     def forget(self, lane: int):
         """the lane's state is changed by someone else (e.g. a prefill without the cache): drop what it holds"""
         self.store.drop_lane(lane)

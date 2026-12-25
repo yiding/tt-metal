@@ -159,6 +159,16 @@ class NC95DeviceBackend:
             ops = DeviceOps(m, self.states, self.seg)
             self.cache = make_cache(ops, lanes, self.seg, self.cache_mode, PrefixCache)
             ops.on_change = self._state_changed
+        if getattr(m, "paged_shared_blocks", None):  # N54 S2: idle lanes' blocks are reclaimable
+            m.kv_idle_release = self._release_idle
+
+    def _release_idle(self, lane):
+        """the shared pool takes idle `lane`'s blocks: its history to the host (prefix cache) or dropped"""
+        rows = 0 if self.cache is None else self.cache.release_idle(lane)
+        self._state_changed(lane)
+        self.stats["idle_releases"] = self.stats.get("idle_releases", 0) + 1
+        logger.info("nc95 shared KV pool: idle lane %d released for another stream (%d rows to the host)", lane, rows)
+        return rows
 
     def _state_changed(self, lane):
         """a lane's state was rewritten outside the decoders (cache restore / reset / rollback / prefill): their
@@ -255,6 +265,7 @@ class NC95DeviceBackend:
 
     def _prefill_section(self, lane, prompt, params, spec, logits):
         self._state_changed(lane)  # a new sequence on the lane: no decoder's device inputs continue it
+        self.m.kv_busy(self.states[lane])  # N54 S2: never reclaimed while its prompt loads or it decodes
         self.stats["prefill"] += 1
         if logits:
             with host_logits() as got:
@@ -315,6 +326,7 @@ class NC95DeviceBackend:
         """the lane's turn back to the prefix cache (core.hand_back); the state stays for the next prefill. A plain
         request on an MTP server is not continued: its decode steps wrote no drafter rows."""
         if self.cache is None:
+            self._lane_idle(lane)
             return
         try:
             what = core.hand_back(self.cache, lane, emitted, raw, verify, ahead, keep=not (self.spec and plain),
@@ -326,6 +338,18 @@ class NC95DeviceBackend:
             logger.error("nc95 prefix cache: lane %d hand-back failed (%s: %s); its points are dropped", lane,
                          type(e).__name__, e)
         self.stats["hand_back"][what] = self.stats["hand_back"].get(what, 0) + 1
+        self._lane_idle(lane)
+
+    def _lane_idle(self, lane):
+        """N54 S2: the lane's request ended. With a prefix cache its blocks hold the history (reclaimable when another
+        stream needs them); with none they go back now (the next prefill on the lane is cold anyway)."""
+        if not getattr(self.m, "paged_shared_blocks", None):
+            return
+        st = self.states[lane]
+        if self.cache is None or (self.cache.lanes[lane] is None and not self.cache.store.lane_points(lane)):
+            self.m.kv_finish(st)  # nothing on the lane can be reused
+        else:
+            self.m.kv_idle(st)
 
     def cache_summary(self):
         if self.cache is None:
@@ -335,10 +359,19 @@ class NC95DeviceBackend:
                 f"modes {c['modes']}, drafter {c['drafter']}, saved {c['saved']}, spills {c['spills']}, "
                 f"rollbacks {c['rollbacks']}, hand-back {self.stats['hand_back']}")
 
+    def pool_stats(self):
+        """N54 S2: the shared pool's counters (idle_release with its blocks / rows / seconds, sync_spill, dry), or None"""
+        if not getattr(self.m, "paged_shared_blocks", None) or getattr(self.m, "_pools", None) is None:
+            return None
+        return dict(self.m._pools.pool.stats)
+
     def close(self):
         from models.demos.blackhole.nc95.tt.serving import close_serving
 
         logger.info("nc95: %s", self.cache_summary())
+        pool = self.pool_stats()
+        if pool is not None:
+            logger.info("nc95 shared KV pool: %s", pool)
         self.m.release_traces(force=True)
         if self.serving is not None:
             close_serving(self.m)

@@ -357,6 +357,10 @@ class NC95Device:
     # it); data structures for 1..4 lanes (packed slots, one table row each), enabled for paged_pool.ENABLED_LANES.
     paged_shared_blocks = None
     _paged_held = None
+    # S2: callable(lane) -> rows | None, set by the serving backend: an idle lane's history to the host (the prefix
+    # cache's N48 spill) before the shared pool takes its blocks back (SharedBlockPool._reclaim). It must not change
+    # the pool (the pool finishes the lane after it). None: the history is dropped.
+    kv_idle_release = None
 
     def _paged_lane(self, lane):
         """S1: chain-owned fixed blocks, max_ctx rows per lane (self.lanes lanes); allocated on the first state.
@@ -374,7 +378,7 @@ class NC95Device:
                     raise ValueError(f"nc95 paged: {nl} lanes on one shared pool (enabled: {paged_pool.ENABLED_LANES}; "
                                      "more wait for the user)")
                 pool = paged_pool.SharedBlockPool(1 + int(self.paged_shared_blocks), bs, self.max_ctx, lanes=nl,
-                                                  spill=None)
+                                                  spill=None, release=self._kv_release_idle)
             else:
                 per = -(-self.max_ctx // bs)
                 pool = paged.BlockPool(1 + per * nl, bs, self.paged_order)
@@ -430,6 +434,20 @@ class NC95Device:
         if copies:
             self._kv_copy_blocks(copies)
         P.sync()
+
+    def _kv_release_idle(self, lane):
+        hook = self.kv_idle_release
+        return None if hook is None else hook(lane)
+
+    def kv_idle(self, st):
+        """the request on `st`'s lane ended; the lane keeps its blocks (its history) until the pool needs them"""
+        if self.paged_shared_blocks and isinstance(st, dict) and st.get("lane") in self._pools.pool.lanes:
+            self._pools.pool.set_idle(st["lane"])
+
+    def kv_busy(self, st):
+        """a request starts on `st`'s lane (from its prefill: never reclaimed while it runs or its prompt loads)"""
+        if self.paged_shared_blocks and isinstance(st, dict) and "lane" in st:
+            self._pools.pool.set_busy(st["lane"])
 
     def _kv_copy_blocks(self, copies):
         raise NotImplementedError(f"nc95 paged: {len(copies)} block copies on write: the device copy (copy_blocks) is "

@@ -306,7 +306,7 @@ def test_the_spill_runs_before_its_block_is_handed_out():
     assert pool.admission(4 * BS)["sync_short"] == 3 and pool.available() == 1
     assert pool.spill_plan(16) == (p0, BS, BS + 3) and pool.spill_plan(2) == (p0, BS, BS + 2)  # the oldest unclean point, from its clean rows
     pool.mark_clean(p1, BS)  # p1 copied by trickle pieces: clean
-    assert pool.admission(4 * BS) == {"need": 4, "free": 1, "clean": 1, "unclean": 2, "sync_short": 2}
+    assert pool.admission(4 * BS) == {"need": 4, "free": 1, "clean": 1, "unclean": 2, "idle_lanes": 0, "sync_short": 2}
     pool.admit(0)
     pool.ensure(0, 2 * BS)  # the free block, then the clean point: no copy
     assert not p1.resident and log == [] and p0.resident
@@ -459,14 +459,26 @@ class VLLMAccount:
 
 
 def simulate(seed, *, nblocks=40, max_len=900, steps=400, trickle=None, idle_copy=False, budget_slack=True,
-             spill=True):
+             spill=True, keep_history=False, plen=None, arrive=0.7):
     """Two streams on one pool under vLLM's account: prefills (pad rows), spec steps (queue <= k, rows ahead),
     finishes into points, follow-ups attached to points (own lane or shared prefix), vLLM preemptions, trickle copies.
-    Returns the pool's stats; raises PoolDry if ensure runs dry."""
+    keep_history (today's serving, coordinator S2 item 1): a finished or preempted stream keeps its lane and blocks
+    (idle, set_idle); its follow-up continues on them (own) or the lane takes another history; ensure takes idle lanes
+    back through `release`. Returns the pool's stats; raises PoolDry if ensure runs dry."""
     rng = random.Random(seed)
     spilled = []
+    held: dict = {}  # keep_history: idle lane -> [stream, rows it holds]
+    released = []
+
+    def release(lane):
+        s_, rows_ = held.pop(lane)
+        for g in range(0, rows_, 5):  # the history is still readable when the callback runs (copied to the host)
+            assert kv.read(lane, g) == s_.ref[g], (lane, g)
+        released.append(rows_)
+        return rows_
+
     pool = S.SharedBlockPool(nblocks, BS, max_len + 64,
-                             spill=(lambda p, lo, hi: spilled.append(hi - lo)) if spill else None)
+                             spill=(lambda p, lo, hi: spilled.append(hi - lo)) if spill else None, release=release)
     mirror = S.TableMirror(P.table_width(pool.width_blocks), lambda rows: None)
     kv = FakeKV(pool)
     budget = S.vllm_budget(nblocks, BS, 2, K, FORMS) if budget_slack else (nblocks - 1) * BS
@@ -478,15 +490,26 @@ def simulate(seed, *, nblocks=40, max_len=900, steps=400, trickle=None, idle_cop
     slack = S.stream_slack(BS, K, FORMS)
     for _ in range(steps):
         for lane in range(2):  # admissions: vLLM admits when its account holds the whole prompt
-            if lane in live or rng.random() < 0.3:
+            if lane in live or rng.random() >= arrive:
                 continue
-            P_ = rng.randint(1, max_len // 2)
+            P_ = rng.randint(*(plen or (1, max_len // 2)))
             req_id += 1
             if not vllm.allocate(req_id, P_):
                 continue
             if idle_copy:  # the normal case: finished streams were copied in the idle time before this request
                 while (job := pool.spill_plan(1 << 30)) is not None:
                     pool.mark_clean(job[0], job[2])
+            if lane in held and P_ > held[lane][1] and rng.random() < 0.6:  # own follow-up on the lane's history
+                s, rows = held.pop(lane)
+                pool.set_busy(lane)
+                s.ref = {g: v for g, v in s.ref.items() if g < rows}
+                s.h, s.tag = rows, req_id
+                s.prefill(P_, chunk=rng.choice((64, 128, 256)))
+                live[lane] = [s, req_id, P_]
+                continue
+            if lane in held:  # the lane takes another history (the prefix cache's cold / host prefill)
+                held.pop(lane)
+                pool.finish(lane)
             attach, ref = None, None
             res = [p for p in pool.points.values() if p.resident]
             if res and rng.random() < 0.6:
@@ -499,7 +522,14 @@ def simulate(seed, *, nblocks=40, max_len=900, steps=400, trickle=None, idle_cop
         for lane in list(live):  # one decode step per live stream
             s, rq, vpos = live[lane]
             nd = rng.randint(0, K)
-            if vpos + 1 + nd + K + 1 > max_len or rng.random() < 0.03:
+            done = vpos + 1 + nd + K + 1 > max_len or rng.random() < 0.03
+            if keep_history and (done or not vllm.allocate(rq, vpos + 1 + nd + K + 1)):
+                pool.set_idle(lane)  # finished or preempted: the lane keeps its history (rows < vpos)
+                held[lane] = [s, vpos]
+                vllm.free(rq)
+                del live[lane]
+                continue
+            if done:
                 rows = rng.randint(1, vpos)  # finish: the committed rows become a point
                 p = pool.finish(lane, rows, clean_rows=rng.choice((0, min(s.h, rows))))
                 points[p.pid] = {g: v for g, v in s.ref.items() if g < rows}
@@ -521,16 +551,21 @@ def simulate(seed, *, nblocks=40, max_len=900, steps=400, trickle=None, idle_cop
         pool.check()
         for s, *_ in live.values():
             s.verify()
+        for lane, (s, rows) in held.items():
+            for g in range(0, rows, 7):
+                assert kv.read(lane, g) == s.ref[g], ("held", lane, g)
         for pid, ref in points.items():
             p = pool.points.get(pid)
             if p is not None and p.resident:
                 for g in range(0, p.rows, 7):
                     assert kv.read_point(p, g) == ref[g], (pid, g)
-        # the accounting invariant (§10.6): live rows <= vLLM's tokens + one slack per live stream
-        assert len(pool.live_blocks()) * BS <= sum(vllm.alloc.values()) * vllm.vbs + len(live) * slack
+        # the accounting invariant (§10.6): busy lanes' rows <= vLLM's tokens + one slack per running stream
+        busy = {b for lane in live for b in pool.lanes[lane]}
+        assert len(busy) * BS <= sum(vllm.alloc.values()) * vllm.vbs + len(live) * slack
     assert kv.null_zero()
     stats = dict(pool.stats)
     stats["spilled_rows"] = sum(spilled)
+    stats["released_rows"] = sum(released)
     return stats
 
 
@@ -596,6 +631,37 @@ def test_without_the_slack_the_pool_runs_dry():
     for seed in range(40):
         try:
             simulate(seed, budget_slack=False, max_len=1500, nblocks=26)
+        except S.PoolDry:
+            dry += 1
+    assert dry > 0
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_finished_lanes_keep_their_history_and_ensure_never_runs_dry(seed):
+    """coordinator S2 item 1: today's serving keeps a finished (or preempted) stream's history on its lane, which
+    vLLM's account no longer counts; ensure takes idle lanes back (longest idle first) and never a running one"""
+    s = simulate(300 + seed, keep_history=True, max_len=1500, nblocks=40, plen=(300, 1400), arrive=0.05, steps=1200)
+    assert s["dry"] == 0 and s["admits"] > 20
+    assert s["sync_spill"] == 0 and s["finishes"] >= s["idle_release"]
+
+
+def test_finished_lanes_keep_their_history_releases_happen():
+    rel = sum(simulate(300 + seed, keep_history=True, max_len=1500, nblocks=40, plen=(300, 1400), arrive=0.05, steps=1200)["idle_release"] for seed in range(12))
+    assert rel > 10  # 20 at the time of writing
+
+
+def test_without_idle_release_kept_histories_run_the_pool_dry():
+    """the control: the same runs with idle lanes never taken back (6083f9f6's behaviour) do run dry (9 of 12 at the
+    time of writing)"""
+    dry = 0
+    for seed in range(12):
+        try:
+            orig = S.SharedBlockPool._release_idle
+            S.SharedBlockPool._release_idle = lambda self, lane: (_ for _ in ()).throw(S.PoolDry("no idle release"))
+            try:
+                simulate(300 + seed, keep_history=True, max_len=1500, nblocks=40, plen=(300, 1400), arrive=0.05, steps=1200)
+            finally:
+                S.SharedBlockPool._release_idle = orig
         except S.PoolDry:
             dry += 1
     assert dry > 0

@@ -22,6 +22,14 @@ An unclean point is only evicted when nothing else is left; its rows are copied 
 stats["sync_spill"] with its rows and seconds). Copies of unclean points are meant to happen off the hot path, in
 pieces between steps (`spill_plan` / `mark_clean`), so the gates show sync_spill 0 in normal scenarios.
 
+Idle lanes (coordinator, S2). vLLM's account counts running requests only, but a lane whose request ended keeps its
+history (N34 / N48: the lane's KV for its own follow-up) and so its blocks. Such a lane is idle (`set_idle`, by the
+serving backend at release); `ensure` / `admit` on a lane make it busy again (a running request, or a prompt under
+way). When `ensure` falls short after the clean points, it takes the idle lane used longest ago: `release(lane)` (the
+prefix cache's N48 path: the lane's points spilled to a host image, its history forgotten) and then the lane's blocks
+go back (counted in stats["idle_release"] with its rows and seconds). A busy lane is never taken. With no idle lane, no
+point and still short: PoolDry (vLLM's account, less the reserves, rules that out for running requests).
+
 Step order (§10.4). All block changes for a step happen on the host between the previous step's read-back and the
 next enqueue; one table flush (`TableMirror.flush`) then precedes the enqueue. `enqueue` refuses a dirty table, pending
 copies or a lane whose blocks do not cover the rows the step writes; `ensure` / `admit` / `finish` refuse while a step
@@ -120,26 +128,30 @@ class SharedBlockPool:
 
     nblocks: pool blocks including the null block 0. lane_rows: the most rows one lane may cover (its table width).
     reserve: blocks after each live lane's last one that other lanes avoid while anything else is free (soft
-    reservation). spill(point, lo, hi) -> None: copy rows [lo, hi) of an unclean point to the host now (the sync path)."""
+    reservation). spill(point, lo, hi) -> None: copy rows [lo, hi) of an unclean point to the host now (the sync path).
+    release(lane) -> rows | None: an idle lane's history to the host (or dropped) before its blocks go back; rows: the
+    rows copied (stats); None = no callback: the history is dropped (nothing on the host refers to its blocks)."""
 
     row = BlockPool.row
     runs = BlockPool.runs
 
     def __init__(self, nblocks: int, bs: int, lane_rows: int, *, lanes: int = ENABLED_LANES, reserve: int = 4,
-                 spill: Callable | None = None, clock: Callable[[], float] = time.perf_counter):
+                 spill: Callable | None = None, release: Callable | None = None,
+                 clock: Callable[[], float] = time.perf_counter):
         lbs_of(bs)
         if not 1 <= lanes <= MAX_LANES:
             raise PoolError(f"nc95 paged: {lanes} lanes on one pool (the data structures hold up to {MAX_LANES})")
         if nblocks < 2:
             raise PoolError("nc95 paged: a pool needs the null block and one more")
         self.nblocks, self.bs, self.lane_rows, self.max_lanes = int(nblocks), int(bs), int(lane_rows), int(lanes)
-        self.reserve, self.spill, self.clock = int(reserve), spill, clock
+        self.reserve, self.spill, self.release, self.clock = int(reserve), spill, release, clock
         self.free: list[int] = list(range(1, self.nblocks))
         self.ref = [0] * self.nblocks
         self.lanes: dict[int, list[int]] = {}
         self.base: dict[int, int] = {}  # a lane writes rows >= base (its attach row)
         self.gen: dict[int, int] = {}  # bumped at every admit / finish of the lane (TableMirror's moved-block check)
         self.points: dict[int, PoolPoint] = {}
+        self.idle: dict[int, int] = {}  # live lanes with no running request -> tick when they went idle
         self.copies: list[tuple[int, int, int]] = []  # (src block, dst block, rows): copy on write, before the next pass
         self.in_flight = False
         self.dirty = True
@@ -147,7 +159,8 @@ class SharedBlockPool:
         self._pid = 0
         self.stats = {"ensure": 0, "grown": 0, "admits": 0, "finishes": 0, "cow": 0, "evict_clean": 0,
                       "sync_spill": 0, "sync_spill_rows": 0, "sync_spill_s": 0.0, "dropped_unclean": 0, "dry": 0,
-                      "soft_taken": 0, "extent_breaks": 0, "trickle_rows": 0}
+                      "soft_taken": 0, "extent_breaks": 0, "trickle_rows": 0, "idle_release": 0,
+                      "idle_release_blocks": 0, "idle_release_rows": 0, "idle_release_s": 0.0}
 
     # -- views
     @property
@@ -176,12 +189,20 @@ class SharedBlockPool:
             return set(held)
         return {b for b, ok in held.items() if ok == clean}
 
+    def idle_lane_blocks(self, but: int | None = None) -> set:
+        """blocks that go back when every idle lane (but `but`) is released: held by idle lanes and no other holder"""
+        out = set()
+        for lane in self.idle:
+            if lane != but:
+                out |= {b for b in self.lanes[lane] if self.ref[b] == 1}
+        return out
+
     def available(self, clean_only: bool = True) -> int:
-        """blocks ensure can hand out without a synchronous copy (clean_only) or at all"""
+        """blocks ensure can hand out without a synchronous copy (clean_only) or at all (idle lanes included)"""
         idle = self.idle_blocks(True if clean_only else None)
         if not clean_only:
             pinned = {b for p in self.points.values() if p.ids is not None and p.pins for b in p.ids}
-            idle -= pinned
+            idle = (idle - pinned) | self.idle_lane_blocks()
         return len(self.free) + len(idle)
 
     def admission(self, rows: int, attach: tuple | None = None) -> dict:
@@ -195,7 +216,7 @@ class SharedBlockPool:
         free, clean = len(self.free), len(self.idle_blocks(True))
         unclean = len(self.idle_blocks(False))
         return {"need": need, "free": free, "clean": clean, "unclean": unclean,
-                "sync_short": max(0, need - free - clean)}
+                "idle_lanes": len(self.idle_lane_blocks()), "sync_short": max(0, need - free - clean)}
 
     # -- placement
     def _reserved_by_other(self, b: int, lane: int | None) -> bool:
@@ -269,16 +290,23 @@ class SharedBlockPool:
             self.evict(p)
         self.points.pop(p.pid, None)
 
-    def _reclaim(self, n: int):
-        """make len(free) >= n: evict points, oldest first; clean ones before unclean ones; points that free a block
-        before those that do not"""
+    def _reclaim(self, n: int, lane: int | None = None):
+        """make len(free) >= n for `lane` (the lane being served): evict clean points (oldest first, those that free a
+        block first), then release idle lanes (longest idle first; never `lane`, never a busy lane), then unclean
+        points (synchronous copy)"""
         while len(self.free) < n:
             cands = [p for p in self.points.values() if p.ids is not None and p.pins == 0]
+            cands.sort(key=lambda p: (not p.clean, self._gain(p) == 0, p.last_use))
+            idle = sorted((t, l) for l, t in self.idle.items() if l != lane)
+            if idle and (not cands or not cands[0].clean):
+                self._release_idle(idle[0][1])
+                continue
             if not cands:
                 self.stats["dry"] += 1
-                raise PoolDry(f"nc95 paged: {n} blocks needed, {len(self.free)} free and no point left to evict "
-                              f"(lanes hold {len(self.live_blocks())} of {self.nblocks - 1})")
-            cands.sort(key=lambda p: (not p.clean, self._gain(p) == 0, p.last_use))
+                busy = sorted(set(self.lanes) - set(self.idle))
+                raise PoolDry(f"nc95 paged: {n} blocks needed, {len(self.free)} free and nothing left to reclaim "
+                              f"(busy lanes {busy} hold {len(self.live_blocks())} of {self.nblocks - 1}; no idle lane, "
+                              "no point)")
             p = cands[0]
             if not p.clean:
                 if self.spill is None:
@@ -295,7 +323,32 @@ class SharedBlockPool:
                 self.stats["evict_clean"] += 1
             self.evict(p)
 
+    def _release_idle(self, lane: int):
+        """an idle lane's history goes (release callback: to the host, or dropped), then its blocks"""
+        nb = len(self.lanes[lane])
+        t0 = self.clock()
+        rows = self.release(lane) if self.release is not None else None
+        if lane not in self.lanes or lane not in self.idle:
+            raise PoolError(f"nc95 paged: the release of idle lane {lane} changed its stream")
+        self.finish(lane)
+        self.stats["idle_release"] += 1
+        self.stats["idle_release_blocks"] += nb
+        self.stats["idle_release_rows"] += int(rows or 0)
+        self.stats["idle_release_s"] += self.clock() - t0
+
     # -- lanes
+    def set_idle(self, lane: int):
+        """the lane's request ended; its blocks hold its history (reclaimable: _reclaim). ensure / admit on it, or
+        set_busy, make it busy again."""
+        if lane not in self.lanes:
+            raise PoolError(f"nc95 paged: set_idle on lane {lane} with no stream")
+        self._tick += 1
+        self.idle[lane] = self._tick
+
+    def set_busy(self, lane: int):
+        """a request runs on the lane (from its prefill's start: a prompt under way is busy too)"""
+        self.idle.pop(lane, None)
+
     def _idle(self, what: str):
         if self.in_flight:
             raise PoolError(f"nc95 paged: {what} while a step is in flight (block changes go between read-back and "
@@ -314,6 +367,7 @@ class SharedBlockPool:
             raise PoolError(f"nc95 paged: lane {lane} outside the pool's {self.max_lanes} lanes")
         if lane in self.lanes:
             raise PoolError(f"nc95 paged: lane {lane} is live")
+        self.idle.pop(lane, None)
         ids: list[int] = []
         h = 0
         if attach is not None:
@@ -336,7 +390,7 @@ class SharedBlockPool:
                     if self._others_cover_past(src, h):
                         self.lanes[lane] = ids  # placement next to the shared run
                         if not self.free:
-                            self._reclaim(1)
+                            self._reclaim(1, lane)
                         dst = self._take(lane)
                         self.copies.append((src, dst, h - full * self.bs))
                         self.stats["cow"] += 1
@@ -369,12 +423,13 @@ class SharedBlockPool:
         if end > self.lane_rows:
             raise PoolError(f"nc95 paged: lane {lane} rows {end} past its {self.lane_rows}")
         self.stats["ensure"] += 1
+        self.idle.pop(lane, None)  # a lane that grows runs a request
         ids = self.lanes[lane]
         n = -(-int(end) // self.bs) - len(ids)
         new = []
         if n > 0:
             if len(self.free) < n:
-                self._reclaim(n)
+                self._reclaim(n, lane)
             for _ in range(n):
                 b = self._take(lane)
                 ids.append(b)
@@ -400,6 +455,7 @@ class SharedBlockPool:
             raise PoolError(f"nc95 paged: lane {lane} keeps {rows} rows on {len(self.lanes[lane])} blocks")
         ids = self.lanes.pop(lane)
         self.base.pop(lane, None)
+        self.idle.pop(lane, None)
         self.gen[lane] = self.gen.get(lane, 0) + 1
         point = None
         if rows is not None and rows > 0:
@@ -427,6 +483,8 @@ class SharedBlockPool:
             raise PoolError(f"nc95 paged: lane {src} moved with its copy on write not run")
         self.lanes[dst] = self.lanes.pop(src)
         self.base[dst] = self.base.pop(src)
+        if src in self.idle:
+            self.idle[dst] = self.idle.pop(src)
         for l in (src, dst):
             self.gen[l] = self.gen.get(l, 0) + 1
         self.dirty = True
@@ -498,6 +556,7 @@ class SharedBlockPool:
         held = {b for b in range(1, self.nblocks) if count[b]}
         assert not held & set(self.free) and held | set(self.free) == set(range(1, self.nblocks)), "free / held"
         assert len(self.lanes) <= self.max_lanes
+        assert set(self.idle) <= set(self.lanes), "idle lanes"
         for lane, ids in self.lanes.items():
             assert len(ids) <= self.width_blocks, (lane, len(ids))
             assert len(set(ids)) == len(ids), lane

@@ -12,7 +12,7 @@ instead of once per unit (``staged``; the TP4 program is unchanged). The rows fo
 in row-major order over the grid, staged, re-reading the injection tile when a core's run enters the next tile row;
 every output tile is the one-row program's arithmetic on that tile.
 
-``QWEN38_GR_WRITE_PACKED`` (default off) has two other forms for the MTP verify / batch passes at TP2, see ``FORMS``.
+``QWEN38_GR_WRITE_PACKED`` (default on) selects the packed form for the MTP verify / batch passes at TP2, see ``FORMS``.
 """
 
 from __future__ import annotations
@@ -49,8 +49,8 @@ WRITER_ARGS = ("out_addr", "first_unit", "units")
 COMPUTE_ARGS = ("units",)
 
 # QWEN38_GR_WRITE_PACKED, read at every launch (part of the plan key, so both forms can run in one process):
-# - "0" (default): the program below;
-# - "1": the packed form (kernels/packed_*.cpp): the halves (rows 0..15) of two branches in one tile, so 80 cores compute
+# - "0": the program below;
+# - "1" (default): the packed form (kernels/packed_*.cpp): the halves (rows 0..15) of two branches in one tile, so 80 cores compute
 #   one tile each instead of 110 cores one or two; 256 bytes of the injection for up to 8 live rows, 512 up to 16; the
 #   product added from DST. Rows 16..31 of the result are written as 0.
 # - "injection": the program below, reading only those bytes of the injection. Bitwise in every row, for any operands.
@@ -59,7 +59,7 @@ COMPUTE_ARGS = ("units",)
 # they are 0 in the hinted passes, and may be stale without the hint (the MTP-off decode, the --lanes chain).
 PACKED_ENV = "QWEN38_GR_WRITE_PACKED"
 PLAIN, PACKED, INJECTION = "", "packed", "injection"
-FORMS = {"": PLAIN, "0": PLAIN, "1": PACKED, "injection": INJECTION}
+FORMS = {"0": PLAIN, "1": PACKED, "injection": INJECTION}
 PACKED_KERNELS = {name: fp.kernel_source(NAME, f"packed_{name}.cpp") for name in ("reader", "compute", "writer")}
 PACKED_UNITS = UNITS // 2  # two branches of one column: 80 at TP2
 PACKED_CBS = (("cb_block", 0), ("cb_res", 1), ("cb_coef", 2), ("cb_injection", CB_INJECTION), ("cb_zero", 5), ("cb_out", 16))
@@ -67,7 +67,7 @@ INJECTION_ROWS_DEFINE = "GR_WRITE_INJECTION_ROWS"
 
 
 def form_from_env() -> str:
-    value = os.environ.get(PACKED_ENV, "0").strip().lower()
+    value = os.environ.get(PACKED_ENV, "").strip().lower() or "1"
     if value not in FORMS:
         raise ValueError(f"{PACKED_ENV} must be 0, 1 or injection, got {value!r}")
     return FORMS[value]

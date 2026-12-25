@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """``QWEN38_GR_WRITE_PACKED`` (no device): which launches of ``gr_write`` take the packed form or the short injection
-read, that everything else keeps the default program word for word, and the forms' launch plans.
+read, that everything else keeps the plain program (switch "0") word for word, and the forms' launch plans.
 
 Run at each width: QWEN38_TP=1 / 2 / 4 pytest .../tests/test_gr_write_packed_no_device.py"""
 
@@ -42,8 +42,8 @@ def form(monkeypatch, switch, *, rows=32, hint=None, grid=plans.GRID):
 
 def test_switch_values(monkeypatch):
     monkeypatch.delenv(w.PACKED_ENV, raising=False)
-    assert w.form_from_env() == w.PLAIN  # off by default
-    for value, expected in (("", w.PLAIN), ("0", w.PLAIN), ("1", w.PACKED), ("injection", w.INJECTION)):
+    assert w.form_from_env() == w.PACKED  # on by default
+    for value, expected in (("", w.PACKED), ("0", w.PLAIN), ("1", w.PACKED), ("injection", w.INJECTION)):
         monkeypatch.setenv(w.PACKED_ENV, value)
         assert w.form_from_env() == expected
     monkeypatch.setenv(w.PACKED_ENV, "yes")
@@ -67,13 +67,13 @@ def test_where_the_forms_serve(monkeypatch, switch, wanted):
         assert form(monkeypatch, "1", hint=5, grid=(7, 10)) == w.PLAIN  # fewer than 80 cores
 
 
-def test_off_is_the_default_program_and_so_is_every_launch_not_served(monkeypatch):
+def test_on_by_default_and_every_launch_not_served_is_the_plain_program(monkeypatch):
     for rows, hint in ((32, 5), (32, 10), (32, 20), (32, None), (1, None), (5, None), (128, None)):
-        default = launched(monkeypatch, None, rows=rows, hint=hint)
-        assert launched(monkeypatch, "0", rows=rows, hint=hint) == default
+        plain = launched(monkeypatch, "0", rows=rows, hint=hint)
+        assert launched(monkeypatch, None, rows=rows, hint=hint) == launched(monkeypatch, "1", rows=rows, hint=hint)
         for switch in ("1", "injection"):
             served = TP2 and hint is not None and hint <= fp.LIVE_ROWS_MAX
-            assert (launched(monkeypatch, switch, rows=rows, hint=hint) != default) == served, (rows, hint, switch)
+            assert (launched(monkeypatch, switch, rows=rows, hint=hint) != plain) == served, (rows, hint, switch)
 
 
 @pytest.mark.skipif(not TP2, reason="the forms serve at TP2")

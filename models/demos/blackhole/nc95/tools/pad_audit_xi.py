@@ -19,9 +19,20 @@ Non-live places, per case:
   score   dsa_select.score: qi / wts tile padding rows, index-key cache rows past every row's position, free L1
   argmax  head_argmax: logit tile padding rows, free L1
   mask    logit_mask through grammar.MaskTable (row 1 unmasked): logit tile padding rows, free L1
-  pick    the drafter's accepted-row pick (decode.pick_row: sum over rows of g * onehot) at 1-4 lanes x R 1 / 3: every
-          other live row of g (other lanes, rejected drafts) and g's tile padding rows. --pick-old: the former fp32
-          product (the SFPU's IEEE 0 * NaN = NaN), which this case must catch; the clean picks of both are compared too
+  pick    the drafter's accepted-row pick (decode.pick_row: sum over rows of g * onehot) at 1-4 lanes x R 1 / 3: per
+          lane l, every row of g but lane l's own picked row (other lanes' picked rows included, rejected drafts) and g's
+          tile padding rows; lane l's pick is compared. At 1 x 1 only padding exists (`padding_only`). --pick-old: the
+          former fp32 product (the SFPU's IEEE 0 * NaN = NaN), which this case must catch at every shape with > 1 row
+Isolation cases (`*_iso`): one row group (a lane, or a row) is the victim: its own inputs get the plant, plus every
+non-live place no other group reads; the other groups' outputs must stay bitwise clean and the victim's must move (the
+control). This closes the union hole: a place live for one reader is never planted in the plain cases, so a leak from
+one lane's (or row's) data into another's needs these.
+  xidx_iso   experts_idx rows (tile / rows form) at 2 and 4 lanes x 3 rows: the victim lane's lat rows and slot weights
+  attend_iso fused sparse_attend at 3 and 6 rows (6 = 2 lanes x 3): the victim row's q row and every kvp row no other row
+             selects (its own keys included); chain_iso: the composed gathers at 3 rows, the same planting
+  score_iso  dsa_select.score at 3 rows: the victim row's qi / wts rows and every ik row past the other rows' positions
+  paged_iso  the paged pool at 4 lanes (steps of 1-4 lanes): the victim lane's prompt and decode inputs (all its rows,
+             so its pool rows hold the plant); the other lanes' prefill / decode outputs and top-k ids are compared
   paged   the default DSA paths on the paged pool (N54), through DSALayer: each lane's prompt (fixed row form, pad rows
           masked) written by write_cache and attended by prefill_select (indexer_score_dsa, top-k, sparse_sdpa), then
           decode steps at R 1 / 3 over 1-4 lanes (kv_write, then attend_selected or lanes_attend). Planted: the whole
@@ -44,7 +55,8 @@ import torch
 from models.demos.blackhole.nc95.tt import runtime as R
 
 PLANTS = {"nan": float("nan"), "inf": float("inf"), "big": 3e38}
-CASES = ("xidx", "route", "attend", "chain", "score", "argmax", "mask", "pick", "paged")
+CASES = ("xidx", "route", "attend", "chain", "score", "argmax", "mask", "pick", "paged", "xidx_iso", "attend_iso",
+         "chain_iso", "score_iso", "paged_iso")
 TOPK, HD, HQ, SENT = 2048, 256, 8, 0xFFFFFFFF
 
 
@@ -124,6 +136,31 @@ def main():
         print(json.dumps(r), flush=True)
         res.append(r)
 
+    def check_iso(name, run, victims, extra=None):
+        """run(plant, victim) -> [(group, tensor)]; group None = shared by every group. Each victim's plant must leave
+        every other group's (and the shared) outputs bitwise clean, and must move the victim's own (the control)."""
+        clean = run(None, None)
+        r = {"case": name, **(extra or {}), "victims": list(victims), "planted_ok": {}, "control_detects": {}}
+        for p in a.plants:
+            v = PLANTS[p]
+            ok = mv = True
+            for vic in victims:
+                got = run(v, vic)
+                assert [x for x, _ in got] == [x for x, _ in clean]
+                others = [(x, y) for (gx, x), (_, y) in zip(got, clean) if gx != vic]
+                mine = [(x, y) for (gx, x), (_, y) in zip(got, clean) if gx == vic]
+                o_ok = bool(others) and all(x.shape == y.shape and torch.equal(bits(x), bits(y)) for x, y in others)
+                if not o_ok:
+                    r.setdefault("moved", {}).setdefault(p, []).append(
+                        {"victim": vic, "groups": sorted({str(gx) for (gx, x), (_, y) in zip(got, clean)
+                                                          if gx != vic and not torch.equal(bits(x), bits(y))})})
+                ok &= o_ok
+                mv &= any(not torch.equal(bits(x), bits(y)) for x, y in mine)
+            r["planted_ok"][p], r["control_detects"][p] = ok, mv
+        r["ok"] = all(r["planted_ok"].values()) and all(r["control_detects"].values())
+        print(json.dumps(r), flush=True)
+        res.append(r)
+
     res, saved = [], {}
     try:
         if "xidx" in a.cases:
@@ -157,6 +194,32 @@ def main():
                         return [o]
                     check("xidx", run, 3, {"rows": T, "rows_out": rows_out})
 
+        if "xidx_iso" in a.cases:
+            from models.demos.blackhole.nc95.tt.fused import experts_idx
+
+            k, H, L, clamp, E = 10, 4096, 768, 16.0, 8
+            w1 = ttnn.from_torch(torch.randn(1, E, L, H, generator=g) * 0.05, dtype=ttnn.bfloat4_b, **kw)
+            w2 = ttnn.from_torch(torch.randn(1, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b, **kw)
+            for Bn, Rr in ((2, 3), (4, 3)):
+                T, S = Bn * Rr, k * Bn * Rr
+                lat_h = torch.randn(1, 1, T, L, generator=g)
+                ids_h = torch.randint(0, E, (S,), generator=g)  # lanes share experts (dedup across lanes)
+                ws_h = torch.rand(S, generator=g) + 0.05
+                off = torch.rand(S, generator=g) < 0.3
+                ids_h[off], ws_h[off] = 0, 0
+                for rows_out in (False, True):
+                    def run(v, vic, T=T, Rr=Rr, Bn=Bn, rows_out=rows_out, lat_h=lat_h, ids_h=ids_h, ws_h=ws_h, S=S):
+                        lh, wh = lat_h.clone(), ws_h.clone()
+                        if vic is not None:
+                            lh[0, 0, vic * Rr:(vic + 1) * Rr] = v
+                            wh[vic * Rr * k:(vic + 1) * Rr * k][wh[vic * Rr * k:(vic + 1) * Rr * k] != 0] = v
+                        lat = ttnn.from_torch(lh, dtype=ttnn.bfloat16, **kw)
+                        ids = rm(ids_h.view(1, 1, 1, S).to(torch.int32), ttnn.uint16)
+                        ws = ttnn.from_torch(wh.view(1, 1, S, 1), dtype=ttnn.float32, **kw)
+                        o = host(experts_idx.run(lat, ids, ws, w1, w2, k, clamp, rows_out=rows_out)).reshape(T, L).float()
+                        return [(l, o[l * Rr:(l + 1) * Rr].contiguous()) for l in range(Bn)]
+                    check_iso("xidx_iso", run, list(range(Bn)), {"lanes": Bn, "rows": Rr, "rows_out": rows_out})
+
         if "route" in a.cases:
             from models.demos.blackhole.nc95.tt.fused import moe_route as MR
 
@@ -179,7 +242,7 @@ def main():
                             host(ws).reshape(-1).float()]
                 check("route", run, 3, {"rows": T})
 
-        if "attend" in a.cases or "chain" in a.cases:
+        if any(c in a.cases for c in ("attend", "chain", "attend_iso", "chain_iso")):
             from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
             from models.demos.blackhole.nc95.tt.fused import sparse_attend as SA
 
@@ -225,13 +288,47 @@ def main():
                                      compute_kernel_config=ck)
                     o = ttnn.matmul(p, vg, dtype=ttnn.float32, memory_config=DR, compute_kernel_config=ck)
                     return [host(o).reshape(Rr, HQ * HD).float()]
+                def run_iso(v, vic, chain=None, Rr=Rr, q_h=q_h, idx=idx):
+                    kv, qh = kv_h.clone(), q_h.clone()
+                    if vic is not None:  # every kvp row no other row selects (the victim's own keys included)
+                        others = set()
+                        for r in range(Rr):
+                            if r != vic:
+                                others |= set(int(i) for i in idx[r] if i != SENT)
+                        kv[torch.tensor(sorted(set(range(a.smax)) - others))] = v
+                        qh[vic] = v
+                    kvp = rm(kv.view(1, 1, a.smax, 2 * HD))
+                    it = rm((idx & 0xFFFFFFFF).view(1, 1, Rr, TOPK), ttnn.uint32)
+                    qt = ttnn.from_torch(qh.view(1, 1, Rr, HQ * HD), dtype=ttnn.bfloat16, **kw)
+                    if not chain:
+                        o = host(SA.attend(qt, it, kvp, HQ)).reshape(Rr, HQ * HD).float()
+                    else:
+                        if chain == "tiles":
+                            kt = ttnn.from_torch(kv[:, HD:].reshape(1, 1, a.smax, HD), dtype=ttnn.bfloat16, **kw)
+                            vt = ttnn.from_torch(kv[:, :HD].reshape(1, 1, a.smax, HD), dtype=ttnn.bfloat16, **kw)
+                            kg, vg, km = DS.gather(it, kt, vt)
+                        else:
+                            kg, vg, km = DS.gather_packed(it, kvp, mode=chain)
+                        sc = ttnn.matmul(ttnn.reshape(qt, (1, Rr, HQ, HD)), kg, transpose_b=True, dtype=ttnn.float32,
+                                         memory_config=DR, compute_kernel_config=ck)
+                        p = ttnn.softmax(ttnn.add(ttnn.multiply(sc, HD**-0.5), km), dim=-1, numeric_stable=True,
+                                         compute_kernel_config=ck)
+                        o = host(ttnn.matmul(p, vg, dtype=ttnn.float32, memory_config=DR,
+                                             compute_kernel_config=ck)).reshape(Rr, HQ * HD).float()
+                    return [(r, o[r].contiguous()) for r in range(Rr)]
+                if "attend_iso" in a.cases and Rr >= 3:
+                    check_iso("attend_iso", run_iso, list(range(Rr)), {"rows": Rr})
+                if "chain_iso" in a.cases and Rr == 3:
+                    for mode in ("split", "copy", "tilize", "tiles"):
+                        check_iso("chain_iso", lambda v, c, run_iso=run_iso, mode=mode: run_iso(v, c, chain=mode),
+                                  list(range(Rr)), {"rows": Rr, "gather": mode})
                 if "attend" in a.cases:
                     check("attend", run, 3, {"rows": Rr})
                 if "chain" in a.cases and Rr <= 3:
                     for mode in ("split", "copy", "tilize", "tiles"):
                         check("chain", lambda v, c, run=run, mode=mode: run(v, c, chain=mode), 3, {"rows": Rr, "gather": mode})
 
-        if "score" in a.cases:
+        if "score" in a.cases or "score_iso" in a.cases:
             from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
 
             ik_h = torch.randn(a.smax, 128, generator=g).bfloat16()
@@ -261,7 +358,25 @@ def main():
                     out = [s[r, : pos[r] + 1].contiguous() for r in range(Rr)]
                     out.append(torch.tensor([bool((s[r, pos[r] + 1:] == float("-inf")).all()) for r in range(Rr)]))
                     return out + [host(bound).reshape(-1).to(torch.int64)]
-                check("score", run, 3, {"rows": Rr})
+                if "score" in a.cases:
+                    check("score", run, 3, {"rows": Rr})
+
+                def run_iso(v, vic, Rr=Rr, pos=pos, qi_h=qi_h, wt_h=wt_h, Sp=Sp):
+                    ik, qh, wh = ik_h.clone(), qi_h.clone(), wt_h.clone()
+                    if vic is not None:
+                        ik[max(pp for r, pp in enumerate(pos) if r != vic) + 1:] = v  # dead for every other row
+                        qh[0, 0, vic], wh[0, 0, vic] = v, v
+                    ikt = ttnn.from_torch(ik.view(1, 1, a.smax, 128), dtype=ttnn.bfloat16, **kw)
+                    qi = ttnn.from_torch(qh, dtype=ttnn.bfloat16, **kw)
+                    wt = ttnn.from_torch(wh, dtype=ttnn.float32, **kw)
+                    pf = ttnn.from_torch(torch.tensor(pos, dtype=torch.float32).view(1, 1, Rr, 1), dtype=ttnn.float32, **kw)
+                    sc, bound = DS.score(qi, wt, ikt, pf, Sp)
+                    s_ = host(sc).reshape(Rr, -1)
+                    out = [(r, s_[r, : pos[r] + 1].contiguous()) for r in range(Rr)]
+                    out += [(r, torch.tensor([bool((s_[r, pos[r] + 1:] == float("-inf")).all())])) for r in range(Rr)]
+                    return out + [(None, host(bound).reshape(-1).to(torch.int64))]
+                if "score_iso" in a.cases and Rr >= 3:
+                    check_iso("score_iso", run_iso, list(range(Rr)), {"rows": Rr})
 
         if "argmax" in a.cases or "mask" in a.cases:
             V = a.vocab
@@ -322,27 +437,39 @@ def main():
                 g_h = torch.randn(1, 1, n, Dm, generator=g).bfloat16()
                 acc = [int(torch.randint(0, Rr, (1,), generator=g)) for _ in range(Bn)]
 
-                def run(v, control, n=n, g_h=g_h, acc=acc, Bn=Bn, Rr=Rr):
-                    gh = g_h.clone()
-                    picked = {l * Rr + acc[l] for l in range(Bn)}
-                    if control:
-                        gh[0, 0, Rr * (Bn - 1) + acc[-1], 5] = v
-                    elif v is not None:
-                        for r in range(n):
-                            if r not in picked:
-                                gh[0, 0, r] = v
+                def pick_l(gh, l, padv=None, n=n, Rr=Rr, acc=acc):
                     gt = ttnn.from_torch(gh, dtype=ttnn.bfloat16, **kw)
-                    if v is not None and not control:
-                        pad_fill(gt, v)
-                    out = []
-                    for l in range(Bn):
-                        oh = torch.zeros(1, 1, n, 1)
-                        oh[0, 0, l * Rr + acc[l], 0] = 1.0
-                        out.append(host(pick(gt, ttnn.from_torch(oh, dtype=ttnn.float32, **kw))).reshape(-1))
-                    return out
-                check("pick", run, 3, {"lanes": Bn, "rows": Rr, "old": a.pick_old})
+                    if padv is not None:
+                        pad_fill(gt, padv)
+                    oh = torch.zeros(1, 1, n, 1)
+                    oh[0, 0, l * Rr + acc[l], 0] = 1.0
+                    return host(pick(gt, ttnn.from_torch(oh, dtype=ttnn.float32, **kw))).reshape(-1)
 
-        if "paged" in a.cases:
+                # per lane l: every row but lane l's own picked row is planted (other lanes' picked rows included),
+                # plus the tile padding; lane l's pick must stay clean. Control: lane l's own row planted.
+                clean = [pick_l(g_h, l) for l in range(Bn)]
+                saved[json.dumps(["pick", {"lanes": Bn, "rows": Rr, "old": a.pick_old}])] = clean
+                r_ = {"case": "pick", "lanes": Bn, "rows": Rr, "old": a.pick_old, "padding_only": n == 1,
+                      "planted_ok": {}, "control_detects": {}}
+                for pn in a.plants:
+                    v = PLANTS[pn]
+                    okp, det = True, True
+                    for l in range(Bn):
+                        own = l * Rr + acc[l]
+                        gh = g_h.clone()
+                        for r in range(n):
+                            if r != own:
+                                gh[0, 0, r] = v
+                        okp &= torch.equal(bits(pick_l(gh, l, v)), bits(clean[l]))
+                        gc = g_h.clone()
+                        gc[0, 0, own, 5] = v
+                        det &= not torch.equal(bits(pick_l(gc, l)), bits(clean[l]))
+                    r_["planted_ok"][pn], r_["control_detects"][pn] = okp, det
+                r_["ok"] = all(r_["planted_ok"].values()) and all(r_["control_detects"].values())
+                print(json.dumps(r_), flush=True)
+                res.append(r_)
+
+        if "paged" in a.cases or "paged_iso" in a.cases:
             import os
 
             from models.demos.blackhole.nc95.tt import dsa as D
@@ -406,14 +533,27 @@ def main():
                     pad_fill(t, v)
                 return t
 
-            def run(v, control):
+            def run_t(v, control, vic=None):
+                """tagged outputs [(lane, tensor)]: prefill rows, decode rows per lane, then every top-k call's ids.
+                vic: an isolation run (only lane vic's inputs, all their rows, get v; the pool is not planted)."""
                 ids_log.clear()
+                ids_tag = []
                 pool = P.BlockPool(B * (S // bs) + 9, bs, order=a.seed)  # 8 free blocks besides the lanes' and block 0
                 for l in range(B):
                     pool.assign(l, S)
                 pools = P.Pools(mesh, 1, 2 * HD, IH, pool, S)
                 pools.sync()
-                pv_ = None if control else v
+                pv_ = None if control or vic is not None else v
+
+                def lane_in(x, l, rows=None):  # isolation: every row of lane l's input (rows: its rows of a step)
+                    if vic is None or l != vic and rows is None:
+                        return x
+                    x = x.clone()
+                    if rows is None:
+                        x[:] = v
+                    elif rows[0] < x.shape[2]:
+                        x[0, 0, rows[0]:rows[1]] = v
+                    return x
                 if pv_ is not None:  # the whole pool before any write: null block, free blocks, rows past every end
                     NR = pool.nblocks * bs
                     ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((1, 1, NR, 2 * HD), pv_), dtype=ttnn.bfloat16,
@@ -432,6 +572,7 @@ def main():
                 for l, ps in enumerate(passes):
                     for (p0, nc, att), x in zip(ps, pre[l]):
                         F = (nc // 32 + 1) * 32
+                        x = {nm: lane_in(t, l) for nm, t in x.items()}
                         kk = x["k"].clone()
                         if control and l == B - 1 and att:
                             kk[0, 0, nc // 2, 3] = v  # one live key value of the last lane's attended pass
@@ -442,10 +583,11 @@ def main():
                             k0 = len(ids_log)
                             o = lay.prefill_select(put(x["q"], pv_, nc), put(x["qi"], pv_, nc),
                                                    put(x["wts"], pv_, nc, ttnn.float32), sts[l], pos)
-                            out.append(first(o)[0, 0, :nc].float())
+                            out.append((l, first(o)[0, 0, :nc].float()))
                             # the pass's top-k ids: live rows only (a pad row's selection is its own business)
                             got = torch.cat([t.reshape(-1, TOPK) for t in ids_log[k0:]], 0)[:nc]
                             ids_log[k0:] = [got]
+                            ids_tag.append(l)
                 p = list(lens)
                 for Bn, Rr in steps:
                     x = dec[(Bn, Rr)]
@@ -456,6 +598,9 @@ def main():
                         pf = ttnn.from_torch(torch.arange(p[l], p[l] + Rr, dtype=torch.float32).view(1, 1, Rr, 1),
                                              dtype=ttnn.float32, **kw)
                         dps.append(D.DevPos(i32, None, S, pos_f=pf, rt=(pf, Rr, S)))
+                    if vic is not None and vic < Bn:
+                        x = {nm: lane_in(t, vic, (vic * Rr, (vic + 1) * Rr)) for nm, t in x.items()}
+                    k0 = len(ids_log)
                     args = [put(x[nm], pv_, Bn * Rr, ttnn.float32 if nm == "wts" else ttnn.bfloat16)
                             for nm in ("q", "k", "v", "qi", "ki", "wts")]
                     q, k, vv, qi, ki, wts = args
@@ -464,12 +609,20 @@ def main():
                         o = lay.attend_selected(q, qi, wts, sts[0], dps[0])
                     else:
                         o = lay.lanes_attend(q, k, vv, qi, ki, wts, sts[:Bn], D.LanePos(dps, Rr))
-                    out.append(first(o)[0, 0, : Bn * Rr].float())
+                    od = first(o)[0, 0, : Bn * Rr].float()
+                    out += [(l, od[l * Rr:(l + 1) * Rr].contiguous()) for l in range(Bn)]
+                    assert len(ids_log) - k0 == Bn, (len(ids_log) - k0, Bn)  # one top-k call per lane, lane order
+                    ids_tag.extend(range(Bn))
                     p = [pp + Rr if l < Bn else pp for l, pp in enumerate(p)]
-                return out + [i.reshape(-1) for i in ids_log]
+                assert len(ids_tag) == len(ids_log)
+                return out + [(l, i.reshape(-1)) for l, i in zip(ids_tag, ids_log)]
 
             try:
-                check("paged", run, 3, {"lens": lens, "fused_attn": D.FUSED_ATTN, "prefill_select": D.PREFILL_SELECT})
+                cfg = {"lens": lens, "fused_attn": D.FUSED_ATTN, "prefill_select": D.PREFILL_SELECT}
+                if "paged" in a.cases:
+                    check("paged", lambda v, c: [t for _, t in run_t(v, c)], 3, cfg)
+                if "paged_iso" in a.cases:
+                    check_iso("paged_iso", lambda v, vic: run_t(v, False, vic), [l for l in (0, 1, 3) if l < B], cfg)
             finally:
                 ttnn.experimental.topk_large_indices = real_tk
     finally:

@@ -319,6 +319,8 @@ class CachePath:
                 self.cpu = open_cpu(images.root, names)
                 self.replayer.wake = self.cpu.wake
             self.manager = CM.CacheManager(self, images, cpu=self.cpu)
+            self.manager.boundary_nb = CM.boundary_nb_from_env()
+            self.manager.defer = self.replayer.defer
             self.manager.tail_cq = 1 if cqs > 1 else None
             self.replayer.pass_hooks.append(self._replay_boundary)
         self.set_cut_host(cut_host_from_env())
@@ -455,6 +457,8 @@ class CachePath:
 
         mgr = self.manager
         if mgr is not None:
+            if getattr(mgr, "masks_pending", False):  # N38 item 3: the boundary's deferred mask switch must run before any cut's host work
+                raise SG.SegmentError(f"expert cache: cut {cut.label!r} serviced before the pass's mask switch")
             clock = time.perf_counter_ns
             t0 = clock()
             parts, layer, observing = self.cut_host, cut.layer, self.observing
@@ -557,6 +561,7 @@ class CachePath:
                 "built": sorted(self.layers), "cqs": mesh_cqs(self.mesh), "overlap": self.recorder.overlap,
                 "rows": sorted(self.rows), "bytes_per_card": self.bytes_per_card(), "eager_cuts": self.eager_cuts,
                 "cut_host": sorted(self.cut_host), "cut_parts": self.cut_parts(), "staged_fallback": self.staged_fallback,
+                "boundary_nb": bool(self.manager is not None and self.manager.boundary_nb),
                 "replay": self.replayer.counters.snapshot(),
                 "cache": None if self.manager is None else self.manager.summary(),
                 "cpu": None if self.cpu is None else {"threads": self.cpu.threads, "calls": self.cpu_calls,

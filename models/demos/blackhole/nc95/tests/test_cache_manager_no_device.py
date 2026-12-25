@@ -135,7 +135,7 @@ def _fake_cache(log, *, stage, tail_cq, mode="lru", layers=(3, 7), slots=8, stag
     cache.cpu = _FakeCpu(log)
     cache.slots = {l: {"w1": None, "w2": None} for l in layers}
     cache._background = _InlineExecutor(log)
-    cache._write_table = lambda: log.append(("table", cache._table_np.tobytes()))
+    cache._write_table = lambda blocking=True: log.append(("table", cache._table_np.tobytes()))
     cache._log = lambda stats: None
     cache.dropped_misses = 0
     cache.used = {o: np.zeros(EC.ROUTED_EXPERTS, dtype=np.int64) for o in cache.policy.order}
@@ -900,3 +900,166 @@ def _without_warm(writes, old):
         out.append(writes[i])
         i += 1
     return out
+
+
+# ---------------------------------------------------------------- N38 item 3: the boundary off the critical path
+
+
+def _drive_nb(cache, data, layers):
+    """_drive with the deferred mask switch: the replayer's defer queue, flushed where the replayer flushes it (right
+    after the pass's first segment is enqueued, before any cut's record read)."""
+    log, queue = cache.stager.log, []
+    cache.boundary_nb, cache.defer = True, queue.append
+    for arr in data["ids"]:
+        log.append(("boundary", "decode"))
+        cache.boundary()
+        log.append(("enqueue", "segment 0"))
+        while queue:
+            queue.pop(0)()
+        assert not cache.masks_pending
+        for l in layers:
+            cache.observe(l, arr[l])
+            cache.routed_done(l)
+        log.append(("tail",))
+        cache.pass_tail()
+    log.append(("boundary", "decode"))
+    cache.boundary()
+    log.append(("enqueue", "segment 0"))
+    while queue:
+        queue.pop(0)()
+
+
+@pytest.mark.parametrize("mode", ["lru", "reset"])
+def test_boundary_nb_defers_the_masks_behind_the_first_segment_with_the_same_decisions(fake_events, mode):
+    """Item 3: the non-blocking boundary makes the same decisions, slot copies and tables as the S4 boundary, and
+    switches every changed layer's mask after the pass's first segment is enqueued (never between the boundary's table
+    write and that enqueue); the masks a pass's cuts see equal the S4 order's."""
+    layers = (3, 7)
+    data = _traffic(60, layers, 5, seed=13)
+    old_log, new_log = [], []
+    old = _fake_cache(old_log, stage="tail", tail_cq=1, mode=mode)
+    _drive(old, data, layers)
+    new = _fake_cache(new_log, stage="tail", tail_cq=1, mode=mode)
+    _drive_nb(new, data, layers)
+    strip = lambda log: [e for e in log if e[0] in ("copy", "table", "boundary")]  # noqa: E731
+    assert strip(new_log) == strip(old_log)
+    assert sorted(e for e in new_log if e[0] == "mask") == sorted(e for e in old_log if e[0] == "mask")
+    assert any(e[0] == "mask" for e in new_log)
+    last_boundary = None
+    for i, e in enumerate(new_log):
+        if e == ("boundary", "decode"):
+            last_boundary = i
+        if e[0] == "mask":  # a switch lands after its pass's first segment, before the pass's cuts
+            seg = max(j for j in range(i) if new_log[j] == ("enqueue", "segment 0"))
+            assert seg > last_boundary, (i, e)
+    assert new.policy.table().tobytes() == old.policy.table().tobytes()
+    assert all(new._masks[l] == old._masks[l] for l in layers)
+
+
+def test_cut_before_the_mask_switch_raises(monkeypatch):
+    """A cut's host work while the boundary's mask switch is still queued is an error, not a silent stale-mask miss."""
+    from models.demos.blackhole.nc95.tt import segments as SG
+    from models.demos.blackhole.nc95.tt.fused import moe_route
+
+    log = []
+    path, mgr = _path_with_manager(monkeypatch, log)
+    mgr.masks_pending = True
+    words = torch.zeros(moe_route.record_words(1, 10, 768), dtype=torch.int32)
+    with pytest.raises(SG.SegmentError, match="mask switch"):
+        path.compute(SimpleNamespace(layer=7, rows=1, label="moe 7"), words, SG.SegmentReplayer(object()))
+    mgr.masks_pending = False
+    path.compute(SimpleNamespace(layer=7, rows=1, label="moe 7"), words, SG.SegmentReplayer(object()))
+
+
+@pytest.mark.parametrize("first_cut_segment", [0, 2])
+def test_replayer_runs_the_deferred_mask_switch_after_the_first_enqueue_and_before_any_cut(first_cut_segment):
+    """The order the item 3 boundary relies on, on the real replayer: pass hook (boundary: table write queued, mask
+    switch deferred) -> first segment enqueued -> deferred switch -> ... -> the first cut's service, whichever segment
+    the first cut ends (first cached layer 22, 14, ...) and for every pass of a step (B=2 lanes, spec: one replay)."""
+    from models.demos.blackhole.nc95.tt import segments as SG
+
+    log = []
+    rp = SG.SegmentReplayer(object())
+    state = {"pending": False}
+
+    def boundary(trace):
+        log.append("boundary")
+        state["pending"] = True
+        rp.defer(lambda: (log.append("switch"), state.update(pending=False)))
+
+    rp.pass_hooks.append(boundary)
+    rp._enqueue = lambda tid: log.append(("enq", tid))
+
+    def service(cut, read_cq_id=None):
+        if rp._deferred:
+            rp.flush_deferred()
+        assert not state["pending"]
+        log.append(("svc", cut.layer))
+
+    rp.service = service
+    pauses = [SG.SegmentCut(SG.PAUSE, f"p{i}", layer=i, rows=1, port=None) for i in range(first_cut_segment)]
+    cuts = pauses + [SG.SegmentCut(SG.EXPERT, "a", layer=14, rows=1, port=None),
+                     SG.SegmentCut(SG.EXPERT, "b", layer=15, rows=1, port=None)]
+    n = len(cuts) + 1
+    trace = SimpleNamespace(trace_ids=list(range(10, 10 + n)), cuts=cuts, label="t", released=False, cq_id=0,
+                            expert_cuts=2)
+    cursor = 0
+    while cursor < n:
+        cursor = rp.run(trace, cursor)
+    assert log[0] == "boundary" and log[1] == ("enq", 10) and log[2] == "switch"
+    assert log.index("switch") < log.index(("svc", 14))
+    assert log.count("boundary") == 1 and log.count("switch") == 1
+
+
+def test_eager_pass_switches_the_masks_before_its_first_cut(monkeypatch):
+    """An eager pass (the boundary at its first cached layer's remap): the deferred switch runs at that cut's service,
+    before its read."""
+    from models.demos.blackhole.nc95.tt.fused import moe_route
+
+    log = []
+    path, mgr = _path_with_manager(monkeypatch, log)
+
+    def boundary(trace=None):
+        log.append(("boundary",))
+        mgr.masks_pending = True
+        path.replayer.defer(lambda: (log.append(("switch",)), setattr(mgr, "masks_pending", False)))
+
+    mgr.boundary = boundary
+    mgr.masks_pending = False
+    monkeypatch.setattr(path, "read", lambda cut, cq: (log.append(("read", cut.layer)),
+                                                       torch.zeros(moe_route.record_words(1, 10, 768), dtype=torch.int32))[1], raising=False)
+    monkeypatch.setattr(path, "write", lambda cut, routed, cq: log.append(("write", cut.layer)), raising=False)
+    path.table = "table"
+    moe = SimpleNamespace(cache_layer=6, cache_row=0)
+    path.remap(moe, 1, "lat")
+    path.cut(moe, 1)
+    assert log.index(("switch",)) < log.index(("read", 6))
+
+
+def test_table_write_blocking_flag_and_copy_path_bound(monkeypatch):
+    """The non-blocking table write passes blocking=False and refuses a table above tt-metal's copy-path bound (a
+    pinned write would read the reused twin later)."""
+    calls = []
+    cache = CM.CacheManager.__new__(CM.CacheManager)
+    cache.tp = 2
+    cache._table_np = np.zeros((2, 14, 512), np.int64)
+    cache._table_views = [np.zeros(14 * 512, np.uint16) for _ in range(2)]
+    cache._table_host = "host"
+    cache.path = SimpleNamespace(table="dev")
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor",
+                        lambda h, d, cq_id=0, blocking=True: calls.append((h, d, cq_id, blocking)))
+    cache._write_table(blocking=False)
+    cache._write_table()
+    assert calls == [("host", "dev", 0, False), ("host", "dev", 0, True)]
+    monkeypatch.setattr(CM, "PIN_WRITE_THRESHOLD", 1024)
+    with pytest.raises(AssertionError):
+        cache._write_table(blocking=False)
+    assert CM.PIN_WRITE_THRESHOLD == 1024 and 32 * 1024 * 1024 >= 2 * 28 * 512 * 2
+
+
+def test_boundary_env():
+    assert CM.boundary_nb_from_env({}) is True
+    assert CM.boundary_nb_from_env({CM.BOUNDARY_ENV: "old"}) is False
+    assert CM.boundary_nb_from_env({CM.BOUNDARY_ENV: "new"}) is True
+    with pytest.raises(ValueError):
+        CM.boundary_nb_from_env({CM.BOUNDARY_ENV: "maybe"})

@@ -48,6 +48,17 @@ from models.demos.blackhole.nc95.tt import banked_host as BH
 from models.demos.blackhole.nc95.tt import expert_cache as EC
 
 KINDS = ("w1", "w2")
+# tt-metal's pinned_upload::k_pin_write_threshold_bytes (tt_metal/impl/tensor/pinned_upload.hpp): host writes at or
+# below it take the copy path (bytes copied into the issue ring during the call)
+PIN_WRITE_THRESHOLD = 32 * 1024 * 1024
+BOUNDARY_ENV = "NC95_EXPERT_CACHE_BOUNDARY"  # new (default): non-blocking table write + deferred masks; old: S4
+
+
+def boundary_nb_from_env(env=None) -> bool:
+    value = (os.environ if env is None else env).get(BOUNDARY_ENV, "new").strip().lower()
+    if value not in ("new", "old", "1", "0", "on", "off", ""):
+        raise ValueError(f"{BOUNDARY_ENV}: new / old, got {value!r}")
+    return value in ("new", "1", "on", "")
 FILL_THREADS = 8
 STAGE_THREADS = 4
 LOG_EVERY = 256  # passes per log line
@@ -307,6 +318,12 @@ class CacheManager:
     count_used: bool = True
     mask_arrays: bool = False
     _copied = None  # the queue-0 event after the last slot copy out of the staging positions (the tail write waits)
+    # N38 item 3 (BOUNDARY_ENV): the boundary's table write non-blocking (the host does not wait for the slot copies
+    # before the pass is enqueued) and the masks switched after the first segment's enqueue (``defer``: the replayer's
+    # D43 queue, run before any cut's record read). None / False: the S4 boundary (blocking write, masks in place).
+    boundary_nb: bool = False
+    defer = None  # callable(work): CachePath sets the replayer's defer
+    masks_pending: bool = False  # a deferred mask switch not yet run (a cut's compute refuses to run meanwhile)
 
     def __init__(self, path, images: Images, cpu=None) -> None:
         self.path, self.mesh, self.tp = path, path.mesh, path.tp
@@ -549,12 +566,28 @@ class CacheManager:
         if self.config.assert_mode and not np.array_equal(self._table_np, self.policy.table()):
             raise RuntimeError("expert cache: the next table differs from the policy's contents")
         t1 = clock()
-        self._write_table()
+        nb = bool(self.boundary_nb and self.defer is not None)
+        self._write_table(blocking=not nb)
         t2 = clock()
-        for o in sorted(cached):
-            self._set_mask(o, cached[o])
         parts["table"] += (t2 - t0) * 1e3
-        parts["masks"] += (clock() - t2) * 1e3
+        if nb:
+            # the masks are read only by a cut's host work (misses, the CPU MoE): switched once the pass's first segment
+            # is enqueued, before any record read (SegmentReplayer.defer / flush_deferred; an eager pass: service flushes)
+            changed = {o: cached[o] for o in sorted(cached)}
+            self.masks_pending = True
+
+            def switch():
+                t = clock()
+                for o, c in changed.items():
+                    self._set_mask(o, c)
+                self.masks_pending = False
+                parts["masks"] += (clock() - t) * 1e3
+
+            self.defer(switch)
+        else:
+            for o in sorted(cached):
+                self._set_mask(o, cached[o])
+            parts["masks"] += (clock() - t2) * 1e3
 
     def _set_mask(self, layer: int, cached=None) -> None:
         if cached is None:
@@ -564,12 +597,19 @@ class CacheManager:
         if self.cpu is not None:
             self.cpu.set_layer_mask(layer, cached)
 
-    def _write_table(self) -> None:
+    def _write_table(self, blocking: bool = True) -> None:
+        """The table twin rewritten in place and written on queue 0 (behind the slot copies, before the pass's first
+        segment: every segment reads the new table). Non-blocking reuses the twin safely only on tt-metal's copy path:
+        a host write of at most ``PIN_WRITE_THRESHOLD`` bytes is copied by the host into the issue ring during the call
+        (tt_metal/impl/tensor/distributed_tensor_apis.cpp, pinned_upload::k_pin_write_threshold_bytes; above it the
+        pages are pinned and the prefetcher reads them later), so the next boundary's rewrite never races a transfer."""
         import ttnn
 
+        if not blocking:
+            assert self._table_np.size * 2 <= PIN_WRITE_THRESHOLD, (self._table_np.shape, PIN_WRITE_THRESHOLD)
         for d in range(self.tp):
             self._table_views[d][:] = self._table_np[d].astype(np.uint16).reshape(-1)
-        ttnn.copy_host_to_device_tensor(self._table_host, self.path.table, cq_id=0)
+        ttnn.copy_host_to_device_tensor(self._table_host, self.path.table, cq_id=0, blocking=blocking)
 
     # -- assert mode
 

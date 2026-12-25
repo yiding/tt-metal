@@ -26,6 +26,8 @@ def _fake(cls, fold):
     d = object.__new__(cls)
     d.fold, d.dev, d.ctl = fold, True, SimpleNamespace(name="ctl")
     d.gdp = [[{"fused": True}]] if cls is LN.LaneSpecDecoder else [{"fused": True}]
+    # N54 S2: step() first grows each lane's blocks (model.kv_grow: a no-op without a shared pool)
+    d.m, d.k, d.st, d.states = SimpleNamespace(kv_grow=lambda st, end: None), 2, {}, [{}, {}]
     return d
 
 

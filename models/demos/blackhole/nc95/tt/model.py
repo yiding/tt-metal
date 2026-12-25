@@ -348,28 +348,54 @@ class NC95Device:
     paged_order = "ascending"  # contiguous extents per lane (sparse_sdpa's L1 staging covers them)
     paged_lanes = None  # None = self.lanes; a tool holding two state sets (n13 smoke: on / off drivers) asks for more
     _pools = None
+    # N54 S2: usable blocks of ONE pool the lanes share (paged_pool.SharedBlockPool: blocks handed out as streams grow,
+    # by kv_grow before every pass / step). None = S1 (fixed max_ctx rows per lane). nc95-internal (tools / tests set
+    # it); data structures for 1..4 lanes (packed slots, one table row each), enabled for paged_pool.ENABLED_LANES.
+    paged_shared_blocks = None
+    _paged_held = None
 
     def _paged_lane(self, lane):
-        """S1: chain-owned fixed blocks, max_ctx rows per lane (self.lanes lanes); allocated on the first state."""
+        """S1: chain-owned fixed blocks, max_ctx rows per lane (self.lanes lanes); allocated on the first state.
+        S2 (paged_shared_blocks): the lane's table row only; its blocks come from kv_grow."""
         from models.demos.blackhole.nc95.tt import paged
 
+        shared = bool(self.paged_shared_blocks)
+        nl = self.paged_lanes or self.lanes
         if self._pools is None:
             bs = self.paged_bs or paged.BLOCK_ROWS
-            per = -(-self.max_ctx // bs)
-            pool = paged.BlockPool(1 + per * (self.paged_lanes or self.lanes), bs, self.paged_order)
+            if shared:
+                from models.demos.blackhole.nc95.tt import paged_pool
+
+                if nl > paged_pool.ENABLED_LANES:
+                    raise ValueError(f"nc95 paged: {nl} lanes on one shared pool (enabled: {paged_pool.ENABLED_LANES}; "
+                                     "more wait for the user)")
+                pool = paged_pool.SharedBlockPool(1 + int(self.paged_shared_blocks), bs, self.max_ctx, lanes=nl,
+                                                  spill=None)
+            else:
+                per = -(-self.max_ctx // bs)
+                pool = paged.BlockPool(1 + per * nl, bs, self.paged_order)
             dsa = [L["mixer"] for L in self.layers.values() if L["kind"] != "gdp"]
             self._dsa_slot = {id(x): i for i, x in enumerate(dsa + ([self.mtp["dsa"]] if self.mtp is not None else []))}
             self._pools = paged.Pools(self.mesh, len(self._dsa_slot), 2 * dsa[0].hd, dsa[0].ihd, pool, self.max_ctx)
-            print(f"nc95 paged: pool open lanes {self.paged_lanes or self.lanes} rows {self.max_ctx} blocks {pool.nblocks} "
-                  f"bs {bs} states {len(self._dsa_slot)} order {self.paged_order}", flush=True)
+            self._paged_held = set()
+            if shared:
+                print(f"nc95 paged: shared pool open lanes {nl} rows {self.max_ctx} blocks {pool.nblocks} bs {bs} "
+                      f"states {len(self._dsa_slot)}", flush=True)
+            else:
+                print(f"nc95 paged: pool open lanes {nl} rows {self.max_ctx} blocks {pool.nblocks} "
+                      f"bs {bs} states {len(self._dsa_slot)} order {self.paged_order}", flush=True)
         P = self._pools
-        nl = self.paged_lanes or self.lanes
         if lane is None:
-            lane = next((l for l in range(nl) if l not in P.pool.lanes), None)
+            lane = next((l for l in range(nl) if l not in self._paged_held), None)
             if lane is None:
                 raise ValueError(f"nc95 paged: every one of the {nl} lanes holds a state (release_state first)")
-        P.pool.assign(lane, self.max_ctx)
-        P.sync()
+        if shared:
+            if lane in self._paged_held:
+                raise ValueError(f"nc95 paged: lane {lane} already holds a state")
+        else:
+            P.pool.assign(lane, self.max_ctx)
+            P.sync()
+        self._paged_held.add(lane)
         return P.view(lane)
 
     def release_state(self, st):
@@ -377,8 +403,45 @@ class NC95Device:
         lane = st.pop("lane", None)
         if lane is not None:
             P = self._pools
-            P.pool.free = P.pool.lanes.pop(lane) + P.pool.free
+            self._paged_held.discard(lane)
+            if self.paged_shared_blocks:
+                if lane in P.pool.lanes:
+                    P.pool.finish(lane)
+            else:
+                P.pool.free = P.pool.lanes.pop(lane) + P.pool.free
             P.sync()
+
+    # -- N54 S2: the shared pool's hand-out (no-ops unless paged_shared_blocks)
+    def kv_grow(self, st, end: int):
+        """the lane of `st` covers logical rows < end before a pass / step that writes them is enqueued (a lane with no
+        stream starts one, cold); copies on write run, then the table is flushed (one upload if it changed)"""
+        if not self.paged_shared_blocks or not isinstance(st, dict) or "lane" not in st:
+            return
+        P = self._pools
+        lane = st["lane"]
+        if lane not in P.pool.lanes:
+            P.pool.admit(lane)
+        P.pool.ensure(lane, int(end))
+        copies = P.pool.take_copies()
+        if copies:
+            self._kv_copy_blocks(copies)
+        P.sync()
+
+    def _kv_copy_blocks(self, copies):
+        raise NotImplementedError(f"nc95 paged: {len(copies)} block copies on write: the device copy (copy_blocks) is "
+                                  "not built yet (N54 S2 wiring, attach comes with the prefix cache)")
+
+    def kv_finish(self, st, rows: int | None = None, clean_rows: int = 0):
+        """the stream on `st`'s lane ended: rows None = nothing kept (its blocks go back), else its rows [0, rows) stay
+        as a pool point (returned)"""
+        if not self.paged_shared_blocks or "lane" not in st:
+            return None
+        P = self._pools
+        if st["lane"] not in P.pool.lanes:
+            return None
+        pt = P.pool.finish(st["lane"], rows, clean_rows)
+        P.sync()
+        return pt
 
     def new_state(self, mtp: bool = True, lane: int | None = None):
         from models.demos.blackhole.nc95.tt import paged
@@ -404,7 +467,9 @@ class NC95Device:
         return st
 
     def reset_state(self, st):
-        """Reuse `st` for a new sequence: zero the GDP states in place (KV rows past the position are masked)."""
+        """Reuse `st` for a new sequence: zero the GDP states in place (KV rows past the position are masked).
+        N54 S2: the lane's stream ends (its blocks go back to the shared pool)."""
+        self.kv_finish(st)
         for bi, L in self.layers.items():
             if L["kind"] == "gdp":
                 GDPLayer.reset_state(st["layers"][bi])
@@ -682,8 +747,10 @@ class NC95Device:
     def forward_x(self, x, st, pos, trace=None, own_x=False):
         """Blocks + final read on embedded rows x fp32 [1, 1, T, D] at pos (int or DevPos); does not touch st["pos"].
         own_x: x is this call's own temporary (forward's embedding), freed once fanned out (N33, prefill rows)."""
-        S = ttnn.multiply(x, self.ones3)  # [1, 3, T, D]
         rows = int(tuple(x.shape)[-2])
+        if self.paged_shared_blocks and isinstance(pos, int):
+            self.kv_grow(st, int(pos) + rows)  # N54 S2: host-position passes (prefill, warm, eager rows)
+        S = ttnn.multiply(x, self.ones3)  # [1, 3, T, D]
         if rows > 16 and self.cache_path is not None:
             self.cache_path.stream_begin()  # N38 S5: the pass's first streamed uploads, ahead of its first cached layer
         free = PREFILL_FREE and rows > resid.MAX_ROWS and trace is None
@@ -853,6 +920,8 @@ class NC95Device:
         prefill frees as forward_x (own_x: x freed once fanned out; each block's inputs / outputs at their last use,
         the unused reads of the next block), so a seg-8192 warm peaks as a seg-8192 prefill does."""
         rows = int(tuple(x.shape)[-2])
+        if self.paged_shared_blocks and isinstance(pos, int):
+            self.kv_grow(st, int(pos) + rows)
         if not (RESID_FUSED and (rows <= resid.MAX_ROWS or RESID_PREFILL) and len(self.layers) == len(self.d.blocks)):
             return self.forward_x(x, st, pos, own_x=own_x)
         free = PREFILL_FREE and rows > resid.MAX_ROWS
@@ -1028,6 +1097,8 @@ class NC95Device:
         intermediate is deallocated at its last use (own_e: e is the caller's temporary, freed after its norm)."""
         ops, m = self.ops, self.mtp
         rows = int(tuple(e.shape)[-2])
+        if self.paged_shared_blocks and isinstance(pos, int):
+            self.kv_grow(st, int(pos) + rows)
         if MTP_NORM_FUSED and rows <= MTP_NORM_MAX_ROWS:
             return self._mtp_x_fused(e, hidden, st, pos)
         free = PREFILL_FREE and rows > MTP_NORM_MAX_ROWS

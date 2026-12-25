@@ -346,7 +346,11 @@ class DeviceOps:
         return self.T.save_kv(dsa_states(self.m, self.states[lane]), rows, base=base)
 
     def restore_kv(self, lane, image: KVImage):
-        self.T.restore_kv(image, dsa_states(self.m, self.states[lane]))
+        st = self.states[lane]
+        if getattr(self.m, "paged_shared_blocks", None):  # N54 S2: fresh blocks for the restored rows
+            self.m.kv_finish(st)
+            self.m.kv_grow(st, image.rows)
+        self.T.restore_kv(image, dsa_states(self.m, st))
         self._changed(lane)
 
     def reset(self, lane):

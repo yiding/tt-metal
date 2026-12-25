@@ -37,7 +37,8 @@ from typing import Callable
 
 from models.demos.blackhole.nc95.tt.paged import NULL, TABLE_ROWS, BlockPool, lbs_of
 
-MAX_LANES = 2  # N54 S2: two streams; more wait for the user
+MAX_LANES = 4  # data structures: packed slots 0..3, one table row each
+ENABLED_LANES = 2  # what the model wiring enables (N54 S2); more lanes wait for the user
 
 
 class PoolError(ValueError):
@@ -124,11 +125,11 @@ class SharedBlockPool:
     row = BlockPool.row
     runs = BlockPool.runs
 
-    def __init__(self, nblocks: int, bs: int, lane_rows: int, *, lanes: int = MAX_LANES, reserve: int = 4,
+    def __init__(self, nblocks: int, bs: int, lane_rows: int, *, lanes: int = ENABLED_LANES, reserve: int = 4,
                  spill: Callable | None = None, clock: Callable[[], float] = time.perf_counter):
         lbs_of(bs)
         if not 1 <= lanes <= MAX_LANES:
-            raise PoolError(f"nc95 paged: {lanes} lanes on one pool (N54 S2 builds up to {MAX_LANES})")
+            raise PoolError(f"nc95 paged: {lanes} lanes on one pool (the data structures hold up to {MAX_LANES})")
         if nblocks < 2:
             raise PoolError("nc95 paged: a pool needs the null block and one more")
         self.nblocks, self.bs, self.lane_rows, self.max_lanes = int(nblocks), int(bs), int(lane_rows), int(lanes)
@@ -414,6 +415,21 @@ class SharedBlockPool:
         self.dirty = True
         self.stats["finishes"] += 1
         return point
+
+    def move(self, src: int, dst: int):
+        """Packed slots: the stream on table row `src` moves to the free row `dst` (the last live slot filling the
+        place of one that left). Host side only: its ids, attach row and both rows' generations; the caller moves the
+        per-lane device state (GDP, small K / V) with it and flushes the table before the next step."""
+        self._idle("move")
+        if src not in self.lanes or dst in self.lanes or not 0 <= dst < self.max_lanes:
+            raise PoolError(f"nc95 paged: move of lane {src} to {dst} (live {sorted(self.lanes)})")
+        if any(d in self.lanes[src] for _, d, _ in self.copies):
+            raise PoolError(f"nc95 paged: lane {src} moved with its copy on write not run")
+        self.lanes[dst] = self.lanes.pop(src)
+        self.base[dst] = self.base.pop(src)
+        for l in (src, dst):
+            self.gen[l] = self.gen.get(l, 0) + 1
+        self.dirty = True
 
     def take_copies(self) -> list[tuple[int, int, int]]:
         """the pending copy-on-write jobs (src block, dst block, rows from the block start): the caller runs them

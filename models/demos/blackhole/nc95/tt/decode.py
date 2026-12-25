@@ -294,6 +294,7 @@ class Decoder:
         The state's KV rows pos0.. and GDP states advance (callers own st['pos'])."""
         from models.demos.blackhole.nc95.tt import gdp
 
+        self.m.kv_grow(self.st, int(pos0) + len(tokens))  # N54 S2: the rows this step writes have blocks
         gdp.settle(gdp_states(self.m, self.st))  # N29: a speculative decoder's pending commit first
         m = self.m
         kind = "g" if params is None or params.greedy else ("s" if params.device_ok else "h")
@@ -606,6 +607,7 @@ class SpecDecoder:
         """After `NC95Device.prefill(..., mtp=True)` of P tokens: g_last = the drafter output of row P-1. Returns
         the first drafts (draft 1 from g_last, then the chain at P, P+1..)."""
         m = self.m
+        m.kv_grow(self.st, int(P) + self.k)  # N54 S2: the chain rows P..P+k-2
         self._dev_next = None
         if self.ctl is not None:
             self.sctl.forget(0)  # N45b: host drafts (point mass), whatever the shared slots hold
@@ -635,6 +637,9 @@ class SpecDecoder:
         """N29: the GDP states settled (pending commits of other decoders materialized) around _step"""
         from models.demos.blackhole.nc95.tt import gdp
 
+        from models.demos.blackhole.nc95.tt.paged_pool import spec_rows_ahead
+
+        self.m.kv_grow(self.st, int(p) + spec_rows_ahead(self.k))  # N54 S2: target, drafter and chain rows
         gdp.settle(self.gdp, keep=self.ctl if self.fold else None)
         self._in_step = True
         try:

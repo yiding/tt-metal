@@ -212,6 +212,8 @@ class LaneDecoder(_Traced):
         from models.demos.blackhole.nc95.tt import gdp
         from models.demos.blackhole.nc95.tt.decode import gdp_states
 
+        for st, p in zip(self.states, pos):  # N54 S2: every lane's row has a block
+            self.m.kv_grow(st, int(p) + 1)
         gdp.settle([s for st in self.states for s in gdp_states(self.m, st)])  # N29: pending commits first
         m = self.m
         sampled = params is not None and any(p is not None and not p.greedy for p in params)
@@ -473,6 +475,10 @@ class LaneSpecDecoder(_Traced):
         """N29: the GDP states settled (pending commits of other decoders materialized) around _step"""
         from models.demos.blackhole.nc95.tt import gdp
 
+        from models.demos.blackhole.nc95.tt.paged_pool import spec_rows_ahead
+
+        for st, p in zip(self.states, ps):  # N54 S2: each lane's target, drafter and chain rows have blocks
+            self.m.kv_grow(st, int(p) + spec_rows_ahead(self.k))
         gdp.settle([s for g in self.gdp for s in g], keep=self.ctl if self.fold else None)
         self._in_step = True
         try:

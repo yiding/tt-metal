@@ -18,11 +18,17 @@
 // Compile-time args: TensorAccessorArgs q, ik, w, pos (, base with SCORE_RT). Named: rows, sp_tiles, kb, topk,
 // min_tiles, bound_q (, wadd, smax, min_bucket with SCORE_RT).
 // Runtime args: 0 q, 1 ik, 2 w, 3 pos addresses, 4 core index, 5 cores (, 6 base address with SCORE_RT).
+// PAGED (N54): ik is a paged index-key pool; 4 more runtime args (paged.h: table address, lane row, page bytes, lbs)
+// after the above, named cb_pt = the table row's L1 page. Key tile row t is read from the pool tile row of the lane's
+// logical tile row t; the rest is unchanged.
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 #include "dsa_select_cbs.h"
+#ifdef PAGED
+#include "../../kernels/paged.h"
+#endif
 
 using namespace dsa_select;
 
@@ -134,6 +140,16 @@ void kernel_main() {
     if (nc == 0) {
         return;
     }
+#ifdef PAGED
+#ifdef SCORE_RT
+    constexpr uint32_t pt_arg = 7;
+#else
+    constexpr uint32_t pt_arg = 6;
+#endif
+    constexpr uint32_t cb_pt = get_named_compile_time_arg_val("cb_pt");
+    cb_reserve_back(cb_pt, 1);
+    const nc95_paged::Table pt = nc95_paged::load_args(pt_arg, get_write_ptr(cb_pt));
+#endif
 
     // index query: faces 0-1 of each of the 16 tiles (rows 0..15), faces 2-3 zero
     cb_reserve_back(cb_q, 16);
@@ -165,7 +181,11 @@ void kernel_main() {
         cb_reserve_back(cb_k, kb * 4);
         const uint32_t ka = get_write_ptr(cb_k);
         for (uint32_t j = 0; j < kk; ++j) {
+#ifdef PAGED
+            const uint32_t tile0 = nc95_paged::tile_row(pt, c0 + b0 + j) * 4;
+#else
             const uint32_t tile0 = (c0 + b0 + j) * 4;
+#endif
             for (uint32_t d = 0; d < 4; ++d) {
                 noc_async_read(ik.get_noc_addr(tile0 + d), ka + (j * 4 + d) * 2048, 2048);
             }

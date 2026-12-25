@@ -318,9 +318,8 @@ class DSALayer:
 
         ops = self.ops
         c = int(tuple(q.shape)[-2])
-        if "pv" in st:
-            raise NotImplementedError("nc95 N54: the paged dsa_select.score form lands on top of N52's score kernel")
-        scores, bound = DS.score(ops.bf16(qi), ops.f32(wts), st["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None)
+        scores, bound = DS.score(ops.bf16(qi), ops.f32(wts), st["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None,
+                                 pv=st.get("pv"))  # N54: a paged state's index keys through the lane's table row
         idx = DS.topk(scores, bound)
         ttnn.deallocate(scores)
         if "pv" in st:  # N54: logical ids -> pool rows (order and sentinels kept)

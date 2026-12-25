@@ -94,16 +94,21 @@ def timing(a, m, st, cp, toks, a0, out):
             cp.replayer.counters.reset()
         c0 = _cache_counts(cp)
         load0 = load_avg()
-        times, captured, drawn = [], 0, []
+        times, captured, drawn, per_step = [], 0, [], []
+        tot = cp.manager.policy.total if cp is not None and cp.manager is not None else None
         for i in range(steps):
             fresh = len(d.traces)
+            adm0 = tot.admissions if tot is not None else 0
             t0 = time.perf_counter()
             got = d.step(toks[pos:pos + r], pos, params=prm if r == 1 else None)
             dt = (time.perf_counter() - t0) * 1e3
-            if len(d.traces) != fresh or i == 0:  # a capture (bucket change) or the first replay: not timed
+            untimed = len(d.traces) != fresh or i == 0  # a capture (bucket change) or the first replay: not timed
+            if untimed:
                 captured += 1
             else:
                 times.append(dt)
+            # per step: ms, untimed, the pass's admissions counted at this step (the uploads go in at the next boundary)
+            per_step.append([round(dt, 4), int(untimed), (tot.admissions - adm0) if tot is not None else 0])
             drawn.append([int(x) for x in got.reshape(-1).tolist()])  # the step's own readback (no extra one)
             pos += r
         st["pos"] = pos
@@ -114,7 +119,8 @@ def timing(a, m, st, cp, toks, a0, out):
             "ms_p10": round(s[len(s) // 10], 4), "ms_p90": round(s[(9 * len(s)) // 10], 4),
             "load": [load0, load_avg()], "cache": _delta(c0, _cache_counts(cp)), "parts": _block_parts(cp)}
         print(f"rows{r}", json.dumps(out["blocks"][f"rows{r}"]), flush=True)
-        out["blocks"][f"rows{r}"]["tokens"] = drawn  # the drawn (rows 1) / greedy (rows 3) tokens: arm comparisons
+        out["blocks"][f"rows{r}"]["tokens"] = drawn
+        out["blocks"][f"rows{r}"]["per_step"] = per_step  # the drawn (rows 1) / greedy (rows 3) tokens: arm comparisons
 
 
 def logits(a, m, st, cp, C, P, out):

@@ -241,6 +241,7 @@ class Run:
         if self.since_chunk is not None:
             self.since_chunk += 1
         rec = {"i": len(self.steps), "t_s": round(ts - self.t0, 3), "t_end": time.time(), "n": len(act), "lanes": act,
+               "ids": [self.lanes[l]["id"] for l in act], "pos": [req[l][2] for l in act],
                "ms": round(ms, 3), "emitted": [em[l] for l in act], "after_chunk": self.since_chunk,
                "loading": self.loading is not None, "d": delta(self.c, c)}
         self.c = c
@@ -365,7 +366,34 @@ def verdict(out) -> dict:
             "no_capture_failed": (out.get("residency") or {}).get("capture_failed", 0) == 0}
 
 
+def write_replies(out: dict, path: str) -> bool:
+    """the replies' text from the ids in `out`; the card venv has no tokenizer (mistral_common), so a failed decode
+    writes the ids and says how to decode later (`--replies-from <json>` under the vLLM venv); never raises"""
+    try:
+        text = {k: decode(r["ids"]) for k, r in out["replies"].items()}
+        ok = True
+    except Exception as e:  # noqa: BLE001
+        print(f"n38 target: replies not decoded ({type(e).__name__}: {e}); ids are in the json: decode with "
+              f"--replies-from <json> under a python that has mistral_common", flush=True)
+        text = {k: "ids " + " ".join(map(str, r["ids"])) for k, r in out["replies"].items()}
+        ok = False
+    try:
+        with open(path, "w") as f:
+            for k, r in out["replies"].items():
+                f.write(f"===== {k} lane {r.get('lane')} end {r.get('end')} tokens {r.get('tokens')}\n{text[k]}\n\n")
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        return False
+    return ok
+
+
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["--replies-from"]:  # host step: the replies' text from a run's json (needs mistral_common)
+        if len(argv) not in (2, 3):
+            raise SystemExit("usage: n38_target_run.py --replies-from RUN.json [OUT.txt]")
+        out = json.load(open(argv[1]))
+        return 0 if write_replies(out, argv[2] if len(argv) == 3 else os.path.splitext(argv[1])[0] + ".replies.txt") else 1
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompts", required=True, help="tools/n38_target_prompts output")
     ap.add_argument("--out", required=True)
@@ -429,12 +457,8 @@ def main(argv=None) -> int:
                 traceback.print_exc()
             seqs = run.done + [s for s in run.lanes if s is not None]
             out["replies"] = {s["id"]: {"end": s.get("end"), "tokens": len(s["gen"]), "arrived_s": s.get("arrived_s"),
-                                        "loaded_s": s.get("loaded_s"), "ended_s": s.get("ended_s")} for s in seqs}
-            path = a.replies or os.path.splitext(a.out)[0] + ".replies.txt"
-            with open(path, "w") as f:
-                for s in seqs:
-                    f.write(f"===== {s['id']} lane {s['lane']} end {s.get('end')} tokens {len(s['gen'])}\n")
-                    f.write(decode(s["gen"]) + "\n\n")
+                                        "loaded_s": s.get("loaded_s"), "ended_s": s.get("ended_s"), "lane": s["lane"],
+                                        "ids": list(s["gen"])} for s in seqs}
         out["load_end"] = load_avg()
         out["wall_s"] = round(time.time() - t0, 1)
         if mesh is not None:
@@ -444,9 +468,11 @@ def main(argv=None) -> int:
                 traceback.print_exc()
     out["verdict"] = verdict(out)
     out["ok"] = all(out["verdict"].values())
-    json.dump(out, open(a.out, "w"), indent=1, default=str)
+    json.dump(out, open(a.out, "w"), indent=1, default=str)  # first: nothing after this can cost the run's numbers
     print("n38 target", "PASS" if out["ok"] else "FAIL", out["verdict"], json.dumps(out.get("summary", {}).get("per_live")),
           flush=True)
+    if out.get("replies"):
+        write_replies(out, a.replies or os.path.splitext(a.out)[0] + ".replies.txt")
     return 0 if out["ok"] else 3
 
 

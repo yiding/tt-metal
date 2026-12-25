@@ -151,11 +151,47 @@ def test_main_runs_the_target_schedule_off_the_cards(tmp_path, monkeypatch, lane
     assert all(0 < c["rows"] <= SEG and c["depth"] % SEG in (0, c["rows"] % SEG) for c in s["chunks"])
     assert sum(c["stream_uploads"] for c in s["chunks"]) == 14 * sum(1 for c in calls if c[0] == "chunk")
     assert r["totals"]["hits"] > 0 and r["verdict"]["no_dropped"]
+    for st in r["steps"]:  # each step's streams and their positions (the context the step ran at)
+        assert len(st["ids"]) == len(st["pos"]) == st["n"] and all(p >= 8 for p in st["pos"])
     if lanes == 4:
         assert be.stats["swap_events"]  # p0 ended at lane 0 while others decoded: packed
     assert calls[-1] == ("close",) and not be.held
     text = (tmp_path / "out.replies.txt").read_text()
     assert text.count("=====") == len(lens)
+
+
+@pytest.mark.parametrize("dec", ["real", "raises"])
+def test_a_failed_reply_decode_never_costs_the_run(tmp_path, monkeypatch, dec):
+    """t1off 12-25: the card python has no mistral_common; decode raised after the run and the json was never
+    written. Now the json (with every reply's ids) goes first, the text step is guarded, and --replies-from decodes
+    later from the json."""
+    box = []
+    real = TR.decode
+    _fake_open(monkeypatch, box, eos_at={1: 5})
+
+    def no_tokenizer(ids):
+        raise ModuleNotFoundError("No module named 'mistral_common'")
+
+    # "real": the tool's own decode in whatever python runs the suite (the card python has no tokenizer)
+    monkeypatch.setattr(TR, "decode", real if dec == "real" else no_tokenizer)
+    try:
+        real([1])
+        have_tok = True
+    except Exception:  # noqa: BLE001
+        have_tok = False
+    out = tmp_path / "out.json"
+    rc = TR.main(["--prompts", _prompts(tmp_path, [8, 20]), "--out", str(out), "--lanes", "2", "--max-new", "12",
+                  "--gap-steps", "3"])
+    r = json.loads(out.read_text())
+    assert rc == 0 and r["ok"]
+    assert all(len(v["ids"]) == v["tokens"] > 0 for v in r["replies"].values())
+    text = (tmp_path / "out.replies.txt").read_text()
+    assert text.count("=====") == 2 and (("ids " in text) == (dec == "raises" or not have_tok))
+    # the host step afterwards, with a tokenizer
+    monkeypatch.setattr(TR, "decode", lambda ids: "T" + ",".join(map(str, ids)))
+    assert TR.main(["--replies-from", str(out), str(tmp_path / "r.txt")]) == 0
+    t2 = (tmp_path / "r.txt").read_text()
+    assert all(f"T{','.join(map(str, v['ids']))}" in t2 for v in r["replies"].values())
 
 
 def test_prefill_only_loads_every_prompt_without_decode(tmp_path, monkeypatch):

@@ -5,6 +5,7 @@
 9 and 12 rows): gdp_step's core layout, kv_write's lane groups, spec_ctl's limits and experts_idx's 12 rows. The
 kernels themselves run on the simulator (tools/n54_lane_ops_check.py)."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -107,3 +108,33 @@ def test_kv_run_lanes_one_program_while_it_fits(monkeypatch):
         calls.clear()
         out = kv_write.run_lanes([(pairs, None, l * R) for l in range(n)], R)
         assert calls == want and out == len(want)
+
+
+# --- 3. spec_ctl: the kernel's real limits ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lanes,k,ok", [(1, 2, True), (2, 2, True), (3, 2, True), (4, 2, True), (2, 3, True),
+                                        (4, 3, True), (5, 3, False), (5, 2, True), (6, 2, False), (4, 4, False), (8, 1, True),
+                                        (0, 2, False)])
+def test_spec_ctl_fits(lanes, k, ok):
+    from models.demos.blackhole.nc95.tt.fused import spec_ctl
+
+    assert spec_ctl.fits(lanes, k + 1, k) is ok
+    assert not spec_ctl.fits(lanes, k + 2, k)  # R = k + 1 only
+
+
+def test_spec_ctl_kernel_layout_matches_fits():
+    """the kernel's words: drafts l*K + n below the pick counter (word 31), a_l at record word 32 + l below the picks
+    at 48 + l*K + n inside the 64-word record, one-hot / pair rows l*R + r in face 0 (16 rows), idx pages 16 words"""
+    src = (FUSED / "spec_ctl" / "kernels" / "ctl.cpp").read_text()
+    for pat in (r"dr\[31\]", r"rc\[32 \+ l\]", r"rc\[48 \+ l \* K \+ n\]", r"o_rec = o_drafts \+ 128;\s+// 256 bytes",
+                r"oh\[\(l \* R \+ a\) \* 16\]", r"small = 64"):
+        assert re.search(pat, src), pat
+    from models.demos.blackhole.nc95.tt.fused import spec_ctl
+
+    assert spec_ctl.REC_WORDS == 64
+    for lanes in range(1, 9):
+        for k in range(1, 8):
+            if spec_ctl.fits(lanes, k + 1, k):
+                assert lanes * k <= 31 and 32 + lanes <= 48 and 48 + lanes * k <= 64  # words
+                assert lanes * (k + 1) <= 16  # face-0 rows, idx page words

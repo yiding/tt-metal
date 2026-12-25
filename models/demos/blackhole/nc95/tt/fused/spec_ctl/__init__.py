@@ -39,6 +39,14 @@ def _u32(mesh, n):
                            device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=DRAM)
 
 
+def fits(lanes: int, R: int, k: int) -> bool:
+    """N54 S3b: the kernel's (kernels/ctl.cpp) real limits, not a lane count: the pair rows and the one-hot row of
+    every lane in face 0 of their tiles (lanes * R <= 16), idx_d / idx_v one 64-byte page (lanes * R <= 16), the
+    record's picks at words 48 + l*k + n (lanes * k <= 16) and the drafts below the pick counter in word 31. Holds for
+    4 lanes at depth 2 (12 rows, 8 picks); 2 lanes at depth 3 (8, 6) as before; not 4 lanes at depth 4 (20 rows)."""
+    return 1 <= lanes and lanes * R <= 16 and lanes * k <= 16 and R == k + 1
+
+
 class Ctl:
     """Per-decoder device control buffers. lanes: B; R rows per lane; k drafts per lane.
     p_i[l]: lane l's verify row-0 int32 position tensor; onehot[l]: lane l's one-hot fp32 tile tensor;
@@ -47,7 +55,7 @@ class Ctl:
     def __init__(self, mesh, lanes, R, k, p_i, onehot, cpos_f, cpos_i, vpos_f=None, vpos_i=None):
         """vpos_f[l] / vpos_i[l] (stage 2): lane l's verify position tensors (fp32 tile [*, R, 1], R int32 [1]);
         given = the embedding mode (idx buffers, advance())."""
-        assert lanes * R <= 32 and lanes * k <= 16 and lanes <= 2, (lanes, R, k)
+        assert fits(lanes, R, k), (lanes, R, k)
         self.mesh, self.B, self.R, self.k = mesh, lanes, R, k
         self.drafts, self.abuf, self.rec = _u32(mesh, 32), _u32(mesh, 32), _u32(mesh, REC_WORDS)
         self.fold_pend = {}  # N29 (tt/gdp.py): the states whose commit (row a in abuf) a later verify folds in

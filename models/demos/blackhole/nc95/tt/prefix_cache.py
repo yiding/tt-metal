@@ -396,7 +396,11 @@ class PrefixCache:
         h = int(e.point.h)
         assert e.point.where == f"lane:{src}" and e.kv is None, (e.point.where, src)
         base = self.kv_mark(src)
+        T = getattr(self.ops, "T", None)
+        n0 = len(T.timings) if T is not None else 0
         kv = self.ops.save_kv(src, h) if base is None else self.ops.save_kv(src, h, base=base)
+        if T is not None:  # the prefill log line's copies: the copy out apart from a spill of the taking lane
+            T.timings[n0:] = [("kv_copy_d2h" if w == "kv_rows_d2h" else w, nb, s) for w, nb, s in T.timings[n0:]]
         if not self.store.attach_image(src, kv):
             return False
         self.stats["copies"] += 1

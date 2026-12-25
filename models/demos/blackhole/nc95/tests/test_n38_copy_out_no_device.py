@@ -270,6 +270,32 @@ def test_a_spill_of_the_owner_later_copies_only_points_past_the_image():
     assert d.mode == "host" and d.start == tp
 
 
+def test_the_copy_out_is_logged_apart_from_a_spill_of_the_taking_lane():
+    """the prefill log line sums the transfers by kind: the copy out is "kv_copy_d2h", a spill of the taking lane's
+    own history stays "kv_rows_d2h" (soak run 4 reads the copy time per point from it)"""
+
+    class T:
+        timings = []
+
+    class TimedOps(ChunkOps):
+        def save_kv(self, lane, rows, base=None):
+            T.timings.append(("kv_rows_d2h", rows, 0.001))
+            return super().save_kv(lane, rows, base=base)
+
+    ops = TimedOps(4)
+    ops.T = T
+    c = PC.PrefixCache(ops, 4, SEG, budget=1 << 40)
+    p = _primer()
+    c.prefill(0, p, mtp=True)
+    c.prefill(1, _toks(500, 41), mtp=True)  # lane 1 holds another history: the branch's prefill spills it first
+    n0 = len(T.timings)
+    r = _chunked(c, 1, _branch(p, 5), CHUNK)
+    assert r[2].mode == "copy"
+    got = [(w, n) for w, n, _ in T.timings[n0:]]
+    assert ("kv_copy_d2h", PRIMER) in got and ("kv_rows_d2h", 500) in got, got
+    assert [w for w, _ in got].count("kv_copy_d2h") == 1
+
+
 # ---------------------------------------------------------------------------------------------- budget and failures
 
 

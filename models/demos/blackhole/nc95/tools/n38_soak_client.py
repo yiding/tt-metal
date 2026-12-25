@@ -670,8 +670,8 @@ COPY_RE = re.compile(r"nc95 prefill: lane (\d+) slot \d+, (\d+) tokens, .*?prefi
 
 def copy_events(log_text: str) -> list[dict]:
     """run 4 (N38 copy mode): per prefill that copied a point out of another lane: its lane, prompt length, start (the
-    point's rows) and the copies the prefill line logged (kv_rows_d2h = the copy out, kv_rows_h2d = the restore:
-    [MB, s]) with the copy-out rate"""
+    point's rows) and the copies the prefill line logged ([MB, s]: kv_copy_d2h = the copy out, kv_rows_d2h = a spill of
+    the taking lane's own history, kv_rows_h2d = the restore) with the copy-out rate"""
     out = []
     for lane, P, d in COPY_RE.findall(log_text):
         try:
@@ -679,8 +679,9 @@ def copy_events(log_text: str) -> list[dict]:
         except (ValueError, SyntaxError):
             continue
         cp = x.get("copies") or {}
-        d2h = cp.get("kv_rows_d2h")
+        d2h = cp.get("kv_copy_d2h")
         out.append({"lane": int(lane), "P": int(P), "start": x.get("start"), "d2h": d2h, "h2d": cp.get("kv_rows_h2d"),
+                    "spill_d2h": cp.get("kv_rows_d2h"),
                     "d2h_gb_s": round(d2h[0] / 1e3 / d2h[1], 2) if d2h and d2h[1] else None})
     return out
 

@@ -138,7 +138,7 @@ class Fake:
                     fake.log(f"INFO nc95 shared KV pool: idle lane {rel[0]} released for another stream ({rel[1]} rows "
                              "to the host) in 0.400 s during prefill (copies 0.300 s, verify 0.000 s)")
                 mode = (fake.codes.get(('mode', b['prompt'][0])) or 'own') if reuse and not chat else 'own' if reuse else 'cold'
-                cps = ", 'copies': {'kv_rows_d2h': [42.0, 0.012], 'kv_rows_h2d': [42.0, 0.007]}" if mode == "copy" else ""
+                cps = ", 'copies': {'kv_copy_d2h': [42.0, 0.012], 'kv_rows_h2d': [42.0, 0.007]}" if mode == "copy" else ""
                 fake.log(f"INFO nc95 prefill: lane 0 slot 0, {P} tokens, spec (greedy), seed 1, 0.1 s, prefix "
                          f"{{'mode': '{mode}', "
                          f"'start': {(restore - fake.bad_restore) if restore else P // 2 if reuse else 0}{cps}}}")
@@ -267,7 +267,7 @@ def test_the_whole_main_path_passes_on_a_good_server(tmp_path, prompts, monkeypa
     assert v["branches"]["bsy_b1"] == [["copy", 1530]] and v["busy"]["busy_at_send"] and v["busy"]["first_diff"] is None
     assert v["busy"]["ids"] == [600, 600] and v["busy"]["max_gap_after_send_s"] is not None
     assert v["copies"] == [{"lane": 0, "P": 3061, "start": 1530, "d2h": [42.0, 0.012], "h2d": [42.0, 0.007],
-                            "d2h_gb_s": 3.5}]
+                            "spill_d2h": None, "d2h_gb_s": 3.5}]
     assert by["bsy_b1"]["sent"] < by["bsy"]["end"] and by["bsy_solo"]["phase"] == "drain"
     assert v["pool_pressure"]["idle_release_blocks"] == 40 and v["pool_pressure"]["min_free_blocks"] == 250
     assert v["preemptions"] == 0 and by["press_d250k_waits"]["phase"] == "pressure"

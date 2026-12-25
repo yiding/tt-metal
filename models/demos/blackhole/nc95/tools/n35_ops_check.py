@@ -173,6 +173,10 @@ def main():
             replica(l, P + 8, "restore_kv")
             t, nb = ops.hidden(l)
             note("hidden", lane=l, bytes=nb)
+            # (N54 S2 run 4) the cache's lane record goes with the state: on the shared pool reset gives the lane's
+            # blocks back, and a record left behind makes the next prefill spill rows the lane no longer holds. Every
+            # serving reset does both (PrefixCache._setup after _release_lane, the backend's retry after drop_failed).
+            cache.forget(l)
             ops.reset(l)
             note("reset", lane=l)
             prefill(l, prompts[l], "after reset")
@@ -334,8 +338,18 @@ def main():
                         feed(str(k), dict.__getitem__(s_, k))
             live = state[l]["p"] + len(state[l]["gen"]) - 1
             pts = sorted((k[0], e.point.kind) for k, e in cache.store.entries.items() if e.point.where == f"lane:{l}")
-            return {"rows": rows_hash(l, live), "gdp": h.hexdigest()[:16], "gen": list(state[l]["gen"]),
-                    "drafts": safe_list(state[l]["drafts"]), "points": pts, "lane": repr(cache.lanes[l])[:200]}
+            # N54 S2 (run 4): on the shared pool a reset lane (the plain-decode section above) holds no blocks while
+            # state[l] still names its last history: the rows it holds are hashed (min(live, held)), and its block ids
+            # are part of the snapshot (a lane the run took blocks from, or gave some, differs)
+            from models.demos.blackhole.nc95.tt.prefix_store import dsa_states, held_rows
+
+            s0 = dsa_states(m, be.states[l])[0]
+            held = held_rows(s0)
+            pv = s0.get("pv")
+            blocks = None if pv is None else list(pv.pool.lanes.get(pv.lane, []))
+            return {"rows": rows_hash(l, live if held is None else min(live, held)), "blocks": blocks,
+                    "gdp": h.hexdigest()[:16], "gen": list(state[l]["gen"]), "drafts": safe_list(state[l]["drafts"]),
+                    "points": pts, "lane": repr(cache.lanes[l])[:200]}
 
         if a.replicas:  # plain decode rows (the plain decoder, as vLLM's non-spec requests): 4 steps per lane
             for l in lanes:

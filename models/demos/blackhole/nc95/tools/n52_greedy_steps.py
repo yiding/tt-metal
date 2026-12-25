@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""N52 kind merge (a), time arm: all-greedy B=1 speculative decode through today's greedy step (key "step") against
-the sampled recording with GREEDY words (key "step_s", samp_ctl mode 0 = greedy lane: N22's greedy work, the sampled
-programs idle). Same prompts, same decoder, traced; one process, arms alternate per prompt (g, s, g, s ...). Opened through serving.open_serving
-(spec + plain B=1 decoders), so the open record carries warm_decoder's per-unit split (decode_unit_s).
+"""N52 kind merge (a): all-greedy B=1 speculative decode, arm g = d.step() with no params, arm s = d.step(params=
+GREEDY). Since the kind merge both run the sampled recording with GREEDY words (key "step_s", samp_ctl mode 0 =
+greedy lane: N22's greedy work, the sampled programs idle) and the greedy key "step" is gone, so the arms must match
+bitwise and the tool checks the merge (before it, arm g was the greedy key; the 12-25 gs run, ~25.0 ms/step both).
+Same prompts, same decoder, traced; one process, arms alternate per prompt (g, s, g, s ...). Opened through
+serving.open_serving (spec + plain B=1 decoders), so the open record carries warm_decoder's per-unit split.
 
 Per arm: the emitted tokens (must be bitwise equal), accepted counts, per-step wall (median of the steady steps, after
-the first two of each prompt). Proof: arm s ran the sampled units (`step_s` key captured, no "step" key), arm g the
-greedy (`step`, no "step_s").
+the first two of each prompt). Proof: both arms captured `step_s` and neither a "step" key.
 
     run_py.sh n52_greedy_steps --max-ctx 4096 --new 256 --out x.json
 """
@@ -24,24 +25,6 @@ import torch
 from models.demos.blackhole.nc95.tools.common import load_avg
 
 BENCH = "/data/q38fn-ws/validation/nc95-n27/bench_prompts.json"
-
-
-def step_s(d, t0, drafts, p, params):
-    """arm s: the sampled step with GREEDY words inside decode.SpecDecoder.step's wrapper (N29 settle, mark_pending).
-    Calling d._step_sampled bare (before 12-25) left the folded commit row unmarked, so the next prompt's first step
-    folded a stale abuf row: the gs "code" mismatch was the g arm after s, not step_s. The decoder now raises on a bare
-    call (SpecDecoder._wrapped); at and after the N52 kind merge, d.step(params=GREEDY) is this."""
-    from models.demos.blackhole.nc95.tt import gdp
-
-    gdp.settle(d.gdp, keep=d.ctl if d.fold else None)
-    d._in_step = True
-    try:
-        out = d._step_sampled(t0, drafts, p, params)
-    finally:
-        d._in_step = False
-    if d.fold:
-        gdp.mark_pending(d.ctl, [d.gdp])
-    return out
 
 
 def dump_arms(m, st, d, C, a, GREEDY):
@@ -95,7 +78,7 @@ def dump_arms(m, st, d, C, a, GREEDY):
                     if arm == "g":
                         em, drafts = d.step(gen[-1], drafts, P + len(gen) - 1)
                     else:
-                        em, drafts = step_s(d, gen[-1], drafts, P + len(gen) - 1, GREEDY)
+                        em, drafts = d.step(gen[-1], drafts, P + len(gen) - 1, params=GREEDY)
                     steps.append({"t0": gen[-1], "p": P + len(gen) - 1, "drafts_in": din, "emitted": [int(t) for t in em],
                                   "drafts_out": [int(t) for t in drafts], "calls": list(calls)})
                     gen += [int(t) for t in em]
@@ -157,7 +140,7 @@ def main():
                         if arm == "g":
                             em, drafts = d.step(gen[-1], drafts, P + len(gen) - 1)
                         else:
-                            em, drafts = step_s(d, gen[-1], drafts, P + len(gen) - 1, GREEDY)
+                            em, drafts = d.step(gen[-1], drafts, P + len(gen) - 1, params=GREEDY)
                         ms.append(1e3 * (time.time() - ts))
                         gen += [int(t) for t in em]
                         acc.append(len(em) - 1)
@@ -185,8 +168,8 @@ def main():
     out["step_ms"] = {"g": statistics.median(g), "s": statistics.median(s),
                       "diff_per_pair": [round(y - x, 3) for x, y in zip(g, s)]}
     out["keys"] = {k: sorted(v) for k, v in keys.items()}
-    out["proof"] = {"g_greedy_key": "step" in keys["g"] and "step_s" not in keys["g"],
-                    "s_sampled_key": "step_s" in keys["s"] and "step" not in keys["s"]}
+    out["proof"] = {"g_step_s_key": "step_s" in keys["g"] and "step" not in keys["g"],
+                    "s_step_s_key": "step_s" in keys["s"] and "step" not in keys["s"]}
     out["ok"] = all(out["proof"].values())
     out["wall_s"] = round(time.time() - t_all, 1)
     out["load_end"] = load_avg()

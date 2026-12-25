@@ -292,67 +292,6 @@ class LaneSpecDecoder(_Traced):
         self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
 
     # ------------------------------------------------------------------------------------------- traced units
-    def _verify_dev(self, Sps):
-        from models.demos.blackhole.nc95.tt.fused import gdp_commit
-
-        self.ctl.accept(self._verify(Sps))
-        for l in range(self.B if not self.fold else 0):  # one program per lane (a lane's states fill most of the grid)
-            gdp_commit.run(self.gdp[l], [l] * len(self.gdp[l]), abuf=self.ctl.abuf)
-
-    def _draft_dev(self, Sps):
-        self.ctl.pick(self._draft(Sps), bump=False)
-
-    def _chain_dev(self, Sps):
-        self.ctl.pick(self._chain(Sps), bump=True)
-
-    def _step_units(self, Sps):
-        """(stage 2) the whole step as one unit (tt/decode.SpecDecoder._step_units per lane)"""
-        ctl, emb = self.ctl, self.emb
-        self._verify_dev(Sps)
-        emb.lookup(ctl.idx_d, self.din.x)
-        pair = self._draft(Sps)
-        ctl.pick(pair, bump=False)
-        for _ in range(self.k - 1):
-            emb.lookup(ctl.idx_c, self.cin.x)
-            ctl.pick(self._chain(Sps), bump=True)
-        emb.lookup(ctl.idx_v, self.vin.x)
-        ctl.advance(pair)
-
-    def _step_emb(self, t0s, drafts, ps):
-        """(stage 2) step() as one trace replay and one record read (tt/decode.SpecDecoder._step_emb per lane)."""
-        m, k, B, R, ctl = self.m, self.k, self.B, self.R, self.ctl
-        ts = time.time()
-        drafts = [[int(d) for d in dl] for dl in drafts]
-        key = (tuple(int(t) for t in t0s), tuple(tuple(d) for d in drafts), tuple(int(p) for p in ps))
-        if self._dev_next != key:
-            rows = []
-            for l in range(B):
-                rows += [int(t0s[l])] + drafts[l]
-            self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
-            ctl.set_drafts(drafts)
-        Sps = tuple(step_bucket(p + R, self.smax) for p in ps)
-        self._enter(Sps)
-        self._exec(("step", Sps), lambda: self._step_units(Sps))
-        rec = ctl.read()
-        tg, acc, nxt = ctl.tgt(rec), ctl.acc(rec), ctl.picked(rec, k)
-        for l in range(B):
-            ah = 0
-            while ah < k and drafts[l][ah] == tg[l][ah]:
-                ah += 1
-            assert acc[l] == ah, ("spec_ctl accept", l, acc, ah, tg, drafts)
-        t1 = time.time()
-        self.warm = True
-        self._dev_next = (tuple(int(tg[l][acc[l]]) for l in range(B)), tuple(tuple(int(t) for t in d) for d in nxt),
-                          tuple(int(ps[l]) + acc[l] + 1 for l in range(B)))
-        s = self.stats
-        s["steps"] += 1
-        s["accepted"].append(acc)
-        s["verify_ms"].append(1e3 * (t1 - ts))
-        for kk in ("commit_ms", "draft_ms", "chain_ms"):
-            s[kk].append(0.0)
-        return [tg[l][: acc[l] + 1] for l in range(B)], [[int(t) for t in d] for d in nxt]
-
-    # N23 sampled units (tt/decode.SpecDecoder's, per lane)
     def _verify_s(self, Sps, masked=False):
         from models.demos.blackhole.nc95.tt.fused import gdp_commit, head_sample
 
@@ -459,6 +398,12 @@ class LaneSpecDecoder(_Traced):
                     nxt[l].append(pk[l][j + 1])
             t3 = time.time()
         nxt = [[int(t) for t in d] for d in nxt]
+        for l in range(B):  # N52 kind merge: greedy lanes' device accept against the host rule on the compared drafts
+            if params[l].greedy:
+                ah = 0
+                while ah < k and cmp[l][ah] == tg[l][ah]:
+                    ah += 1
+                assert acc[l] == ah, ("spec_ctl accept (greedy step_s)", l, acc, ah, tg, cmp)
         self._dev_next = (tuple(int(tg[l][acc[l]]) for l in range(B)), tuple(tuple(d) for d in nxt))
         if emb:
             self._dev_next = self._dev_next + (tuple(int(ps[l]) + acc[l] + 1 for l in range(B)),)
@@ -525,50 +470,6 @@ class LaneSpecDecoder(_Traced):
                 outs[l].append(toks[l])
         return outs
 
-    def _step_dev(self, t0s, drafts, ps):
-        """step() with the device accept (N22, as SpecDecoder._step_dev per lane)."""
-        m, k, B, R, ctl = self.m, self.k, self.B, self.R, self.ctl
-        ts = time.time()
-        drafts = [[int(d) for d in dl] for dl in drafts]
-        rows = []
-        for l in range(B):
-            rows += [int(t0s[l])] + drafts[l]
-        self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
-        if self._dev_next != (tuple(int(t) for t in t0s), tuple(tuple(d) for d in drafts)):
-            ctl.set_drafts(drafts)
-        Sps = tuple(step_bucket(p + R, self.smax) for p in ps)
-        self._enter(Sps)
-        self._exec(("verify", Sps), lambda: self._verify_dev(Sps))
-        rec = ctl.read()
-        tg, acc = ctl.tgt(rec), ctl.acc(rec)
-        for l in range(B):
-            ah = 0
-            while ah < k and drafts[l][ah] == tg[l][ah]:
-                ah += 1
-            assert acc[l] == ah, ("spec_ctl accept", l, acc, ah, tg, drafts)
-        t1 = time.time()
-        self.din.set_x(m.emb[torch.tensor([t for l in range(B) for t in tg[l]])].float())
-        self._exec(("draft", Sps), lambda: self._draft_dev(Sps))
-        nxt = ctl.picked(ctl.read(), 1)
-        t2 = time.time()
-        for j in range(k - 1):
-            self.cin.set_x(m.emb[torch.tensor([nxt[l][-1] for l in range(B)])].float())
-            self._exec(("chain", Sps), lambda: self._chain_dev(Sps))
-            pk = ctl.picked(ctl.read(), j + 2)
-            for l in range(B):
-                nxt[l].append(pk[l][j + 1])
-        t3 = time.time()
-        self.warm = True
-        self._dev_next = (tuple(int(tg[l][acc[l]]) for l in range(B)), tuple(tuple(d) for d in nxt))
-        s = self.stats
-        s["steps"] += 1
-        s["accepted"].append(acc)
-        s["verify_ms"].append(1e3 * (t1 - ts))
-        s["commit_ms"].append(0.0)
-        s["draft_ms"].append(1e3 * (t2 - t1))
-        s["chain_ms"].append(1e3 * (t3 - t2))
-        return [tg[l][: acc[l] + 1] for l in range(B)], nxt
-
     def step(self, t0s, drafts, ps, params=None, masks=None):
         """N29: the GDP states settled (pending commits of other decoders materialized) around _step"""
         from models.demos.blackhole.nc95.tt import gdp
@@ -605,12 +506,10 @@ class LaneSpecDecoder(_Traced):
             from models.demos.blackhole.nc95.tt.sampling import GREEDY
 
             return self._step_sampled(t0s, drafts, ps, [GREEDY if p is None else p for p in params])
-        if self.dev and self._dev_kind == "s":
-            self._dev_next, self._dev_kind = None, "g"
-            if self.use_trace and self.traces:  # the sampled traces stay alive: no greedy first (eager) run under them
-                self.m.release_traces()
-        if self.dev:
-            return self._step_emb(t0s, drafts, ps) if self.emb is not None else self._step_dev(t0s, drafts, ps)
+        if self.dev:  # N52 kind merge (a): an all-greedy step is the sampled recording with GREEDY words too
+            from models.demos.blackhole.nc95.tt.sampling import GREEDY
+
+            return self._step_sampled(t0s, drafts, ps, [GREEDY] * self.B)
         m, k, B, R = self.m, self.k, self.B, self.R
         ts = time.time()
         rows = []

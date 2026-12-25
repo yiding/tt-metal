@@ -102,3 +102,33 @@ def test_greedy_tool_goes_through_the_wrapper():
                 if isinstance(n, ast.Attribute) and n.attr in ("_step", "_step_sampled"):
                     bad.append((fn.name, n.lineno))
     assert bad == []
+
+
+# ------------------------------------------------------------------------------------------- kind merge (a)
+@pytest.mark.parametrize("cls,args,_", CASES)
+@pytest.mark.parametrize("given", ["none", "greedy"])
+def test_greedy_step_is_the_sampled_unit(cls, args, _, given):
+    """N52 kind merge: on the device accept path a greedy step is _step_sampled with GREEDY words (key "step_s")"""
+    from models.demos.blackhole.nc95.tt.sampling import GREEDY
+
+    d = _fake(cls, fold=False)
+    d.B = 2
+    got = []
+    d._step_sampled = lambda *a: got.append(a) or "s"
+    lanes = cls is LN.LaneSpecDecoder
+    params = None if given == "none" else ([GREEDY, None] if lanes else GREEDY)
+    assert cls._step(d, *args, params) == "s"
+    (call,) = got
+    assert call[:3] == args
+    assert (call[3] == [GREEDY, GREEDY]) if lanes else (call[3] is GREEDY)
+
+
+@pytest.mark.parametrize("cls", [D.SpecDecoder, LN.LaneSpecDecoder])
+def test_no_greedy_device_step_key(cls):
+    """the greedy device units and their "step" / "verify" / "draft" / "chain" device keys are gone (host accept keeps
+    its own verify / draft / chain units)"""
+    import inspect
+
+    for gone in ("_step_emb", "_step_dev", "_step_units", "_verify_dev", "_draft_dev", "_chain_dev"):
+        assert not hasattr(cls, gone), gone
+    assert '("step", ' not in inspect.getsource(cls)

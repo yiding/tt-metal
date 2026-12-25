@@ -63,8 +63,8 @@ capture), so replaying the earlier trace overwrites them. Safe only if every tra
 buffer allocated before any capture) before any other trace replays. Per kind (decode.py, lanes.py at this commit):
   Decoder.step  key Sp / (Sp, "s"|"h"): the pair / sample rows / logits -> read on the host by `_token` right after
                 its replay (same call), never again
-  SpecDecoder   ("step"|"step_s", Sp), ("verify"|"draft"|"chain"|"commit", .) device-accept units, ("verify_s"|
-                "draft_s"|"chain_s", Sp): no output read; everything handed on is in buffers made at __init__ (Hv, Hc,
+  SpecDecoder   ("step_s", Sp), ("verify_s"|"draft_s"|"chain_s", Sp) device-accept units (greedy and sampled: the
+                N52 kind merge), ("chain_h", Sp) start()'s chain: no output read; everything handed on is in buffers made at __init__ (Hv, Hc,
                 onehot, vin/din/cin rows + positions, ctl.drafts/abuf/rec/idx_*, sctl sp/qbuf/qcache) or the states
                 (KV, GDP; the N29 folded commit's row is ctl.abuf); verify_s/draft_s/chain_s return their pair, which
                 `_exec` drops (the next unit reads ctl / sctl buffers)

@@ -309,10 +309,11 @@ def warm_decoder(m, d, sampled: bool = True) -> int:
                 if not d.dev:  # host-accept path: every commit variant (SpecDecoder's own warm-up)
                     for b in range(d.k):
                         t("commit", d._commit_all, b, full=True)
+                # N52 kind merge: on the device accept path greedy and sampled steps are one unit ("step_s"; the
+                # sampling words are run-time data), so one step warms both; host accept: the greedy units
                 _, drafts = t("greedy", d.step, tok, drafts, p)
                 if sampled and d.dev:
                     t("sampled", d.step, tok, drafts, p, params=DEV_PARAMS)
-                    t("greedy_after_sampled", d.step, tok, drafts, p)  # sampled -> greedy switch
                 n += 1
         elif isinstance(d, Decoder):
             for Sp in buckets(d.smax, d.rows):
@@ -326,9 +327,8 @@ def warm_decoder(m, d, sampled: bool = True) -> int:
             for Sp in buckets(d.smax, d.R):
                 ps = [Sp - d.R] * d.B
                 _, drafts = t("greedy", d.step, [tok] * d.B, [[tok] * d.k for _ in range(d.B)], ps)
-                if sampled and d.dev:
+                if sampled and d.dev:  # (one unit since the N52 kind merge; the sampled words once)
                     t("sampled", d.step, [tok] * d.B, drafts, ps, params=[DEV_PARAMS] * d.B)
-                    t("greedy_after_sampled", d.step, [tok] * d.B, drafts, ps)
                 n += 1
         elif isinstance(d, LaneDecoder):
             for Sp in buckets(d.smax, 1):

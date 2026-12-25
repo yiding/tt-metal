@@ -547,7 +547,7 @@ def test_trace_outputs_read_before_the_next_replay(rel):
                 break
         else:
             pytest.fail(f"{rel}: {name} from _exec never read: {ast.unparse(p)}")
-    assert n >= 10
+    assert n >= 8  # the parser saw the call sites (decode.py: 8 since the N52 kind merge removed the greedy device units)
     if rel == "tt/decode.py":  # Decoder.step reads its replayed pair in the same call
         from models.demos.blackhole.nc95.tt import decode as D
 

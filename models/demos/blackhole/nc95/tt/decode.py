@@ -433,33 +433,6 @@ class SpecDecoder:
         ttnn.copy(g, self.Hc)
         return self.m.head_top1(g, self.m.vocab_ar)
 
-    # N22 device-accept units: no output tensor; the host reads ctl.rec
-    def _verify_dev(self, Sp):
-        from models.demos.blackhole.nc95.tt.fused import gdp_commit
-
-        self.ctl.accept(self._verify(Sp))
-        if not self.fold:  # N29: else the next verify folds it in
-            gdp_commit.run(self.gdp, [0] * len(self.gdp), abuf=self.ctl.abuf)
-
-    def _draft_dev(self, Sp):
-        self.ctl.pick(self._draft(Sp), bump=False)
-
-    def _chain_dev(self, Sp):
-        self.ctl.pick(self._chain(Sp), bump=True)
-
-    def _step_units(self, Sp):
-        """(stage 2) the whole step as one unit: verify + accept + commit, draft, chain, next verify inputs"""
-        ctl, emb = self.ctl, self.emb
-        self._verify_dev(Sp)
-        emb.lookup(ctl.idx_d, self.din.x)
-        pair = self._draft(Sp)
-        ctl.pick(pair, bump=False)
-        for _ in range(self.k - 1):
-            emb.lookup(ctl.idx_c, self.cin.x)
-            ctl.pick(self._chain(Sp), bump=True)
-        emb.lookup(ctl.idx_v, self.vin.x)
-        ctl.advance(pair)
-
     # N23 sampled units (device accept only): the draw, the rejection accept and the drafts' laws on the device
     def _verify_s(self, Sp, masked=False):
         from models.demos.blackhole.nc95.tt.fused import gdp_commit, head_sample
@@ -568,6 +541,11 @@ class SpecDecoder:
                 nxt.append(tok)
             t3 = time.time()
             self._dev_next = (int(tgt[a]), tuple(nxt))
+        if params.greedy:  # N52 kind merge: the device's greedy accept against the host rule on the compared drafts
+            ah = 0  # (was _step_emb's check; a masked step's targets are the masked argmax, cmp its capped drafts)
+            while ah < k and cmp[ah] == tgt[ah]:
+                ah += 1
+            assert a == ah, ("spec_ctl accept (greedy step_s)", a, ah, tgt, cmp)
         self._dev_kind = "s"
         sc.note(0, self, nxt, params, int(p) + a + 1)  # N45b: the slots hold the laws of the next drafts
         self.warm = True
@@ -690,12 +668,10 @@ class SpecDecoder:
         if params is not None and not params.greedy:
             assert self.dev and params.device_ok, ("sampled speculative decode needs NC95_SPEC_DEV and device params", params)
             return self._step_sampled(t0, drafts, p, params)
-        if self.dev and self._dev_kind == "s":  # the device's drafts are a sampled step's: rewrite them
-            self._dev_next, self._dev_kind = None, "g"
-            if self.use_trace and self.traces:  # the sampled traces stay alive: no greedy first (eager) run under them
-                self.m.release_traces()
-        if self.dev:
-            return self._step_emb(t0, drafts, p) if self.emb is not None else self._step_dev(t0, drafts, p)
+        if self.dev:  # N52 kind merge (a): a greedy step is the sampled recording with GREEDY words ("step_s")
+            from models.demos.blackhole.nc95.tt.sampling import GREEDY
+
+            return self._step_sampled(t0, drafts, p, GREEDY)
         m, k = self.m, self.k
         ts = time.time()
         rows = [t0] + list(drafts)
@@ -732,77 +708,6 @@ class SpecDecoder:
         s["commit_ms"].append(1e3 * (t2 - t1))
         s["draft_ms"].append(1e3 * (t3 - t2))
         s["chain_ms"].append(1e3 * (t4 - t3))
-        return tgt[: a + 1], nxt
-
-    def _step_emb(self, t0, drafts, p):
-        """(stage 2) step() as one trace replay and one record read; the host writes inputs only when the device's
-        next-step inputs are not this step's (start, another decoder on the state)."""
-        m, k, R, ctl = self.m, self.k, self.R, self.ctl
-        ts = time.time()
-        drafts = [int(d) for d in drafts]
-        if self._dev_next != (int(t0), tuple(drafts), int(p)):
-            self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
-            ctl.set_drafts([drafts])
-        Sp = step_bucket(p + R, self.smax)
-        self._enter(Sp)
-        self._exec(("step", Sp), lambda: self._step_units(Sp))
-        rec = ctl.read()
-        tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
-        nxt = [int(t) for t in ctl.picked(rec, k)[0]]
-        ah = 0
-        while ah < k and drafts[ah] == tgt[ah]:
-            ah += 1
-        assert a == ah, ("spec_ctl accept", a, ah, tgt, drafts)
-        t1 = time.time()
-        self.warm = True
-        self._dev_next = (int(tgt[a]), tuple(nxt), int(p) + a + 1)
-        s = self.stats
-        s["steps"] += 1
-        s["accepted"].append(a)
-        s["verify_ms"].append(1e3 * (t1 - ts))
-        for key in ("commit_ms", "draft_ms", "chain_ms"):
-            s[key].append(0.0)
-        return tgt[: a + 1], nxt
-
-    def _step_dev(self, t0, drafts, p):
-        """step() with the device accept (N22): verify (+ accept + commit), draft and chain units; one record read
-        after each, the host writes only the embedded rows."""
-        m, k, R, ctl = self.m, self.k, self.R, self.ctl
-        ts = time.time()
-        drafts = [int(d) for d in drafts]
-        self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
-        if self._dev_next != (int(t0), tuple(drafts)):  # the device's drafts are not this step's (start / other decoder)
-            ctl.set_drafts([drafts])
-        Sp = step_bucket(p + R, self.smax)
-        self._enter(Sp)
-        self._exec(("verify", Sp), lambda: self._verify_dev(Sp))
-        rec = ctl.read()
-        tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
-        ah = 0
-        while ah < k and drafts[ah] == tgt[ah]:
-            ah += 1
-        assert a == ah, ("spec_ctl accept", a, ah, tgt, drafts)
-        t1 = time.time()
-        self.din.set_x(m.emb[torch.tensor(tgt)].float())
-        self._exec(("draft", Sp), lambda: self._draft_dev(Sp))
-        tok = int(ctl.picked(ctl.read(), 1)[0][0])
-        nxt = [tok]
-        t2 = time.time()
-        for j in range(k - 1):
-            self.cin.set_x(m.emb[torch.tensor([tok])].float())
-            self._exec(("chain", Sp), lambda: self._chain_dev(Sp))
-            tok = int(ctl.picked(ctl.read(), j + 2)[0][j + 1])
-            nxt.append(tok)
-        t3 = time.time()
-        self.warm = True
-        self._dev_next = (int(tgt[a]), tuple(nxt))
-        s = self.stats
-        s["steps"] += 1
-        s["accepted"].append(a)
-        s["verify_ms"].append(1e3 * (t1 - ts))
-        s["commit_ms"].append(0.0)
-        s["draft_ms"].append(1e3 * (t2 - t1))
-        s["chain_ms"].append(1e3 * (t3 - t2))
         return tgt[: a + 1], nxt
 
     def release(self):

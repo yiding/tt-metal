@@ -75,11 +75,35 @@ void kernel_main() {
     const uint32_t meta = CircularBuffer(cb_meta).get_write_ptr();
     const uint32_t wsl = CircularBuffer(cb_wsraw).get_write_ptr();
     XZB("x-rd-ids")
+#if defined(XIDX_LAT_EARLY)
+    // XI1: the latent rows do not depend on the route (ids / weights): an A core issues them right behind the route
+    // reads, on their own transaction id, and waits only for the route here; the first w1 unit's barrier below
+    // covers them (the compute needs both before its first matmul)
+    constexpr uint32_t trid_lat = 1, trid_route = 2;
+    noc_async_read_set_trid(trid_route);
+#endif
     noc_async_read(IDS.get_noc_addr(0), meta, ids_bytes);
     for (uint32_t i = 0; i < WST; ++i) {
         noc_async_read(WS.get_noc_addr(i), wsl + i * fp32_tile_bytes, fp32_tile_bytes);
     }
+#if defined(XIDX_LAT_EARLY)
+    bool lat_pending = false;
+    if (is_a) {
+        noc_async_read_set_trid(trid_lat);
+        CircularBuffer(cb_lat).reserve_back(LT);
+        const uint32_t l1 = CircularBuffer(cb_lat).get_write_ptr();
+        for (uint32_t k = 0; k < LT; ++k) {
+            for (uint32_t f = 0; f < 2; ++f) {
+                noc_async_read(LAT.get_noc_addr(k, f * 512), l1 + k * bf16_tile_bytes + f * 512, lat_face_bytes);
+            }
+        }
+        lat_pending = true;
+    }
+    noc_async_read_set_trid(0);
+    noc_async_read_barrier_with_trid(trid_route);
+#else
     noc_async_read_barrier();
+#endif
     XZE
     CoreLocalMem<volatile uint16_t> ids(meta);
     CoreLocalMem<volatile uint32_t> wsr(wsl);
@@ -137,7 +161,8 @@ void kernel_main() {
     }
     CircularBuffer(cb_ctl).push_back(1);
 
-    // W_j: row t = ws[t*KK + j] on every column (rows >= T unused)
+    // W_j: row t = ws[t*KK + j] on every column (rows >= T unused). (XI1 q3: moving this fill to the writer lost
+    // against XIDX_LAT_EARLY at 1-3 streams; kept here.)
     CircularBuffer(cb_w).reserve_back(KK);
     {
         XZONE("x-rd-wfill")
@@ -158,6 +183,7 @@ void kernel_main() {
     CircularBuffer(cb_w).push_back(KK);
 
     if (is_a) {
+#if !defined(XIDX_LAT_EARLY)
         CircularBuffer(cb_lat).reserve_back(LT);
         const uint32_t l1 = CircularBuffer(cb_lat).get_write_ptr();
         XZB("x-rd-lat")
@@ -169,6 +195,7 @@ void kernel_main() {
         noc_async_read_barrier();
         XZE
         CircularBuffer(cb_lat).push_back(LT);
+#endif
         for (uint32_t c = 0; c < nA; ++c) {
 #if defined(XIDX_SWEEP)
             const uint32_t n = n0 + (c + ((n0 / nA) >> 2)) % nA;  // XI1: A cores 4..7 mod 8 start at their 2nd column
@@ -191,10 +218,22 @@ void kernel_main() {
                 }
                 noc_async_read_barrier();
                 XZ_IF_END(c == 0, "x-rd-w1")
+#if defined(XIDX_LAT_EARLY)
+                if (lat_pending) {  // the barrier above also waited for the latent rows
+                    CircularBuffer(cb_lat).push_back(LT);
+                    lat_pending = false;
+                }
+#endif
                 CircularBuffer(cb_w1).push_back(LT);
             }
             XZE
         }
+#if defined(XIDX_LAT_EARLY)
+        if (lat_pending) {  // no group on this card (nu = 0): the compute still waits for the latent rows
+            noc_async_read_barrier();
+            CircularBuffer(cb_lat).push_back(LT);
+        }
+#endif
     }
 
     // B role (the writer receives the compact h; the w2 reads run ahead of it, up to cb_w2's depth)

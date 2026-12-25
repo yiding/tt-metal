@@ -31,6 +31,20 @@ CORES = int(os.environ.get("NC95_RESID_CORES", "32"))  # card: 32 fastest of 12/
 # N41: the element-wise SFPU ops over the live rows only (kernels/live_rows.h; the decode / verify forms here and the
 # fused LayerNorm, tt/fused/ln). Live rows bitwise the whole-tile ops; tile padding rows keep their inputs. 0 = whole tiles.
 LIVE_ROWS = os.environ.get("NC95_RESID_LIVE_ROWS", "1") != "0"
+# NX1 measurement only: profiler zones in the decode / verify program's three kernels (kernels/resid_zone.h); off = the
+# zone-free build (the writer then gets no defines, as before)
+ZONES = os.environ.get("NC95_RESID_ZONES", "0") == "1"
+# Resid bundle switches (default on, RB1 bench 12-25; 0 = the previous program): T1 the 1.0 tile filled after the
+# inputs' push; C3 the partials gathered at core 0 and broadcast back once (cores on a logical rectangle,
+# kernels/writer.cpp). (T2, stateful row-part reads, was dropped: no gain at 1-3 rows, +0.7..1.9 us at 12.)
+T1 = os.environ.get("NC95_RESID_T1", "1") == "1"
+C3 = os.environ.get("NC95_RESID_C3", "1") == "1"
+# RECT_AT: the C3 rectangle's logical origin "x,y" (a negative value: flush with the far edge, -1 = right / bottom).
+# Default -1,-1 = the bottom-right corner (RB1 q4 placement bench 12-25: the only places that pass every bar are the
+# right edge ones, bottom right best, mean 12-row gain -2.16 us; the top-left corner is slow for small DRAM reads).
+# RECT (bench only) puts a program WITHOUT C3 on the same rectangle cores (to separate the placement from the exchange)
+RECT_AT = tuple(int(v) for v in os.environ.get("NC95_RESID_RECT_AT", "-1,-1").split(","))
+RECT = os.environ.get("NC95_RESID_RECT", "0") == "1"
 _NOC = {}
 
 
@@ -69,6 +83,30 @@ def cores_for(mesh, n):
     grid = mesh.compute_with_storage_grid_size()
     assert n <= grid.x * grid.y
     return [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
+
+
+def rect_cores(mesh, n, at=(0, 0)):
+    """C3: n cores on a logical rectangle w x h (the widest w <= grid.x dividing n with h <= grid.y), row-major, and
+    the multicast rectangle (NoC 0 numbers x0, y0, x1, y1). Every grid Tensix inside that NoC rectangle must be one of
+    the n cores (non-Tensix columns inside it are masked by firmware on BH), and both NoCs must use the same numbers."""
+    grid = mesh.compute_with_storage_grid_size()
+    gx, gy = int(grid.x), int(grid.y)
+    w = next((w for w in range(min(gx, n), 0, -1) if n % w == 0 and n // w <= gy), None)
+    assert w is not None, f"resid C3: no rectangle of {n} cores in the {gx} x {gy} grid"
+    h = n // w
+    x0 = at[0] if at[0] >= 0 else gx - w
+    y0 = at[1] if at[1] >= 0 else gy - h
+    assert 0 <= x0 and x0 + w <= gx and 0 <= y0 and y0 + h <= gy, f"resid C3: {w} x {h} at {at} leaves the {gx} x {gy} grid"
+    cs = [ttnn.CoreCoord(x0 + x, y0 + y) for y in range(h) for x in range(w)]
+    noc = noc_coords(mesh)
+    assert all(noc[(c.x, c.y)][:2] == noc[(c.x, c.y)][2:] for c in cs), "resid C3: NoC 0 and NoC 1 numbers differ"
+    xs = [noc[(c.x, c.y)][0] for c in cs]
+    ys = [noc[(c.x, c.y)][1] for c in cs]
+    rect = (min(xs), min(ys), max(xs), max(ys))
+    inside = {(x, y) for x in range(gx) for y in range(gy)
+              if rect[0] <= noc[(x, y)][0] <= rect[2] and rect[1] <= noc[(x, y)][1] <= rect[3]}
+    assert inside == {(c.x, c.y) for c in cs}, f"resid C3: the NoC rectangle {rect} holds other cores"
+    return cs, rect
 
 
 def cb_table(K, N, reads, y_dtype, NS=3, YP=1, SP=1, Z=False):
@@ -146,7 +184,10 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     write = y is not None
     nr = len(reads)
     assert write or nr > 0 and nr <= 2
-    cs = cores_for(mesh, N)
+    if C3 or RECT:
+        cs, rect = rect_cores(mesh, N, RECT_AT)
+    else:
+        cs = cores_for(mesh, N)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     noc = noc_coords(mesh)
     y_dtype = y.dtype if write else FP32  # a fold's add: fp32
@@ -200,7 +241,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         r_rt.append((c, [S.buffer_address(), y_t.buffer_address(), nws[0].buffer_address(), nws[1].buffer_address(),
                          i * K, 0, 1, z_t.buffer_address()]))
         w_rt.append((c, [sn_t.buffer_address(), out_t[0].buffer_address(), out_t[1].buffer_address(), i * K, i, 0, 1,
-                         *nocs, *sh_rt]))
+                         *nocs, *sh_rt] + ([*rect, 2] if C3 else [])))
     defs = [("RESID_NS", str(NS)), ("RESID_YP", str(YP)), ("RESID_ROWS", str(rows))]  # N17: row-invariant sums
     if LIVE_ROWS:
         defs.append(("RESID_LIVE", "1"))  # N41 (rows <= MAX_ROWS = 16 here)
@@ -214,13 +255,23 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         defs += [("RESID_Z", "1"), ("RESID_ZS", f"{f32bits(zs):#x}u")]
     if fold:
         defs.append(("RESID_A", "1"))
+    if ZONES:
+        defs.append(("RESID_ZONES", "1"))
+    if T1:
+        defs.append(("RESID_ONES_LATE", "1"))
+    if C3:
+        defs.append(("RESID_XC", "1"))
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
-    writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
+    wdefs = ([("RESID_ZONES", "1")] if ZONES else []) + ([("RESID_XC", "1")] if C3 else [])
+    writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=wdefs) if wdefs else \
+        fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     copy = [0, 2, 4, 5, 6, 7, 11] + ([1] if y_dtype == FP32 else []) + ([13] if z is not None else [])
     compute = fp.compute_kernel(COMPUTE, crs, [K, N, int(write), nr, DT], [(c, c_rt) for c in cs], defs, fp32_dest=True,
                                 unpack_to_dest_fp32=tuple(copy))
     cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(K, N, nr, y_dtype, NS, YP, SP, z is not None)]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
+    if C3:
+        sems.append(fp.semaphore_descriptor(2, crs, 1))  # the flag broadcast's source word (never written)
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
     shs = [t for t in sh_t if t is not None]
     io = [S] + ([y] if write else []) + ([add] if fold else []) + ([z] if z is not None else []) + [r[1] for r in reads] + \

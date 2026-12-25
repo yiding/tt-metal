@@ -28,7 +28,7 @@ P = S.SamplingParams
 PARAMS = {"rec": P(1.0, 1.0, 0.005, 0, 20261222), "t07": P(0.7, 1.0, 0.05, 0, 12345678901234),
           "t13_mp0": P(1.3, 1.0, 0.0, 0, (1 << 63) + 77), "mp0": P(1.0, 1.0, 0.0, 0, 5), "mp1": P(1.0, 1.0, 1.0, 0, 9),
           "t2": P(2.0, 1.0, 0.005, 0, 77), "greedy": S.GREEDY}
-ARMS = {"off": (0, 0), "list": (1, 0), "loop": (0, 1), "both": (1, 1)}
+ARMS = {"off": (0, 0), "list": (1, 0), "loop": (0, 1), "both": (1, 1), "zones": (1, 1)}  # zones: both + SAMP_ZONES (NX1)
 
 
 def shaped(T, V, g):
@@ -117,6 +117,7 @@ def main():
     ap.add_argument("--real", type=int, default=0, help="real-row tiles of 6 rows (lg1 decode rows, then n23 rows)")
     ap.add_argument("--real-rows", type=int, default=6)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--lanes", type=int, default=2, help="NX1: lanes for row counts it divides (else 2 or 1, as before)")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
     import ttnn
@@ -148,6 +149,7 @@ def main():
 
     def arm(name):
         HS.LIST, fast = bool(ARMS[name][0]), bool(ARMS[name][1])
+        HS.ZONES = name == "zones"  # NX1: the zoned writer (needs TT_METAL_DEVICE_PROFILER=1 to compile the zones)
         assert not fast or hasattr(HS, "LOOP"), "no scan loop in this tree"
         HS.LOOP = HA.LOOP = fast
 
@@ -167,7 +169,7 @@ def main():
     try:
         for name, fn, ps, T in todo:
             x = fn(T).float()
-            B = 2 if T % 2 == 0 else 1
+            B = a.lanes if T % a.lanes == 0 else (2 if T % 2 == 0 else 1)
             Rr = T // B
             K = max(1, Rr - 1)
             pn = list(ps) if isinstance(ps, tuple) else [ps] * B

@@ -12,6 +12,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "cbs.h"
+#include "resid_zone.h"  // NX1 measurement zones (off by default)
 
 using namespace resid;
 
@@ -61,6 +62,28 @@ constexpr bool s_rm = RESID_S_RM != 0;
 constexpr uint32_t live_rows = RESID_ROWS;
 static_assert(!(y_rm || s_rm) || (live_rows >= 1 && live_rows <= 16), "rows parts: live rows inside the top faces");
 
+#ifndef RESID_ONES_LATE
+#define RESID_ONES_LATE 0
+#endif
+// T1 (NC95_RESID_T1): the 1.0 tile is filled after the inputs are pushed, not before their barrier (it is first used by
+// the statistic, after the exchange), so its 1024 stores leave the path the compute waits on
+constexpr bool ones_late = RESID_ONES_LATE != 0;
+#ifndef RESID_XC
+#define RESID_XC 0
+#endif
+constexpr bool xc = RESID_XC != 0;  // C3 (NC95_RESID_C3): the gather through the root (writer.cpp)
+
+inline void fill_ones() {
+    CircularBuffer(cb_one).reserve_back(1);
+    CoreLocalMem<volatile uint32_t> one(CircularBuffer(cb_one).get_write_ptr());
+    QZB("rs-rd-one")
+    for (uint32_t i = 0; i < fp32_tile_bytes / 4; ++i) {
+        one[i] = 0x3F800000u;
+    }
+    QZE
+    CircularBuffer(cb_one).push_back(1);
+}
+
 inline void zero_l1(uint32_t dst, uint32_t bytes) {
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
     while (bytes > 0) {
@@ -87,9 +110,11 @@ inline void read_rows_tile(const Acc& A, uint32_t part, uint32_t col, uint32_t d
     }
     zero_l1(dst + 2 * face, 2 * face);
 }
+
 }  // namespace
 
 void kernel_main() {
+    QZONE("rs-rd-all")
     uint32_t a = 0;
     const uint32_t s_addr = get_arg_val<uint32_t>(a++);
     const uint32_t y_addr = get_arg_val<uint32_t>(a++);
@@ -111,6 +136,7 @@ void kernel_main() {
     constexpr auto z_args = TensorAccessorArgs<n1_args.next_compile_time_args_offset()>();
     const auto Z = TensorAccessor(z_args, z_addr);
 
+    QZB("rs-rd-in")
     CircularBuffer(cb_s).reserve_back(NS * SP * K);
     const uint32_t ls = CircularBuffer(cb_s).get_write_ptr();
     for (uint32_t s = 0; s < NS * SP; ++s) {
@@ -151,12 +177,9 @@ void kernel_main() {
                 noc_async_read(NW1.get_noc_addr(k0 + k), ln + (K + k) * fp32_tile_bytes, fp32_tile_bytes);
             }
         }
-        CircularBuffer(cb_one).reserve_back(1);
-        CoreLocalMem<volatile uint32_t> one(CircularBuffer(cb_one).get_write_ptr());
-        for (uint32_t i = 0; i < fp32_tile_bytes / 4; ++i) {
-            one[i] = 0x3F800000u;
+        if constexpr (!ones_late) {
+            fill_ones();
         }
-        CircularBuffer(cb_one).push_back(1);
     }
     noc_async_read_barrier();
     CircularBuffer(cb_s).push_back(NS * SP * K);
@@ -169,7 +192,21 @@ void kernel_main() {
     if constexpr (reads > 0) {
         CircularBuffer(cb_nw).push_back(reads * K);
     }
-    for (uint32_t r = 0; r < reads; ++r) {
+    QZE
+    if constexpr (ones_late && reads > 0) {
+        fill_ones();  // T1: first used by the statistic, after the exchange
+    }
+    if constexpr (xc && reads > 0) {
+        // C3: the root's flag (semaphore 1) follows its acknowledged broadcast of every read's gathered partials
+        QZONE("rs-rd-gwait")
+        CircularBuffer(cb_gat).reserve_back(reads * G);
+        volatile tt_l1_ptr uint32_t* fp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem[1]));
+        noc_semaphore_wait(fp, 1);
+        noc_semaphore_set(fp, 0);
+        CircularBuffer(cb_gat).push_back(reads * G);
+    }
+    for (uint32_t r = 0; r < (xc ? 0 : reads); ++r) {
+        QZONE("rs-rd-gwait")  // every core's partial of read r landed (the exchange)
         CircularBuffer(cb_gat).reserve_back(G);
         volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem[r]));
         noc_semaphore_wait(sp, N);

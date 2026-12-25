@@ -49,6 +49,7 @@ from models.demos.blackhole.nc95.tools.common import EOS, decode, load_avg
 POOL = 524_288
 GAP_STEPS = 32
 LOAD_EVERY = 32
+SPLIT_FIELDS = ("pre", "cuts", "enqueue", "tail", "between", "post", "total", "cut_read", "cut_kernel", "cut_host")
 AFTER = 16  # steps after a prompt's last chunk reported one by one
 
 
@@ -136,6 +137,93 @@ def close_target(mesh, m, be):
         R.close_mesh(mesh)
 
 
+class StepClock:
+    """--cut-trace (coordinator 12-25, T1's ~14.5 ms "rest" at 4 streams): one host timeline per decode step, on
+    perf_counter_ns (the replayer's clock). The replayer's per-cut records (``SegmentReplayer.cut_trace``,
+    segments.CUT_TRACE_FIELDS) plus the decoders' pass calls, timed by instance wrappers that change nothing: each
+    ``_exec`` (enter: the pass's first segment goes in; return: its last segment is enqueued) and each ``ctl.read``
+    (return: the pass's device work and the final readback are done). Split per step (ms):
+      pre       step start -> the first pass's _exec (host: params, inputs, drafts)
+      cuts      the first _exec -> the last cut's write returned (device to the last cut, the cuts' host work inside:
+                cut_read / cut_kernel / cut_host = the records' read, CPU kernel, and the rest of each cut)
+      enqueue   the last cut's write -> that _exec returned (the segments after the last cut enqueued)
+      tail      that _exec returned -> its ctl.read returned (the device after the last cut + the readback)
+      between   further passes (host between a read and the next _exec, their exec and read; the non-fused paths)
+      post      the last read returned -> the step's end (host accept, the backend's bookkeeping)"""
+
+    def __init__(self, m, be):
+        cp = getattr(m, "cache_path", None)
+        self.replayer = None if cp is None else cp.replayer
+        if self.replayer is not None:
+            self.replayer.cut_trace = []
+        self.events = []
+        self.wrapped = 0
+        decs = list(getattr(be, "one", None) or []) + [getattr(be, "multi", None)]
+        multis = getattr(be, "_multis", None)
+        decs += list(multis()) if callable(multis) else []
+        seen = set()
+        for d in decs:
+            if d is None or id(d) in seen or getattr(d, "ctl", None) is None:
+                continue
+            seen.add(id(d))
+            self._wrap(d)
+
+    def _wrap(self, d):
+        ev, clock = self.events, time.perf_counter_ns
+        exec_, read = d._exec, d.ctl.read
+
+        def _exec(key, fn):
+            ev.append(("exec_enter", clock(), str(key[0]) if isinstance(key, tuple) else str(key)))
+            try:
+                return exec_(key, fn)
+            finally:
+                ev.append(("exec_return", clock(), None))
+
+        def _read(*a, **k):
+            try:
+                return read(*a, **k)
+            finally:
+                ev.append(("read_return", clock(), None))
+
+        d._exec, d.ctl.read = _exec, _read
+        self.wrapped += 1
+
+    def begin(self):
+        self.events.clear()
+        if self.replayer is not None:
+            self.replayer.cut_trace = []
+        self.t0 = time.perf_counter_ns()
+
+    def end(self) -> dict | None:
+        """this step's split (ms) and its cut records (relative µs); None before any pass ran"""
+        t1 = time.perf_counter_ns()
+        ev = list(self.events)
+        cuts = list(self.replayer.cut_trace) if self.replayer is not None else []
+        enters = [e for e in ev if e[0] == "exec_enter"]
+        if not enters:
+            return None
+        from models.demos.blackhole.nc95.tt import segments as SG
+
+        F = {f: i for i, f in enumerate(SG.CUT_TRACE_FIELDS)}
+        e0 = enters[0][1]
+        first_ret = next((e[1] for e in ev if e[0] == "exec_return"), e0)
+        first_read = next((e[1] for e in ev if e[0] == "read_return" and e[1] >= first_ret), first_ret)
+        last_read = max([e[1] for e in ev if e[0] == "read_return"] or [first_read])
+        last_cut = cuts[-1][F["write_done"]] if cuts and cuts[-1][F["write_done"]] else e0
+        ms = lambda a, b: round(max(0, b - a) / 1e6, 4)  # noqa: E731
+        span = lambda c, a, b: (c[F[b]] - c[F[a]]) if c[F[a]] and c[F[b]] else 0  # noqa: E731
+        out = {"pre": ms(self.t0, e0), "cuts": ms(e0, last_cut), "enqueue": ms(last_cut, first_ret),
+               "tail": ms(first_ret, first_read), "between": ms(first_read, last_read), "post": ms(last_read, t1),
+               "total": ms(self.t0, t1), "passes": [e[2] for e in enters], "n_cuts": len(cuts),
+               "cut_read": round(sum(span(c, "read_issued", "read_done") for c in cuts) / 1e6, 4),
+               "cut_kernel": round(sum(span(c, "kernel_start", "kernel_end") for c in cuts) / 1e6, 4),
+               "cut_host": round(sum(span(c, "read_done", "write_done") - span(c, "kernel_start", "kernel_end")
+                                     for c in cuts) / 1e6, 4),
+               "records": [[int(v) if j < 2 or j == F["pairs"] else (round((int(v) - self.t0) / 1e3, 1) if v else 0)
+                            for j, v in enumerate(c)] for c in cuts]}
+        return out
+
+
 class Run:
     def __init__(self, a, m, be, prompts):
         from models.demos.blackhole.nc95.tt.sampling import SamplingParams
@@ -152,6 +240,7 @@ class Run:
         self.t0 = time.time()
         self.c = counters(m, be)
         self.n_last = 0
+        self.clock = StepClock(m, be) if getattr(a, "cut_trace", False) else None
 
     def _load(self, what):
         self.loads.append({"t_s": round(time.time() - self.t0, 2), "what": what, "load": load_avg()})
@@ -228,8 +317,11 @@ class Run:
             s = self.lanes[l]
             req[l] = (s["gen"][-1], s["drafts"], s["P"] + len(s["gen"]) - 1, s["params"])
         ts = time.time()
+        if self.clock is not None:
+            self.clock.begin()
         res = self.be.spec_step(req)
         ms = 1e3 * (time.time() - ts)
+        split = self.clock.end() if self.clock is not None else None
         em = {}
         for l, (e, nd) in res.items():
             s = self.lanes[l]
@@ -244,6 +336,8 @@ class Run:
                "ids": [self.lanes[l]["id"] for l in act], "pos": [req[l][2] for l in act],
                "ms": round(ms, 3), "emitted": [em[l] for l in act], "after_chunk": self.since_chunk,
                "loading": self.loading is not None, "d": delta(self.c, c)}
+        if split is not None:
+            rec["split"] = split
         self.c = c
         self.steps.append(rec)
         if self.since_arrival is not None:
@@ -323,6 +417,9 @@ def summarize(run: Run) -> dict:
                     "cpu_pairs_per_step": round(sum(s["d"].get("cpu_pairs", 0) for s in ss) / len(ss), 2),
                     "cpu_ms_per_step": round(sum(s["d"].get("cpu_ms", 0) for s in ss) / len(ss), 3),
                     "read_ms_per_step": round(sum(s["d"].get("read_ms", 0) for s in ss) / len(ss), 3)}
+        sp = [s["split"] for s in ss if s.get("split")]
+        if sp:  # --cut-trace: the step's split, medians (ms)
+            per_n[k]["split_median"] = {f: round(statistics.median(x[f] for x in sp), 3) for f in SPLIT_FIELDS}
     # hits per step for steps 1..AFTER after each prompt's last chunk
     after = {}
     finals = [i for i, c in enumerate(chunks) if c["final"]]
@@ -407,6 +504,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=1225)
     ap.add_argument("--ids", nargs="*", help="a subset of the prompts, in this order")
     ap.add_argument("--prefill-only", action="store_true")
+    ap.add_argument("--cut-trace", action="store_true",
+                    help="per step: the replayer's cut records + the passes' exec / readback times (StepClock)")
     ap.add_argument("--grammar", action=argparse.BooleanOptionalAction, default=True, help="N53's mask table (8 MB)")
     ap.add_argument("--fit-check", action=argparse.BooleanOptionalAction, default=True,
                     help="the server's resident-table check at open (require_resident_prefill_fit)")

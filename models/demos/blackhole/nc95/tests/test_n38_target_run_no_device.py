@@ -367,3 +367,110 @@ def test_target_client_staggers_streams_against_a_fake_server(tmp_path):
     ps = r["summary"]["per_stream"]
     assert all(ps[k]["tokens"] == 6 and ps[k]["finish"] == "length" and ps[k]["ttft_s"] > 0 for k in ps)
     assert all("max_gap_while_loading_ms" in ps[k] and ps[k]["decode_tok_s"] > 0 for k in ps)
+
+
+class _Ctl:
+    def __init__(self):
+        self.reads = 0
+
+    def read(self):
+        self.reads += 1
+        _spin_us(300)  # the device's tail + the readback
+        return "rec"
+
+
+class _Dec:
+    """a decoder as the backend steps it: _exec replays the pass (its cuts serviced inside), then ctl.read"""
+
+    def __init__(self, m):
+        self.m, self.ctl, self.execs = m, _Ctl(), 0
+
+    def _exec(self, key, fn):
+        self.execs += 1
+        return fn()
+
+
+def _spin_us(us):
+    import time
+
+    t = time.perf_counter_ns() + int(us * 1e3)
+    while time.perf_counter_ns() < t:
+        pass
+
+
+class _TracedBackend(_Backend):
+    """spec_step through a decoder's _exec / ctl.read, appending the replayer's cut records as segments.py does"""
+
+    def __init__(self, m, lanes, eos_at):
+        super().__init__(m, lanes, eos_at)
+        self.one = [_Dec(m) for _ in range(lanes)]
+        self.multi_n = {n: _Dec(m) for n in range(2, lanes + 1)}
+
+    def _multis(self):
+        return [self.multi_n[n] for n in sorted(self.multi_n)]
+
+    def spec_step(self, steps):
+        import time
+
+        from models.demos.blackhole.nc95.tt import segments as SG
+
+        lanes = sorted(steps)
+        d = self.one[0] if len(lanes) == 1 else self.multi_n[len(lanes)]
+        _spin_us(100)  # host: params, inputs
+
+        def replay():
+            rt = self.m.cache_path.replayer
+            clock = time.perf_counter_ns
+            for layer in (9, 10):  # two cuts: segment, window, read, kernel, write
+                r = [0] * len(SG.CUT_TRACE_FIELDS)
+                r[0], r[1], r[2] = layer, 3 * len(lanes), clock()
+                r[3] = r[4] = clock()
+                _spin_us(200)
+                r[5] = r[6] = clock()
+                _spin_us(50)
+                r[7] = r[8] = r[9] = clock()
+                _spin_us(10)
+                r[10] = r[11] = clock()
+                r[12] = 3
+                if rt.cut_trace is not None:
+                    rt.cut_trace.append(r)
+            _spin_us(20)  # the segments after the last cut enqueued
+
+        d._exec(("step_s", 64), replay)
+        d.ctl.read()
+        out = super().spec_step(steps)
+        _spin_us(40)  # host accept
+        return out
+
+
+def test_cut_trace_splits_each_step_off_the_cards(tmp_path, monkeypatch):
+    """--cut-trace: every step's split (pre / cuts / enqueue / tail / post, the cut sums) adds up to the step and the
+    wrappers leave the decoders' calls as they were"""
+    box = []
+
+    def open_target(a):
+        m = SimpleNamespace(mesh="mesh", cache_path=_Path(), evict_log=[])
+        m.cache_path.replayer.cut_trace = None
+        be = _TracedBackend(m, a.lanes, {})
+        box.append(be)
+        return "mesh", m, be, {"seg": SEG}
+
+    _fake_open(monkeypatch, [], {})
+    monkeypatch.setattr(TR, "open_target", open_target)
+    out = tmp_path / "out.json"
+    rc = TR.main(["--prompts", _prompts(tmp_path, [8, 20]), "--out", str(out), "--lanes", "2", "--max-new", "12",
+                  "--gap-steps", "3", "--cut-trace"])
+    r = json.loads(out.read_text())
+    assert rc == 0 and r["ok"]
+    be = box[0]
+    assert sum(d.execs for d in be.one + be._multis()) == len(r["steps"]) == sum(
+        d.ctl.reads for d in be.one + be._multis())
+    for st in r["steps"]:
+        sp = st["split"]
+        assert sp["n_cuts"] == 2 and len(sp["records"]) == 2 and sp["passes"] == ["step_s"]
+        parts = sum(sp[f] for f in ("pre", "cuts", "enqueue", "tail", "between", "post"))
+        assert abs(parts - sp["total"]) < 0.05 and abs(sp["total"] - st["ms"]) < 0.5, (sp, st["ms"])
+        assert sp["pre"] >= 0.09 and sp["tail"] >= 0.29 and sp["cut_read"] >= 0.39 and sp["cut_kernel"] >= 0.09
+        assert sp["cuts"] >= sp["cut_read"] + sp["cut_kernel"] and sp["enqueue"] >= 0.019
+    s = r["summary"]["per_live"]
+    assert s and all("split_median" in v and v["split_median"]["tail"] >= 0.29 for v in s.values()), s

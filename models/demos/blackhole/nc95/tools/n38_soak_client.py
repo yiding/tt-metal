@@ -175,12 +175,14 @@ PRESS = tuple({"id": f"press_{p}", "prompt": p, "max": 600, "body": {"ignore_eos
 PRESS_WAIT = {"id": "press_d250k_waits", "prompt": "d250k", "max": 40, "after_s": 5}
 FOLLOW = {"id": "press_followup", "prompt": "d120k_a", "max": 800, "expect": "code", "follow": True}
 RELEASE_RE = re.compile(r"(\d\d:\d\d:\d\d)[^\n]*nc95 shared KV pool: idle lane (\d+) released for another stream "
-                        r"\((\d+) rows to the host\) in ([0-9.]+) s during (\w+)")
-# the documents whose idle lanes the pool must take back, in this order (host model:
-# tests/test_n38_press_model_no_device): PRESS_WAIT takes over the first-ended PRESS lane and releases the second; DRAIN
-# goes to that emptied lane and releases PRESS_WAIT's (idle the longest; the later two PRESS replies still run or ended
-# after it). Each entry: the documents it may be.
-RELEASE_ORDER = (("d120k_a", "d120k_b"), ("d250k",))
+                        r"\((\d+) rows to the host\) in ([0-9.]+) s during (\w+)"
+                        r"(?:[^\n;]*; need (\d+) blocks, (\d+) free, idle lanes oldest first \[([\d, ]*)\])?")
+# the pool's release policy (tt/paged_pool._reclaim), checked per release from the line's reason: the lane released
+# is the idle lane used longest ago, and only while the free blocks are short of the need. (Run 4: a fixed order of
+# documents from a host model failed although the server followed this policy: the model had the PRESS documents
+# cold and ignored that a reply gets one decode step per prefill chunk, so which lane is idle longest depends on
+# timing the model does not have.) MIN_RELEASES: the pressure phase must take back at least this many idle lanes.
+MIN_RELEASES = 2
 LINE_T_RE = re.compile(r"12-\d\d (\d\d):(\d\d):(\d\d)")
 # run 4: bsy's request again, alone (after the drain): its greedy tokens must equal those of bsy (which ran while two
 # branches copied out of its lane). Its prefill restores bsy's prompt point (the state at the prompt end: bitwise).
@@ -687,9 +689,15 @@ def copy_events(log_text: str) -> list[dict]:
 
 
 def releases(log_text: str) -> list[dict]:
-    """the pool's idle-lane releases: time (UTC), lane, rows to the host, seconds, phase"""
-    return [{"t": t, "lane": int(l), "rows": int(r), "s": float(sec), "during": ph}
-            for t, l, r, sec, ph in RELEASE_RE.findall(log_text)]
+    """the pool's idle-lane releases: time (UTC), lane, rows to the host, seconds, phase, and the pool's reason when
+    logged (need: blocks needed, free: free blocks before, idle: idle lanes oldest first)"""
+    out = []
+    for t, l, r, sec, ph, need, free, idle in RELEASE_RE.findall(log_text):
+        x = {"t": t, "lane": int(l), "rows": int(r), "s": float(sec), "during": ph}
+        if need:
+            x.update(need=int(need), free=int(free), idle=[int(v) for v in idle.replace(" ", "").split(",") if v])
+        out.append(x)
+    return out
 
 
 def release_doc(rel: list, docs: dict, tol: int = 2) -> list:
@@ -704,12 +712,19 @@ def release_doc(rel: list, docs: dict, tol: int = 2) -> list:
 
 
 def release_rule(rel: list, recs) -> tuple[list, list]:
-    """run 4: the releases, mapped to the pressure / drain documents, follow RELEASE_ORDER (at least those)"""
+    """run 4: at least MIN_RELEASES idle-lane releases, each by the pool's policy (the idle lane used longest ago, and
+    only while free < need); the documents they held (release_doc over the pressure-phase records) are reported"""
     docs = {r["prompt"]: (r["P"], r["max"]) for r in recs if r.get("phase") == "pressure" and r.get("P")}
     got = release_doc(rel, docs)
     f = []
-    if len(got) < len(RELEASE_ORDER) or any(g not in want for g, want in zip(got, RELEASE_ORDER)):
-        f.append(f"idle-lane releases {got} (rows {[x['rows'] for x in rel]}), want the order {list(RELEASE_ORDER)}")
+    if len(rel) < MIN_RELEASES:
+        f.append(f"idle-lane releases {got} (rows {[x['rows'] for x in rel]}): fewer than {MIN_RELEASES}")
+    for x in rel:
+        if "need" not in x:
+            f.append(f"idle-lane release of lane {x['lane']} at {x['t']}: no reason logged (need / free / idle order)")
+        elif not x["idle"] or x["idle"][0] != x["lane"] or x["free"] >= x["need"]:
+            f.append(f"idle-lane release of lane {x['lane']} at {x['t']} breaks the policy: need {x['need']}, free "
+                     f"{x['free']}, idle oldest first {x['idle']}")
     return got, f
 
 

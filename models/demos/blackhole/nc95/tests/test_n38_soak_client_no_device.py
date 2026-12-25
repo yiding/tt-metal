@@ -26,13 +26,13 @@ LIMIT = 262_080
 class Fake:
     def __init__(self, log_path, codes, drift_gb=0.0, live_after=0, chunk_s=0.004, swap=False, cold=False,
                  empty_chat=False, die_after=None, recapture=False, hand_back_errors=0, pause=None, bad_restore=False,
-                 no_press=False, solo_diff=False, cold_branch=False, no_release=False):
+                 no_press=False, solo_diff=False, cold_branch=False, no_release=False, bad_policy=False):
         self.log_path, self.codes, self.drift_gb, self.live_after = log_path, codes, drift_gb, live_after
         self.chunk_s, self.swap, self.cold, self.empty_chat, self.die_after = chunk_s, swap, cold, empty_chat, die_after
         self.recapture, self.hand_back_errors, self.pause, self.bad_restore = recapture, hand_back_errors, pause, \
             bad_restore
         self.no_press, self.solo_diff, self.cold_branch = no_press, solo_diff, cold_branch
-        self.no_release = no_release
+        self.no_release, self.bad_policy = no_release, bad_policy
         self.seen = {}  # first prompt token -> times served (bsy, then bsy_solo)
         self.lock, self.n, self.requests, self.srv = threading.Lock(), 0, 0, None
         open(log_path, "w").close()
@@ -135,8 +135,12 @@ class Fake:
                 if rel is not None and nth < rel[2]:  # (d200k: not its traffic run)
                     rel = None
                 if rel is not None:  # the pool takes back an idle lane for this prompt (run 4's forced releases)
+                    need, free, idle = rel[3:]
+                    if fake.bad_policy:  # a lane that was not idle longest, and with enough free blocks
+                        idle, free = list(reversed(idle)), need
                     fake.log(f"INFO nc95 shared KV pool: idle lane {rel[0]} released for another stream ({rel[1]} rows "
-                             "to the host) in 0.400 s during prefill (copies 0.300 s, verify 0.000 s)")
+                             "to the host) in 0.400 s during prefill (copies 0.300 s, verify 0.000 s); need "
+                             f"{need} blocks, {free} free, idle lanes oldest first {idle}")
                 mode = (fake.codes.get(('mode', b['prompt'][0])) or 'own') if reuse and not chat else 'own' if reuse else 'cold'
                 cps = ", 'copies': {'kv_copy_d2h': [42.0, 0.012], 'kv_rows_h2d': [42.0, 0.007]}" if mode == "copy" else ""
                 fake.log(f"INFO nc95 prefill: lane 0 slot 0, {P} tokens, spec (greedy), seed 1, 0.1 s, prefix "
@@ -201,9 +205,9 @@ def prompts(tmp_path):
             codes[("reuse", 1000 + i)] = True
             codes[("mode", 1000 + i)] = "host"
         if pid == "d250k":  # PRESS_WAIT releases d120k_b's lane (prompt + its 600-token reply)
-            codes[("release_on", 1000 + i)] = (1, 3400 + 600, 1)
+            codes[("release_on", 1000 + i)] = (1, 3400 + 600, 1, 122, 25, [1, 0])
         if pid == "d200k":  # the drain releases d250k's (prompt + 40)
-            codes[("release_on", 1000 + i)] = (0, 249_004 + 40, 2)
+            codes[("release_on", 1000 + i)] = (0, 249_004 + 40, 2, 98, 25, [0, 2])
         if pid == "bsy":
             codes[("busy", 1000 + i)] = True
         if pid.startswith(("brs_b", "bsy_b")):  # run 3/4 branches: one own (brs) / copy then host
@@ -414,8 +418,29 @@ def test_a_cold_busy_branch_and_a_different_solo_reply_fail(tmp_path, prompts, m
 
 
 def test_no_forced_release_fails(tmp_path, prompts, monkeypatch):
-    """run 4: the press / drain releases must happen in the planned order (tests/test_n38_press_model_no_device)"""
+    """run 4: the pressure phase must take back idle lanes (at least MIN_RELEASES)"""
     rc, d, _ = _run(tmp_path, prompts, monkeypatch, no_release=True)
     assert rc == 1
-    assert any(f.startswith("idle-lane releases [] (rows []), want the order") for f in d["verdict"]["fails"]), \
+    assert any(f.startswith("idle-lane releases [] (rows []): fewer than 2") for f in d["verdict"]["fails"]), \
         d["verdict"]["fails"]
+
+
+def test_a_release_against_the_pool_policy_fails(tmp_path, prompts, monkeypatch):
+    """each release must be the idle lane used longest ago, while free < need (the line's logged reason)"""
+    rc, d, _ = _run(tmp_path, prompts, monkeypatch, bad_policy=True)
+    assert rc == 1
+    bad = [f for f in d["verdict"]["fails"] if "breaks the policy" in f]
+    assert len(bad) == 2, d["verdict"]["fails"]
+
+
+def test_releases_parse_the_reason_and_old_lines():
+    new = ("12-25 16:05:48 [x] nc95 shared KV pool: idle lane 2 released for another stream (123111 rows to the host) "
+           "in 0.045 s during prefill (copies 0.045 s, verify 0.000 s); need 98 blocks, 25 free, idle lanes oldest "
+           "first [2, 1, 3]\n")
+    old = ("12-25 16:05:15 [x] nc95 shared KV pool: idle lane 3 released for another stream (123161 rows to the host) "
+           "in 0.036 s during prefill (copies 0.036 s, verify 0.000 s)\n")
+    got = SC.releases(old + new)
+    assert got[0] == {"t": "16:05:15", "lane": 3, "rows": 123161, "s": 0.036, "during": "prefill"}
+    assert got[1]["need"] == 98 and got[1]["free"] == 25 and got[1]["idle"] == [2, 1, 3] and got[1]["lane"] == 2
+    _, f = SC.release_rule(got, [])
+    assert len(f) == 1 and "no reason logged" in f[0]

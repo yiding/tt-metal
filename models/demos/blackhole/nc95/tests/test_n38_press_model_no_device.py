@@ -18,7 +18,13 @@ PooledOps of test_n54_idle_lanes (a lane's device rows are poisoned when the poo
 SCALE (blocks of 2048 / SCALE rows, the 524,288-row pool, prompt lengths of the soak's prompts file); vLLM admits a
 waiting request when the running requests' tokens plus its prompt fit its account (pool less 2,558 rows per stream).
 Replies end in admission order (equal max_tokens with ignore_eos). Lanes are not packed here (the cards swap lanes to
-keep them packed), so the checks name documents, not lane numbers: the soak client's rule does the same.
+keep them packed), so the checks name documents, not lane numbers.
+
+Run 4 on the cards released d120k_b, then d120k_c + d100k (one prefill), then d250k, not the order this plan predicts:
+the server followed its policy (the idle lane used longest ago, only while free < need), but this model has no time:
+on the cards a reply gets one decode step per 8192-row prefill chunk, so d120k_c's and d100k's 600-token replies ran
+through d250k's 31-chunk cold load and ended just before it. The soak client therefore checks the policy per release
+(from the reason the release line logs), not an order of documents; test_run4_replay replays the cards' event order.
 """
 
 from models.demos.blackhole.nc95.tests.test_n54_idle_lanes_no_device import PooledOps
@@ -45,9 +51,15 @@ class Model:
         self.log = []  # (event, doc, lane, mode)
         self.owner = {}  # lane -> the document its history holds
 
-    def start(self, doc, prompt=None):
+    def start(self, doc, prompt=None, on=None):
+        """on: the document whose idle lane the prompt takes (the cards' packing swaps decide which idle history sits
+        on the lowest free lane; this model does not pack)"""
         prompt = prompt or self.docs[doc]
-        lane = choose_lane(self.cache, prompt, self.free, True, prefer_empty=True)
+        if on is not None:
+            lane = next(l for l, d in self.owner.items() if d == on)
+            assert lane in self.free and choose_lane(self.cache, prompt, [lane], True, prefer_empty=True) == lane
+        else:
+            lane = choose_lane(self.cache, prompt, self.free, True, prefer_empty=True)
         self.free.remove(lane)
         if lane in self.ops.pool.lanes:
             self.ops.pool.set_busy(lane)
@@ -130,7 +142,7 @@ def test_run4_press_plan_forces_idle_releases_in_the_expected_order():
     assert rel[0] in press[:2] and lanes[SC.PRESS_WAIT["prompt"]] in (lanes[press[0]], lanes[press[1]]), (rel, starts)
     assert lanes[SC.DRAIN["prompt"]] == lanes[rel[0]], (rel, starts)
     assert rel[:2] == [rel[0], SC.PRESS_WAIT["prompt"]], rel
-    assert all(g in want for g, want in zip(rel, SC.RELEASE_ORDER)) and len(rel) >= len(SC.RELEASE_ORDER)
+    assert len(rel) >= SC.MIN_RELEASES
     assert rel[2:] == [press[2]], rel  # (the follow-up itself takes back the next idle lane: reported, not a rule)
     # (the client maps a release's rows to its document: at this scale the 120k documents are a few rows apart, so the
     # mapping is checked at real sizes below)
@@ -163,3 +175,33 @@ def test_release_rows_name_the_documents_at_real_sizes():
     for d, r in cands:
         assert SC.release_doc([{"rows": r}], docs) == [d], (d, r)
     assert SC.release_doc([{"rows": 5}], docs) == [None]
+
+
+def test_run4_replay_releases_as_the_cards_did():
+    """run 4's order of events on the cards (client end times): the four PRESS documents from the host; d120k_b ends,
+    then d120k_a; d250k (cold) is admitted on a's lane (as on the cards) and takes back the other idle lane (b's); d120k_c, d100k, d250k end
+    in that order (c's and d100k's replies ran through d250k's chunked load); the drain d200k (host) takes back c's and
+    d100k's lanes (oldest first, the second because the first was not enough); the follow-up on d120k_b (host) takes
+    back d250k's lane. Same documents, same order as the cards' release lines."""
+    m = Model()
+    _traffic(m)
+    for doc in ("d120k_b", "d120k_a", "d120k_c", "d100k"):
+        m.start(doc)
+    reply = max(1, SC.PRESS[0]["max"] // SCALE)
+    m.finish("d120k_b", reply)
+    m.finish("d120k_a", reply)
+    assert m.account_ok("d250k")
+    m.start("d250k", on="d120k_a")  # (the cards: a's history on the lowest free lane after packing; d250k has no
+    # cached start, so any free lane ties)
+    m.finish("d120k_c", reply)
+    m.finish("d100k", reply)
+    m.finish("d250k", 1)
+    m.start("d200k")
+    m.finish("d200k", 1)
+    m.start("follow", m.docs["d120k_b"])
+    rel = [doc for e, doc, _, _ in m.log if e == "release"]
+    assert rel == ["d120k_b", "d120k_c", "d100k", "d250k"], m.log
+    modes = {doc: mode for e, doc, _, mode in m.log if e == "start"}
+    assert modes["d250k"] == "cold" and modes["d200k"] == "host" and modes["follow"] == "host", modes
+    assert m.ops.pool.stats["dry"] == 0 and m.ops.pool.stats["sync_spill"] == 0
+    m.ops.pool.check()

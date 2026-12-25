@@ -24,6 +24,9 @@ def main():
     ap.add_argument("--heads", type=int, default=12)
     ap.add_argument("--keys", type=int, default=256)
     ap.add_argument("--skip", nargs="*", default=[])
+    ap.add_argument("--widths", type=int, nargs="*", default=[256, 256, 128],
+                    help="kv_write pair widths per lane (N54 S3b: 256 256 128 256 256 = 36 column tiles, the DSA lane's "
+                         "count, so 4 lanes run as two programs)")
     ap.add_argument("--out")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -104,7 +107,7 @@ def main():
             res["gdp_step"].append(r)
             print("gdp_step", r, flush=True)
 
-        widths = (256, 256, 128)
+        widths = tuple(a.widths)
         for R_ in a.rows if "kv_write" not in a.skip else []:
             pos = [29, 100 + R_][:B] + [7] * max(0, B - 2)
             xs = [rnd(1, 1, B * R_, w) for w in widths]

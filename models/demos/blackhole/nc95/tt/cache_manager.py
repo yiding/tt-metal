@@ -289,11 +289,23 @@ class _Plan:
     written: Any = None
 
 
+def _miss_array(cached) -> np.ndarray:
+    """bool [512]: True for an expert not in ``cached`` (the miss mask's lookup table)."""
+    miss = np.ones(EC.ROUTED_EXPERTS, dtype=bool)
+    if cached:
+        miss[np.fromiter(cached, dtype=np.int64)] = False
+    return miss
+
+
 class CacheManager:
     """The dynamic expert cache of the built cached layers (see the module docstring). ``path``: the ``CachePath``
     (its table tensor, policy and layers)."""
 
     tail_cq: int | None = None  # the pass tail's staging-write queue (the replayer's read queue with 2 CQs)
+    # cut host work (CachePath.set_cut_host): the routed counts ``used`` only for a forced-warm dump (count_routed) or
+    # the old order; ``misses`` from a bool array per layer (updated with the masks) or the old set lookup
+    count_used: bool = True
+    mask_arrays: bool = False
     _copied = None  # the queue-0 event after the last slot copy out of the staging positions (the tail write waits)
 
     def __init__(self, path, images: Images, cpu=None) -> None:
@@ -316,6 +328,7 @@ class CacheManager:
         self._table_host = self._table_twin()
         self._write_table()
         self._masks = {o: frozenset(self.policy.cached(o)) for o in self.policy.order}
+        self._miss = {o: _miss_array(self._masks[o]) for o in self.policy.order}
         for o in self.layers:
             self._set_mask(o)
         self._last_layer = max(self.layers) if self.layers else None
@@ -372,7 +385,11 @@ class CacheManager:
         return s["w1"], s["w2"]
 
     def misses(self, ordinal: int, ids: np.ndarray) -> np.ndarray:
-        """bool mask of ``ids`` (global, any shape) not cached in this pass's contents (the host's masks)."""
+        """bool mask of ``ids`` (global, any shape) not cached in this pass's contents (the host's masks). With
+        ``mask_arrays``: one gather from the layer's miss array (``_set_mask`` keeps it equal to the mask); else the old
+        per-id set lookup. Same values."""
+        if self.mask_arrays:
+            return self._miss[ordinal][ids]
         cached = self._masks[ordinal]
         return np.fromiter((int(e) not in cached for e in np.asarray(ids).reshape(-1)), dtype=bool).reshape(np.shape(ids))
 
@@ -383,7 +400,8 @@ class CacheManager:
         if layer not in self.slots:
             return
         ids = np.asarray(ids)
-        np.add.at(self.used[layer], ids.reshape(-1).astype(np.int64), 1)
+        if self.count_used:
+            np.add.at(self.used[layer], ids.reshape(-1).astype(np.int64), 1)
         self.policy.observe(layer, ids)
         if self.config.assert_mode:
             self._pass_rows[layer] = ids.reshape(-1).astype(np.int64)
@@ -542,6 +560,7 @@ class CacheManager:
         if cached is None:
             cached = self.policy.cached(layer)
         self._masks[layer] = frozenset(cached)
+        self._miss[layer] = _miss_array(self._masks[layer])
         if self.cpu is not None:
             self.cpu.set_layer_mask(layer, cached)
 

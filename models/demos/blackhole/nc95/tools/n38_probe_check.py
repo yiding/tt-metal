@@ -104,8 +104,8 @@ def main():
         out["cqs"] = getattr(mesh, "nc95_cqs", 1)
         out["dram_open"] = R.dram_view(mesh)
         cp = m.cache_path
-        if a.dump_warm and cp is not None and cp.manager is None:
-            cp.count_routed()  # the probe: count the routed experts for the dump
+        if a.dump_warm and cp is not None:
+            cp.count_routed()  # count the routed experts for the dump (the manager counts only when asked since D43)
         st = m.new_state(mtp=True)
         lane_states = {}
         if a.lanes > 1 and not any(c.startswith("lanes") for c in a.checks):

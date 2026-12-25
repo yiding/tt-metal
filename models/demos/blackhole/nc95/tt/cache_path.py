@@ -33,6 +33,11 @@ Modes:
   (deferred behind the pass's last segment). The misses are summed on the CPU (S4: nc95/cpu over the banked host
   images, one call per cut for both cards; the replayer wakes its workers as a cut's segment is enqueued);
   NC95_EXPERT_CACHE_NO_CPU=1 drops them instead (mechanics checks).
+
+The cut's host work (q38fn D43 / D13 / W32 ports, NC95_EXPERT_CACHE_CUT_HOST, every part on by default; bitwise the
+old order): the observation and routed_done deferred behind the next segment's enqueue; the routed counts only for a
+forced-warm dump; misses from a bool array per layer; host_lat's host image rewritten in place (StagedLat) and written
+non-blocking; the stale image written once while the CPU workers compute (warm write).
 """
 
 from __future__ import annotations
@@ -78,6 +83,104 @@ def gathered_form(tp: int, T: int) -> bool:
     return bool(rows_form(tp, T) and line_gather.XIDX and line_gather.admit(T, tp))
 
 
+CUT_HOST_ENV = "NC95_EXPERT_CACHE_CUT_HOST"
+# The cut's host work (q38fn D43 / D13 / W32 ports), each part a switch for the A/B (results bitwise either way):
+#   defer   the manager's observe + routed_done (and the pass tail) run after the next segment's enqueue (D43 A)
+#   used    the routed counts (np.add.at) only while a forced-warm dump is asked for (count_routed)
+#   mask    misses from a bool array per layer (one numpy gather), not a set lookup per id
+#   image   host_lat's host image rewritten in place (StagedLat; W32 / D13), the CPU sum into a persistent out
+#   nbwrite the host_lat write non-blocking (no queue finish: the device runs on into the resume segment)
+#   warm    the stale image written once while the CPU workers compute (D13 warm write; idle caller up to 10 rows)
+CUT_HOST_PARTS = ("defer", "used", "mask", "image", "nbwrite", "warm")
+
+
+def cut_host_from_env(env=None) -> frozenset:
+    """``NC95_EXPERT_CACHE_CUT_HOST``: ``new`` / ``1`` / unset = every part, ``old`` / ``0`` = none (the S4 order),
+    or a comma list of parts."""
+    import os
+
+    value = (os.environ if env is None else env).get(CUT_HOST_ENV, "").strip().lower()
+    if value in ("", "1", "new", "on"):
+        return frozenset(CUT_HOST_PARTS)
+    if value in ("0", "old", "off"):
+        return frozenset()
+    parts = frozenset(p.strip() for p in value.split(",") if p.strip())
+    bad = parts - set(CUT_HOST_PARTS)
+    if bad:
+        raise ValueError(f"{CUT_HOST_ENV}: unknown parts {sorted(bad)} (parts: {', '.join(CUT_HOST_PARTS)}; or new / old)")
+    return parts
+
+
+def _shards(host):
+    """[(coordinate, uint8 torch view of that shard's storage)] of a host (mesh) tensor: writable, no copy."""
+    import warnings
+
+    shape = host.host_buffer().shape()
+    dims = [shape[i] for i in range(shape.dims())]
+    if len(dims) == 1:
+        dims = [1] + dims
+    out = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        for r in range(dims[0]):
+            for c in range(dims[1]):
+                raw = torch.from_dlpack(host.host_buffer().get_shard(ttnn.MeshCoordinate(r, c)))
+                out.append(((r, c), raw.view(torch.uint8).reshape(-1)))
+    return out
+
+
+class StagedLat:
+    """host_lat's persistent host image for one row count (q38fn W32 / D13 staged image): the cut's miss sum is copied
+    straight into the image's storage (part 0; rows form: row-major [T, L]; else the fp32 TILE faces of part 0's tile
+    row) instead of a torch.zeros + ttnn.from_torch per cut. ``build(t)`` makes a host image of ``t`` [tp, 1, T, L] in
+    host_lat's spec (``_Rows``: ttnn.from_torch with its layout and mapper), so the views are found on whatever shards
+    the mapper gives (sharded: card 0's; gathered, replicated: every card's part 0).
+
+    Checked at construction (the open): the in-place image of a pattern (part 0 = 1..T*L) and of zeros must equal
+    ``build``'s byte for byte on every shard, or ``ok`` is False and the cut keeps the per-cut image (same bytes).
+
+    Reuse: the image is rewritten for the next cut of the same row count. A blocking write has finished its transfer
+    when it returns; a non-blocking one of these few KB (never pinned host memory: that is the > 32 MB path) has copied
+    the bytes into the command queue before it returns, so a rewrite never races a transfer."""
+
+    def __init__(self, build, tp: int, T: int, latent: int, rows: bool):
+        self.T, self.latent, self.rows = T, latent, rows
+        self.LT = latent // 32
+        self.image = build(torch.zeros(tp, 1, T, latent))
+        self._dst = []
+        self.ok = False
+        if not rows and T > 16:  # one face row only (the cached call's T <= 16)
+            return
+        pattern = torch.zeros(tp, 1, T, latent)
+        pattern[0, 0] = torch.arange(1, T * latent + 1, dtype=torch.float32).reshape(T, latent)
+        ref = build(pattern)
+        mine = dict(_shards(self.image))
+        for coord, raw in _shards(ref):
+            if bool(raw.view(torch.float32).ne(0).any()):
+                f = mine[coord].view(torch.float32)
+                if rows:
+                    self._dst.append(f[: T * latent].view(T, latent))
+                else:
+                    self._dst.append(f[: self.LT * 1024].view(self.LT, 4, 16, 16)[:, :2, :T, :])
+        if not self._dst:
+            return
+        self.write(pattern[0, 0].contiguous())
+        same = all(torch.equal(a, b) for (_, a), (_, b) in zip(_shards(self.image), _shards(ref)))
+        self.write(torch.zeros(T, latent))
+        zero = all(not bool(a.any()) for _, a in _shards(self.image))
+        self.ok = same and zero
+
+    def write(self, routed: torch.Tensor) -> None:
+        """routed fp32 [T, L] (contiguous) into part 0 of the image, in place."""
+        if self.rows:
+            for d in self._dst:
+                d.copy_(routed)
+        else:
+            src = routed.view(self.T, self.LT, 2, 16).permute(1, 2, 0, 3)
+            for d in self._dst:
+                d.copy_(src)
+
+
 def mesh_cqs(mesh) -> int:
     """Command queues the mesh was opened with (runtime.open_mesh records it)."""
     return int(getattr(mesh, "nc95_cqs", 1))
@@ -107,6 +210,8 @@ class _Rows:
         self.host_lat = ttnn.from_torch(torch.zeros(tp, 1, T, latent), dtype=ttnn.float32, layout=self.layout,
                                         device=mesh, mesh_mapper=self.mapper, memory_config=DRAM)
         self.zero_image = self.image(None)
+        self.out = torch.empty(T, latent)  # the CPU sum's persistent output (copied into the image at once)
+        self.staged = StagedLat(self._build, tp, T, latent, self.rows)
         self._host = None  # staged host copy of record_local
         self._view = None
 
@@ -116,6 +221,9 @@ class _Rows:
         img = torch.zeros(self.tp, 1, self.T, self.latent)
         if routed is not None:
             img[0, 0] = routed
+        return self._build(img)
+
+    def _build(self, img):
         return ttnn.from_torch(img, dtype=ttnn.float32, layout=self.layout, mesh_mapper=self.mapper)
 
     def read(self, cq_id: int) -> torch.Tensor:
@@ -196,6 +304,12 @@ class CachePath:
         self.cpu = None
         self.cpu_calls = self.cpu_pairs = 0
         self.cpu_ns = 0
+        # the cut's host parts (ns; ``cut_parts``): pre (unpack, observe, misses), kernel (= cpu_ns), post (routed_done
+        # or its deferral), image, write; ``staged_fallback``: row counts whose StagedLat check failed (per-cut image)
+        self.part_ns = dict.fromkeys(("pre", "kernel", "post", "image", "write"), 0)
+        self.part_cuts = 0
+        self.staged_fallback = sorted(T for T, b in self.rows.items() if not b.staged.ok)
+        self._counting = False
         if not config.probe:
             from models.demos.blackhole.nc95.tt import cache_manager as CM
 
@@ -207,11 +321,28 @@ class CachePath:
             self.manager = CM.CacheManager(self, images, cpu=self.cpu)
             self.manager.tail_cq = 1 if cqs > 1 else None
             self.replayer.pass_hooks.append(self._replay_boundary)
+        self.set_cut_host(cut_host_from_env())
+
+    def set_cut_host(self, parts) -> None:
+        """The cut's host-work parts (``CUT_HOST_PARTS``; tools switch them between arms of one open)."""
+        parts = frozenset(parts)
+        bad = parts - set(CUT_HOST_PARTS)
+        if bad:
+            raise ValueError(f"cut host parts {sorted(bad)} unknown")
+        self.cut_host = parts
+        if self.manager is not None:
+            self.manager.count_used = self._counting or "used" not in parts
+            self.manager.mask_arrays = "mask" in parts
 
     def count_routed(self) -> None:
-        """Probe (tools, S3 job 1): count the routed experts of every serviced cut (outside suspend()), so a probe run
-        dumps the forced warm rank (``forced_ranks``) the way the manager does: a K-slot frozen rerun from it has no
-        misses while ``forced_fit`` <= K. No device work; the probe's bits are unchanged."""
+        """Count the routed experts of every serviced cut (outside suspend()) for a forced warm dump (``forced_ranks``):
+        a K-slot frozen rerun from it has no misses while ``forced_fit`` <= K. Probe (S3 job 1): the path counts them;
+        the cache: the manager's counts (off by default since the cut host work). No device work; the bits are
+        unchanged."""
+        self._counting = True
+        if self.manager is not None:
+            self.manager.count_used = True
+            return
         self.used = {o: np.zeros(EC.ROUTED_EXPERTS, dtype=np.int64) for o in self.policy.order}
 
     def forced_ranks(self) -> dict:
@@ -324,26 +455,51 @@ class CachePath:
 
         mgr = self.manager
         if mgr is not None:
+            clock = time.perf_counter_ns
+            t0 = clock()
+            parts, layer, observing = self.cut_host, cut.layer, self.observing
+            defer = observing and "defer" in parts
             ids_t, ws, lat = moe_route.unpack_record(words, cut.rows, self.k, self.latent)
-            ids = ids_t.numpy()
-            if self.observing:
-                mgr.observe(cut.layer, ids)
-            miss = mgr.misses(cut.layer, ids)
-            pairs = int(miss.sum())
+            ids = ids_t.numpy()  # a copy (int64): a deferred observe does not read the record view
+            if observing and not defer:
+                mgr.observe(layer, ids)
+            miss = mgr.misses(layer, ids)
+            pairs = int(np.count_nonzero(miss))
             routed = None
+            t1 = t2 = clock()
             if pairs and self.cpu is None:
                 mgr.dropped_misses += pairs  # NC95_EXPERT_CACHE_NO_CPU=1 (mechanics checks)
             elif pairs:
                 # S4: one call for both cards' misses (global ids; the slot weights and lat as the device read them)
-                started = time.perf_counter_ns()
-                routed = self.cpu.routed(cut.layer, lat, ids_t, ws, miss=torch.from_numpy(miss))
-                self.cpu_ns += time.perf_counter_ns() - started
+                kw = {}
+                if "image" in parts:
+                    b = self.buffers(cut.rows)
+                    kw["out"] = b.out
+                    if "warm" in parts and b.staged.ok:
+                        kw["during"] = self._warm_write(b, replayer.cq_id, "nbwrite" not in parts)
+                t1 = clock()
+                routed = self.cpu.routed(layer, lat, ids_t, ws, miss=torch.from_numpy(miss), **kw)
+                t2 = clock()
+                self.cpu_ns += t2 - t1
                 self.cpu_calls += 1
                 self.cpu_pairs += pairs
-            if self.observing:
-                mgr.routed_done(cut.layer)
-                if cut.layer == self._last:
+            if observing:
+                if defer:  # D43 A: nothing on the device waits for the observation; under the next segment
+                    def bookkeeping(mgr=mgr, layer=layer, ids=ids):
+                        mgr.observe(layer, ids)
+                        mgr.routed_done(layer)
+
+                    replayer.defer(bookkeeping)
+                else:
+                    mgr.routed_done(layer)
+                if layer == self._last:
                     replayer.defer(mgr.pass_tail)
+            t3 = clock()
+            p = self.part_ns
+            p["pre"] += t1 - t0
+            p["kernel"] += t2 - t1
+            p["post"] += t3 - t2
+            self.part_cuts += 1
             return routed
         if self.used is not None and self.observing:  # probe + count_routed (S3 job 1: the forced warm dump)
             ids, _, _ = moe_route.unpack_record(words, cut.rows, self.k, self.latent)
@@ -356,15 +512,51 @@ class CachePath:
                 raise AssertionError(f"expert cache probe: {misses} misses at layer {cut.layer} (identity table)")
         return None
 
+    @staticmethod
+    def _warm_write(b, cq_id: int, blocking: bool):
+        """D13 warm write: host_lat written once from the staged image's previous contents while the CPU workers
+        compute (the caller idles up to 10 rows: N37 DEFAULT_CALLER_IDLE_ROWS); the real write follows on the same
+        queue before the resume segment, so the device only ever adds the new sum. Warms this thread's write path."""
+        image, target = b.staged.image, b.host_lat
+        return lambda: ttnn.copy_host_to_device_tensor(image, target, cq_id=cq_id, blocking=blocking)
+
     def write(self, cut, routed, cq_id: int) -> None:
+        clock = time.perf_counter_ns
+        t0 = clock()
         b = self.buffers(cut.rows)
-        img = b.zero_image if routed is None else b.image(routed)
-        ttnn.copy_host_to_device_tensor(img, b.host_lat, cq_id=cq_id)
+        parts = self.cut_host
+        if routed is None:
+            img = b.zero_image
+        elif "image" in parts and b.staged.ok:
+            b.staged.write(routed)
+            img = b.staged.image
+        else:
+            img = b.image(routed)
+        t1 = clock()
+        ttnn.copy_host_to_device_tensor(img, b.host_lat, cq_id=cq_id, blocking="nbwrite" not in parts)
+        t2 = clock()
+        self.part_ns["image"] += t1 - t0
+        self.part_ns["write"] += t2 - t1
+
+    def cut_parts(self) -> dict:
+        """Mean host microseconds per cut of the manager's cuts: pre, kernel (per cut, misses or not), post, image,
+        write; the replayer's deferred work per cut; cuts."""
+        n = max(1, self.part_cuts)
+        out = {k: round(v / 1e3 / n, 2) for k, v in self.part_ns.items()}
+        out["deferred"] = round(self.replayer.counters.deferred_ns / 1e3 / n, 2)
+        out["cuts"] = self.part_cuts
+        return out
+
+    def reset_parts(self) -> None:
+        self.part_ns = dict.fromkeys(self.part_ns, 0)
+        self.part_cuts = 0
+        self.replayer.counters.deferred_ns = 0
 
     def summary(self) -> dict:
         return {"probe": self.config.probe, "slots": self.config.slots, "cached": list(self.order),
                 "built": sorted(self.layers), "cqs": mesh_cqs(self.mesh), "overlap": self.recorder.overlap,
                 "rows": sorted(self.rows), "bytes_per_card": self.bytes_per_card(), "eager_cuts": self.eager_cuts,
+                "cut_host": sorted(self.cut_host), "cut_parts": self.cut_parts(), "staged_fallback": self.staged_fallback,
                 "replay": self.replayer.counters.snapshot(),
                 "cache": None if self.manager is None else self.manager.summary(),
                 "cpu": None if self.cpu is None else {"threads": self.cpu.threads, "calls": self.cpu_calls,

@@ -212,10 +212,11 @@ class SegmentCounters:
     read_ns: int = 0
     routed_ns: int = 0
     write_ns: int = 0
+    deferred_ns: int = 0  # D43: the cuts' deferred bookkeeping (host time under the next segment)
 
     def reset(self) -> None:
         self.runs = self.segments = self.cuts = 0
-        self.enqueue_ns = self.read_ns = self.routed_ns = self.write_ns = 0
+        self.enqueue_ns = self.read_ns = self.routed_ns = self.write_ns = self.deferred_ns = 0
 
     def snapshot(self) -> dict[str, Any]:
         return {"runs": self.runs, "segments": self.segments, "cuts": self.cuts, "enqueue_ms": self.enqueue_ns / 1e6,
@@ -292,10 +293,12 @@ class SegmentReplayer:
         self._deferred.append(work)
 
     def flush_deferred(self) -> None:
+        started = self.clock_ns()
         while self._deferred:
             work, self._deferred = self._deferred, []
             for item in work:
                 item()
+        self.counters.deferred_ns += self.clock_ns() - started
 
     def pass_tail(self) -> None:
         """A pass's last device work is enqueued and its final readback comes next: the tail hooks run."""

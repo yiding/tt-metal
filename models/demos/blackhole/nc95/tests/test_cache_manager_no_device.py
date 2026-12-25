@@ -130,6 +130,7 @@ def _fake_cache(log, *, stage, tail_cq, mode="lru", layers=(3, 7), slots=8, stag
     cache._parts_ms = dict.fromkeys(("stage", "write", "copy", "table", "masks", "tail"), 0.0)
     cache._table_np = cache.policy.table()
     cache._masks = {l: frozenset(cache.policy.cached(l)) for l in layers}
+    cache._miss = {l: CM._miss_array(cache._masks[l]) for l in layers}
     cache.stager = _FakeStager(log, tp, staged)
     cache.cpu = _FakeCpu(log)
     cache.slots = {l: {"w1": None, "w2": None} for l in layers}
@@ -466,6 +467,8 @@ def _path_with_manager(monkeypatch, log, last=9):
     path.manager = mgr
     path.cpu, path.cpu_calls, path.cpu_pairs, path.cpu_ns = None, 0, 0, 0
     path.rows = {}
+    path.cut_host, path.part_cuts = frozenset(), 0  # the S4 order unless a test sets parts
+    path.part_ns = dict.fromkeys(("pre", "kernel", "post", "image", "write"), 0)
     monkeypatch.setattr(path, "buffers", lambda T: SimpleNamespace(record="rec"), raising=False)
     return path, mgr
 
@@ -633,3 +636,267 @@ def test_probe_counts_routed_experts_for_the_forced_dump():
     rank = path.forced_ranks()[o]
     assert rank[:3] == [5, 7, 8] and set(rank[:9]) == set(ids.reshape(-1).tolist()) and sorted(rank) == list(range(512))
     assert path.forced_fit()[o] == [8, 1]
+
+
+# ---------------------------------------------------------------- cut host work (q38fn D43 / D13 / W32 ports)
+
+
+def _host_build(layout):
+    """host_lat's image builder for tp = 1 (no mapper): ttnn.from_torch on the host, as _Rows._build."""
+    return lambda img: ttnn.from_torch(img, dtype=ttnn.float32, layout=layout)
+
+
+@pytest.mark.parametrize("T", [1, 3, 8, 9, 12, 16])
+def test_staged_lat_rewrites_the_image_bitwise_like_from_torch(T):
+    """StagedLat (rows form T <= 8: row-major; else fp32 TILE): the in-place image of a sum equals ttnn.from_torch's
+    image of [routed] byte for byte, cut after cut (the padding stays zero); checked at construction (ok)."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    rows = T <= 8
+    build = _host_build(ttnn.ROW_MAJOR_LAYOUT if rows else ttnn.TILE_LAYOUT)
+    st = CP.StagedLat(build, 1, T, 768, rows)
+    assert st.ok
+    g = torch.Generator().manual_seed(T)
+    for _ in range(3):
+        r = torch.randn(T, 768, generator=g) * 3
+        st.write(r)
+        ref = build(r.reshape(1, 1, T, 768))
+        assert all(torch.equal(a, b) for (_, a), (_, b) in zip(CP._shards(st.image), CP._shards(ref)))
+
+
+class _FakeHost:
+    """A two-card host tensor: shards = numpy float32 arrays (dlpack), coordinate (0, c)."""
+
+    def __init__(self, shards):
+        self.shards = shards
+
+    def host_buffer(self):
+        host = self
+
+        class HB:
+            def shape(self):
+                return _Shape([1, len(host.shards)])
+
+            def get_shard(self, coord):
+                return host.shards[coord[1]]
+
+        return HB()
+
+
+class _Shape(list):
+    def dims(self):
+        return len(self)
+
+
+@pytest.mark.parametrize("gathered", [False, True])
+def test_staged_lat_finds_part_zero_on_every_card_that_holds_it(gathered):
+    """Two cards: sharded (card 0 holds part 0, card 1 zeros) or gathered-replicated (every card holds [tp, 1, T, L]
+    with the sum in part 0): the in-place writes go to exactly those shards' part 0."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    T = 3
+
+    def build(img):
+        a = img.numpy().astype(np.float32)
+        return _FakeHost([a.copy() for _ in range(2)] if gathered else [a[d : d + 1].copy() for d in range(2)])
+
+    st = CP.StagedLat(build, 2, T, 768, True)
+    assert st.ok and len(st._dst) == (2 if gathered else 1)
+    r = torch.randn(T, 768)
+    st.write(r)
+    img = torch.zeros(2, 1, T, 768)
+    img[0, 0] = r
+    ref = build(img)
+    assert all(np.array_equal(a, b) for a, b in zip(st.image.shards, ref.shards))
+
+
+def test_staged_lat_refuses_a_layout_it_does_not_model():
+    """A builder whose bytes the views do not reproduce (here: part 0 stored transposed): ok False (the cut keeps the
+    per-cut image)."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    def build(img):
+        return _FakeHost([img[0].transpose(-1, -2).contiguous().numpy().astype(np.float32)])
+
+    assert not CP.StagedLat(build, 1, 3, 768, True).ok
+
+
+def test_cut_host_parts_from_env():
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    assert CP.cut_host_from_env({}) == frozenset(CP.CUT_HOST_PARTS) == CP.cut_host_from_env({CP.CUT_HOST_ENV: "new"})
+    assert CP.cut_host_from_env({CP.CUT_HOST_ENV: "old"}) == frozenset() == CP.cut_host_from_env({CP.CUT_HOST_ENV: "0"})
+    assert CP.cut_host_from_env({CP.CUT_HOST_ENV: "defer, image"}) == {"defer", "image"}
+    with pytest.raises(ValueError, match="unknown"):
+        CP.cut_host_from_env({CP.CUT_HOST_ENV: "defer,fast"})
+
+
+def test_mask_arrays_give_the_set_lookups_misses_as_the_masks_change(fake_events):
+    """mask_arrays: misses from the per-layer bool array equal the set lookup's on every pass while the LRU switches
+    the masks (``_set_mask`` keeps the array equal to the mask)."""
+    layers = (3, 7)
+    data = _traffic(40, layers, 5, seed=5)
+    log = []
+    cache = _fake_cache(log, stage="tail", tail_cq=1)
+    checked = 0
+    for arr in data["ids"]:
+        cache.boundary()
+        for l in layers:
+            cache.mask_arrays = False
+            old = cache.misses(l, arr[l])
+            cache.mask_arrays = True
+            new = cache.misses(l, arr[l])
+            assert new.dtype == bool and np.array_equal(old, new)
+            checked += int(old.sum())
+            cache.observe(l, arr[l])
+            cache.routed_done(l)
+        cache.pass_tail()
+    assert checked > 100 and any(e[0] == "copy" for e in log)
+
+
+def test_used_counts_only_when_asked():
+    """count_used False (the default since the cut host work): observe feeds the policy but not the dump counts;
+    CachePath.count_routed turns them on (the manager's forced dump)."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    cache = _fake_cache([], stage="tail", tail_cq=None)
+    cache.count_used = False
+    cache.observe(3, np.array([[5, 300]]))
+    assert int(cache.used[3].sum()) == 0 and 3 in cache._observed
+    path = CP.CachePath.__new__(CP.CachePath)
+    path.manager, path._counting = cache, False
+    path.set_cut_host(CP.CUT_HOST_PARTS)
+    assert not cache.count_used and cache.mask_arrays
+    path.count_routed()
+    cache.observe(3, np.array([[5, 300]]))
+    assert int(cache.used[3].sum()) == 2
+    path.set_cut_host(CP.CUT_HOST_PARTS)  # an arm switch keeps a dump's counts on
+    assert cache.count_used
+    path._counting = False
+    path.set_cut_host(())  # the old order counts always
+    assert cache.count_used and not cache.mask_arrays
+
+
+class _SumCpu:
+    """A deterministic stand-in for the CPU MoE: sum_j miss * w * (lat + id) per row, into ``out`` when given; runs
+    ``during`` (the warm write) like the idle caller."""
+
+    def __init__(self, log):
+        self.log = log
+
+    def routed(self, layer, lat, ids, ws, miss=None, out=None, during=None):
+        self.log.append(("cpu", layer, ids.numpy().tobytes(), miss.numpy().tobytes()))
+        w = (ws * miss.float()).double()
+        r = (lat.double()[:, :, None] * w[:, None, :]).sum(-1) + (w * ids.double()).sum(-1, keepdim=True)
+        r = r.float()
+        if during is not None:
+            during()
+        if out is None:
+            return r
+        out.copy_(r)
+        return out
+
+
+def _record(ids, ws, lat):
+    from models.demos.blackhole.nc95.tt.fused import moe_route
+
+    T = ids.shape[0]
+    w = torch.zeros(moe_route.record_words(T, 10, 768), dtype=torch.int32)
+    w[: T * 10] = torch.as_tensor(ids, dtype=torch.int32).reshape(-1)
+    w[T * 10 : 2 * T * 10] = ws.reshape(-1).view(torch.int32)
+    w[2 * T * 10 : 2 * T * 10 + T * 384] = lat.reshape(-1).view(torch.int32)
+    return w
+
+
+def _cut_host_run(parts, stage, data, layers, T, monkeypatch):
+    """Replays ``data``'s passes (one segmented trace: a segment, then an expert cut per cached layer) through a
+    CachePath with the manager (_fake_cache), the CPU stand-in and real StagedLat images, cut-host ``parts``. Returns
+    the manager's log without the enqueues, the CPU calls, each write's image bytes, the policy's summary."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+    from models.demos.blackhole.nc95.tt import segments as SG
+
+    log, writes, cpu_log, order = [], [], [], []
+    cache = _fake_cache(log, stage=stage, tail_cq=1, layers=layers)
+    path = CP.CachePath.__new__(CP.CachePath)
+    path.recorder = SG.SegmentRecorder(object())
+    rp = path.replayer = SG.SegmentReplayer(object())
+    rp._enqueue = lambda tid: (log.append(("enq", tid)), order.append(("enq", tid)))
+    path.eager_cuts, path._last, path._eager_open, path.observing = 0, max(layers), False, True
+    path.k, path.latent, path.config = 10, 768, EC.ExpertCacheConfig()
+    path.manager, path.cpu, path._counting = cache, _SumCpu(cpu_log), False
+    path.cpu_calls = path.cpu_pairs = path.cpu_ns = path.part_cuts = 0
+    path.part_ns = dict.fromkeys(("pre", "kernel", "post", "image", "write"), 0)
+    rows = T <= 8
+    build = _host_build(ttnn.ROW_MAJOR_LAYOUT if rows else ttnn.TILE_LAYOUT)
+
+    def image(r):
+        img = torch.zeros(1, 1, T, 768)
+        if r is not None:
+            img[0, 0] = r
+        return build(img)
+
+    b = SimpleNamespace(out=torch.empty(T, 768), staged=CP.StagedLat(build, 1, T, 768, rows), zero_image=image(None),
+                        image=image, host_lat="host_lat")
+    assert b.staged.ok
+    path.rows = {T: b}
+    path.set_cut_host(parts)
+    rp.pass_hooks.append(path._replay_boundary)
+    obs = cache.observe
+    cache.observe = lambda l, ids: (order.append(("observe", l)), obs(l, ids))
+
+    def copy(img, target, cq_id=None, blocking=True):
+        assert target == "host_lat"
+        writes.append(b"".join(bytes(a.numpy()) for _, a in CP._shards(img)))
+
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", copy)
+    g = torch.Generator().manual_seed(1)
+    records = []
+    for arr in data["ids"]:
+        records.append({l: _record(arr[l], torch.rand(T, 10, generator=g),
+                                   torch.randn(T, 768, generator=g).to(torch.bfloat16)) for l in layers})
+    current = {}
+    path.read = lambda cut, cq: current[cut.layer]
+    cuts = [SG.SegmentCut(SG.EXPERT, f"l{l}", layer=l, rows=T, port=path) for l in layers]
+    trace = SimpleNamespace(trace_ids=list(range(len(layers) + 1)), cuts=cuts, label="t", released=False, cq_id=0,
+                            expert_cuts=cuts)
+    for rec in records:
+        current.update(rec)
+        assert rp.run(trace) == len(layers) + 1 and not rp._deferred
+    return [e for e in log if e[0] != "enq"], cpu_log, writes, cache.policy.layer_summary(), order, path
+
+
+@pytest.mark.parametrize("stage", ["tail", "early"])
+@pytest.mark.parametrize("T", [3, 12])
+def test_cut_host_new_order_is_bitwise_the_old(fake_events, monkeypatch, stage, T):
+    """Every cut-host part on vs none (the S4 order): the same CPU calls (ids, miss masks), the same host_lat image
+    bytes per cut (warm writes aside: the new order also writes the stale image while the CPU computes), the same
+    manager decisions (stages, writes, copies, tables, masks) in the same order, the same policy totals. The deferred
+    observation of a cut runs after the next segment's enqueue and before the next cut's read."""
+    layers = (3, 7)
+    data = _traffic(30, layers, T, seed=7)
+    old = _cut_host_run((), stage, data, layers, T, monkeypatch)
+    new = _cut_host_run(("defer", "used", "mask", "image", "nbwrite"), stage, data, layers, T, monkeypatch)
+    assert old[0] == new[0] and old[1] == new[1] and old[2] == new[2] and old[3] == new[3]
+    assert len(old[1]) > 10 and any(e[0] == "copy" for e in old[0])
+    # order: old observes before the cut's CPU sum (no enqueue in between); new after the next segment's enqueue
+    o, n = old[4], new[4]
+    assert o[:3] == [("enq", 0), ("observe", 3), ("enq", 1)] and n[:3] == [("enq", 0), ("enq", 1), ("observe", 3)]
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    warm = _cut_host_run(CP.CUT_HOST_PARTS, stage, data, layers, T, monkeypatch)
+    assert warm[0] == old[0] and warm[1] == old[1] and warm[3] == old[3]
+    # one extra (warm) write per CPU-summed cut; the old writes are the warm run's writes with those taken out
+    assert len(warm[2]) == len(old[2]) + len(old[1]) and _without_warm(warm[2], old[2]) == old[2]
+    parts = warm[5].cut_parts()
+    assert parts["cuts"] == 30 * len(layers) and parts["deferred"] >= 0 and all(v >= 0 for v in parts.values())
+
+
+def _without_warm(writes, old):
+    """the warm run's writes matched in order against the old run's (a warm write in between is skipped)"""
+    out, i = [], 0
+    for want in old:
+        while writes[i] != want:
+            i += 1  # a warm write (the stale image)
+        out.append(writes[i])
+        i += 1
+    return out

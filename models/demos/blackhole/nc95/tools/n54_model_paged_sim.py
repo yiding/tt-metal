@@ -81,7 +81,7 @@ def main():
         for s in PS.dsa_states(m, st):
             for key in ("kvp", "ik"):
                 for d in ttnn.get_device_tensors(s[key]):
-                    x = PS.lane_rows(s, ttnn.to_torch(d))[..., :rows, :].contiguous()
+                    x = PS.lane_rows(s, ttnn.to_torch(d), rows, "logical").contiguous()
                     res.append(x.view(torch.int16))
         return res
 

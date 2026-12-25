@@ -129,7 +129,9 @@ def main():
             for j, s_ in enumerate(dsa_states(m, be.states[l])):
                 for t in dsa_tensors(s_):
                     pool = t is s_.get("kvp") or t is s_.get("ik")  # N54: a paged pool is read as the lane's rows
-                    xs = [(lane_rows(s_, ttnn.to_torch(d_)) if pool else ttnn.to_torch(d_))[..., : min(rows, int(tuple(t.shape)[-2])), :].contiguous()
+                    # a paged pool: exactly rows [0, rows) of the lane, refused past the blocks it holds (lane_rows)
+                    xs = [(lane_rows(s_, ttnn.to_torch(d_), rows, f"replica {tag}") if pool
+                           else ttnn.to_torch(d_)[..., : min(rows, int(tuple(t.shape)[-2])), :]).contiguous()
                           for d_ in ttnn.get_device_tensors(t)]
                     n += 1
                     if len(xs) != a.tp or not all(torch.equal(xs[0].view(torch.uint8) if xs[0].dtype != torch.uint8 else xs[0],
@@ -293,7 +295,7 @@ def main():
                 for d_ in ttnn.get_device_tensors(t):
                     x = ttnn.to_torch(d_)
                     if t is s_.get("kvp") or t is s_.get("ik"):  # N54: a paged pool is read as the lane's rows
-                        x = lane_rows(s_, x)
+                        x = lane_rows(s_, x, rows, "rows_hash")  # (refused past the blocks the lane holds)
                     h.update(x[..., :rows, :].contiguous().view(torch.uint8).numpy().tobytes())
             return h.hexdigest()[:16]
 

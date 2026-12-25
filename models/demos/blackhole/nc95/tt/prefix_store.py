@@ -338,24 +338,51 @@ class RowStaging:
         self.pairs = []
 
 
+def held_rows(s) -> int | None:
+    """N54: the logical rows a paged state's lane holds blocks for (min(lane rows, blocks x bs); 0 for a lane with no
+    stream); None on a flat cache (every row is there)"""
+    pv = s.get("pv") if isinstance(s, dict) else None
+    if pv is None:
+        return None
+    pool = pv.pool
+    return min(int(pv.rows), len(pool.lanes.get(pv.lane, ())) * int(pool.bs))
+
+
+def need_rows(s, rows: int, what: str):
+    """N54: refuse a read of logical rows [0, rows) past the rows the state's lane holds (a clear error, never a
+    shorter compare)"""
+    h = held_rows(s)
+    if h is not None and int(rows) > h:
+        pv = s["pv"]
+        raise ValueError(f"nc95 paged: {what} reads rows [0, {int(rows)}) of lane {pv.lane}, which holds "
+                         f"{len(pv.pool.lanes.get(pv.lane, ()))} blocks of {pv.pool.bs} = rows [0, {h})")
+
+
 def state_runs(s, lo: int, n: int) -> list[tuple[int, int, int]]:
     """N54: logical rows [lo, lo + n) of one DSA state as (logical row, cache row, rows) runs: one run on a flat cache,
-    split at the block ends of the lane's table on a paged pool (tt/paged.PageView)."""
+    split at the block ends of the lane's table on a paged pool (tt/paged.PageView). Rows past the lane's blocks are
+    refused (need_rows)."""
     pv = s.get("pv") if isinstance(s, dict) else None
     if pv is None:
         return [(lo, lo, n)]
+    need_rows(s, int(lo) + int(n), "a row copy")
     return pv.pool.runs(pv.lane, lo, n)
 
 
-def lane_rows(s, x):
+def lane_rows(s, x, rows: int | None = None, what: str = "lane_rows"):
     """N54: a host copy x [..., cache rows, w] of a state's kvp / ik as the lane's logical rows (a paged pool is
-    gathered through the lane's table; a flat cache is returned as is)."""
+    gathered through the lane's table, only the rows the lane holds: held_rows; a flat cache is returned as is).
+    rows: the caller reads rows [0, rows): refused past the held rows (need_rows); the result then has `rows` rows."""
     pv = s.get("pv") if isinstance(s, dict) else None
     if pv is None:
-        return x
+        return x if rows is None else x[..., : int(rows), :]
     import torch
 
-    return x[..., torch.tensor([pv.pool.row(pv.lane, g) for g in range(pv.rows)]), :]
+    h = held_rows(s)
+    if rows is not None:
+        need_rows(s, rows, what)
+        h = int(rows)
+    return x[..., torch.tensor([pv.pool.row(pv.lane, g) for g in range(h)], dtype=torch.long), :]
 
 
 def rows_ok(states, staging) -> bool:
@@ -502,6 +529,10 @@ class Transfers:
                 r = int((xs[0] != xs[c]).reshape(-1, xs[0].shape[-1]).any(-1).nonzero()[0])
                 rec[f"{nm}_first_diff"] = {"state": r // valid, "row": lo + r % valid, "card": c, "vs_card": 0}
             if src is not None:
+                short = [(j, int(src[nm][j][0].shape[-2])) for j in range(ns) if src[nm][j][0].shape[-2] < lo + valid]
+                if short:  # N54: the gathered source holds only the lane's blocks (lane_rows): never compare fewer rows
+                    raise ValueError(f"NC95_PREFIX_VERIFY: {what} chunk rows [{lo}, {lo + valid}) past the source rows "
+                                     f"the lane holds (state, rows): {short}")
                 sb = [c for c, x in enumerate(xs) if not torch.equal(
                     x, torch.cat([src[nm][j][c][..., lo:lo + valid, :] for j in range(ns)], dim=-2))]
                 rec[f"{nm}_source_equal"] = not sb

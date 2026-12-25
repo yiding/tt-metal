@@ -222,6 +222,13 @@ class NC95DeviceBackend:
         self._state_changed(lane)
 
     def prefill(self, lane, prompt, params, spec, logits):
+        """N52: one eager section (tt/residency.section: allocation-neutral or every trace is released)"""
+        from models.demos.blackhole.nc95.tt import residency as RS
+
+        with RS.section(self.m, "prefill"):
+            return self._prefill_section(lane, prompt, params, spec, logits)
+
+    def _prefill_section(self, lane, prompt, params, spec, logits):
         self._state_changed(lane)  # a new sequence on the lane: no decoder's device inputs continue it
         self.stats["prefill"] += 1
         if logits:
@@ -258,6 +265,13 @@ class NC95DeviceBackend:
         return int(d.step([t0], p, params=params)[0])
 
     def release(self, lane, emitted=(), raw=(), verify=None, ahead=False, plain=False, delivered=None):
+        """N52: one eager section (tt/residency.section)"""
+        from models.demos.blackhole.nc95.tt import residency as RS
+
+        with RS.section(self.m, "release"):
+            return self._release_section(lane, emitted, raw, verify, ahead, plain, delivered)
+
+    def _release_section(self, lane, emitted=(), raw=(), verify=None, ahead=False, plain=False, delivered=None):
         """the lane's turn back to the prefix cache (core.hand_back); the state stays for the next prefill. A plain
         request on an MTP server is not continued: its decode steps wrote no drafter rows."""
         if self.cache is None:
@@ -285,7 +299,7 @@ class NC95DeviceBackend:
         from models.demos.blackhole.nc95.tt.serving import close_serving
 
         logger.info("nc95: %s", self.cache_summary())
-        self.m.release_traces()
+        self.m.release_traces(force=True)
         if self.serving is not None:
             close_serving(self.m)
             self.serving = None

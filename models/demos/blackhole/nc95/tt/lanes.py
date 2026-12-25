@@ -34,6 +34,7 @@ import time
 import torch
 import ttnn
 
+from models.demos.blackhole.nc95.tt import residency as RS
 from models.demos.blackhole.nc95.tt.decode import (
     COMMIT_FUSED,
     _commit_fold,
@@ -144,6 +145,7 @@ class _Traced:
             return fn()
         if key in self.traces:
             tid, out = self.traces[key]
+            RS.replayed(self, key)
             ttnn.execute_trace(self.m.mesh, tid, cq_id=0, blocking=False)
             return out
         if DEBUG:
@@ -152,10 +154,11 @@ class _Traced:
         if out is not None:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
         t0 = time.time()
-        tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
-        tout = fn()
-        ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
-        self.traces[key] = (tid, tout)
+        with RS.capturing(self, key):
+            tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
+            tout = fn()
+            ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
+            self.traces[key] = (tid, tout)
         self.capture_s[str(key)] = time.time() - t0
         self.trace_mb[str(key)] = trace_mb(self.m.mesh)
         return _Host(out_host) if out is not None else None
@@ -171,6 +174,13 @@ class _Traced:
         self.warm = False
         self.cur = None
         self._s_ran = False  # N23: the sampled units have run (eagerly) since the last release
+        RS.forget(self)
+
+    def release_key(self, key):
+        """N52 residency: release one key's trace (the region budget's LRU); warm / cur / _s_ran stay"""
+        tid, _ = self.traces.pop(key)
+        ttnn.release_trace(self.m.mesh, tid)
+        RS.forget(self, key)
 
 
 class LaneDecoder(_Traced):
@@ -767,4 +777,4 @@ class LaneDriver:
         return results
 
     def release(self):
-        self.m.release_traces()
+        self.m.release_traces(force=True)

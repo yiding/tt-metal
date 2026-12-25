@@ -21,6 +21,7 @@ import ttnn
 from models.demos.blackhole.nc95 import config as C
 from models.demos.blackhole.nc95.reference.checkpoint import Checkpoint
 from models.demos.blackhole.nc95.tt import dsmm
+from models.demos.blackhole.nc95.tt import residency as RS
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import weights as Wt
 from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, MaskCache, PrefillPos
@@ -371,7 +372,7 @@ class NC95Device:
             st = {"pos": 0, "layers": {bi: L["mixer"].new_state() for bi, L in self.layers.items()}}
             if mtp and self.mtp is not None:
                 st["mtp"] = self.mtp["dsa"].new_state()
-            return st
+            return self._residency_buffers(st)
         pv = self._paged_lane(lane)
         pg = lambda x: (self._pools, self._dsa_slot[id(x)], pv)  # noqa: E731
         st = {"pos": 0, "lane": pv.lane,
@@ -379,6 +380,12 @@ class NC95Device:
                          for bi, L in self.layers.items()}}
         if mtp and self.mtp is not None:
             st["mtp"] = self.mtp["dsa"].new_state(paged=pg(self.mtp["dsa"]))
+        return self._residency_buffers(st)
+
+    def _residency_buffers(self, st):
+        if RS.RESIDENT:  # N52: the prefill's last target hidden lives in one buffer per state (allocated before captures)
+            st["h_last_buf"] = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, self.d.dim]), ttnn.bfloat16,
+                                                              ttnn.TILE_LAYOUT, self.mesh, DRAM)
         return st
 
     def reset_state(self, st):
@@ -494,7 +501,7 @@ class NC95Device:
                 ttnn.deallocate(b)
             rec.update({"upload_addr": emb.w.buffer_address(), "moved": emb.moved, "recaptured": emb.moved})
             if emb.moved:  # every trace captured against the old address must go (all decoders, lanes, buckets)
-                self.release_traces()
+                self.release_traces(force=True)
                 held = [type(d).__name__ for d in self.decoders if getattr(d, "traces", None)]
                 if held:
                     raise RuntimeError(f"nc95: embedding table moved but traces survive release: {held}")
@@ -535,7 +542,7 @@ class NC95Device:
                 finally:
                     emb.upload()
                     if emb.moved:
-                        self.release_traces()
+                        self.release_traces(force=True)
             self._budget_mb = (rb, eb)
         return self._budget_mb
 
@@ -572,7 +579,7 @@ class NC95Device:
         P = len(tokens)
         t0 = g_last = None
         old = st.pop("h_last", None)
-        if old is not None:
+        if old is not None and old is not st.get("h_last_buf"):
             ttnn.deallocate(old)
         for a, f, n, F in plan_continue(P, st["pos"], seg, self.cache_rows()):
             s0, b = a + f, a + f + n  # the pass's tokens s0..b-1 on rows f..f+n-1 (N34: f front rows of history)
@@ -587,6 +594,10 @@ class NC95Device:
                     t0 = int(self.pick_top1(R.card_tensors(self.head_top1(hl, self.vocab_ar))[0])[0])
                 else:  # N23: the first token sampled under `params` (keyed by P; pad rows never reach a draw)
                     t0 = self.sample_first(hl, params, P)
+                if "h_last_buf" in st:  # N52 residency: an exact copy into the state's buffer, the pick freed
+                    ttnn.copy(hl, st["h_last_buf"])
+                    ttnn.deallocate(hl)
+                    hl = st["h_last_buf"]
                 st["h_last"] = hl  # N34: the target hidden of row P-1 (a prompt-end point's drafter-row input)
             if mtp:
                 nxt = tokens[s0 + 1 : b + 1] if b < P else tokens[s0 + 1 : P] + [t0]
@@ -641,8 +652,13 @@ class NC95Device:
             print(f"nc95: prefill segment {seg} rows ({self.prefill_seg_info})", flush=True)
         return self._prefill_seg
 
-    def release_traces(self):
-        """Release every captured decode trace (decoders recapture after their next eager step)."""
+    def release_traces(self, force: bool = False):
+        """Release every captured decode trace (decoders recapture after their next eager step). N52 residency
+        (NC95_TRACE_RESIDENT=1, after open_serving): the policy releases (prefill, bucket change, first runs, lane
+        switches) are skipped; force = a release that must happen (the embedding table moved, a residency check
+        mismatch, close)."""
+        if RS.active(self) and not force:
+            return
         for d in self.decoders:
             d.release()
 

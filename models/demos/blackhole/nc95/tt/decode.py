@@ -27,6 +27,7 @@ import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt import dsa as _dsa
+from models.demos.blackhole.nc95.tt import residency as RS
 from models.demos.blackhole.nc95.tt.dsa import DevPos, ceil32
 from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.nc95.tt.runtime import trace_mb
@@ -304,16 +305,18 @@ class Decoder:
             pair, h = self._run(Sp, kind)
         elif key in self.traces:
             tid, pair = self.traces[key]
+            RS.replayed(self, key)
             ttnn.execute_trace(m.mesh, tid, cq_id=0, blocking=False)
         else:
-            m.release_traces()  # before any eager run (module docstring)
+            m.release_traces()  # before any eager run (module docstring; skipped when resident, N52)
             pair, h = self._run(Sp, kind)  # the real step, eager (compiles the bucket's programs)
             out = self._token(pair, kind, params, pos0)
             t0 = time.time()
-            tid = ttnn.begin_trace_capture(m.mesh, cq_id=0)
-            tpair, _ = self._run(Sp, kind)
-            ttnn.end_trace_capture(m.mesh, tid, cq_id=0)
-            self.traces[key] = (tid, tpair)
+            with RS.capturing(self, key):
+                tid = ttnn.begin_trace_capture(m.mesh, cq_id=0)
+                tpair, _ = self._run(Sp, kind)
+                ttnn.end_trace_capture(m.mesh, tid, cq_id=0)
+                self.traces[key] = (tid, tpair)
             self.capture_s[key] = time.time() - t0
             self.trace_mb[key] = trace_mb(m.mesh)
             return out
@@ -323,6 +326,13 @@ class Decoder:
         for tid, _ in self.traces.values():
             ttnn.release_trace(self.m.mesh, tid)
         self.traces.clear()
+        RS.forget(self)
+
+    def release_key(self, key):
+        """N52 residency: release one key's trace (the region budget's LRU)"""
+        tid, _ = self.traces.pop(key)
+        ttnn.release_trace(self.m.mesh, tid)
+        RS.forget(self, key)
 
 
 def _dsa_states(m, st):
@@ -576,6 +586,7 @@ class SpecDecoder:
         assert key[0] == "commit" or key[1] == self.cur, (key, self.cur)
         if key in self.traces:
             tid, out = self.traces[key]
+            RS.replayed(self, key)
             ttnn.execute_trace(self.m.mesh, tid, cq_id=0, blocking=False)
             return out
         if DEBUG:
@@ -584,10 +595,11 @@ class SpecDecoder:
         if out is not None:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
         t0 = time.time()
-        tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
-        tout = fn()
-        ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
-        self.traces[key] = (tid, tout)
+        with RS.capturing(self, key):
+            tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
+            tout = fn()
+            ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
+            self.traces[key] = (tid, tout)
         self.capture_s[str(key)] = time.time() - t0
         self.trace_mb[str(key)] = trace_mb(self.m.mesh)
         if DEBUG:
@@ -617,6 +629,10 @@ class SpecDecoder:
         if _dsa.RT_WIDTH:  # N52: the chain's run-time bucket reads the verify base (the first step rewrites it)
             self.vin.set(None, P)
         ttnn.copy(g_last, self.Hc)
+        if RS.active(m):  # N52: nothing the prefill made outlives its section (Hc holds the copy)
+            d = [int(m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(m.head_top1(self.Hc, m.vocab_ar))[0]).float())[0])]
+            ttnn.deallocate(g_last)
+            return d + self._chain_from(P, d[0])
         d = [int(m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(m.head_top1(g_last, m.vocab_ar))[0]).float())[0])]
         return d + self._chain_from(P, d[0])
 
@@ -769,6 +785,13 @@ class SpecDecoder:
         self.warm = False
         self.cur = None
         self._s_ran = False  # N23: the sampled units have run (eagerly) since the last release
+        RS.forget(self)
+
+    def release_key(self, key):
+        """N52 residency: release one key's trace (the region budget's LRU); warm / cur / _s_ran stay"""
+        tid, _ = self.traces.pop(key)
+        ttnn.release_trace(self.m.mesh, tid)
+        RS.forget(self, key)
 
 
 class _Host:

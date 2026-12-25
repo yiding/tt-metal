@@ -108,8 +108,7 @@ def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None, rt=None, pv=Non
     wr = F.writer(F.kernel_source(NAME, "score_writer.cpp"), crs, F.accessor_args(out) + F.accessor_args(bound),
                   [(w.core, [out.buffer_address(), bound.buffer_address(), w.index, n]) for w in work],
                   named={"rows": R, "kb": KB, "w_tiles": W // 32 if FIXED_W and not f32out else 0}, defines=defines)
-    cp = F.compute(F.kernel_source(NAME, "score_compute.cpp"), crs, named={"kb": KB}, fp32_dest=True, defines=_DEBUG,
-                   unpack_to_dest_fp32=(CB_RAW, CB_W), full_sync=True)
+    cp = _score_compute(crs, R, _DEBUG)
     bf, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
     cbs = [
         F.cb(CB_Q, bf, 2048, 16, crs),
@@ -125,6 +124,21 @@ def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None, rt=None, pv=Non
     F.run([qi, ik, wts, pos_f] + ([base] if base is not None else []) + ([pv.table] if pv is not None else []) + [out, bound],
           F.program([rd, cp, wr], cbs))
     return out, bound
+
+
+# DS3 A: the score compute keeps the head matmuls in Dest and runs relu / weight / head sum over the SFPU vectors of the
+# call's rows only (score_live.h; bit for bit the full path on every row read). 0 = the full-tile path.
+SCORE_LIVE = os.environ.get("NC95_DSA_SCORE_LIVE", "1") != "0"
+
+
+def _score_compute(crs, R: int, debug):
+    defines = list(debug)
+    named = {"kb": KB}
+    if SCORE_LIVE and not debug:
+        defines.append(("SCORE_LIVE", "1"))
+        named["rows"] = R
+    return F.compute(F.kernel_source(NAME, "score_compute.cpp"), crs, named=named, fp32_dest=True, defines=defines,
+                     unpack_to_dest_fp32=(CB_RAW, CB_W), full_sync=True)
 
 
 # DS3: one score program for every lane of a step on the shared pool (score_lanes). 0 = one score call per lane.
@@ -243,8 +257,7 @@ def score_lanes(qi, wts, ik, lanes, cores: int | None = None):
     wr = F.writer(F.kernel_source(NAME, "score_writer.cpp"), crs, F.accessor_args(outs[0]) + F.accessor_args(bounds[0]),
                   [(w.core, [w.index, n] + wslots) for w in work],
                   named={"rows": R, "kb": KB, "w_tiles": W // 32}, defines=[("SCORE_RT", "1"), ("LANES", "1")])
-    cp = F.compute(F.kernel_source(NAME, "score_compute.cpp"), crs, named={"kb": KB}, fp32_dest=True,
-                   unpack_to_dest_fp32=(CB_RAW, CB_W), full_sync=True)
+    cp = _score_compute(crs, R, [])
     bf, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
     cbs = [
         F.cb(CB_Q, bf, 2048, 16, crs),

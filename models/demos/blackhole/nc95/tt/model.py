@@ -372,6 +372,9 @@ class NC95Device:
     # cache's N48 spill) before the shared pool takes its blocks back (SharedBlockPool._reclaim). It must not change
     # the pool (the pool finishes the lane after it). None: the history is dropped.
     kv_idle_release = None
+    # S2: the serving open's warm (tt/serving.warm_blocks) maps every lane onto one block set and puts the pool back
+    # after it: the hand-out below is off meanwhile
+    _kv_warm = False
 
     def _paged_lane(self, lane):
         """S1: chain-owned fixed blocks, max_ctx rows per lane (self.lanes lanes); allocated on the first state.
@@ -434,6 +437,8 @@ class NC95Device:
     def kv_grow(self, st, end: int):
         """the lane of `st` covers logical rows < end before a pass / step that writes them is enqueued (a lane with no
         stream starts one, cold); copies on write run, then the table is flushed (one upload if it changed)"""
+        if self._kv_warm:
+            return
         if not self.paged_shared_blocks or not isinstance(st, dict) or "lane" not in st:
             return
         P = self._pools
@@ -452,11 +457,15 @@ class NC95Device:
 
     def kv_idle(self, st):
         """the request on `st`'s lane ended; the lane keeps its blocks (its history) until the pool needs them"""
+        if self._kv_warm:
+            return
         if self.paged_shared_blocks and isinstance(st, dict) and st.get("lane") in self._pools.pool.lanes:
             self._pools.pool.set_idle(st["lane"])
 
     def kv_busy(self, st):
         """a request starts on `st`'s lane (from its prefill: never reclaimed while it runs or its prompt loads)"""
+        if self._kv_warm:
+            return
         if self.paged_shared_blocks and isinstance(st, dict) and "lane" in st:
             self._pools.pool.set_busy(st["lane"])
 
@@ -467,6 +476,8 @@ class NC95Device:
     def kv_finish(self, st, rows: int | None = None, clean_rows: int = 0):
         """the stream on `st`'s lane ended: rows None = nothing kept (its blocks go back), else its rows [0, rows) stay
         as a pool point (returned)"""
+        if self._kv_warm:
+            return None
         if not self.paged_shared_blocks or "lane" not in st:
             return None
         P = self._pools

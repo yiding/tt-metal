@@ -523,6 +523,55 @@ def open_kv_staging(m, states) -> dict:
     return m.kv_staging_info
 
 
+@contextlib.contextmanager
+def warm_blocks(m, states, info: dict | None = None):
+    """N54 S2: the open's warm on a shared pool (m.paged_shared_blocks). The warm calls layers and ops at host
+    positions deep into the context (warm_prefill's DSA combos and dense continuations, keep_front) without the
+    pool's hand-out, and runs every decoder at every key bucket on every lane at once; the pool may hold fewer rows
+    than lanes x max_ctx (one lane at full depth fits by construction). So during the warm every lane's table row maps
+    the SAME lane_rows of blocks (the pool's first ones: the warm's rows are junk, as any freed block's; programs do
+    not depend on the table's contents) and the model's kv_grow / kv_finish / kv_idle / kv_busy are no-ops
+    (m._kv_warm). After it, the pool is put back exactly as it was (empty lanes, the initial free order, its
+    counters) and the table flushed; info["warm_blocks"] records it. A no-op on flat caches and S1 pools."""
+    P = getattr(m, "_pools", None)
+    if not getattr(m, "paged_shared_blocks", None) or P is None:
+        yield
+        return
+    import copy
+
+    from models.demos.blackhole.nc95.tt.paged_pool import PoolError
+
+    pool = P.pool
+    if pool.lanes or pool.points or pool.copies:
+        raise PoolError(f"nc95 paged: the serving open's warm needs an empty pool (lanes {sorted(pool.lanes)}, "
+                        f"points {len(pool.points)}, copies {len(pool.copies)})")
+    saved = {k: copy.deepcopy(v) for k, v in vars(pool).items() if not callable(v)}
+    width = pool.width_blocks
+    if len(pool.free) < width:
+        raise PoolError(f"nc95 paged: the pool's {len(pool.free)} blocks cannot cover one lane's {width} "
+                        f"({pool.lane_rows} rows)")
+    ids = pool.free[:width]
+    lanes = sorted({st["lane"] for st in states if isinstance(st, dict) and "lane" in st})
+    for lane in lanes:
+        pool.lanes[lane] = list(ids)
+        pool.base[lane] = 0
+        pool.gen[lane] = pool.gen.get(lane, 0) + 1
+    pool.free = pool.free[width:]
+    pool.dirty = True
+    P.sync()
+    m._kv_warm = True
+    try:
+        yield
+    finally:
+        m._kv_warm = False
+        for k, v in saved.items():
+            setattr(pool, k, v)
+        pool.dirty = True
+        P.sync()
+        if info is not None:
+            info["warm_blocks"] = {"lanes": lanes, "blocks": width, "pool_free": len(pool.free)}
+
+
 def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True,
                  rollback: bool = False, record=None) -> dict:
     """Warm every serving program of model `m` for `states` (the sequence states, all allocated) and `decoders`
@@ -559,44 +608,45 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             "table_kept": keep}
     if rollback:
         info["kv_staging"] = info_kv
-    try:  # N33: the form-seg warm with the table released is the fit proof of the fixed segment
-        warm_prefill(m, states[0], seg, info)
-    except RuntimeError as e:
-        if "Out of Memory" not in str(e):
-            raise
-        how = "resident (kept in place)" if keep["kept"] else "released"
-        raise RuntimeError(f"nc95: prefill segment {seg} does not fit at max_ctx {m.max_ctx} x {m.lanes} lane(s): the "
-                           f"serving warm ran out of DRAM with the embedding table {how} ({snap(m.mesh)}). "
-                           "Override: NC95_PREFILL_SEG=<rows> / auto") from e
-    info["after_prefill"] = snap(m.mesh)
-    info["dram_after_prefill_warm"] = R.dram_view(m.mesh)
-    if emb is not None and not keep["kept"]:
-        place_embedding(m, info)
-    t1 = time.time()
-    flat = []
-    for d in decoders:
-        if isinstance(d, LaneDriver):
-            flat += [d.one[0], d.multi]
-        else:
-            flat.append(d)
-    UNIT_S.clear()
-    cp = getattr(m, "cache_path", None)  # N38: the warm-up steps are not traffic (no boundary, no observation)
-    with (cp.suspend() if cp is not None else contextlib.nullcontext()):
-        info["decode_steps"] = {type(d).__name__: warm_decoder(m, d, sampled) for d in flat}
-        info["mask_rows"] = warm_masks(m, flat)
-    from models.demos.blackhole.nc95.tt import dsa as _dsa
+    with warm_blocks(m, states, info):  # N54 S2: the warm's deep host positions on a shared pool
+        try:  # N33: the form-seg warm with the table released is the fit proof of the fixed segment
+            warm_prefill(m, states[0], seg, info)
+        except RuntimeError as e:
+            if "Out of Memory" not in str(e):
+                raise
+            how = "resident (kept in place)" if keep["kept"] else "released"
+            raise RuntimeError(f"nc95: prefill segment {seg} does not fit at max_ctx {m.max_ctx} x {m.lanes} lane(s): the "
+                               f"serving warm ran out of DRAM with the embedding table {how} ({snap(m.mesh)}). "
+                               "Override: NC95_PREFILL_SEG=<rows> / auto") from e
+        info["after_prefill"] = snap(m.mesh)
+        info["dram_after_prefill_warm"] = R.dram_view(m.mesh)
+        if emb is not None and not keep["kept"]:
+            place_embedding(m, info)
+        t1 = time.time()
+        flat = []
+        for d in decoders:
+            if isinstance(d, LaneDriver):
+                flat += [d.one[0], d.multi]
+            else:
+                flat.append(d)
+        UNIT_S.clear()
+        cp = getattr(m, "cache_path", None)  # N38: the warm-up steps are not traffic (no boundary, no observation)
+        with (cp.suspend() if cp is not None else contextlib.nullcontext()):
+            info["decode_steps"] = {type(d).__name__: warm_decoder(m, d, sampled) for d in flat}
+            info["mask_rows"] = warm_masks(m, flat)
+        from models.demos.blackhole.nc95.tt import dsa as _dsa
 
-    info["rt_width"], info["trace_resident"] = _dsa.RT_WIDTH, RS.RESIDENT  # N52: what this open ran with
-    info["decode_s"] = round(time.time() - t1, 2)
-    info["decode_unit_s"] = {k: dict(v) for k, v in UNIT_S.items()}
-    if rollback:
-        t2 = time.time()
-        info["rollback_warm"] = warm_rollback(m, states)
-        info["rollback_warm_s"] = round(time.time() - t2, 3)
-    m.release_traces()
-    for st in states:
-        m.reset_state(st)
-    m.masks.clear()
+        info["rt_width"], info["trace_resident"] = _dsa.RT_WIDTH, RS.RESIDENT  # N52: what this open ran with
+        info["decode_s"] = round(time.time() - t1, 2)
+        info["decode_unit_s"] = {k: dict(v) for k, v in UNIT_S.items()}
+        if rollback:
+            t2 = time.time()
+            info["rollback_warm"] = warm_rollback(m, states)
+            info["rollback_warm_s"] = round(time.time() - t2, 3)
+        m.release_traces()
+        for st in states:
+            m.reset_state(st)
+        m.masks.clear()
     info["after"] = snap(m.mesh)
     b, e = info["before"], info["after"]
     info["programs"] = e["entries"] - b["entries"]

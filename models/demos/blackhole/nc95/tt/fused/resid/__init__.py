@@ -39,10 +39,11 @@ ZONES = os.environ.get("NC95_RESID_ZONES", "0") == "1"
 # kernels/writer.cpp). (T2, stateful row-part reads, was dropped: no gain at 1-3 rows, +0.7..1.9 us at 12.)
 T1 = os.environ.get("NC95_RESID_T1", "1") == "1"
 C3 = os.environ.get("NC95_RESID_C3", "1") == "1"
-# RB1 placement study (bench knobs, defaults = today's program): RECT_AT the rectangle's logical origin "x,y" (a negative
-# value: flush with the far edge, -1 = right / bottom); RECT puts a program WITHOUT C3 on the same rectangle cores
-# (to separate the placement from the exchange)
-RECT_AT = tuple(int(v) for v in os.environ.get("NC95_RESID_RECT_AT", "0,0").split(","))
+# RECT_AT: the C3 rectangle's logical origin "x,y" (a negative value: flush with the far edge, -1 = right / bottom).
+# Default -1,-1 = the bottom-right corner (RB1 q4 placement bench 12-25: the only places that pass every bar are the
+# right edge ones, bottom right best, mean 12-row gain -2.16 us; the top-left corner is slow for small DRAM reads).
+# RECT (bench only) puts a program WITHOUT C3 on the same rectangle cores (to separate the placement from the exchange)
+RECT_AT = tuple(int(v) for v in os.environ.get("NC95_RESID_RECT_AT", "-1,-1").split(","))
 RECT = os.environ.get("NC95_RESID_RECT", "0") == "1"
 _NOC = {}
 

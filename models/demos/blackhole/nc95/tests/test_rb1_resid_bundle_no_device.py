@@ -50,6 +50,7 @@ def test_switches_default_on_and_t2_gone():
     for k in ("T1", "C3"):
         assert getattr(RS, k) is True or os.environ.get(f"NC95_RESID_{k}") == "0"
     assert not hasattr(RS, "T2")
+    assert RS.RECT_AT == (-1, -1) or os.environ.get("NC95_RESID_RECT_AT")
     src = (KD / "resid" / "kernels" / "reader.cpp").read_text() + (KD / "resid" / "__init__.py").read_text()
     assert "ROWS_FAST" not in src and "read_rows_part" not in src
 
@@ -231,3 +232,23 @@ def test_rb1_place_choice():
     # none passes
     p, lines = choose(_us(30, c3_00=[-3.0, -2.5, -2.5, -2.5, -0.5]))
     assert p == "none" and "no C3 place passes" in lines[-1]
+
+
+def _card_noc():
+    """the cards' 11 x 10 logical grid in NoC 0 numbers (XI1 per-core table, checked against the NX1 zone CSV)"""
+    xs = [1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15]
+    return {(x, y): (xs[x], y + 2, xs[x], y + 2) for x in range(11) for y in range(10)}
+
+
+@pytest.mark.parametrize("n,w", [(32, 8), (24, 8), (16, 8), (12, 6), (8, 8), (48, 8)])
+def test_default_place_bottom_right_on_the_card_grid(monkeypatch, n, w):
+    from models.demos.blackhole.nc95.tt.fused import resid as RS
+
+    monkeypatch.setattr(RS, "noc_coords", lambda m: _card_noc())
+    mesh = _Mesh(11, 10)
+    h = n // w
+    cs, rect = RS.rect_cores(mesh, n, RS.RECT_AT if RS.RECT_AT == (-1, -1) else (-1, -1))
+    assert [(c.x, c.y) for c in cs] == [(11 - w + x, 10 - h + y) for y in range(h) for x in range(w)]
+    assert (rect[2], rect[3]) == (15, 11)  # flush with the far corner
+    # the default equals the gated env setting NC95_RESID_RECT_AT=-1,-1
+    assert RS.rect_cores(mesh, n, (-1, -1)) == (cs, rect)

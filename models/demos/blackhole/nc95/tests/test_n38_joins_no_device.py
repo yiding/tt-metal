@@ -183,6 +183,7 @@ def test_open_probe_adds_the_standins_after_the_real_constructors_in_the_backend
     log = []
     monkeypatch.setattr(P, "stage", lambda m, name, **kw: log.append(name))
     monkeypatch.setattr(P, "standin", lambda mesh, name, b: log.append(("standin", name, round(b / 1e6, 3))))
+    monkeypatch.setattr(P, "dram_map", lambda m, name: None)  # run 4's block maps (card only)
 
     def maker(key, real=None):
         def f(*a, **kw):

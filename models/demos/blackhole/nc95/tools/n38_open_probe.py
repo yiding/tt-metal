@@ -55,6 +55,7 @@ MARGIN_MB = 500.0
 
 STAGES = []
 STANDINS = []
+MAPS = []  # DRAM block maps around the open (run 4: what splits the free space)
 T0 = [0.0]
 
 
@@ -89,6 +90,27 @@ def stage(m_or_mesh, name, **extra):
     return rec
 
 
+def dram_map(m, name):
+    """the DRAM block table of card 0 (get_memory_view: per-bank addresses relative to the bank start, every block
+    allocated or free) with the blocks new since the previous map marked, and the embedding table's block named"""
+    import ttnn
+
+    v = ttnn.get_memory_view(m.mesh, ttnn.BufferType.DRAM)
+    blocks = [(int(b["address"]), int(b["size"]), b["allocated"] == "yes") for b in v.block_table]
+    prev = {(a, s) for a, s, used in (MAPS[-1]["blocks"] if MAPS else []) if used}
+    emb, emb_at = getattr(m, "emb_dev", None), None
+    if emb is not None and emb.resident:
+        emb_at = int(emb.w.buffer_address()) - RS.table_offset(m.mesh)
+    holes = sorted(((s, a) for a, s, used in blocks if not used), reverse=True)[:6]
+    new = [(a, s) for a, s, used in blocks if used and (a, s) not in prev]
+    rec = {"map": name, "t_s": round(time.time() - T0[0], 2), "blocks": blocks, "emb_at": emb_at,
+           "holes_mb": [[a, round(s / 1e6, 2)] for s, a in holes], "new_blocks": len(new),
+           "new_mb": round(sum(s for _, s in new) / 1e6, 3)}
+    MAPS.append(rec)
+    print("n38 probe map", json.dumps({k: v for k, v in rec.items() if k != "blocks"}), flush=True)
+    return rec
+
+
 def standin(mesh, name, bytes_per_card):
     """a plain DRAM buffer of `bytes_per_card` per card (replicated shape: every card holds it whole)"""
     import ttnn
@@ -119,7 +141,8 @@ def install_open_hooks(m, lanes_target=4):
     lanes = m.lanes
     extra = lanes_target - lanes
     orig = {"new_state": m.new_state, "open_masks": m.open_masks, "Spec": D.SpecDecoder, "Dec": D.Decoder,
-            "LaneSpec": LN.LaneSpecDecoder, "Laws": SC.SharedLaws, "open": SV.open_serving}
+            "LaneSpec": LN.LaneSpecDecoder, "Laws": SC.SharedLaws, "open": SV.open_serving,
+            "warm_prefill": SV.warm_prefill, "place": SV.place_embedding, "warm_decoder": SV.warm_decoder}
     seen = {"state": [], "spec": [], "dec": []}
 
     def open_masks(*a, **kw):
@@ -173,11 +196,25 @@ def install_open_hooks(m, lanes_target=4):
         D.SpecDecoder, D.Decoder, LN.LaneSpecDecoder, SC.SharedLaws = orig["Spec"], orig["Dec"], orig["LaneSpec"], orig["Laws"]
         SV.open_serving = orig["open"]
 
+    def mapped(key, name):  # open_serving's own steps (module globals, looked up at call time): a map either side
+        def f(*a, **kw):
+            dram_map(m, f"before {name}")
+            out = orig[key](*a, **kw)
+            dram_map(m, f"after {name}")
+            return out
+        return f
+
     @functools.wraps(orig["open"])
     def open_serving(*a, **kw):
         restore()  # the classes are real again before any isinstance check of the open
         stage(m, "before open_serving")
-        info = orig["open"](*a, **kw)
+        dram_map(m, "before open_serving")
+        SV.warm_prefill, SV.place_embedding = mapped("warm_prefill", "warm_prefill"), mapped("place", "place_embedding")
+        try:
+            info = orig["open"](*a, **kw)
+        finally:
+            SV.warm_prefill, SV.place_embedding = orig["warm_prefill"], orig["place"]
+        dram_map(m, "after open_serving")
         stage(m, "after open_serving")
         return info
 
@@ -205,7 +242,7 @@ def main():
     tokens = (pool * (-(-ctx // len(pool))))[:ctx]
     blocks = None if a.blocks == "all" else [int(x) for x in a.blocks.split(",")]
     out = {"args": vars(a), "load_start": load_avg(), "env": {k: v for k, v in os.environ.items() if k.startswith("NC95")},
-           "stages": STAGES, "chunks": [], "rounds": []}
+           "stages": STAGES, "maps": MAPS, "chunks": [], "rounds": []}
     ok, err = False, None
     T0[0] = time.time()
     OL.install()
@@ -256,7 +293,12 @@ def main():
                 st["pos"] = start
                 t0, g_last = m.prefill(tokens[: start + chunk], st, seg=be.seg, mtp=True, params=prm[lane])
                 # start() writes drafter rows past the chunk: not at the context's end (round 1 has no decode after it)
-                drafts = be.one[lane].start(g_last, start + chunk) if start + chunk < ctx else None
+                if start + chunk < ctx:
+                    drafts = be.one[lane].start(g_last, start + chunk)  # start() frees g_last
+                else:  # run 3 (12-25): a skipped start() left g_last alive, a new block the residency rule caught
+                    drafts = None
+                    if g_last is not None:
+                        ttnn.deallocate(g_last)
             need = M.prefill_need_mb(min(be.seg, chunk))
             ap_ = tm["at_pass"]
             rec = {"lane": lane, "rows": [start, start + chunk], "s": round(time.time() - tb, 2), "need_mb": round(need, 1),

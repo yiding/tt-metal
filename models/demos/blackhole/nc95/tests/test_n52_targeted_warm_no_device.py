@@ -160,6 +160,7 @@ def test_warm_proof_main_runs_for_one_and_two_lanes(lanes, tmp_path, monkeypatch
             self.serving = {"seg": 8192, "forbidden": True, "programs": 7}
 
     monkeypatch.setattr(MD, "NC95Device", FakeM)
+    monkeypatch.setattr(MD, "LANE_MAX_CTX", MD.LANE_MAX_CTX)  # --lift-lane-cap (not passed here) must not leak
     monkeypatch.setattr(NV, "NC95DeviceBackend", FakeBackend)
     monkeypatch.setattr(S, "dsa_combos", lambda m, st, seg: {(32, 2048): 0})
     monkeypatch.setattr(S, "warm_dsa_widths", lambda m, st, seg, combos, mtp, full=False: calls.append(("warm", full)))

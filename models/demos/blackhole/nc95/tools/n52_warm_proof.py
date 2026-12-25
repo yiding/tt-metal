@@ -108,6 +108,9 @@ def main():
     ap.add_argument("--lanes", type=int, default=1)
     ap.add_argument("--tokens", default=TOKENS)
     ap.add_argument("--depth", type=int, default=2)
+    ap.add_argument("--lift-lane-cap", action="store_true",
+                    help="stand-in for N54 S3 (as tools/n38_open_probe): allow --max-ctx above model.LANE_MAX_CTX with 2+ "
+                         "lanes (the target shape: 2 x 262144 on the paged pool)")
     ap.add_argument("--full", action="store_true", help="reference arm: the open runs today's full width warm (its "
                     "program total is the one the targeted open must equal); steps 2 and 3 run the same")
     ap.add_argument("--seqs", nargs="+", default=["4088,249991", "1016,32760,131063"],
@@ -144,6 +147,9 @@ def main():
         return r
 
     try:
+        if a.lift_lane_cap:
+            MD.LANE_MAX_CTX = max(MD.LANE_MAX_CTX, a.max_ctx)
+        out["lane_max_ctx"] = MD.LANE_MAX_CTX
         m = MD.NC95Device(mesh, max_ctx=a.max_ctx, load_mtp=True, load_head=True, lanes=a.lanes)
         S.warm_dsa_widths = spy
         try:

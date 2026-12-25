@@ -608,6 +608,12 @@ def live_rows_hint(rows: int):
         _live_rows_hint = saved
 
 
+def live_rows_hinted() -> bool:
+    """Whether the caller runs inside :func:`live_rows_hint` (the passes whose GR operands have zero padding rows)."""
+
+    return _live_rows_hint is not None
+
+
 def live_rows_defines(tensor) -> tuple:
     """``((GR_LIVE_ROWS, R),)`` when ``tensor`` is one tile row holding R <= 16 live rows, else ``()``.
 

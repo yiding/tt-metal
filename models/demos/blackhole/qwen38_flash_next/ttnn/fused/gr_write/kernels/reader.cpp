@@ -20,6 +20,8 @@
 // two 512-byte reads instead of the 2 KB page. Faces 1 and 3 (columns 16..31) of the injection pages are left as the CB's
 // L1 held them: the compute's column broadcast (unary_bcast<COL>) reads column 0 of every row only, so no output value
 // reads them; every row of column 0 (padding rows included) holds the bytes of the whole-page read.
+// GR_WRITE_INJECTION_ROWS (QWEN38_GR_WRITE_PACKED=injection): one read of the first 8 or 16 rows of face 0, all that the
+// row-limited product (GR_LIVE_ROWS) uses; the other rows of column 0 are then stale and no output value reads them.
 
 #include <cstdint>
 
@@ -36,8 +38,12 @@ constexpr uint32_t face2_offset = 1024;
 
 template <typename Src, typename Dst>
 FORCE_INLINE void read_faces_0_2(const Noc& noc, const Src& src, const Dst& dst, uint32_t page) {
+#ifdef GR_WRITE_INJECTION_ROWS
+    noc.async_read(src, dst, GR_WRITE_INJECTION_ROWS * 32, {.page_id = page, .offset_bytes = 0}, {.offset_bytes = 0});
+#else
     noc.async_read(src, dst, face_bytes, {.page_id = page, .offset_bytes = 0}, {.offset_bytes = 0});
     noc.async_read(src, dst, face_bytes, {.page_id = page, .offset_bytes = face2_offset}, {.offset_bytes = face2_offset});
+#endif
 }
 
 void kernel_main() {

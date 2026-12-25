@@ -152,3 +152,20 @@ def test_a_mesh_the_model_did_not_open_is_asked_for_its_queues(monkeypatch):
         assert CP.mesh_cqs(m) == q and m.nc95_cqs == q
     opened = SimpleNamespace(nc95_cqs=2, queues=0)  # runtime.open_mesh's record is trusted (no probe)
     assert CP.mesh_cqs(opened) == 2
+
+
+def test_the_open_logs_the_queues_and_the_stream_mode(monkeypatch):
+    """T2 run 2: vLLM's abort shutdown killed the engine before the close-time "nc95 expert cache: {...}" line, so the
+    queues and the stream mode are also logged at the end of the serving-open line
+    ("...; nc95 expert cache open: {...}")"""
+    from models.demos.blackhole.nc95.tools import nc95_vllm as NV
+    from models.demos.blackhole.nc95.tt import stream as ST
+
+    monkeypatch.setenv(ST.PINNED_ENV, "28991029248")
+    cp = SimpleNamespace(mesh=SimpleNamespace(nc95_cqs=2), streamer=SimpleNamespace(cq=1, nonblocking=True))
+    got = json.loads(NV.NC95DeviceBackend.expert_cache_launch(SimpleNamespace(m=SimpleNamespace(cache_path=cp))))
+    assert got == {"cqs": 2, "stream": True, "upload_cq": 1, "nonblocking": True, "pinned_limit": 28991029248}
+    cp.streamer = None
+    got = json.loads(NV.NC95DeviceBackend.expert_cache_launch(SimpleNamespace(m=SimpleNamespace(cache_path=cp))))
+    assert got["stream"] is False and got["upload_cq"] is None
+    assert NV.NC95DeviceBackend.expert_cache_launch(SimpleNamespace(m=SimpleNamespace())) is None

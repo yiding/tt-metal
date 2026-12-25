@@ -529,6 +529,25 @@ class NC95DeviceBackend:
         except Exception as e:  # noqa: BLE001 (a log line must not fail the close)
             return f"summary failed: {type(e).__name__}: {e}"
 
+    def expert_cache_launch(self):
+        """N38 (T2 run 2, 12-25): the expert cache's queues and prefill stream mode, as one json string logged at the
+        end of the serving-open line ("...; nc95 expert cache open: {...}"), or None with the cache off. vLLM's abort
+        shutdown (timeout 0 s) can kill the engine before the close-time line is written, so a check of the launch
+        must not rely on that one."""
+        import json
+
+        from models.demos.blackhole.nc95.tt import stream as ST
+        from models.demos.blackhole.nc95.tt.cache_path import mesh_cqs
+
+        cp = getattr(self.m, "cache_path", None)
+        if cp is None:
+            return None
+        st = getattr(cp, "streamer", None)
+        return json.dumps({"cqs": mesh_cqs(cp.mesh), "stream": st is not None,
+                           "upload_cq": None if st is None else st.cq,
+                           "nonblocking": None if st is None else st.nonblocking,
+                           "pinned_limit": ST.pinned_limit_bytes(os.environ)}, separators=(",", ":"))
+
     def close(self):
         from models.demos.blackhole.nc95.tt.serving import close_serving
 
@@ -644,9 +663,10 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
                     else ("per decoder" if lanes > 1 and spec else "n/a (one lane or MTP off)"))
         logger.info("nc95: prefix cache %s (%s; vLLM's own prefix caching stays off)", backend.cache_mode,
                     "off" if backend.cache is None else f"host budget {backend.cache.store.budget / (1 << 30):.1f} GiB")
-        logger.info("%s; serving open: %s programs, %.1f s; up in %.1f s", model.startup_summary(),
-                    (backend.serving or {}).get("programs"), (backend.serving or {}).get("open_s", 0.0),
-                    time.perf_counter() - started)
+        logger.info("%s; serving open: %s programs, %.1f s; up in %.1f s; nc95 expert cache open: %s",
+                    model.startup_summary(), (backend.serving or {}).get("programs"),
+                    (backend.serving or {}).get("open_s", 0.0), time.perf_counter() - started,
+                    backend.expert_cache_launch() or "off")
         return model
 
 

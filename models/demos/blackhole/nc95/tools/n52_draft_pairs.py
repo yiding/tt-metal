@@ -29,6 +29,11 @@ positions of one sequence):
           alpha(p00, q20) - alpha(p00, q00)   (through the target hidden Hv only)
 and the implied tokens/step 1 + a1 + a1*a2 (both drafts) per arm.
 
+Traces go through the model's tracer (tt/segments.tracer: with the cache off exactly begin / end_trace_capture,
+execute_trace(blocking=False) and release_trace on cq 0, as before; with NC95_EXPERT_CACHE on, segmented captures
+whose cuts the cache path services: N38's paired off / on acceptance check, one process per arm, scored on the host
+by joining the two --laws files).
+
 Arm proof (card part, exit 1): per arm and unit, the select path ran (sparse_attend.attend / dsa_select.gather_packed
 calls at eager / capture) iff that unit's width is 2, and the unit's key class is smax (rt2) or a dense bucket (rt0).
 
@@ -206,6 +211,7 @@ def main():
     from models.demos.blackhole.nc95.tt import dsa as D
     from models.demos.blackhole.nc95.tt.decode import DRAM, StepInputs, step_bucket
     from models.demos.blackhole.nc95.tt.fused import dsa_select, sparse_attend
+    from models.demos.blackhole.nc95.tt import segments as SG
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
     n = {"select": 0}
@@ -268,7 +274,7 @@ def main():
             key = (name, w, Sp)
             if key in traces:
                 tid, o = traces[key]
-                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+                SG.tracer(m).replay(tid)
                 return RT.to_host(o, mesh, dim=-1).reshape(-1, m.d.vocab)  # read before any other unit replays
             n["select"] = 0
             o = fn(Sp)
@@ -277,14 +283,12 @@ def main():
             arm_stats.setdefault(name, []).append({"Sp": Sp, "select_calls": n["select"]})
             if not warm[0]:  # the first step after a release runs every unit eagerly; captures start with the next
                 return lg
-            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-            traces[key] = (tid, fn(Sp))
-            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            traces[key] = SG.tracer(m).capture(lambda: fn(Sp), label=str(key))  # N38: segmented with the cache on
             return lg
 
         def release():
             for tid, _ in traces.values():
-                ttnn.release_trace(mesh, tid)
+                SG.tracer(m).release(tid)
             traces.clear()
             warm[0] = False
 

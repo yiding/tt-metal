@@ -218,3 +218,105 @@ def test_open_probe_adds_the_standins_after_the_real_constructors_in_the_backend
     sz = {x[1]: x[2] for x in log if isinstance(x, tuple) and x[0] == "standin"}
     assert sz["lane 3 fixed state"] == 100.0 and sz["SpecDecoder lane 4"] == 20.0 and sz["SharedLaws 4 lanes (extra)"] == 4.0
     assert D.SpecDecoder is real["Spec"] and SV.open_serving is real["open"]  # restored
+
+
+def test_open_probe_main_runs_off_the_cards_through_chunks_and_rounds(monkeypatch, tmp_path):
+    """tools/n38_open_probe.main() end to end with a fake mesh, model and backend (no ttnn device): the open, the four
+    chunks (the first at the context end frees g_last itself: start() is skipped there), the three decode rounds, the
+    summary keys (serving.table_kept) and the verdict. Three card runs were lost to calls never executed off the cards
+    (a path for a tool name, QWEN38_TP, an unimported ttnn)."""
+    import contextlib
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    import ttnn
+
+    from models.demos.blackhole.nc95.tools import n38_open_log as OL
+    from models.demos.blackhole.nc95.tools import n38_open_probe as P
+    from models.demos.blackhole.nc95.tools import nc95_vllm as V
+    from models.demos.blackhole.nc95.tt import model as M
+    from models.demos.blackhole.nc95.tt import residency as RS
+    from models.demos.blackhole.nc95.tt import runtime as RT
+
+    freed, ev = [], []
+    mesh = SimpleNamespace(nc95_cqs=2)
+    view = {"allocated_gb": 32.2, "free_gb": 1.77, "largest_free_gb": 1.76}
+    monkeypatch.setattr(RT, "open_mesh", lambda tp, trace_region_size=0: mesh)
+    monkeypatch.setattr(RT, "close_mesh", lambda m: ev.append("close"))
+    monkeypatch.setattr(RT, "dram_view", lambda m: dict(view))
+    monkeypatch.setattr(RS, "RESIDENT", True)
+    monkeypatch.setattr(RS, "region_mb", lambda m: (12.0, 192.0))
+    monkeypatch.setattr(RS, "largest_mb", lambda m: 180.0)
+    st_rs = SimpleNamespace(stats={"captures": 0, "mismatch": 0, "evicted": 0, "capture_failed": 0}, sizes={("Spec", "step_s"): 11.7})
+    monkeypatch.setattr(RS, "state", lambda m: st_rs)
+
+    @contextlib.contextmanager
+    def section(m, name, freeable=()):
+        ev.append(("section", name))
+        yield
+
+    monkeypatch.setattr(RS, "section", section)
+    monkeypatch.setattr(OL, "install", lambda: None)
+    monkeypatch.setattr(OL, "open_split", lambda t: {"open_s": t})
+    monkeypatch.setattr(P, "install_open_hooks", lambda m: (lambda: None))
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: freed.append(t))
+    monkeypatch.setenv("NC95_KV_PAGED", "1")
+
+    class Emb:
+        resident, moved = True, False
+
+        def release(self):
+            ev.append("emb release")
+
+        def upload(self):
+            ev.append("emb upload")
+
+    class FakeModel:
+        def __init__(self, mesh, max_ctx, blocks=None, load_mtp=True, load_head=True, lanes=2):
+            self.mesh, self.max_ctx, self.lanes = mesh, max_ctx, lanes
+            self.cache_path, self.emb_dev, self.decoders, self.evict_log = None, Emb(), [], []
+
+        def reset_state(self, st):
+            st.clear()
+
+        def _prefill_fixed(self, tokens, st, seg, mtp, params, hook=None):
+            return 7, ("g_last", len(tokens))
+
+        def prefill(self, tokens, st, seg=None, mtp=False, params=None):
+            return self._prefill_fixed(tokens, st, seg, mtp, params)
+
+    monkeypatch.setattr(M, "NC95Device", FakeModel)
+
+    class One:
+        def start(self, g_last, P_):
+            freed.append(g_last)  # (start() frees it on the cards)
+            return [1, 2]
+
+    class Backend:
+        def __init__(self, m, lanes, depth, spec, seg=None, open_serving=True, grammar=True):
+            self.m, self.seg = m, 64
+            self.states, self.one = [{}, {}], [One(), One()]
+            self.serving = {"seg": 64, "open_s": 1.0, "fit": {"margin_released_mb": 700.0},
+                            "table_kept": {"kept": True, "why": "residency on and room"}}
+
+        def _state_changed(self, lane):
+            ev.append(("changed", lane))
+
+        def spec_step(self, req):
+            return {l: ([5, 6], [3, 4]) for l in req}
+
+    monkeypatch.setattr(V, "NC95DeviceBackend", Backend)
+    monkeypatch.setattr(M, "prefill_need_mb", lambda rows, *a: 0.5)
+    out = tmp_path / "probe.json"
+    monkeypatch.setattr(sys, "argv", ["n38_open_probe", "--out", str(out), "--ctx", "256", "--chunk", "64", "--steps", "2"])
+    P.STAGES.clear(), P.MAPS.clear()
+    rc = P.main()
+    d = json.load(open(out))
+    assert d["error"] is None, d["error"]
+    assert [c["rows"] for c in d["chunks"]] == [[192, 256], [128, 192], [128, 192], [128, 192]]
+    assert [r["round"] for r in d["rounds"]] == ["1 lane", "2 lanes", "2 lanes again"]
+    assert ("g_last", 256) in freed and ("g_last", 192) in freed  # the context-end chunk freed its own g_last
+    assert d["serving"]["table_kept"]["kept"] is True
+    assert all(d["verdict"].values()) and rc == 0, d["verdict"]
+    assert ev[-1] == "close"

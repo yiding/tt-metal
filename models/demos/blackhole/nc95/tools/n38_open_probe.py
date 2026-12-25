@@ -249,6 +249,8 @@ def main():
     mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
     out["mesh_open_s"] = round(time.time() - T0[0], 2)
     stage(mesh, "mesh open (trace region, CQs)", cqs=getattr(mesh, "nc95_cqs", None))
+    import ttnn
+
     from models.demos.blackhole.nc95.tools.nc95_vllm import NC95DeviceBackend
     from models.demos.blackhole.nc95.tt import sampling as S
 
@@ -268,7 +270,7 @@ def main():
         out["serving"] = {k: sv.get(k) for k in ("seg", "open_s", "decode_s", "forms_s", "dsa_s", "programs",
                                                  "program_dram_mb", "fit", "budget_mb", "emb_moved_end",
                                                  "emb_merges_top_end", "dram_free_gb", "dram_largest_free_gb",
-                                                 "record", "record_s", "record_trace_mb")}
+                                                 "record", "record_s", "record_trace_mb", "table_kept")}
         out["open_total_s"] = round(time.time() - T0[0], 2)
         rs = RS.state(m)
         prm = [S.SamplingParams(temperature=1.0, min_p=0.005, seed=11 + 11 * l) for l in range(2)]

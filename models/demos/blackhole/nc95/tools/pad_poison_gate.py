@@ -10,8 +10,9 @@ Poison (--poison nan | inf | big; bf16 0x7FC0 / 0x7F80 / 3e38, which an fp32 rea
   L1     every byte the L1 allocator has free (CB regions included): bf16 tile tensors from a fixed size ladder,
          allocated until none fits, written from the host (no program: nothing is compiled, no residency block), freed;
   DRAM   the same for free DRAM;
-  pool   every free block of the shared KV pool (SharedBlockPool.free) and the null block 0, in every DSA state's kvp /
-         ik, through kv_rows (the prefix cache's row copy program, warmed at the open) from a poisoned staging pair;
+  pool   every free block of the shared KV pool (SharedBlockPool.free) in every DSA state's kvp / ik, through kv_rows
+         (the prefix cache's row copy program, warmed at the open) from a poisoned staging pair; the null block 0 too
+         with --poison-null (its readers: unused table entries); without it block 0 is CHECKED instead (below);
   scratch the verify scratch (GDP snap / hist) of a lane about to load a prompt, when its snapshots are stale
          (the prefix cache holds no verify for it).
 When: before every prefill chunk (first prompts, follow-ups, appends of 1-16 rows, lane / host restores, copies) all
@@ -30,6 +31,16 @@ Every prefill's prefix-cache decision is recorded (modes_seen).
 Compared (verdict same_as_ref): n52's result view (every stream's tokens, emitted counts per step, ends, lanes, prefix
 decisions) for every part, and the state digests: after each part every lane's GDP states (S, win) and, at the end,
 every lane's DSA cache rows [0, pos) (kvp and ik of every DSA state, both cards).
+
+Null block (default): pool block 0 (kvp and ik of every DSA state, both cards) is read back at the open and at the end
+of every part (replies, append, follow) through kv_rows into a staging pair; rule: still all zero (no writer may touch
+it after the open's host zero fill). Verdict null_zero.
+
+Pad rows (--pad-nan): every fixed-form prefill pass's DSA write (DSALayer._write_rows_kvp, the default packed / paged
+path) gets NaN planted in the pad rows (front rows and rows >= nreal) of its k, v and index keys first (read back,
+set, written back: no program, no allocation); after the write the lane's ik rows of the pass's tail pad rows are read
+back (kv_rows) and must be exactly zero (the row mask). The dtypes at the mask multiply are recorded. With --poison
+none and --ref the run must equal the reference (the pad rows reach no real row, no state, no block 0).
 
 Planted leak (--leak 2): NC95_GDP_LEAK_TEST=2, gdp_step's reader takes its zero line (the P / z padding rows' source)
 from a fresh DRAM tile that nothing writes: free memory at every replay, so only the DRAM fill puts NaN there. Finite
@@ -203,6 +214,71 @@ class Device:
             ttnn.deallocate(ik)
         return len(ids)
 
+    def _staging(self, rows: int, W: int):
+        from models.demos.blackhole.nc95.tt.fused import kv_rows
+
+        ttnn = self.ttnn
+        kv = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rows, W]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
+                                            ttnn.DRAM_MEMORY_CONFIG)
+        ik = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rows, kv_rows.IK_WIDTH]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                            self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        return kv_rows.Pair(kv, ik)
+
+    def read_rows(self, kvp, ik, runs) -> tuple:
+        """pool rows `runs` [(row, rows)] of one state's (kvp, ik) -> host (kv per card, ik per card), rows in run order
+        (kv_rows into a fresh staging pair: no new program; freed again)"""
+        from models.demos.blackhole.nc95.tt.fused import kv_rows
+
+        ttnn = self.ttnn
+        n = sum(r for _, r in runs)
+        dst = self._staging(n, int(tuple(kvp.shape)[-1]))
+        try:
+            src, jobs, at = kv_rows.Pair(kvp, ik), [], 0
+            for r0, m in runs:
+                jobs.append(kv_rows.Job(src, r0, dst, at, m))
+                at += m
+            kv_rows.run(jobs)
+            ttnn.synchronize_device(self.mesh)
+            return ([ttnn.to_torch(x) for x in ttnn.get_device_tensors(dst.kv)],
+                    [ttnn.to_torch(x) for x in ttnn.get_device_tensors(dst.ik)])
+        finally:
+            ttnn.deallocate(dst.kv)
+            ttnn.deallocate(dst.ik)
+
+    def null_check(self) -> dict:
+        """pool block 0 of every DSA state (kvp, ik; both cards) still all zero"""
+        pools = getattr(self.m, "_pools", None)
+        if pools is None:
+            return {"checked": 0, "bad": [], "note": "no pools"}
+        bs = int(pools.pool.bs)
+        arrs = []
+        for i in range(len(pools.kvp)):
+            kvs, iks = self.read_rows(pools.kvp[i], pools.ik[i], [(0, bs)])
+            arrs += [(f"state {i} kvp card {c}", x) for c, x in enumerate(kvs)]
+            arrs += [(f"state {i} ik card {c}", x) for c, x in enumerate(iks)]
+        return zero_report(arrs)
+
+    def pad_check(self, st, pos: int, F: int, nreal: int) -> dict:
+        """the lane's ik rows pos+nreal..pos+F-1 (the pass's tail pad rows, through its table) all zero"""
+        pv = st["pv"]
+        t0 = nreal // 32 * 32
+        runs = block_runs(lambda g: pv.pool.row(pv.lane, g), pos + t0, F - t0, int(pv.bs))
+        _, iks = self.read_rows(st["kvp"], st["ik"], runs)
+        return zero_report([(f"ik pad rows card {c}", x[..., nreal - t0 :, :]) for c, x in enumerate(iks)])
+
+    def plant_rows(self, t, rows, value):
+        """rows `rows` (dim -2) of device tensor t <- value on every card (read back, set, written back)"""
+        import torch
+
+        ttnn = self.ttnn
+        xs = [ttnn.to_torch(x) for x in ttnn.get_device_tensors(t)]
+        idx = torch.tensor(rows, dtype=torch.long)
+        for x in xs:
+            x[..., idx, :] = value
+        h = ttnn.from_torch(torch.cat(xs, 0), dtype=t.dtype, layout=t.layout,
+                            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))
+        ttnn.copy_host_to_device_tensor(h, t)
+
     def scratch_stale(self, lane) -> bool:
         c = getattr(self.be, "cache", None)
         L = c.lanes[lane] if c is not None and lane < len(c.lanes) else None
@@ -226,6 +302,86 @@ class Device:
 
 
 # --------------------------------------------------------------------------------------------- digests
+
+
+def block_runs(rowfn, start: int, n: int, bs: int) -> list:
+    """physical (row, rows) runs of the logical rows [start, start + n) (rowfn(g): physical row of logical row g; blocks
+    of bs rows), merged where the mapping continues"""
+    runs, g, end = [], int(start), int(start) + int(n)
+    while g < end:
+        p, m = int(rowfn(g)), min(bs - g % bs, end - g)
+        if runs and runs[-1][0] + runs[-1][1] == p:
+            runs[-1] = (runs[-1][0], runs[-1][1] + m)
+        else:
+            runs.append((p, m))
+        g += m
+    return runs
+
+
+def pad_rows(F: int, front: int, nreal: int) -> list:
+    """a fixed form's pad rows: the front rows (history: rewritten from the cache) and rows nreal..F-1"""
+    return list(range(int(front))) + list(range(int(nreal), int(F)))
+
+
+def zero_report(arrs) -> dict:
+    """arrs: [(label, host tensor)]; rule: every bit zero. {"checked", "bad": [{at, nonzero, nonfinite}]}"""
+    import torch
+
+    bad = []
+    for label, x in arrs:
+        x = x.contiguous()
+        bits = x.view(-1).view(torch.int16) if x.element_size() == 2 else x.view(-1).view(torch.int32)
+        nz = int((bits != 0).sum())
+        if nz:
+            bad.append({"at": label, "nonzero": nz, "nonfinite": int((~torch.isfinite(x.float())).sum())})
+    return {"checked": len(arrs), "bad": bad}
+
+
+class PadPlant:
+    """--pad-nan: NaN in the pad rows of every fixed-form prefill pass's k / v / index keys before the DSA cache write;
+    the lane's written ik tail pad rows checked zero after it (dev: Device)"""
+
+    def __init__(self, dev, value=float("nan")):
+        self.dev, self.value = dev, value
+        self.stats = {"passes": 0, "rows": 0, "dtypes": {}, "ik_pad_rows_checked": 0, "bad": [], "unpaged": 0}
+        self.orig = None
+
+    def install(self):
+        from models.demos.blackhole.nc95.tt import dsa as D
+
+        self.orig = orig = D.DSALayer._write_rows_kvp
+        plant = self
+
+        def wrapped(layer, st, pos, k, v, ki):
+            rmask = getattr(pos, "rowmask", None)
+            F = int(tuple(k.shape)[-2])
+            if rmask is None or F == 1:
+                return orig(layer, st, pos, k, v, ki)
+            front, nreal = int(getattr(pos, "front", 0)), int(pos.nreal)
+            rows = pad_rows(F, front, nreal)
+            key = f"k {k.dtype} v {v.dtype} ik {ki.dtype} mask {rmask.dtype}"
+            plant.stats["dtypes"][key] = plant.stats["dtypes"].get(key, 0) + 1
+            for t in (k, v, ki):
+                plant.dev.plant_rows(t, rows, plant.value)
+            plant.stats["passes"] += 1
+            plant.stats["rows"] += len(rows)
+            out = orig(layer, st, pos, k, v, ki)
+            if st.get("pv") is None:
+                plant.stats["unpaged"] += 1
+            elif nreal < F:
+                rep = plant.dev.pad_check(st, int(pos), F, nreal)
+                plant.stats["ik_pad_rows_checked"] += F - nreal
+                plant.stats["bad"] += [dict(b, pos=int(pos), F=F, nreal=nreal) for b in rep["bad"]][:8]
+            return out
+
+        D.DSALayer._write_rows_kvp = wrapped
+
+    def remove(self):
+        if self.orig is not None:
+            from models.demos.blackhole.nc95.tt import dsa as D
+
+            D.DSALayer._write_rows_kvp = self.orig
+            self.orig = None
 
 
 def _sha(chunks) -> str:
@@ -386,7 +542,10 @@ def main(argv=None) -> int:
     ap.add_argument("--dram-every", type=int, default=16, help="decode steps between DRAM + pool fills (0: never)")
     ap.add_argument("--no-scratch", action="store_true", help="do not poison stale verify scratch (snap / hist)")
     ap.add_argument("--no-kv-digest", action="store_true")
-    ap.add_argument("--no-null", action="store_true", help="do not poison the pool's null block 0")
+    ap.add_argument("--poison-null", action="store_true",
+                    help="poison the pool's null block 0 too (its readers); default: block 0 is checked all zero instead")
+    ap.add_argument("--pad-nan", action="store_true",
+                    help="plant NaN in every prefill pass's pad rows at the DSA cache write; check the written ik pad rows")
     ap.add_argument("--lanes", type=int, default=4)
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--pool", type=int, default=TR.POOL)
@@ -408,11 +567,22 @@ def main(argv=None) -> int:
            "digests": {}}
     t0 = time.time()
     mesh = m = be = None
-    pz = None
+    pz = plant = None
+    out["null_block"] = {}
     try:
         mesh, m, be, info = TR.open_target(a)
         out["open"] = info
-        pz = Poisoner(Device(mesh, m, be, null_block=not a.no_null), POISON[a.poison], dram_every=a.dram_every, scratch=not a.no_scratch)
+        dev = Device(mesh, m, be, null_block=a.poison_null)
+        pz = Poisoner(dev, POISON[a.poison], dram_every=a.dram_every, scratch=not a.no_scratch)
+
+        def null(phase):
+            if not a.poison_null:
+                out["null_block"][phase] = dev.null_check()
+
+        null("open")
+        if a.pad_nan:
+            plant = PadPlant(dev)
+            plant.install()
         if pz.on:  # one fill of each kind at the open (and the pool fill's kv_rows launch: warmed at the open already)
             pz.before("chunk")
         done = {}
@@ -420,6 +590,7 @@ def main(argv=None) -> int:
             out["replies"], seqs = run_part(m, be, prompts, a, RF.REPLIES, "replies", pz)
             done.update({s["id"]: s for s in seqs})
             out["digests"]["replies"] = gdp_digest(m, be)
+            null("replies")
         if "append" in a.parts:
             old = RF.RefRun
             RF.RefRun = lambda a_, m_, be_, ps_, plan_: PoisonRun(a_, m_, be_, ps_, plan_, pz)
@@ -431,9 +602,11 @@ def main(argv=None) -> int:
                 done[i + "+"] = {"id": i + "+", "tokens": prompts[i + "+"]["tokens"],
                                  "gen": out["append"]["streams"][i + "+"]["gen"]}
             out["digests"]["append"] = gdp_digest(m, be)
+            null("append")
         if "follow" in a.parts:
             out["follow"], _ = run_follow(m, be, prompts, a, done, pz)
             out["digests"]["follow"] = gdp_digest(m, be)
+            null("follow")
         if not a.no_kv_digest:
             tk = time.time()
             out["digests"]["kv"] = kv_digest(m, be)
@@ -453,6 +626,9 @@ def main(argv=None) -> int:
         traceback.print_exc()
     finally:
         out["poison_stats"] = pz.stats if pz is not None else None
+        if plant is not None:
+            plant.remove()
+            out["pad_plant"] = plant.stats
         out["load_end"] = load_avg()
         out["wall_s"] = round(time.time() - t0, 1)
         if mesh is not None:
@@ -463,6 +639,13 @@ def main(argv=None) -> int:
     served = [out[p]["d"].get("mismatch") for p in ("replies", "append", "follow") if p in out]
     out["verdict"] = {"no_error": out["error"] is None, "no_mismatch": not any(served),
                       "parts": all(p in out for p in a.parts)}
+    if not a.poison_null:  # the open and every part checked, nothing nonzero
+        nb = out["null_block"]
+        out["verdict"]["null_zero"] = ("open" in nb and all(p in nb for p in a.parts)
+                                       and all(not r["bad"] and r["checked"] > 0 for r in nb.values()))
+    if a.pad_nan:
+        ps = out.get("pad_plant") or {}
+        out["verdict"]["pad_rows_zero"] = bool(ps.get("passes")) and not ps.get("bad") and not ps.get("unpaged")
     if a.ref:
         out["compare"] = compare(json.load(open(a.ref)), out)
         out["verdict"]["same_as_ref"] = out["compare"]["same"]
@@ -470,7 +653,8 @@ def main(argv=None) -> int:
     json.dump(out, open(a.out, "w"), indent=1, default=str)
     print("pad poison gate", a.poison, f"leak {a.leak}" if a.leak != "0" else "", "PASS" if out["ok"] else "FAIL", out["verdict"],
           json.dumps(out.get("compare", {}))[:600], "modes", out.get("modes_seen"), "poison",
-          json.dumps(out["poison_stats"])[:300], flush=True)
+          json.dumps(out["poison_stats"])[:300], "null", {k: (v["checked"], len(v["bad"])) for k, v in out["null_block"].items()},
+          "pad", json.dumps(out.get("pad_plant"))[:400], flush=True)
     return 0 if out["ok"] else 3
 
 

@@ -143,3 +143,94 @@ def test_leak_switch_is_check_only():
     assert "#elif GDP_LEAK_TEST == 2" in src  # mode 2: the zero line from a DRAM tile (the extra last runtime arg)
     assert "*([leak_buf.buffer_address()] if leak_buf is not None else [])" in init
     assert "NC95_GDP_LEAK_TEST" not in os.environ
+
+
+def test_block_runs():
+    bs = 64
+    table = {0: 5, 1: 6, 2: 2, 3: 9}  # logical block -> physical block
+    row = lambda g: table[g // bs] * bs + g % bs  # noqa: E731
+    # blocks 0 and 1 are physically adjacent (5, 6): one run; 2 and 3 jump
+    assert PG.block_runs(row, 32, 224, bs) == [(5 * bs + 32, 96), (2 * bs, 64), (9 * bs, 64)]
+    assert PG.block_runs(row, 0, 32, bs) == [(5 * bs, 32)]
+    assert sum(n for _, n in PG.block_runs(row, 96, 128, bs)) == 128
+
+
+def test_pad_rows():
+    assert PG.pad_rows(64, 0, 40) == list(range(40, 64))
+    assert PG.pad_rows(64, 3, 64) == [0, 1, 2]
+    assert PG.pad_rows(64, 2, 60) == [0, 1, 60, 61, 62, 63]
+
+
+def test_zero_report():
+    z = torch.zeros(1, 1, 64, 32, dtype=torch.bfloat16)
+    assert PG.zero_report([("a", z), ("b", z.float())]) == {"checked": 2, "bad": []}
+    y = z.clone()
+    y[0, 0, 5, 3] = float("nan")
+    y[0, 0, 6, 3] = -0.0  # a negative zero is a nonzero bit pattern: not "all zero"
+    r = PG.zero_report([("a", z), ("b", y)])
+    assert r["checked"] == 2 and r["bad"] == [{"at": "b", "nonzero": 2, "nonfinite": 1}]
+
+
+class PlantDev:
+    def __init__(self):
+        self.log = []
+
+    def plant_rows(self, t, rows, value):
+        self.log.append(("plant", t.name, list(rows)))
+
+    def pad_check(self, st, pos, F, nreal):
+        self.log.append(("check", pos, F, nreal))
+        return {"checked": 2, "bad": [{"at": "ik pad rows card 1", "nonzero": 1, "nonfinite": 1}] if pos == 64 else []}
+
+
+class T:
+    def __init__(self, name, rows):
+        self.name, self.shape, self.dtype = name, (1, 1, rows, 32), "bf16"
+
+
+def test_pad_plant_wraps_the_kvp_write(monkeypatch):
+    from models.demos.blackhole.nc95.tt import dsa as D
+
+    calls = []
+    monkeypatch.setattr(D.DSALayer, "_write_rows_kvp", lambda self, st, pos, k, v, ki: calls.append((int(pos), k.name)))
+    orig = D.DSALayer._write_rows_kvp
+    d = PlantDev()
+    p = PG.PadPlant(d)
+    p.install()
+    try:
+        layer = object.__new__(D.DSALayer)
+        mask = T("mask", 64)
+        # a pass with pad rows: front 2, real to 40 of 64 -> planted in k, v, ik first, then the write, then the check
+        layer._write_rows_kvp({"pv": object()}, D.PrefillPos(32, 40, 128, mask, 2), T("k", 64), T("v", 64), T("ik", 64))
+        rows = [0, 1] + list(range(40, 64))
+        assert d.log == [("plant", "k", rows), ("plant", "v", rows), ("plant", "ik", rows), ("check", 32, 64, 40)]
+        assert calls == [(32, "k")]
+        # every row real (no mask): untouched; a 1-row write: untouched
+        d.log.clear()
+        layer._write_rows_kvp({"pv": object()}, D.PrefillPos(0, 64, 128, None, 0), T("k", 64), T("v", 64), T("ik", 64))
+        layer._write_rows_kvp({"pv": object()}, 7, T("k", 1), T("v", 1), T("ik", 1))
+        assert d.log == [] and len(calls) == 3
+        # front rows only (nreal == F): planted, no tail rows to check
+        layer._write_rows_kvp({"pv": object()}, D.PrefillPos(32, 64, 128, mask, 3), T("k", 64), T("v", 64), T("ik", 64))
+        assert [x[0] for x in d.log] == ["plant"] * 3
+        # a nonzero pad row is recorded; an unpaged state is counted (the verdict refuses it)
+        layer._write_rows_kvp({"pv": object()}, D.PrefillPos(64, 50, 128, mask, 0), T("k", 64), T("v", 64), T("ik", 64))
+        layer._write_rows_kvp({}, D.PrefillPos(96, 50, 128, mask, 0), T("k", 64), T("v", 64), T("ik", 64))
+        s = p.stats
+        assert s["passes"] == 4 and s["unpaged"] == 1 and s["ik_pad_rows_checked"] == 24 + 14
+        assert s["bad"] == [{"at": "ik pad rows card 1", "nonzero": 1, "nonfinite": 1, "pos": 64, "F": 64, "nreal": 50}]
+        assert s["dtypes"] == {"k bf16 v bf16 ik bf16 mask bf16": 4}
+    finally:
+        p.remove()
+    assert D.DSALayer._write_rows_kvp is orig
+
+
+def test_null_block_default_checked_not_poisoned():
+    import argparse
+
+    src = open(PG.__file__).read()
+    assert '"--poison-null"' in src and '"--no-null"' not in src
+    assert "null_block=a.poison_null" in src
+    for phase in ('null("open")', 'null("replies")', 'null("append")', 'null("follow")'):
+        assert phase in src
+    del argparse

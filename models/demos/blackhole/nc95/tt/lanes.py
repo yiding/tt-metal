@@ -595,6 +595,17 @@ class LaneDriver:
         else:
             self.one = [Decoder(m, st, use_trace=use_trace) for st in self.states]
             self.multi = LaneDecoder(m, self.states, use_trace=use_trace)
+        # N54 S3b packed lanes (as tools/nc95_vllm.py above 2 lanes): a speculative step of n live lanes runs on lanes
+        # 0..n-1 (the lanes decoder of the first n states; lane 0's B=1 decoder alone); a hole below n takes a live
+        # lane from above by a slot swap (model.swap_lane_states + the prefix cache's records). Plain drivers (and 2
+        # lanes) keep the unpacked rule.
+        self.packed = bool(spec) and B > 2
+        self.multi_n = {}
+        if self.packed:
+            self.multi_n = {n: LaneSpecDecoder(m, self.states[:n], depth=depth, use_trace=use_trace, laws=self.laws)
+                            for n in range(2, B)}
+            self.multi_n[B] = self.multi
+        self.swaps = []  # (a, b, one_way) per slot swap
         self.smax = _smax(self.states[0])
         self.log = []
         self.cache = prefix_cache
@@ -606,7 +617,7 @@ class LaneDriver:
         device-side next-step inputs are stale, and so are the lane's shared draft laws (N45b): laws noted for another
         history must never be kept (`keep` matches drafts / params / position only), so the lane's record is dropped
         and its next sampled step takes the drafts as point masses (as after start())."""
-        for d in (self.multi, self.one[lane]):
+        for d in (self.multi, self.one[lane], *getattr(self, "multi_n", {}).values()):
             if getattr(d, "_dev_next", None) is not None:
                 d._dev_next = None
         laws = getattr(self, "laws", None)
@@ -636,6 +647,44 @@ class LaneDriver:
             seq["drafts"] = self.one[lane].start(g_last, P)
         return seq
 
+    def _empty(self, lane, lanes):
+        """the lane holds nothing a swap must keep: no sequence, no shared-pool blocks, no prefix-cache record or
+        point (as tools/nc95_vllm.NC95DeviceBackend._empty_lane)"""
+        if lanes[lane] is not None:
+            return False
+        pools = getattr(self.m, "_pools", None)
+        if pools is not None and lane in pools.pool.lanes:
+            return False
+        c = self.cache
+        return c is None or (c.lanes[lane] is None and lane not in c.partial and not c.store.lane_points(lane))
+
+    def _swap(self, a, b, lanes):
+        """lanes `a` and `b` trade what they hold, between steps: device state (one way when one is empty), the
+        prefix cache's records, the host sequences; both lanes' decoder inputs and draft laws dropped"""
+        ea, eb = self._empty(a, lanes), self._empty(b, lanes)
+        with RS.section(self.m, "swap"):
+            if not (ea and eb):
+                dst, src = (a, b) if ea else (b, a)
+                self.m.swap_lane_states(self.states[dst], self.states[src], one_way=ea or eb)
+        if self.cache is not None:
+            self.cache.swap_lanes(a, b)
+        lanes[a], lanes[b] = lanes[b], lanes[a]
+        for l in (a, b):
+            if lanes[l] is not None:
+                lanes[l]["lane"] = l
+                lanes[l].setdefault("moves", []).append(l)
+            self._state_changed(l)
+        self.swaps.append((a, b, ea != eb))
+
+    def _pack(self, lanes, act):
+        """packed: the n live lanes onto 0..n-1 (each hole below n takes the highest live lane above)"""
+        n = len(act)
+        holes = [h for h in range(n) if h not in act]
+        outs = sorted((o for o in act if o >= n), reverse=True)
+        for h, o in zip(holes, outs):
+            self._swap(h, o, lanes)
+        return list(range(n))
+
     @staticmethod
     def _done(seq):
         return len(seq["gen"]) >= seq["max_new"] or seq["gen"][-1] == EOS
@@ -657,16 +706,19 @@ class LaneDriver:
                 if lanes[l] is None and queue:
                     lanes[l] = self._admit(l, queue.pop(0))
             act = [l for l in range(self.B) if lanes[l] is not None and not self._done(lanes[l])]
-            decs = [self.multi] if len(act) == self.B else [self.one[l] for l in act]
+            if self.packed and act:
+                act = self._pack(lanes, act)
+            group = self.multi if len(act) == self.B else self.multi_n.get(len(act))
+            decs = [group] if group is not None else [self.one[l] for l in act]
             pre = [(getattr(d, "warm", True), set(d.traces)) for d in decs]
             ts = time.time()
-            if len(act) == self.B:
+            if group is not None:
                 seqs = [lanes[l] for l in act]
                 ps = [s["P"] + len(s["gen"]) - 1 for s in seqs]
                 pv = [s.get("params") for s in seqs]
                 pv = pv if any(p is not None for p in pv) else None
                 if self.spec:
-                    em, nd = self.multi.step([s["gen"][-1] for s in seqs], [s["drafts"] for s in seqs], ps, params=pv)
+                    em, nd = group.step([s["gen"][-1] for s in seqs], [s["drafts"] for s in seqs], ps, params=pv)
                     for s, e, d, p in zip(seqs, em, nd, ps):
                         s["drafts"] = d
                         self._emit(s, e, p)

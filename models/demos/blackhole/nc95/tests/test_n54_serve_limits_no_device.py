@@ -173,3 +173,24 @@ def test_the_launcher_default_length_is_the_pools():
     assert _serve_line(False, 2, 524_288) == _serve_line(False, 2)  # no pool switch: the variable changes nothing
     # one stream: the S1 lane, as before (plus S3a's chunked-prefill flags, which come with the pool)
     assert _without_chunking(_serve_line(True, 1, 524_288)) == _serve_line(False, 1)
+
+
+# N54 S3b (coordinator 12-25): 3-4 streams come only with the pool; a launch without it, at 1 or 2 streams, keeps
+# today's flags and limits byte for byte. The serve lines below are the launcher's before S3b (2ed92d7b), with the
+# view's directory (from the checkpoint's hash) as VIEW.
+SERVE_NOPOOL = (
+    "serve: vllm serve VIEW --config-format hf --tokenizer VIEW --tokenizer-mode mistral --max-model-len N_LEN "
+    "--max-num-seqs N_SEQS --no-enable-prefix-caching --speculative-config "
+    r"\{\"method\":\ \"mtp\"\,\ \"num_speculative_tokens\":\ 2\} --generation-config auto --reasoning-parser mistral "
+    "--tool-call-parser mistral --enable-auto-tool-choice --host 127.0.0.1 --additional-config "
+    r"\{\"tt\":\ \{\"l1_small_size\":\ 24576\,\ \"trace_region_size\":\ 67108864\,\ \"sample_on_device_mode\":\ "
+    r"\"all\"\,\ \"worker_l1_size\":\ 1394752\}\}")
+
+
+@pytest.mark.parametrize("seqs,n", [(1, 262080), (2, 131008)])
+def test_a_launch_without_the_pool_keeps_todays_flags(seqs, n, monkeypatch):
+    for k in ("NC95_VLLM_PARSERS", "NC95_VLLM_MTP", "NC95_SPEC_DEPTH", "NC95_VLLM_PREFIX_CACHE", "NC95_MAX_MODEL_LEN"):
+        monkeypatch.delenv(k, raising=False)
+    line = _serve_line(False, seqs)
+    view = re.search(r"vllm serve (\S+) ", line).group(1)
+    assert line.replace(view, "VIEW") == SERVE_NOPOOL.replace("N_LEN", str(n)).replace("N_SEQS", str(seqs))

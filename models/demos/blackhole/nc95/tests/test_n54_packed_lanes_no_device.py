@@ -673,3 +673,135 @@ def test_record_resident_chain_entries():
             SV.record_resident(m, [(SimpleNamespace(), "chain")])
     finally:
         SV._g0, SV.ttnn.synchronize_device, RS.state = orig
+
+
+# ------------------------------------------------------------------------------- the card tools' driver (LaneDriver)
+def _f(hist):
+    return (sum(hist[-3:]) * 31 + len(hist)) % 997 + 3  # never EOS (2)
+
+
+class _DrvState(dict):
+    pass
+
+
+class _DrvModel:
+    """a model whose lane state is its token history: a step's tokens are a function of the state it reads, so a
+    stream whose state did not move with it (or moved onto the wrong lane) gives other tokens"""
+
+    def __init__(self, lanes):
+        self.lanes, self.swaps = lanes, []
+
+    def reset_state(self, st):
+        st["hist"] = []
+
+    def prefill(self, toks, st, seg=None, mtp=True, params=None):
+        st["hist"] = list(toks)
+        t0 = _f(st["hist"])
+        st["hist"].append(t0)
+        return t0, None
+
+    def swap_lane_states(self, sa, sb, one_way=False):
+        self.swaps.append((sa["lane"], sb["lane"], one_way))
+        if one_way:
+            sa["hist"], sb["hist"] = list(sb["hist"]), list(sb["hist"])
+        else:
+            sa["hist"], sb["hist"] = sb["hist"], sa["hist"]
+        return 1
+
+    def release_traces(self, force=False):
+        pass
+
+
+def _emit_n(st):
+    return 1 + len(st["hist"]) % 3  # 1..3 tokens a step (accepted drafts + 1)
+
+
+class _DrvOne:
+    def __init__(self, st, log):
+        self.st, self.log, self.traces, self.warm = st, log, {}, True
+
+    def start(self, g_last, P):
+        return []
+
+    def step(self, tok, drafts, p, params=None):
+        assert self.st["hist"][-1] == tok and len(self.st["hist"]) - 1 == p, "the lane's state is not this stream's"
+        self.log.append(("one", self.st["lane"]))
+        out = []
+        for _ in range(_emit_n(self.st)):
+            out.append(_f(self.st["hist"]))
+            self.st["hist"].append(out[-1])
+        return out, []
+
+
+class _DrvGroup:
+    def __init__(self, states, log):
+        self.states, self.log, self.traces, self.warm = states, log, {}, True
+
+    def step(self, toks, drafts, ps, params=None):
+        assert len(toks) == len(self.states)
+        self.log.append(("group", tuple(st["lane"] for st in self.states)))
+        em = []
+        for st, tok, p in zip(self.states, toks, ps):
+            assert st["hist"][-1] == tok and len(st["hist"]) - 1 == p, "the lane's state is not this stream's"
+            out = []
+            for _ in range(_emit_n(st)):
+                out.append(_f(st["hist"]))
+                st["hist"].append(out[-1])
+            em.append(out)
+        return em, [[] for _ in em]
+
+
+def _driver(lanes):
+    from models.demos.blackhole.nc95.tt.lanes import LaneDriver
+
+    d = LaneDriver.__new__(LaneDriver)
+    d.m, d.spec, d.seg, d.use_trace, d.B, d.laws, d.cache = _DrvModel(lanes), True, None, True, lanes, None, None
+    d.states = [_DrvState(lane=l, hist=[]) for l in range(lanes)]
+    log = d.steplog = []
+    d.one = [_DrvOne(st, log) for st in d.states]
+    d.multi = _DrvGroup(d.states, log)
+    d.packed = lanes > 2
+    d.multi_n = {n: _DrvGroup(d.states[:n], log) for n in range(2, lanes)} if d.packed else {}
+    if d.packed:
+        d.multi_n[lanes] = d.multi
+    d.swaps, d.smax, d.log = [], 1 << 20, []
+    return d
+
+
+def _ref(req):
+    hist = list(req["tokens"])
+    gen = []
+    while len(gen) < req["max_new"]:
+        gen.append(_f(hist))
+        hist.append(gen[-1])
+    return gen
+
+
+@pytest.mark.parametrize("lanes", [3, 4])
+def test_lane_driver_packs_live_lanes(lanes):
+    """the card tools' LaneDriver at 3-4 lanes: requests of different lengths end at different times; every group step
+    runs on lanes 0..n-1 (the first n states), a lone stream on lane 0's B=1 decoder, holes filled by slot swaps
+    (one way onto an empty lane); every request's tokens are its own stream's"""
+    d = _driver(lanes)
+    rng = random.Random(lanes)
+    reqs = [{"id": f"r{i}", "tokens": [rng.randrange(3, 900) for _ in range(rng.randrange(5, 30))],
+             "max_new": rng.randrange(5, 80)} for i in range(3 * lanes)]
+    out = {s["id"]: s["gen"] for s in d.run(reqs)}
+    # and a fresh driver where the low lanes end first (lane 0's request shortest): holes below the live lanes
+    d2 = _driver(lanes)
+    tail = [{"id": f"t{i}", "tokens": [7 + i] * (4 + i), "max_new": 6 + 25 * i} for i in range(lanes)]
+    out.update({s["id"]: s["gen"] for s in d2.run(tail)})
+    for r in reqs + tail:
+        assert out[r["id"]] == _ref(r), r["id"]
+    assert d2.swaps and any(ow for _, _, ow in d2.swaps)
+    for kind, ls in d.steplog + d2.steplog:
+        assert (kind == "one" and ls == 0) or (kind == "group" and ls == tuple(range(len(ls)))), (kind, ls)
+    assert {len(ls) for k, ls in d.steplog + d2.steplog if k == "group"} >= {2, lanes}
+
+
+def test_lane_driver_two_lanes_unpacked():
+    d = _driver(2)
+    reqs = [{"id": "a", "tokens": [5, 6, 7], "max_new": 3}, {"id": "b", "tokens": [8, 9], "max_new": 40}]
+    out = {s["id"]: s["gen"] for s in d.run(reqs)}
+    assert all(out[r["id"]] == _ref(r) for r in reqs)
+    assert not d.swaps and ("one", 1) in d.steplog

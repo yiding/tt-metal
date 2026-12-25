@@ -224,10 +224,11 @@ if ((kc_extra > 0)); then
     l1_kwargs=", \"worker_l1_size\": $((1460288 - kc_extra * 1024))"
     l1_note="worker_l1_size $((1460288 - kc_extra * 1024)) (kernel-config ring +$kc_extra KiB)"
 fi
-# trace region (MB per card): NC95_TRACE_MB, else 192 with NC95_TRACE_RESIDENT=1 (N52), else 64 (tt/runtime.TRACE_MB)
+# trace region (MB per card): NC95_TRACE_MB, else 192 with resident decode traces (NC95_TRACE_RESIDENT=1, N52; the
+# paged pool NC95_KV_PAGED=1 turns them on below, so it gets 192 too: N38, coordinator 12-25), else 64 (tt/runtime.TRACE_MB)
 trace_mb="${NC95_TRACE_MB:-}"
 if [[ -z "$trace_mb" ]]; then
-    if [[ "${NC95_TRACE_RESIDENT:-0}" == 1 ]]; then trace_mb=192; else trace_mb=64; fi
+    if [[ "${NC95_TRACE_RESIDENT:-0}" == 1 || "${NC95_KV_PAGED:-0}" == 1 ]]; then trace_mb=192; else trace_mb=64; fi
 fi
 if [[ ! "$trace_mb" =~ ^[0-9]{1,4}$ ]]; then
     echo "nc95_vllm_serve.sh: NC95_TRACE_MB must be an integer (MB), got '$trace_mb'" >&2

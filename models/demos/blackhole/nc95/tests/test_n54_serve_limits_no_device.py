@@ -112,7 +112,11 @@ def _without_chunking(line: str) -> str:
     line = line.replace(flags, "")
     q = re.sub(r'([",\s])', r"\\\1", INTERLEAVE)  # printf %q of the --additional-config JSON
     assert line.count(q) == 1, line
-    return line.replace(q, "")
+    line = line.replace(q, "")
+    # the pool turns resident decode traces on and, since N38 (coordinator 12-25), their 192 MB trace region with them
+    region = r"\"trace_region_size\":\ "
+    assert line.count(region + str(192 << 20)) == 1, line
+    return line.replace(region + str(192 << 20), region + str(64 << 20))
 
 
 def test_the_launch_command_changes_only_with_the_pool_on():

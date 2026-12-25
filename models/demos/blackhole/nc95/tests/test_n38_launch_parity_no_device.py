@@ -85,12 +85,16 @@ def test_the_launcher_and_the_target_tool_open_the_same_way(pinned):
     assert "expert cache: 2 command queues" in summary
 
 
-def test_the_pool_alone_turns_residency_on_in_a_64_mb_region():
-    """recorded as found (12-25, not changed here: the region is N52 / N54's call): NC95_KV_PAGED=1 exports
-    NC95_TRACE_RESIDENT=1 after the region is chosen, so a launch without an explicit NC95_TRACE_RESIDENT=1 records
-    resident traces in 64 MB (T1 recorded 58.85 MB); T1 / T2 set it and ran 192 MB"""
+def test_the_pool_alone_gets_the_resident_traces_192_mb_region():
+    """found 12-25: NC95_KV_PAGED=1 exported NC95_TRACE_RESIDENT=1 after the region was chosen, so a launch without an
+    explicit NC95_TRACE_RESIDENT=1 recorded resident traces in 64 MB (T1 recorded 58.85 MB). Now the pool picks the
+    192 MB region of resident traces; NC95_TRACE_MB still wins"""
     envs, tt, _, _ = _env_mode({"NC95_KV_PAGED": "1"}, 4)
-    assert envs["NC95_TRACE_RESIDENT"] == "1" and tt["trace_region_size"] == 64 << 20
+    assert envs["NC95_TRACE_RESIDENT"] == "1" and tt["trace_region_size"] == 192 << 20
+    envs, tt, _, _ = _env_mode({"NC95_KV_PAGED": "1", "NC95_TRACE_MB": "128"}, 4)
+    assert tt["trace_region_size"] == 128 << 20
+    _, tt, _, _ = _env_mode({}, 2)  # pool and cache off: 64 MB, as before
+    assert tt["trace_region_size"] == 64 << 20
 
 
 @pytest.mark.parametrize("seqs", [1, 2])

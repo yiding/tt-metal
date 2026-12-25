@@ -49,10 +49,10 @@ def install() -> None:
     capture = SG.Tracer.capture
 
     @functools.wraps(capture)
-    def bracketed(self, fn, label="step"):
+    def bracketed(self, fn, label="step", on_begin=None):
         a0 = RT.dram_view(self.mesh_device)["allocated_gb"]
         t0 = time.perf_counter()
-        h, out = capture(self, fn, label)
+        h, out = capture(self, fn, label, on_begin=on_begin)
         dv = RT.dram_view(self.mesh_device)
         _T.setdefault("captures", []).append(
             {"label": str(label), "s": round(time.perf_counter() - t0, 3), "segments": self.segments(h),

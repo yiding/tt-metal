@@ -143,3 +143,77 @@ def test_masks_are_written_before_the_replay_and_applied_after_the_last_cut(cls)
         src = inspect.getsource(f)
         for cut in ("cache_path", "SG.", "segments", ".cut(", "forward_x", "_moe("):
             assert cut not in src, (f.__qualname__, cut)
+
+
+def test_open_log_capture_bracket_passes_on_begin_through(monkeypatch):
+    """tools/n38_open_log.install() wraps segments.Tracer.capture; the decoders pass on_begin (N52's tid hook) since
+    the join, so the bracket must take it and hand it on (else every capture in a logged open raises TypeError)."""
+    from models.demos.blackhole.nc95.tools import n38_open_log as OL
+    from models.demos.blackhole.nc95.tt import runtime as RT
+    from models.demos.blackhole.nc95.tt import stream as ST
+
+    monkeypatch.setattr(SG.Tracer, "capture", SG.Tracer.capture)  # restored after the test (install patches it)
+    monkeypatch.setattr(ST.Streamer, "__init__", ST.Streamer.__init__)
+    monkeypatch.setattr(ST.Streamer, "prepin", ST.Streamer.prepin)
+    monkeypatch.setattr(ST.Streamer, "_n38_timed", False, raising=False)
+    monkeypatch.setattr(OL, "_T", {})
+    ev = []
+    monkeypatch.setattr(SG.ttnn, "begin_trace_capture", lambda mesh, cq_id=0: (ev.append("begin"), 7)[1])
+    monkeypatch.setattr(SG.ttnn, "end_trace_capture", lambda mesh, tid, cq_id=0: ev.append(("end", tid)))
+    monkeypatch.setattr(RT, "dram_view", lambda mesh: {"allocated_gb": 1.0, "largest_free_gb": 0.5})
+    monkeypatch.setattr(RT, "trace_mb", lambda mesh: 3.0)
+    OL.install()
+    got = []
+    tid, out = SG.Tracer(object()).capture(lambda: (ev.append("body"), "o")[1], label="k", on_begin=got.append)
+    assert (tid, out, got) == (7, "o", [7]) and ev == ["begin", "body", ("end", 7)]
+    assert OL._T["captures"][0]["label"] == "k" and OL._T["captures"][0]["segments"] == 1
+
+
+def test_open_probe_adds_the_standins_after_the_real_constructors_in_the_backends_order(monkeypatch):
+    """tools/n38_open_probe: the stand-ins for lanes 3-4 follow the last real object of each kind, sized from the
+    measured per-card delta, in NC95DeviceBackend's order; every wrapper is gone (real classes) when open_serving runs."""
+    from models.demos.blackhole.nc95.tools import n38_open_probe as P
+    from models.demos.blackhole.nc95.tt import runtime as RT
+    from models.demos.blackhole.nc95.tt import serving as SV
+    from models.demos.blackhole.nc95.tt.fused import samp_ctl as SC
+
+    alloc = [0.0]
+    sizes = {"state": [0.7, 0.1], "Spec": 0.02, "Dec": 0.01, "Lane": 0.03, "Laws": 0.004, "masks": 0.008}
+    monkeypatch.setattr(RT, "dram_view", lambda mesh: {"allocated_gb": alloc[0], "free_gb": 1, "largest_free_gb": 1})
+    log = []
+    monkeypatch.setattr(P, "stage", lambda m, name, **kw: log.append(name))
+    monkeypatch.setattr(P, "standin", lambda mesh, name, b: log.append(("standin", name, round(b / 1e6, 3))))
+
+    def maker(key, real=None):
+        def f(*a, **kw):
+            v = sizes[key]
+            alloc[0] += v.pop(0) if isinstance(v, list) else v
+            return (key, a)
+        return f
+
+    m = SimpleNamespace(lanes=2, mesh=None, new_state=maker("state"), open_masks=maker("masks"))
+    for mod, name, key in ((D, "SpecDecoder", "Spec"), (D, "Decoder", "Dec"), (LN, "LaneSpecDecoder", "Lane"),
+                           (SC, "SharedLaws", "Laws"), (SV, "open_serving", None)):
+        monkeypatch.setattr(mod, name, maker(key) if key else (lambda *a, **kw: log.append(("open", D.SpecDecoder))))
+    real = {"Spec": D.SpecDecoder, "open": SV.open_serving}
+    P.install_open_hooks(m)
+    # NC95DeviceBackend.__init__'s order
+    m.open_masks()
+    states = [m.new_state(), m.new_state()]
+    SC.SharedLaws(None)
+    [D.SpecDecoder(m, s) for s in states]
+    LN.LaneSpecDecoder(m, states)
+    [D.Decoder(m, s) for s in states]
+    SV.open_serving(m, states)
+    names = [x if isinstance(x, str) else x[:2] for x in log]
+    assert names == ["open_masks (N53 mask table)", "new_state 1 (+ the paged pool)", "new_state 2",
+                     ("standin", "lane 3 fixed state"), ("standin", "lane 4 fixed state"),
+                     ("standin", "packed-slot spare (one lane's fixed state)"), "SharedLaws (2 lanes)",
+                     ("standin", "SharedLaws 4 lanes (extra)"), "SpecDecoder 1", "SpecDecoder 2",
+                     ("standin", "SpecDecoder lane 3"), ("standin", "SpecDecoder lane 4"), "LaneSpecDecoder (2 lanes)",
+                     ("standin", "LaneSpecDecoder 4 lanes (extra rows)"), "Decoder 1", "Decoder 2",
+                     ("standin", "Decoder lane 3"), ("standin", "Decoder lane 4"), "before open_serving",
+                     ("open", real["Spec"]), "after open_serving"]
+    sz = {x[1]: x[2] for x in log if isinstance(x, tuple) and x[0] == "standin"}
+    assert sz["lane 3 fixed state"] == 100.0 and sz["SpecDecoder lane 4"] == 20.0 and sz["SharedLaws 4 lanes (extra)"] == 4.0
+    assert D.SpecDecoder is real["Spec"] and SV.open_serving is real["open"]  # restored

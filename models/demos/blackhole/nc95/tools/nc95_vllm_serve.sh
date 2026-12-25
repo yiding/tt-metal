@@ -146,7 +146,11 @@ if ((user_spec)); then
     exit 2
 fi
 default_len=262080
-[[ "$max_num_seqs" == 2 ]] && default_len=131008
+# N54 S2: with the paged KV pool (NC95_KV_PAGED=1) the lanes share one pool sized from --max-model-len, so either
+# stream may reach the B=1 length; without it two lanes hold 131k each, as before
+[[ "$max_num_seqs" == 2 && "${NC95_KV_PAGED:-0}" != 1 ]] && default_len=131008
+pool_note="KV caches per lane"
+[[ "${NC95_KV_PAGED:-0}" == 1 ]] && pool_note="paged KV pool (NC95_KV_PAGED=1; at max_num_seqs 2 one pool shared by the streams, vLLM's account = pool - 2558 rows per stream)"
 MAX_MODEL_LEN="${user_max_model_len:-${NC95_VLLM_MAX_MODEL_LEN:-$default_len}}"
 mtp="${NC95_VLLM_MTP:-1}"
 if [[ "$mtp" != 0 && "$mtp" != 1 ]]; then
@@ -239,7 +243,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
     "${parser_args[@]}" "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $compat_note; $parser_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $compat_note; $parser_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
 case "$mode" in
     env)
         echo "$summary"

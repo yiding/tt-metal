@@ -395,11 +395,20 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
                                         int(getattr(spc, "num_speculative_tokens", 0)), depth)
             if "reject" in d:
                 raise core.NC95VLLMError(d["reject"])
-        max_ctx = core.max_ctx_for(max_seq_len, lanes)
+        plan = None
+        if core.kv_paged() and lanes > 1:  # N54 S2: the lanes share one pool (vLLM's account = pool - reserves)
+            plan = core.shared_pool_plan(max_seq_len, lanes, depth, core.vllm_block_size())
+            max_ctx = plan["lane_rows"]
+        else:
+            max_ctx = core.max_ctx_for(max_seq_len, lanes)
         from models.demos.blackhole.nc95.tt.model import NC95Device
 
-        m = NC95Device(mesh_device, max_ctx=max_ctx, lanes=lanes, load_mtp=spec)
+        m = NC95Device(mesh_device, max_ctx=max_ctx, lanes=lanes, load_mtp=spec,
+                       paged_shared_blocks=None if plan is None else plan["blocks"])
         logger.info("nc95: model loaded (%.1f s), max_ctx %d per lane, %d lane(s)", m.load_s, max_ctx, lanes)
+        if plan is not None:
+            logger.info("nc95: shared KV pool %d blocks (%d rows), vLLM account %d tokens, reserve %d rows per stream",
+                        plan["blocks"], plan["rows"], plan["budget"], plan["reserve"])
         backend = NC95DeviceBackend(m, lanes, depth, spec,
                                     grammar=cls.model_capabilities.get("supports_device_grammar", False))
         model = cls(backend, lanes=lanes, depth=depth, speculative=spec, max_model_len=int(max_seq_len))

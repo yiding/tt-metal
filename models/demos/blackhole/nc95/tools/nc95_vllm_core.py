@@ -86,6 +86,12 @@ MAX_LANES = 2
 LANE_MAX_CTX = 131072  # tt/model.LANE_MAX_CTX
 MAX_CTX = 262144
 HEADROOM = 64  # device rows past vLLM's max_model_len: the queue (< 2R) + one step's R rows + slack
+# N54 S2 (NC95_KV_PAGED=1): one KV pool shared by the lanes (tt/paged_pool.py; note "2026-12-25 - nc95 n54 paged pool
+# and four streams" §10.6). Every live stream may hold up to POOL_BLOCK_ROWS - 1 + max(PAD_ROWS, 2k - 2) rows more than
+# vLLM's tokens for it (its last block's unused rows; a prefill pass's pad rows past the prompt), so vLLM's account is
+# the pool less that reserve per stream (user 2026-12-25: "Yes reserve changes are fine.").
+POOL_BLOCK_ROWS = 2048  # tt/paged.BLOCK_ROWS
+PAD_ROWS = 511  # paged_pool.max_pad(tt/model.prefill_forms(8192)): the 1024 -> 1536 form gap
 # the model card's recommended sampling (README): the view's generation_config.json defaults; env overrides per field
 GENERATION_DEFAULTS = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
 GENERATION_ENV = {"temperature": "NC95_VLLM_TEMPERATURE", "top_p": "NC95_VLLM_TOP_P", "min_p": "NC95_VLLM_MIN_P"}
@@ -144,6 +150,49 @@ def spec_depth(environ: Mapping[str, str] | None = None) -> int:
     """K: the drafter depth the decoders are built for (tt/decode.SPEC_DEPTH reads the same variable)."""
     environ = os.environ if environ is None else environ
     return int(environ.get("NC95_SPEC_DEPTH", "2"))
+
+
+def kv_paged(environ: Mapping[str, str] | None = None) -> bool:
+    """NC95_KV_PAGED=1: the paged KV pool (tt/paged.PAGED reads the same variable)"""
+    environ = os.environ if environ is None else environ
+    return environ.get("NC95_KV_PAGED", "0") == "1"
+
+
+def stream_reserve(k: int) -> int:
+    """rows one live stream may hold past vLLM's tokens for it (paged_pool.stream_slack at bs 2048, the 8192 forms)"""
+    return POOL_BLOCK_ROWS - 1 + max(PAD_ROWS, max(0, 2 * int(k) - 2))
+
+
+def vllm_block_size() -> int | None:
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:
+        return None
+    config = get_current_vllm_config_or_none()
+    bs = getattr(getattr(config, "cache_config", None), "block_size", None)
+    return None if bs is None else int(bs)
+
+
+def shared_pool_plan(max_model_len: int, seqs: int, k: int, vllm_block: int | None = None) -> dict:
+    """N54 S2: the shared pool for `seqs` lanes at vLLM's max_model_len, and vLLM's account on it.
+
+    The pool holds one request at max_model_len plus its verify lookahead (k + 1) and every stream's reserve; its
+    budget (what vLLM's account may hold, §10.6) = usable rows - seqs x reserve. The plugin adds max(block_size,
+    output width 1) per sequence to get_max_tokens_all_users and rounds up to its blocks, so the value returned to it
+    (`max_tokens_all_users`) is the budget less that (vllm_block None: the vLLM block size is unknown here, so the
+    pool block size is assumed, the most it can be)."""
+    seqs, vb = max(int(seqs), 1), int(vllm_block or POOL_BLOCK_ROWS)
+    reserve = stream_reserve(k)
+    plugin_extra = seqs * vb + vb
+    need = int(max_model_len) + int(k) + 1
+    blocks = -(-(need + plugin_extra + seqs * reserve) // POOL_BLOCK_ROWS)
+    budget = blocks * POOL_BLOCK_ROWS - seqs * reserve
+    lane_rows = (int(max_model_len) + HEADROOM + 31) // 32 * 32
+    if lane_rows > MAX_CTX:
+        raise NC95VLLMError(f"--max-model-len {max_model_len} needs {lane_rows} cache rows per lane; the shared pool "
+                            f"allows {MAX_CTX} per stream (max --max-model-len {MAX_CTX - HEADROOM})")
+    return {"blocks": blocks, "rows": blocks * POOL_BLOCK_ROWS, "budget": budget, "reserve": reserve,
+            "max_tokens_all_users": budget - plugin_extra, "lane_rows": lane_rows, "vllm_block": vb}
 
 
 def max_ctx_for(max_model_len: int, lanes: int) -> int:
@@ -578,8 +627,11 @@ class NC95VLLMAdapter:
     @classmethod
     def get_max_tokens_all_users(cls, *, max_model_len: int | None = None, max_num_seqs: int | None = None,
                                  **kwargs: Any) -> int:
-        """vLLM's block pool (unused: the model's caches serve): one context per sequence + the verify lookahead"""
+        """vLLM's block pool (unused: the model's caches serve): one context per sequence + the verify lookahead.
+        N54 S2 (NC95_KV_PAGED=1): the shared pool less every stream's reserve (shared_pool_plan)."""
         seqs = max(int(max_num_seqs or 1), 1)
+        if kv_paged():
+            return shared_pool_plan(int(max_model_len or 0), seqs, spec_depth(), vllm_block_size())["max_tokens_all_users"]
         return int(max_model_len or 0) * seqs + (spec_depth() + 1) * seqs
 
     @classmethod

@@ -212,12 +212,16 @@ def release_failed_pass(e: BaseException, masks=None) -> None:
 class NC95Device:
     def __init__(self, mesh, max_ctx: int = 8192, blocks: list[int] | None = None, load_mtp: bool = True,
                  expert_ck: str = "hifi4", cache: str | None = None, load_head: bool | None = None,
-                 lanes: int | None = None):
+                 lanes: int | None = None, paged_shared_blocks: int | None = None):
         """blocks: subset of block indices to build (None = all); used by the per-block tests. lanes: concurrent
-        sequences (None = NC95_LANES, default 1); above 1 each lane's context is at most LANE_MAX_CTX (131072)."""
+        sequences (None = NC95_LANES, default 1); above 1 each lane's context is at most LANE_MAX_CTX (131072).
+        paged_shared_blocks (N54 S2, with NC95_KV_PAGED=1): the lanes share one pool of that many usable blocks, so a
+        lane's context may reach max_ctx up to the B=1 limit; memory is the pool's, not lanes x max_ctx."""
         t0 = time.time()
         self.lanes = LANES if lanes is None else int(lanes)
-        if self.lanes > 1 and max_ctx > LANE_MAX_CTX:
+        if paged_shared_blocks:
+            self.paged_shared_blocks = int(paged_shared_blocks)
+        if self.lanes > 1 and max_ctx > LANE_MAX_CTX and not self.paged_shared_blocks:
             raise ValueError(f"nc95: {self.lanes} lanes allow at most {LANE_MAX_CTX} context per lane (asked {max_ctx})")
         self.mask_table = None  # N53 (open_masks)
         self.decoders = []  # traced decoders on this model (tt/decode.py); see release_traces

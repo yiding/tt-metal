@@ -542,9 +542,24 @@ def warm_blocks(m, states, info: dict | None = None):
     from models.demos.blackhole.nc95.tt.paged_pool import PoolError
 
     pool = P.pool
-    if pool.lanes or pool.points or pool.copies:
-        raise PoolError(f"nc95 paged: the serving open's warm needs an empty pool (lanes {sorted(pool.lanes)}, "
-                        f"points {len(pool.points)}, copies {len(pool.copies)})")
+    # a re-open on used states (n23_bench: one open per arm on the same states): open_serving resets every state it
+    # is given after the warm, so those lanes' streams end here (kv_finish, rows None: no point, no idle mark). Refused:
+    # points or pending copies (history a prefix cache or a later attach may still refer to), lanes of states not
+    # being opened, and a used lane while a prefix cache's idle-release hook is attached (m.kv_idle_release: the
+    # cache's lane records would still name the lane's rows; forget / reset the lane through the cache first).
+    held = sorted(pool.lanes)
+    mine = {st["lane"]: st for st in states if isinstance(st, dict) and "lane" in st}
+    if pool.points or pool.copies or any(lane not in mine for lane in held):
+        raise PoolError(f"nc95 paged: the serving open's warm needs an empty pool (lanes {held}, points "
+                        f"{len(pool.points)}, copies {len(pool.copies)}; only the opened states' lanes {sorted(mine)} "
+                        "may hold blocks: they are reset)")
+    if held and getattr(m, "kv_idle_release", None) is not None:
+        raise PoolError(f"nc95 paged: the serving open's warm on used lanes {held} with a prefix cache attached "
+                        "(m.kv_idle_release): forget / reset those lanes through the cache before the open")
+    for lane in held:
+        m.kv_finish(mine[lane])
+    if pool.lanes or pool.idle or any(lane in pool.base for lane in held):
+        raise PoolError(f"nc95 paged: the warm's release left lanes {sorted(pool.lanes)} idle {sorted(pool.idle)}")
     saved = {k: copy.deepcopy(v) for k, v in vars(pool).items() if not callable(v)}
     width = pool.width_blocks
     if len(pool.free) < width:
@@ -569,7 +584,7 @@ def warm_blocks(m, states, info: dict | None = None):
         pool.dirty = True
         P.sync()
         if info is not None:
-            info["warm_blocks"] = {"lanes": lanes, "blocks": width, "pool_free": len(pool.free)}
+            info["warm_blocks"] = {"lanes": lanes, "blocks": width, "pool_free": len(pool.free), "released": held}
 
 
 def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True,

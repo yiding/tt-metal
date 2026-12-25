@@ -224,11 +224,14 @@ def main():
         if 2 in a.batch:
             out["b2"] = run_b2(m, states, a.arms, a, P, params_for)
         out["dram_end"] = R.dram_view(mesh)
+    except BaseException as e:  # the batches that finished are kept (written below); the run still fails
+        out["error"] = f"{type(e).__name__}: {e}"[:2000]
+        raise
     finally:
         R.close_mesh(mesh)
-    out["wall_s"] = time.time() - t_all
-    out["load_end"] = load_avg()
-    json.dump(out, open(a.out, "w"), indent=1)
+        out["wall_s"] = time.time() - t_all
+        out["load_end"] = load_avg()
+        json.dump(out, open(a.out, "w"), indent=1, default=str)
     summ = {}
     for b in ("b1", "b2"):
         if out[b]:

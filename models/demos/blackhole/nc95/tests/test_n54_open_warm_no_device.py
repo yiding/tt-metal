@@ -182,3 +182,49 @@ def test_open_warm_covers_every_pass_and_leaves_the_pool_clean(monkeypatch, bloc
     # serving then hands blocks out from the start of the free list as before the open
     m.kv_grow(sts[0], 100)
     assert pool.lanes[0] == [1, 2]
+
+
+def _open(SV, m, cover, sts):
+    return SV.open_serving(m, sts, _decoders(m, cover, sts), seg=SEG, sampled=True, forbid=True)
+
+
+def test_a_second_open_on_used_states_releases_their_lanes(monkeypatch):
+    """n23_bench: one open per arm on the same states (S2 s2b bench_b1: the second open refused lane 0's blocks).
+    open_serving resets the states it opens, so their lanes' streams end at the warm's start: no point, no idle mark,
+    nothing left on the pool"""
+    from models.demos.blackhole.nc95.tt import serving as SV
+
+    m, cover = _model(monkeypatch, 16)
+    sts = _states(m)
+    pool = m._pools.pool
+    _open(SV, m, cover, sts)
+    m.kv_grow(sts[0], 300)  # the first arm's prefill + steps
+    m.kv_grow(sts[1], 40)
+    m.kv_idle(sts[1])  # (an ended request: idle history)
+    info = _open(SV, m, cover, sts)
+    assert info["warm_blocks"]["released"] == [0, 1]
+    assert pool.lanes == {} and pool.points == {} and pool.idle == {} and pool.base == {} and not pool.copies
+    assert sorted(pool.free) == list(range(1, pool.nblocks)) and not m._kv_warm
+    assert all(b == P.NULL for row in m._pools.mirror.rows for b in row)
+    pool.check()
+    m.kv_grow(sts[0], 100)  # serving goes on from the open's pool
+    assert len(pool.lanes[0]) == 2
+
+
+def test_a_second_open_refuses_history_it_cannot_reset(monkeypatch):
+    from models.demos.blackhole.nc95.tt import serving as SV
+
+    m, cover = _model(monkeypatch, 16)
+    sts = _states(m)
+    pool = m._pools.pool
+    m.kv_grow(sts[0], 300)
+    with pytest.raises(S.PoolError, match=r"only the opened states' lanes \[1\] may hold blocks"):
+        _open(SV, m, cover, sts[1:])  # lane 0 is not being opened (reset): its rows stay someone's
+    m.kv_idle_release = lambda lane: 0  # a prefix cache attached: its lane records would still name the rows
+    with pytest.raises(S.PoolError, match="with a prefix cache attached"):
+        _open(SV, m, cover, sts)
+    m.kv_idle_release = None
+    m.kv_finish(sts[0], 200)  # a pool point (history a prefix cache refers to)
+    with pytest.raises(S.PoolError, match="points 1"):
+        _open(SV, m, cover, sts)
+    assert len(pool.points) == 1 and not m._kv_warm

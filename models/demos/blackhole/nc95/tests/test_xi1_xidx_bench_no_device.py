@@ -72,6 +72,7 @@ def test_zone_build_only_adds_the_define(monkeypatch, zones, rows_out):
     args = (T_("lat", (1, 1, T, 768)), T_("ids", (1, 1, 1, 10 * T)), T_("ws", (1, 1, 10 * T, 1)),
             T_("w1", (1, 4, 768, 4096)), T_("w2", (1, 4, 4096, 768)), 10, 16.0)
     monkeypatch.setattr(XI, "ZONES", False)
+    monkeypatch.setattr(XI, "SWEEP", 0)
     XI.run(*args, rows_out=rows_out)
     (r0, w0, c0), cbs0, sems0 = got["desc"]
     io0 = got["io"]
@@ -103,7 +104,7 @@ def test_zone_markers_compile_out_and_gather_carries_the_define():
             if any(m in line for m in ("XZONE(", "XZB(", "XZ_IF(", "XZ_IF_END(")):
                 assert line.count("(") == line.count(")"), (f, n, line)
     src = Path(XI.__file__).read_text()
-    assert '("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))] + zd' in src
+    assert '("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))] + xd' in src
 
 
 # ------------------------------------------------------------------------------------------------ routing calls
@@ -288,3 +289,77 @@ def test_parse_cli(tmp_path):
     pl.write_text(json.dumps(plan))
     assert XB.main(["--parse", str(p), "--plan", str(pl), "--out", str(o)]) == 0
     assert json.loads(o.read_text())["blocks_ok"]
+
+
+# ------------------------------------------------------------------------------------------------ step 4a: column order
+
+
+@pytest.mark.parametrize("how", ["env", "arg"])
+def test_sweep_build_only_adds_the_define_to_reader_and_writer(monkeypatch, how):
+    got = {}
+    XI, T_ = _xidx_fakes(monkeypatch, got)
+    args = (T_("lat", (1, 1, 6, 768)), T_("ids", (1, 1, 1, 60)), T_("ws", (1, 1, 60, 1)),
+            T_("w1", (1, 4, 768, 4096)), T_("w2", (1, 4, 4096, 768)), 10, 16.0)
+    monkeypatch.setattr(XI, "ZONES", False)
+    monkeypatch.setattr(XI, "SWEEP", 0)
+    XI.run(*args, rows_out=True)
+    (r0, w0, c0), cbs0, sems0 = got["desc"]
+    if how == "env":
+        monkeypatch.setattr(XI, "SWEEP", 1)
+        XI.run(*args, rows_out=True)
+    else:
+        XI.run(*args, rows_out=True, sweep=1)
+    (r, w, c), cbs, sems = got["desc"]
+    assert cbs == cbs0 and sems == sems0 and r[:3] == r0[:3] and w[:4] == w0[:4] and c == c0  # compute unchanged
+    assert "defines" not in r0[3] and list(w0[4]) == [("XIDX_OUT_RM", "1")]
+    assert r[3]["defines"] == [("XIDX_SWEEP", "1")] and list(w[4]) == [("XIDX_OUT_RM", "1"), ("XIDX_SWEEP", "1")]
+    monkeypatch.setattr(XI, "SWEEP", 1)
+    XI.run(*args, rows_out=True, sweep=0)  # the argument wins over the env
+    assert list(got["desc"][0]) == [r0, w0, c0]
+
+
+def test_kernel_column_order_is_the_tools_and_the_same_in_reader_and_writer():
+    from pathlib import Path
+
+    from models.demos.blackhole.nc95.tools import xi1_bank_sweep as BS
+    from models.demos.blackhole.nc95.tt.fused import experts_idx as XI
+
+    kd = Path(XI.__file__).parent / "kernels"
+    line = "const uint32_t n = n0 + (c + ((n0 / nA) >> 2)) % nA;"
+    for f in ("reader.cpp", "writer.cpp"):
+        src = (kd / f).read_text()
+        assert src.count(line) == 1 and src.count("#if defined(XIDX_SWEEP)") == 1, f
+        assert "#else\n            const uint32_t n = n0 + c;\n#endif" in src, f  # off: today's line
+    nA = XI.NA_COLS
+    for i in range(BS.NA):
+        n0 = i * nA
+        assert [n0 + (c + ((n0 // nA) >> 2)) % nA for c in range(nA)] == BS.columns("quad", i)
+        assert sorted(BS.columns("quad", i)) == BS.columns("old", i)  # a permutation of the core's own columns
+
+
+@pytest.mark.parametrize("nu", [1, 9, 34, 58])
+def test_quad_order_puts_8_a_cores_on_every_bank_in_every_slot(nu):
+    from models.demos.blackhole.nc95.tools import xi1_bank_sweep as BS
+
+    new, old = BS.lockstep("quad", nu), BS.lockstep("old", nu)
+    assert all(s["w1"] == [8] * 8 for s in new["slots"])
+    assert all(sorted(s["w1"]) == [0] * 4 + [16] * 4 for s in old["slots"])
+    assert all(sorted(s["w1"]) == [0] * 4 + [16] * 4 for s in BS.lockstep("par", nu)["slots"])  # rejected order
+    assert new["w2_all"] == [12] * 8
+    assert BS.noc("quad")["col_step0"]["endpoint_flows"] == [8] * 8
+
+
+def test_noc1_route_goes_up_then_left_with_wrap():
+    from models.demos.blackhole.nc95.tools import xi1_bank_sweep as BS
+
+    r = BS.route_noc1((9, 4), (6, 2))
+    assert r[0] == ((9, 4), (9, 3)) and r[1] == ((9, 3), (9, 2)) and r[-1] == ((7, 2), (6, 2)) and len(r) == 5
+    w = BS.route_noc1((0, 1), (15, 3))  # wraps on both axes
+    assert w[0] == ((0, 1), (0, 0)) and w[1] == ((0, 0), (0, 11)) and ((0, 3), (16, 3)) in w
+
+
+def test_fluid_model_orders():
+    from models.demos.blackhole.nc95.tools import xi1_bank_sweep as BS
+
+    old, new = BS.fluid("old", 9, bank_gbs=56.0), BS.fluid("quad", 9, bank_gbs=56.0)
+    assert new["end_us"] < old["end_us"] and new["w1_end_us"] <= old["w1_end_us"]

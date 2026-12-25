@@ -46,6 +46,11 @@ W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "6"))  # cb_w2 depth in slot
 DEDUP = int(os.environ.get("NC95_XIDX_DEDUP", "1"))
 # XI1 measurement only: profiling zones in the three kernels (kernels/xidx_zone.h); off = the build unchanged
 ZONES = os.environ.get("NC95_XIDX_ZONES", "0") == "1"
+# XI1 step 4a (A/B switch, default 0 = today's binary): A cores i with bit 2 set read their two w1 columns in the order
+# (1, 0). A w1 unit's bank is its column % 8 (xlayout), so in the old order all 64 A cores read 4 of the 8 banks at a
+# time (columns 2i, then 2i + 1); this order puts 8 A cores on every bank (tools/xi1_bank_sweep). Reader and writer
+# only; bitwise by construction (every column's tiles and its h destination are the same, only the time order moves).
+SWEEP = int(os.environ.get("NC95_XIDX_SWEEP", "0"))
 
 
 def f32bits(v: float) -> int:
@@ -53,7 +58,8 @@ def f32bits(v: float) -> int:
 
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
-        fidelity: str | None = None, dedup: int | None = None, rows_out: bool = False, gather: bool = False):
+        fidelity: str | None = None, dedup: int | None = None, rows_out: bool = False, gather: bool = False,
+        sweep: int | None = None):
     """rows_out (N39): the output as row-major fp32 [1, 1, T, L] live rows (an all-reduce input, tt/fused/ar_rows).
     gather (N49 / B1 stage 2, TP2, with rows_out): the TP2 all-gather rides in this program (tt/fused/line_gather):
     returns the gathered [2, 1, T, L] row-major, byte for byte ttnn.all_gather(dim 0)'s of the rows_out output."""
@@ -122,9 +128,10 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
         c_rt.append((c, [is_a, nA if is_a else 0, q]))
     assert NA <= NB
     zd = [("XIDX_ZONES", "1")] if ZONES else []
+    xd = zd + ([("XIDX_SWEEP", "1")] if (SWEEP if sweep is None else sweep) else [])  # reader + writer defines
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, named=[("banked", int(banked)),
                                                               ("dedup", int(DEDUP if dedup is None else dedup))],
-                              **({"defines": zd} if zd else {}))
+                              **({"defines": xd} if xd else {}))
     fid = getattr(ttnn.MathFidelity, fidelity or FIDELITY)
     compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid,
                                 **({"defines": zd} if zd else {}))
@@ -136,13 +143,13 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
     if not gather:
         wdefs = [("XIDX_OUT_RM", "1")] if rows_out else ()
-        writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=list(wdefs) + zd if zd else wdefs)
+        writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=list(wdefs) + xd if xd else wdefs)
         fp.run_program([lat, w1t, w2t, ids, ws, out], fp.program_descriptor([reader, writer, compute], cbs, sems))
         out.update_tensor_topology(lat.tensor_topology())
         return out
     noc_of = [noc[(t.x, t.y)] for t in links]
     every = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in list(cs) + links])
-    defs = [("XIDX_OUT_RM", "1"), ("XIDX_GATHER", "1"), ("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))] + zd
+    defs = [("XIDX_OUT_RM", "1"), ("XIDX_GATHER", "1"), ("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))] + xd
 
     def build(rank, connections):
         # every core gets the gather args (only the owners, q == 0, use them); owner m's link: (m * 128) // GH

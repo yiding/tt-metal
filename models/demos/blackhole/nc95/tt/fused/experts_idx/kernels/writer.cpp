@@ -76,7 +76,11 @@ void kernel_main() {
     const uint32_t h_base = CircularBuffer(cb_h).get_write_ptr();  // the same L1 address on every core
     if (is_a) {
         for (uint32_t c = 0; c < nA; ++c) {
+#if defined(XIDX_SWEEP)
+            const uint32_t n = n0 + (c + ((n0 / nA) >> 2)) % nA;  // XI1: the reader's column order (reader.cpp)
+#else
             const uint32_t n = n0 + c;
+#endif
             CircularBuffer(cb_hc).reserve_back(CT);
             CoreLocalMem<volatile uint32_t> hc(CircularBuffer(cb_hc).get_write_ptr());
             XZB("x-wr-hc")

@@ -170,7 +170,11 @@ void kernel_main() {
         XZE
         CircularBuffer(cb_lat).push_back(LT);
         for (uint32_t c = 0; c < nA; ++c) {
+#if defined(XIDX_SWEEP)
+            const uint32_t n = n0 + (c + ((n0 / nA) >> 2)) % nA;  // XI1: A cores 4..7 mod 8 start at their 2nd column
+#else
             const uint32_t n = n0 + c;
+#endif
             XZB("x-rd-w1c")
             for (uint32_t v = 0; v < nu; ++v) {
                 CircularBuffer(cb_w1).reserve_back(LT);

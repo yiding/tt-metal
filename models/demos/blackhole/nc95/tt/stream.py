@@ -246,11 +246,19 @@ class Streamer:
         finally:
             os.close(fd)
 
+    def _image_bytes(self) -> int:
+        """one layer's w1 + w2 banked images per card (self.lay holds xlayout.Layout, which has no image_bytes: the
+        same fields through banked_host.Layout's math)"""
+        from models.demos.blackhole.nc95.tt import banked_host as BH
+
+        return sum(BH.Layout(*(getattr(self.lay[k], f) for f in ("E", "KT", "NT", "BW", "KS", "order"))).image_bytes
+                   for k in KINDS)
+
     def bytes_per_card(self) -> int:
-        return STREAM_BUFFERS * sum(self.lay[k].image_bytes for k in KINDS)
+        return STREAM_BUFFERS * self._image_bytes()
 
     def host_bytes(self) -> int:
-        return len(self.plan.order) * self.tp * sum(self.lay[k].image_bytes for k in KINDS)
+        return len(self.plan.order) * self.tp * self._image_bytes()
 
     # -- the pass protocol: Plan's actions on the device
     def _apply(self, start: int) -> None:

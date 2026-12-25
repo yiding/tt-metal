@@ -185,3 +185,23 @@ def test_break_controls_drop_exactly_one_wait(monkeypatch):
 def test_pinned_cache_covers_the_streamed_layers():
     b = ST.pinned_cache_bytes(14)
     assert b == 27 << 30 == 16 * 4 * 452_984_832  # 14 layers + 2 margin, both cards, w1 + w2
+
+
+def test_summary_sizes_the_device_layouts_the_streamer_holds():
+    """Streamer.lay holds fused.xlayout.Layout (no image_bytes); summary() (n38_probe_check / n38_tf_rows / serving
+    logs) sized it through banked_host's math and crashed at the end of a streamed run (sim S5 arm B, 2026-12-25).
+    Per card: two buffer pairs of one layer's w1 + w2 = 2 x 0.906 GB; host: 14 layers x 2 cards."""
+    pytest.importorskip("ttnn")
+    from models.demos.blackhole.nc95.tt import banked_host as BH
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+    s = ST.Streamer.__new__(ST.Streamer)
+    s.tp, s.cq, s.plan = 2, 1, ST.Plan(list(range(14)))
+    s.lay = {k: XL.Layout(*(getattr(BH.matrix_layout(k), f) for f in ("E", "KT", "NT", "BW", "KS", "order")))
+             for k in ST.KINDS}
+    s._init_state(False)
+    one = sum(BH.matrix_layout(k).image_bytes for k in ST.KINDS)
+    assert one == 905_969_664
+    assert s.bytes_per_card() == 2 * one and s.host_bytes() == 14 * 2 * one
+    sm = s.summary()
+    assert sm["buffers_gb_per_card"] == 1.812 and sm["host_gb"] == 25.37 and sm["uploads"] == 0

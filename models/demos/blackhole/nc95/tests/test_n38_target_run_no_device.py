@@ -50,6 +50,8 @@ class _Backend:
 
     def prefill_chunk(self, lane, prompt, stop):
         assert stop % SEG == 0 and stop < len(prompt) and lane not in self.held
+        if stop == 2 * SEG:  # one chunk releases and re-uploads the table (logged on that chunk only)
+            self.m.evict_log.append({"released": True})
         assert self.loading.get(lane, 0) == stop - SEG
         self.loading[lane] = stop
         self.m.cache_path.streamer.uploads += 14
@@ -167,6 +169,18 @@ def test_prefill_only_loads_every_prompt_without_decode(tmp_path, monkeypatch):
     assert not [c for c in calls if c[0] == "step"]
     assert sum(1 for c in calls if c[0] == "prefill") == 4 and sum(1 for c in calls if c[0] == "release") == 4
     assert len(r["summary"]["chunks"]) == 1 + 3 + 5 + 6
+    ev = [c for c in r["chunks"] if c["evict"]]
+    assert len(ev) == 3 and all(c["rows"][1] == 2 * SEG and c["evict"] == [{"released": True}] for c in ev)
+
+
+def test_prefill_only_with_more_prompts_than_lanes_is_refused(tmp_path, monkeypatch):
+    _fake_open(monkeypatch, [], eos_at={})
+    with pytest.raises(SystemExit):
+        TR.main(["--prompts", _prompts(tmp_path, [8, 20]), "--out", str(tmp_path / "r.json"), "--lanes", "1",
+                 "--prefill-only"])
+    rc = TR.main(["--prompts", _prompts(tmp_path, [8, 20]), "--out", str(tmp_path / "r.json"), "--lanes", "1",
+                  "--prefill-only", "--ids", "p1"])
+    assert rc == 0 and len(json.loads((tmp_path / "r.json").read_text())["summary"]["chunks"]) == 3
 
 
 def test_an_exception_fails_the_verdict_and_still_closes(tmp_path, monkeypatch):
@@ -228,7 +242,7 @@ def test_open_target_opens_as_the_server_does(monkeypatch):
     monkeypatch.setattr(M, "NC95Device", Dev)
     monkeypatch.setattr(V, "NC95DeviceBackend", Be)
     monkeypatch.setattr(V, "require_resident_prefill_fit", lambda m, seg: (1760.0, 1048.6))
-    a = argparse.Namespace(lanes=4, depth=2, pool=TR.POOL, trace_mb=192)
+    a = argparse.Namespace(lanes=4, depth=2, pool=TR.POOL, trace_mb=192, grammar=True, fit_check=True)
     mesh, m, be, info = TR.open_target(a)
     plan = core.shared_pool_plan(core.default_max_model_len(TR.POOL, 4, 2), 4, 2, None, TR.POOL)
     assert seen["mesh"] == (2, 192 << 20) and seen["be"] == (4, 2, True, True)
@@ -236,6 +250,12 @@ def test_open_target_opens_as_the_server_does(monkeypatch):
                            "paged_shared_blocks": plan["blocks"]}
     assert plan["rows"] == TR.POOL and info["max_model_len"] >= 250_000 + 2048 + 64 and info["packed"]
     assert info["resident_fit_mb"] == (1760.0, 1048.6) and info["view"]["largest_gb"] == 1.7
+    # the cache-off chunk arm: one lane (the --max-num-seqs 1 shape, no shared pool), no mask table, no fit check
+    monkeypatch.setattr(V, "require_resident_prefill_fit", lambda m, seg: pytest.fail("fit check with --no-fit-check"))
+    a = argparse.Namespace(lanes=1, depth=2, pool=TR.POOL, trace_mb=64, grammar=False, fit_check=False)
+    mesh, m, be, info = TR.open_target(a)
+    assert seen["be"] == (1, 2, True, False) and seen["dev"]["paged_shared_blocks"] is None
+    assert seen["dev"]["max_ctx"] == core.max_ctx_for(core.MAX_CTX - core.HEADROOM, 1) and info["resident_fit_mb"] is None
 
 
 def test_backend_close_logs_the_expert_cache_totals(monkeypatch):
@@ -257,3 +277,57 @@ def test_backend_close_logs_the_expert_cache_totals(monkeypatch):
         be.close()
         got = [x for x in lines if x.startswith("nc95 expert cache:")]
         assert (got == []) if want is None else (len(got) == 1 and want in got[0]), lines
+
+
+def test_target_client_staggers_streams_against_a_fake_server(tmp_path):
+    """tools/n38_target_client.main() against a local SSE server: the prompts as token ids, no sampling fields (the
+    server's defaults) but a seed per stream, each next prompt sent after the previous one's first token + gap, per
+    stream TTFT / gaps / tok/s, exit 0 when every stream ends with usage"""
+    import http.server
+    import threading
+    import time as _t
+
+    from models.demos.blackhole.nc95.tools import n38_target_client as TC
+
+    bodies, lock = [], threading.Lock()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with lock:
+                bodies.append((_t.time(), body))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            _t.sleep(0.05 * len(body["prompt"]) / 8)  # "prefill"
+            n = 6
+            for i in range(n):
+                ev = {"choices": [{"text": f"t{i} ", "finish_reason": "length" if i == n - 1 else None}]}
+                self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
+                self.wfile.flush()
+                _t.sleep(0.01)
+            self.wfile.write(f"data: {json.dumps({'choices': [], 'usage': {'completion_tokens': n}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        out = tmp_path / "c.json"
+        rc = TC.main(["--url", f"http://127.0.0.1:{srv.server_address[1]}", "--prompts", _prompts(tmp_path, [8, 16, 8]),
+                      "--out", str(out), "--max-new", "6", "--gap-s", "0.02"])
+    finally:
+        srv.shutdown()
+    r = json.loads(out.read_text())
+    assert rc == 0 and r["ok"]
+    assert [b["prompt"][0] for _, b in bodies] == [1, 2, 3] and len({b["seed"] for _, b in bodies}) == 3
+    assert not {"temperature", "top_p", "min_p", "top_k"} & set(bodies[0][1])
+    st = {s["id"]: s for s in r["streams"]}
+    assert st["p1"]["sent"] >= st["p0"]["first"] + 0.02 and st["p2"]["sent"] >= st["p1"]["first"] + 0.02
+    ps = r["summary"]["per_stream"]
+    assert all(ps[k]["tokens"] == 6 and ps[k]["finish"] == "length" and ps[k]["ttft_s"] > 0 for k in ps)
+    assert all("max_gap_while_loading_ms" in ps[k] and ps[k]["decode_tok_s"] > 0 for k in ps)

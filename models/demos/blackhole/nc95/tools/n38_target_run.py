@@ -25,7 +25,9 @@ The summary (`summary`) has step-ms medians / p90 per live count (in-load steps 
 after a prompt's last chunk, chunk s against depth, and the longest gap between two tokens of a decoding lane while a
 prompt loads with its split (chunk, its stream upload host time, the decode step, the rest).
 
---prefill-only: the prompts' chunks only (no decode; the cache-off arm for the streaming share of the chunk time).
+--prefill-only: the prompts' chunks only (no decode; the cache-off arm for the streaming share of the chunk time); at
+most one prompt per lane (refused otherwise: nothing is released). --lanes 1 opens the server's one-sequence shape
+(no shared pool); --no-grammar leaves out the mask table, --no-fit-check the resident-table open check.
 --lanes 2: the same on N54 S2 (two lanes, unpacked).
 
 Exit 0 pass (no exception, 0 dropped misses, no residency mismatch / failed capture / eviction, no capture after the
@@ -99,13 +101,19 @@ def open_target(a):
 
     t0 = time.time()
     mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
-    mml = core.default_max_model_len(a.pool, a.lanes, a.depth)
-    plan = core.shared_pool_plan(mml, a.lanes, a.depth, None, a.pool)
+    if a.lanes == 1:  # one lane (the cache-off chunk arm): the server's --max-num-seqs 1 shape, no shared pool
+        mml = core.MAX_CTX - core.HEADROOM
+        plan = {"lane_rows": core.max_ctx_for(mml, 1), "blocks": None}
+    else:
+        mml = core.default_max_model_len(a.pool, a.lanes, a.depth)
+        plan = core.shared_pool_plan(mml, a.lanes, a.depth, None, a.pool)
     t1 = time.time()
     m = M.NC95Device(mesh, max_ctx=plan["lane_rows"], lanes=a.lanes, load_mtp=True, paged_shared_blocks=plan["blocks"])
     t2 = time.time()
-    be = V.NC95DeviceBackend(m, a.lanes, a.depth, True, grammar=True)
-    fit = V.require_resident_prefill_fit(m, be.seg)
+    be = V.NC95DeviceBackend(m, a.lanes, a.depth, True, grammar=a.grammar)
+    # the server's chunked-prefill open check (table resident through every chunk); off: a prefill may evict the
+    # table (one release + upload per chunk, logged per chunk in `evict`)
+    fit = V.require_resident_prefill_fit(m, be.seg) if a.fit_check else None
     info = {"mesh_s": round(t1 - t0, 2), "model_s": round(t2 - t1, 2), "backend_s": round(time.time() - t2, 2),
             "max_model_len": mml, "plan": plan, "seg": be.seg, "packed": bool(getattr(be, "packed", False)),
             "resident_fit_mb": fit, "load": load_avg()}
@@ -169,6 +177,8 @@ class Run:
     def _chunk(self):
         lane, seq, stop, start = self.loading
         P, seg = seq["P"], self.be.seg
+        ev = getattr(self.m, "evict_log", None)
+        ne = len(ev) if ev is not None else 0
         tb = time.time()
         if stop < P:
             self.be.prefill_chunk(lane, seq["tokens"], stop)
@@ -181,9 +191,9 @@ class Run:
             final = True
         s = time.time() - tb
         c = counters(self.m, self.be)
-        ev = getattr(self.m, "evict_log", None)
         rec = {"id": seq["id"], "lane": lane, "rows": [start, min(stop, P)], "s": round(s, 3), "final": final,
-               "t_end": time.time(), "d": delta(self.c, c), "view": view(self.m.mesh), "evict": ev[-1] if ev else None,
+               "t_end": time.time(), "d": delta(self.c, c), "view": view(self.m.mesh),
+               "evict": ev[ne:] if ev is not None and len(ev) > ne else None,  # this chunk's table releases / uploads
                "load": load_avg()}
         self.c = c
         self.chunks.append(rec)
@@ -369,11 +379,17 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=1225)
     ap.add_argument("--ids", nargs="*", help="a subset of the prompts, in this order")
     ap.add_argument("--prefill-only", action="store_true")
+    ap.add_argument("--grammar", action=argparse.BooleanOptionalAction, default=True, help="N53's mask table (8 MB)")
+    ap.add_argument("--fit-check", action=argparse.BooleanOptionalAction, default=True,
+                    help="the server's resident-table check at open (require_resident_prefill_fit)")
     a = ap.parse_args(argv)
     prompts = json.load(open(a.prompts))
     if a.ids:
         by = {p["id"]: p for p in prompts}
         prompts = [by[i] for i in a.ids]
+    if a.prefill_only and len(prompts) > a.lanes:
+        # nothing is released in this mode (no reply ends), so a prompt beyond the lanes could never arrive
+        ap.error(f"--prefill-only loads every prompt on its own lane: {len(prompts)} prompts > {a.lanes} lanes")
     out = {"args": vars(a), "load_start": load_avg(), "env": {k: v for k, v in os.environ.items() if k.startswith("NC95")},
            "prompts": [{k: p[k] for k in p if k != "tokens"} | {"P": len(p["tokens"])} for p in prompts], "error": None}
     t0 = time.time()

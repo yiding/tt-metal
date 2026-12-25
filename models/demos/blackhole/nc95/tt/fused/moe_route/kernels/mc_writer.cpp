@@ -10,6 +10,9 @@
 //               cb_thr (semaphore 2) and its own mask tile; the gathered tile g (wu of the selected experts) for the
 //               compute; then the slot glue of writer.cpp from the compute's gw: ids[s] = local id or 0 off this
 //               card, ws[s] = gw or 0 off this card; with ROUTE_DENSE also the dense w tiles
+// RT1: the scan and the merge keep their working state on the stack (topk_scan_lr / topk_merge_lr, bitwise the same),
+// the mask stores run face by face, and the ws tiles are zeroed on the NoC from MEM_ZEROS (landed by the read barrier
+// before the slot glue).
 // Compile-time args: 0 T, 1 G, 2 C, 3 E (local experts), 4 k, 5 ids write bytes, 6 ws tiles, 7 ET; TensorAccessorArgs
 // of w, ids, ws, card offset. Runtime args: w, ids, ws, offset addresses, core index c, then the NoC coordinates
 // (noc0 x, y, noc1 x, y) of core 0 .. C-1.
@@ -57,6 +60,17 @@ inline uint64_t core_addr(uint32_t c, uint32_t l1) {
     return get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), l1);
 }
 
+// L1 <- zeros on the NoC (asynchronous; a read barrier lands it), from this core's MEM_ZEROS region
+inline void zero_l1(uint32_t dst, uint32_t bytes) {
+    const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
+    while (bytes > 0) {
+        const uint32_t n = bytes < MEM_ZEROS_SIZE ? bytes : MEM_ZEROS_SIZE;
+        noc_async_read(z, dst, n);
+        dst += n;
+        bytes -= n;
+    }
+}
+
 // this core's wu rows 0..T-1 (faces 0-1) to the merge core's cb_wall at tiles [c * G, (c + 1) * G)
 inline void send_wu(uint32_t c) {
     RZB("r-wr-wuwait")
@@ -89,8 +103,8 @@ void kernel_main() {
     {
         RZONE("r-wr-scan")
         uint32_t* p = reinterpret_cast<uint32_t*>(mine);
-        topk_scan<T, KK>(reinterpret_cast<const uint32_t*>(CircularBuffer(cb_keys).get_read_ptr()), 0, G, p,
-                         p + T * KK, c * G * 32);
+        topk_scan_lr<T, KK>(reinterpret_cast<const uint32_t*>(CircularBuffer(cb_keys).get_read_ptr()), 0, G, p,
+                            p + T * KK, c * G * 32);
         asm volatile("" ::: "memory");
     }
     CircularBuffer(cb_keys).pop_front(G);
@@ -159,7 +173,7 @@ void kernel_main() {
         noc_semaphore_set(sp, 0);
         asm volatile("" ::: "memory");
         RZONE("r-wr-merge")
-        topk_merge<T, KK>(reinterpret_cast<const uint32_t*>(lists), page_words, C, &top_key[0][0], &top_id[0][0]);
+        topk_merge_lr<T, KK, C>(reinterpret_cast<const uint32_t*>(lists), page_words, &top_key[0][0], &top_id[0][0]);
     }
     // row t's k-th key (fp32 bits) to every core (the compute masks keys - thr >= 0: an exact sign)
     {
@@ -181,10 +195,13 @@ void kernel_main() {
         RZONE("r-wr-mask")
         CircularBuffer(cb_mask).reserve_back(1);
         uint32_t* m = reinterpret_cast<uint32_t*>(CircularBuffer(cb_mask).get_write_ptr());
-        for (uint32_t t = 0; t < T; ++t) {
-            for (uint32_t col = 0; col < 16; ++col) {
-                m[t * 16 + col] = th[t];
-                m[256 + t * 16 + col] = th[t];
+        // face 0 then face 1 (sequential words: the store queue coalesces them into 16-byte blocks)
+        for (uint32_t f = 0; f < 2; ++f) {
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t v = th[t];
+                for (uint32_t col = 0; col < 16; ++col) {
+                    m[f * 256 + t * 16 + col] = v;
+                }
             }
         }
         asm volatile("" ::: "memory");
@@ -197,7 +214,7 @@ void kernel_main() {
     const uint32_t ws_l1 = CircularBuffer(cb_ws).get_write_ptr();
     const uint32_t ids_l1 = CircularBuffer(cb_ids).get_write_ptr();
     RZB("r-wr-fill")
-    gdp_dm::fill_words(ws_l1, WST * 1024, 0);
+    zero_l1(ws_l1, WST * fp32_tile_bytes);  // landed by the read barrier before the slot glue
 #if defined(ROUTE_REMAP)
     gdp_dm::fill_words(rec_l1, rec_bytes / 4, 0);
 #endif

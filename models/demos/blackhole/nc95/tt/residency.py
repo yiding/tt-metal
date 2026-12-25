@@ -18,15 +18,57 @@ misses forbidden, the lazy constants made: NC95Device.make_constants) those rele
 - NC95_TRACE_CHECK=1 (debug / gates): also before every replay, against the table after the last section or capture
   (raises on a new block).
 - Region budget: the opened trace region (read from the allocator, not a constant). Before a capture, the least
-  recently used keys are released one by one until the region in use plus the key's size (measured at its kind's last
-  capture, else REGION_GUESS_MB) fits.
+  recently used keys are released one by one until the key's size (the largest measured for its kind, else
+  REGION_GUESS_MB) fits: in total and contiguously (below).
 
 Table addresses are relative to the allocator's bank start offset, tensor buffer addresses are absolute: the checks
 compare table snapshots with each other only (no tensor or trace address is matched against a table).
 
+Region budget, contiguity: a trace buffer is one range per DRAM bank, so after evictions of keys of different sizes the
+region can hold enough bytes in total and no hole that fits. A key fits when the region in use plus its size (plus the
+leak below) is at most the region (tt-metal's total check, mesh_trace.cpp populate_mesh_buffer) AND its size is at most
+the largest contiguous free range (largest_contiguous_bytes_free_per_bank x banks); the LRU evicts until both hold.
+
+Failed capture (`capturing`'s failure path): if a capture still throws (end_trace_capture cannot place the buffer, or
+the body), the trace is ended if the queue is still recording, released, every other trace is released (force), the
+failure is logged and counted (`stats["capture_failed"]`; gates fail on any) and the exception is swallowed: the step's
+eager result (computed before the capture: decode.Decoder.step `out`, the `_exec` sites' host copy) stands and the
+key is captured again at its next use. If no other trace was resident the region cannot hold the key at all: the
+error is raised (clear message), not retried every step. Runtime recovery (read from tt-metal at 06c280ea's shared
+tree): end_mesh_trace finishes recording (record_end) before it allocates the buffer and registers the trace on any
+exit, so after a placement failure the queue is out of trace mode and release_trace(tid) drops the empty trace; but
+populate_mesh_buffer adds the padded size to the device's trace-size counter BEFORE its checks and the buffer
+destructor only subtracts it for an allocated buffer, so each placement failure leaks its size from the counter (not
+from memory) until close. Simulator check (validation/nc95-n52/trace_fail_sim.py, 2 MB region): after a 2.4 MB
+trace failed, release_trace and eager ops worked, but a 98 KB trace then failed the total check too. So the queue
+recovers, the capacity does not: the budget subtracts the leak (`State.leak_mb`, from tt-metal's message when it
+names the counter, else the key's estimate), and once nothing fits the next capture raises the clear error. Captures
+use the kind's largest measured size + MARGIN_MB, so a failure needs a key larger than every earlier one of its kind.
+
+Outputs across resident traces (invariant): the output tensors a capture leaves allocated were placed in memory that
+was free at that capture, which can be an EARLIER resident trace's scratch (its intermediates were freed after its
+capture), so replaying the earlier trace overwrites them. Safe only if every trace's output is read (or copied into a
+buffer allocated before any capture) before any other trace replays. Per kind (decode.py, lanes.py at this commit):
+  Decoder.step  key Sp / (Sp, "s"|"h"): the pair / sample rows / logits -> read on the host by `_token` right after
+                its replay (same call), never again
+  SpecDecoder   ("step"|"step_s", Sp), ("verify"|"draft"|"chain"|"commit", .) device-accept units, ("verify_s"|
+                "draft_s"|"chain_s", Sp): no output read; everything handed on is in buffers made at __init__ (Hv, Hc,
+                onehot, vin/din/cin rows + positions, ctl.drafts/abuf/rec/idx_*, sctl sp/qbuf/qcache) or the states
+                (KV, GDP; the N29 folded commit's row is ctl.abuf); verify_s/draft_s/chain_s return their pair, which
+                `_exec` drops (the next unit reads ctl / sctl buffers)
+                ("verify"|"draft", Sp), ("chain"|"chain_h", Sp) host-accept units: the pair -> `_tokens` right after
+  lanes         ("step", Sps) LaneDecoder: pairs -> `_tokens(out)` right after; ("step_s", Sps): rows -> to_torch right
+                after; LaneSpecDecoder units as SpecDecoder's; ("commit", acc): none
+  hand-offs     Hc (draft 1 of start() and every chain), the commit input (ctl.abuf), the drafts (ctl.drafts / sctl
+                qcache, kept across a hand-back for N45b keep()), h_last (st["h_last_buf"]): all allocated before any
+                capture. Logprobs are computed on the host from the read rows.
+tests/test_n52_residency_no_device.py checks the call sites (every `_exec` result is dropped or read before the next
+`_exec`, Decoder.step reads its pair in the same call).
+
 Decoder interface (decode.Decoder / SpecDecoder, lanes._Traced; N38's segments.Tracer handles work the same: one
 handle per key, released through `dec.release_key`): `dec.traces` = {key: (handle, out)}, `dec.release_key(key)`,
-and the hooks `capturing(dec, key)` around a capture, `replayed(dec, key)` before a replay, `forget(dec)` in release().
+and the hooks `capturing(dec, key)` around a capture (the site sets `cap.tid` right after begin_trace_capture),
+`replayed(dec, key)` before a replay, `forget(dec)` in release().
 """
 
 from __future__ import annotations
@@ -35,6 +77,7 @@ import bisect
 import contextlib
 import logging
 import os
+import re
 from collections import OrderedDict
 
 import ttnn
@@ -42,6 +85,7 @@ import ttnn
 RESIDENT = os.environ.get("NC95_TRACE_RESIDENT", "0") == "1"
 CHECK = os.environ.get("NC95_TRACE_CHECK", "0") == "1"
 REGION_GUESS_MB = 16.0  # a key's size before its kind was ever captured (B=1 step 11.1-11.5, B=2 12.6 MB at 6951871c)
+MARGIN_MB = 1.0  # on a measured size: keys of one kind differ a little by bucket; a failed placement leaks (docstring)
 TYPES = ("DRAM", "L1", "L1_SMALL")
 
 logger = logging.getLogger(__name__)
@@ -86,6 +130,12 @@ def region_mb(mesh) -> tuple[float, float]:
     return nb * int(v.total_bytes_allocated_per_bank) / 1e6, nb * int(v.total_bytes_per_bank) / 1e6
 
 
+def largest_mb(mesh) -> float:
+    """the largest trace buffer the region can place now (largest contiguous free range per bank x banks), MB"""
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+    return int(v.num_banks) * int(v.largest_contiguous_bytes_free_per_bank) / 1e6
+
+
 # ------------------------------------------------------------------------------------------- per-model state
 class State:
     def __init__(self):
@@ -93,7 +143,9 @@ class State:
         self.allowed = {}  # (id(dec), key) -> {type: [blocks]} the outputs a capture left allocated
         self.sizes = {}  # (decoder type, kind) -> MB of region the last capture of that kind took
         self.ref = None  # table after the last section / capture (CHECK)
-        self.stats = {"sections": 0, "mismatch": 0, "evicted": 0, "captures": 0, "checked_replays": 0, "last": []}
+        self.leak_mb = 0.0  # trace-size counter tt-metal keeps for failed placements (module docstring)
+        self.stats = {"sections": 0, "mismatch": 0, "evicted": 0, "captures": 0, "checked_replays": 0,
+                      "capture_failed": 0, "last": []}
 
     def allowed_all(self) -> dict:
         out = {}
@@ -142,12 +194,23 @@ def section(m, name: str):
         s.ref = after
 
 
-def make_room(m, dec, key):
-    """release least recently used keys (not dec's `key`) until the key's size fits the opened region"""
+def _need(s, dec, key) -> float:
+    k = (type(dec).__name__, _kind(key))
+    return s.sizes[k] + MARGIN_MB if k in s.sizes else REGION_GUESS_MB
+
+
+def fits(m, need: float) -> bool:
     s = state(m)
     used, size = region_mb(m.mesh)
-    need = s.sizes.get((type(dec).__name__, _kind(key)), REGION_GUESS_MB)
-    while used + need > size and s.lru:
+    return used + need + s.leak_mb <= size and need <= largest_mb(m.mesh)
+
+
+def make_room(m, dec, key):
+    """release least recently used keys (not dec's `key`) until the key's size fits the opened region: in total and
+    in one contiguous range"""
+    s = state(m)
+    need = _need(s, dec, key)
+    while not fits(m, need) and s.lru:
         (did, k), d = next(iter(s.lru.items()))
         if d is dec and k == key:
             s.lru.move_to_end((did, k))
@@ -156,25 +219,68 @@ def make_room(m, dec, key):
             continue
         d.release_key(k)
         s.stats["evicted"] += 1
-        used, _ = region_mb(m.mesh)
+
+
+class Capture:
+    """what `capturing` yields: the site sets `tid` right after begin_trace_capture"""
+
+    tid = None
+
+
+def _failed(m, dec, key, cap, err, need, others, used):
+    s = state(m)
+    leaked = False
+    if cap.tid is not None:
+        try:  # the body failed while the queue records: end it (its buffer may place: no leak)
+            ttnn.end_trace_capture(m.mesh, cap.tid, cq_id=0)
+        except Exception:  # already ended (the placement failed): the counter keeps its size
+            leaked = True
+        try:
+            ttnn.release_trace(m.mesh, cap.tid)
+        except Exception as e2:  # noqa: BLE001
+            logger.error("nc95 residency: release of the failed trace %s: %s", cap.tid, e2)
+    dec.traces.pop(key, None)
+    if leaked:  # tt-metal's message names the counter after the bump; else the key's estimate (a lower bound)
+        mt = re.search(r"Creating trace buffers of size (\d+)B", str(err))
+        s.leak_mb = max(s.leak_mb + need, int(mt.group(1)) / 1e6 - used) if mt else s.leak_mb + need
+    if not others:
+        raise RuntimeError(f"nc95 residency: capture of {type(dec).__name__} {key} failed with no other trace resident "
+                           f"(region {region_mb(m.mesh)}, need ~{need:.1f} MB, leak {s.leak_mb:.1f} MB)") from err
+    s.stats["capture_failed"] += 1
+    rec = {"capture_failed": f"{type(dec).__name__} {key}", "error": str(err)[:300], "need_mb": need,
+           "leak_mb": s.leak_mb}
+    s.stats["last"] = (s.stats["last"] + [rec])[-8:]
+    logger.error("nc95 residency: capture of %s %s failed (%s): releasing every trace, the eager result stands",
+                 type(dec).__name__, key, err)
+    m.release_traces(force=True)
+    s.ref = snapshot(m.mesh)
 
 
 @contextlib.contextmanager
 def capturing(dec, key):
-    """around a capture (begin .. end): budget, then the outputs it leaves allocated and its region size"""
+    """around a capture (begin .. end): budget, then the outputs it leaves allocated and its region size; a failure
+    releases every trace and lets the step's eager result stand (module docstring)"""
     m = dec.m
+    cap = Capture()
     if not active(m):
-        yield
+        yield cap
         return
     s = state(m)
     make_room(m, dec, key)
+    need = _need(s, dec, key)
+    others = len(s.lru) - ((id(dec), key) in s.lru)
     before = snapshot(m.mesh)
     r0, _ = region_mb(m.mesh)
-    yield
+    try:
+        yield cap
+    except Exception as err:  # noqa: BLE001
+        _failed(m, dec, key, cap, err, need, others, r0)
+        return
     after = snapshot(m.mesh)
     r1, _ = region_mb(m.mesh)
     s.allowed[(id(dec), key)] = extra(before, after)
-    s.sizes[(type(dec).__name__, _kind(key))] = max(r1 - r0, 0.0)
+    kk = (type(dec).__name__, _kind(key))
+    s.sizes[kk] = max(r1 - r0, s.sizes.get(kk, 0.0))  # the kind's largest (buckets differ a little)
     s.lru[(id(dec), key)] = dec
     s.stats["captures"] += 1
     s.ref = after

@@ -5,6 +5,7 @@
 release policy, the region budget's LRU, and that every capture / replay / backend eager entry point goes through
 the hooks."""
 
+import ast
 import inspect
 import re
 from pathlib import Path
@@ -71,6 +72,7 @@ def _model():
 def resident(monkeypatch):
     monkeypatch.setattr(RS, "RESIDENT", True)
     monkeypatch.setattr(RS, "CHECK", False)
+    monkeypatch.setattr(RS, "largest_mb", lambda mesh: 1e9)  # contiguity: tests below that need it patch it
 
 
 def _tables(monkeypatch, seq):
@@ -201,6 +203,107 @@ def test_budget_follows_the_opened_region(monkeypatch, resident):
     assert RS.state(m).stats["evicted"] == 0
 
 
+def test_budget_needs_a_contiguous_range(monkeypatch, resident):
+    """enough bytes in total but no hole that fits (evictions of keys of different sizes) -> evict until the largest
+    contiguous free range holds the key"""
+    m = _model()
+    a, b = _Dec(m), _Dec(m)
+    st = {"used": 0.0, "largest": 64.0}
+    monkeypatch.setattr(RS, "region_mb", lambda mesh: (st["used"], 64.0))
+    monkeypatch.setattr(RS, "largest_mb", lambda mesh: st["largest"])
+    t = {"DRAM": [], "L1": [], "L1_SMALL": []}
+    for i, d in enumerate((a, b)):
+        _tables(monkeypatch, [t, t])
+        with RS.capturing(d, ("step_s", i)):
+            st["used"] += 12.0
+    s = RS.state(m)
+    st["used"], st["largest"] = 30.0, 10.0  # 34 MB free in total, the largest hole 10 MB
+
+    def release_key(self, key, _orig=_Dec.release_key):
+        _orig(self, key)
+        st["used"] -= 12.0
+        st["largest"] += 12.0
+
+    monkeypatch.setattr(_Dec, "release_key", release_key)
+    _tables(monkeypatch, [t, t])
+    with RS.capturing(b, ("step_s", 9)):
+        pass
+    assert a.keys_released == [("step_s", 0)] and s.stats["evicted"] == 1
+
+
+def _fail_setup(monkeypatch, end_raises):
+    calls = {"end": 0, "release": []}
+
+    def end(mesh, tid, cq_id=0):
+        calls["end"] += 1
+        if end_raises:
+            raise RuntimeError("CQ 0 is not being used for tracing")
+
+    monkeypatch.setattr(RS.ttnn, "end_trace_capture", end)
+    monkeypatch.setattr(RS.ttnn, "release_trace", lambda mesh, tid: calls["release"].append(tid))
+    return calls
+
+
+def test_failed_capture_releases_and_the_eager_result_stands(monkeypatch, resident):
+    """a capture that still throws (end_trace_capture cannot place the buffer): the failed trace released, every
+    trace released (force), counted, the counter leak charged to the budget, the exception swallowed"""
+    m = _model()
+    a, b = _Dec(m), _Dec(m)
+    region = {"used": 0.0}
+    monkeypatch.setattr(RS, "region_mb", lambda mesh: (region["used"], 64.0))
+    t = {"DRAM": [], "L1": [], "L1_SMALL": []}
+    _tables(monkeypatch, [t, t])
+    with RS.capturing(a, ("step_s", 1)):
+        region["used"] = 12.0
+    calls = _fail_setup(monkeypatch, end_raises=True)
+    _tables(monkeypatch, [t, t])
+    ran_after = []
+    with RS.capturing(b, ("step_s", 2)) as cap:
+        cap.tid = 77
+        raise RuntimeError("TT_FATAL: Creating trace buffers of size 30000000B on MeshDevice 0, but only 67108864B ...")
+    ran_after.append(1)  # the caller goes on with its eager result
+    s = RS.state(m)
+    assert ran_after and calls["release"] == [77] and calls["end"] == 1
+    assert s.stats["capture_failed"] == 1 and a.released == 1 and b.released == 1
+    assert s.sizes[("_Dec", "step_s")] == 12.0 and ("step_s", 2) not in b.traces
+    assert s.leak_mb == pytest.approx(30.0 - 12.0)  # the counter after the bump minus the region in use
+    region["used"] = 0.0
+    # the body failed while recording: ended (it places: no leak), released, swallowed
+    calls = _fail_setup(monkeypatch, end_raises=False)
+    _tables(monkeypatch, [t, t])
+    with RS.capturing(a, ("step_s", 3)):
+        pass
+    _tables(monkeypatch, [t, t])
+    with RS.capturing(b, ("step_s", 4)) as cap:
+        cap.tid = 78
+        raise ValueError("an op failed inside the capture")
+    assert calls == {"end": 1, "release": [78]} and s.stats["capture_failed"] == 2
+    assert s.leak_mb == pytest.approx(18.0)  # no new leak
+
+
+def test_failed_capture_alone_raises(monkeypatch, resident):
+    """no other trace resident: the region cannot hold the key; a clear error, not a retry every step"""
+    m = _model()
+    a = _Dec(m)
+    monkeypatch.setattr(RS, "region_mb", lambda mesh: (0.0, 8.0))
+    _fail_setup(monkeypatch, end_raises=True)
+    _tables(monkeypatch, [{"DRAM": [], "L1": [], "L1_SMALL": []}])
+    with pytest.raises(RuntimeError, match="no other trace resident"):
+        with RS.capturing(a, ("step_s", 1)) as cap:
+            cap.tid = 5
+            raise RuntimeError("only 8388608B is allocated for trace region")
+
+
+def test_leak_reduces_the_budget(monkeypatch, resident):
+    m = _model()
+    a = _Dec(m)
+    monkeypatch.setattr(RS, "region_mb", lambda mesh: (40.0, 64.0))
+    s = RS.state(m)
+    assert RS.fits(m, 16.0)
+    s.leak_mb = 12.0
+    assert not RS.fits(m, 16.0)
+
+
 def test_check_before_replay(monkeypatch, resident):
     monkeypatch.setattr(RS, "CHECK", True)
     m = _model()
@@ -233,6 +336,60 @@ def test_every_capture_and_replay_hooked(rel):
         if "ttnn.release_trace(" in body:
             assert "RS.forget(self)" in body
     assert src.count("def release_key(self, key):") == src.count("RS.forget(self)")
+
+
+def _parents(tree):
+    par = {}
+    for node in ast.walk(tree):
+        for ch in ast.iter_child_nodes(node):
+            par[ch] = node
+    return par
+
+
+@pytest.mark.parametrize("rel", ["tt/decode.py", "tt/lanes.py"])
+def test_trace_outputs_read_before_the_next_replay(rel):
+    """the residency invariant (tt/residency.py docstring): a capture's outputs can lie in an earlier resident trace's
+    scratch, so every `_exec` result is dropped, or read on the host before any other `_exec` / replay"""
+    tree = ast.parse(_src(rel))
+    par = _parents(tree)
+    n = 0
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "_exec"):
+            continue
+        n += 1
+        p = par[call]
+        if isinstance(p, ast.Expr):
+            continue  # dropped
+        if isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute) and p.func.attr == "_tokens":
+            continue  # read now
+        assert isinstance(p, ast.Assign) and len(p.targets) == 1 and isinstance(p.targets[0], ast.Name), \
+            (rel, ast.unparse(p))
+        name = p.targets[0].id
+        body = par[p]
+        stmts = body.body
+        i = stmts.index(p)
+        for st in stmts[i + 1:]:
+            txt = ast.unparse(st)
+            assert "_exec(" not in txt and "execute_trace(" not in txt, (rel, "replay before the read", txt)
+            if re.search(rf"\b{name}\b", txt):
+                assert re.search(rf"_tokens\({name}\)|{name}\.t\b|to_torch\(ttnn\.get_device_tensors\({name}\)", txt), \
+                    (rel, txt)
+                break
+        else:
+            pytest.fail(f"{rel}: {name} from _exec never read: {ast.unparse(p)}")
+    assert n >= 10
+    if rel == "tt/decode.py":  # Decoder.step reads its replayed pair in the same call
+        from models.demos.blackhole.nc95.tt import decode as D
+
+        src = inspect.getsource(D.Decoder.step)
+        assert src.count("ttnn.execute_trace(") == 1 and src.rstrip().endswith("return self._token(pair, kind, params, pos0)")
+
+
+def test_capture_sites_set_the_tid():
+    for rel in ("tt/decode.py", "tt/lanes.py"):
+        src = _src(rel)
+        assert src.count("with RS.capturing(self, key) as cap:") == src.count("cap.tid = tid = ttnn.begin_trace_capture(")
+        assert src.count("cap.tid = tid = ttnn.begin_trace_capture(") == src.count("ttnn.begin_trace_capture(")
 
 
 def test_backend_eager_entry_points_in_sections():

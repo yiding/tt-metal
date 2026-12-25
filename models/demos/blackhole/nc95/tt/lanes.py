@@ -154,8 +154,8 @@ class _Traced:
         if out is not None:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
         t0 = time.time()
-        with RS.capturing(self, key):
-            tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
+        with RS.capturing(self, key) as cap:
+            cap.tid = tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
             tout = fn()
             ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
             self.traces[key] = (tid, tout)

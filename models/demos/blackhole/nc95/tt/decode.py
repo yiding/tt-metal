@@ -312,8 +312,8 @@ class Decoder:
             pair, h = self._run(Sp, kind)  # the real step, eager (compiles the bucket's programs)
             out = self._token(pair, kind, params, pos0)
             t0 = time.time()
-            with RS.capturing(self, key):
-                tid = ttnn.begin_trace_capture(m.mesh, cq_id=0)
+            with RS.capturing(self, key) as cap:
+                cap.tid = tid = ttnn.begin_trace_capture(m.mesh, cq_id=0)
                 tpair, _ = self._run(Sp, kind)
                 ttnn.end_trace_capture(m.mesh, tid, cq_id=0)
                 self.traces[key] = (tid, tpair)
@@ -595,8 +595,8 @@ class SpecDecoder:
         if out is not None:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
         t0 = time.time()
-        with RS.capturing(self, key):
-            tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
+        with RS.capturing(self, key) as cap:
+            cap.tid = tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
             tout = fn()
             ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
             self.traces[key] = (tid, tout)

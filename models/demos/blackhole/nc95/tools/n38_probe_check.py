@@ -159,8 +159,13 @@ def main():
     prm = S.SamplingParams(temperature=1.0, top_p=1.0, min_p=0.005, seed=4242)
     ok_all = True
     t_start = time.time()
+    from models.demos.blackhole.nc95.tools import n38_open_log as OL
+
+    OL.install()  # logged only: the open's split, the trace per capture
     try:
         m = NC95Device(mesh, max_ctx=a.max_ctx, blocks=a.blocks, load_mtp=True, load_head=True, lanes=a.lanes)
+        out["open_split"] = OL.open_split(time.time() - t_start)
+        print("open", json.dumps(out["open_split"]), flush=True)
         out["cqs"] = getattr(mesh, "nc95_cqs", 1)
         out["dram_open"] = R.dram_view(mesh)
         cp = m.cache_path
@@ -235,6 +240,7 @@ def main():
                     rec = {"gen": gen, "acc": acc, "hv": hs, "timing": _timing(t_loop, len(acc) - 1, cp, c0)}
                 rec["segments"] = segs(d)
                 rec["trace_mb"] = {str(k): v for k, v in d.trace_mb.items()}
+                rec["trace"] = OL.trace_log(d, mesh) if hasattr(d, "capture_s") else None
                 res[mode] = rec
                 d.release()
                 m.decoders.remove(d)

@@ -1138,3 +1138,19 @@ def test_cached_call_is_the_call_paths_condition(monkeypatch) -> None:
     import os
 
     assert MO.CACHED_PRE_MIXER is (os.environ.get("NC95_EXPERT_CACHE_PRE_MIXER", "0") == "1")
+
+
+def test_n38_open_log_splits_the_open_and_the_trace_region_per_key(monkeypatch) -> None:
+    from models.demos.blackhole.nc95.tools import n38_open_log as OL
+    from models.demos.blackhole.nc95.tt import runtime as RT
+
+    monkeypatch.setattr(OL, "_T", {"stream_init_s": 30.0, "prepin_s": 12.5, "captures": [{"label": "x"}]})
+    assert OL.open_split(100.0) == {"open_s": 100.0, "images_s": 17.5, "prepin_s": 12.5, "rest_s": 70.0,
+                                    "streamed": True}
+    monkeypatch.setattr(RT, "dram_view", lambda mesh: {"largest_free_gb": 1.5})
+    d = SimpleNamespace(trace_mb={(2048, "s"): 10.0, 4096: 25.5}, capture_s={(2048, "s"): 1.234})
+    got = OL.trace_log(d, None)
+    assert got == {"keys": ["(2048, 's')", "4096"], "region_mb": [10.0, 25.5], "own_mb": [10.0, 15.5],
+                   "capture_s": [1.23, 0.0], "dram": {"largest_free_gb": 1.5}, "captures": [{"label": "x"}]}
+    monkeypatch.setattr(OL, "_T", {})
+    assert OL.open_split(5.0)["streamed"] is False and OL.open_split(5.0)["rest_s"] == 5.0

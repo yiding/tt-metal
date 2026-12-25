@@ -70,6 +70,7 @@ def _block_parts(cp):
 
 
 def timing(a, m, st, cp, toks, a0, out):
+    from models.demos.blackhole.nc95.tools import n38_open_log as OL
     from models.demos.blackhole.nc95.tt.decode import Decoder
     from models.demos.blackhole.nc95.tt.sampling import SamplingParams
 
@@ -131,6 +132,9 @@ def timing(a, m, st, cp, toks, a0, out):
             out["blocks"][f"rows{r}"]["cut_trace"] = {"fields": list(SG.CUT_TRACE_FIELDS), "step_ns": step_ns,
                                                       "records": rec, "summary": SG.cut_trace_summary(rec)}
             print(f"rows{r} cut_trace", json.dumps(out["blocks"][f"rows{r}"]["cut_trace"]["summary"]), flush=True)
+        out["blocks"][f"rows{r}"]["trace"] = OL.trace_log(d, m.mesh)
+        print(f"rows{r} trace", json.dumps({k: v for k, v in out["blocks"][f"rows{r}"]["trace"].items()
+                                            if k != "captures"}), flush=True)
         out["blocks"][f"rows{r}"]["per_step"] = per_step  # the drawn (rows 1) / greedy (rows 3) tokens: arm comparisons
 
 
@@ -306,13 +310,18 @@ def main():
     from models.demos.blackhole.nc95.tt import runtime as RT
 
     mesh = RT.open_mesh(2)
+    from models.demos.blackhole.nc95.tools import n38_open_log as OL
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
+    OL.install()  # logged only: the open's split, the trace per capture
     try:
+        t_dev = time.time()
         m = NC95Device(mesh, max_ctx=max_ctx, load_mtp=False, blocks=a.blocks, load_head=True)
         cp = m.cache_path
         assert (cp is not None) == (arm == "on"), (arm, cp)
         out["open_s"] = round(time.time() - t_all, 1)
+        out["open_split"] = OL.open_split(time.time() - t_dev)
+        print("open", json.dumps(out["open_split"]), flush=True)
         out["dram_open"] = RT.dram_view(mesh)
         st = m.new_state(mtp=False)
         e0 = int(mesh.num_program_cache_entries())

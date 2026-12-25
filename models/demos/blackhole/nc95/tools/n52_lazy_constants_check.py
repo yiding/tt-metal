@@ -41,14 +41,43 @@ def blocks_alloc(mesh):
     return {(int(b["address"]), int(b["size"])) for b in v.block_table if b["allocated"] == "yes"}
 
 
-def h_last_addrs(states):
+TABLE = {"offset": None}  # DRAM bank start offset: block table addresses are relative to it, buffer_address() is not
+
+
+def table_offset(mesh) -> int:
+    """the DRAM allocator's bank start offset: FreeListOpt::get_memory_block_table lists block addresses relative to
+    it (block_address_), while allocate() and Tensor.buffer_address() are absolute (start_address + offset). Found
+    once: a scratch tensor's single new table block vs its buffer address."""
     import ttnn
 
+    if TABLE["offset"] is None:
+        before = blocks_alloc(mesh)
+        t = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
+                                           ttnn.DRAM_MEMORY_CONFIG)
+        new = sorted(blocks_alloc(mesh) - before)
+        assert len(new) == 1, f"table offset: {len(new)} new blocks for one scratch tensor"
+        TABLE["offset"] = tensor_addr(t) - new[0][0]
+        ttnn.deallocate(t)
+    return TABLE["offset"]
+
+
+def tensor_addr(t) -> int:
+    import ttnn
+
+    return int(ttnn.get_device_tensors(t)[0].buffer_address())
+
+
+def table_addr(t) -> int:
+    """a DRAM tensor's address as the block table lists it (every tensor-to-table match goes through this)"""
+    return tensor_addr(t) - TABLE["offset"]
+
+
+def h_last_addrs(states):
     out = set()
     for st in states:
         h = st.get("h_last")
         if h is not None and h.is_allocated():
-            out.add(int(ttnn.get_device_tensors(h)[0].buffer_address()))
+            out.add(table_addr(h))
     return out
 
 
@@ -138,6 +167,7 @@ def main():
                                                "constants")}
         out["open_wall_s"] = round(time.time() - t0, 1)
         states = be.states
+        out["table_offset"] = table_offset(mesh)
         a0 = blocks_alloc(mesh)
         dv0 = R.dram_view(mesh)
         out["dram_open"] = dv0
@@ -151,7 +181,7 @@ def main():
             hl = h_last_addrs(states)
             new = sorted(a1 - a0)
             bad = [(ad, sz) for ad, sz in new if ad not in hl]
-            rec = {"cycle": name, "s": round(time.time() - t, 1), "tokens": toks, "dram": dv1,
+            rec = {"cycle": name, "s": round(time.time() - t, 1), "tokens": toks, "dram": dv1, "h_last_seen": sorted(hl),
                    "allocated_mb_vs_open": round((dv1["allocated_gb"] - dv0["allocated_gb"]) * 1e3, 3),
                    "largest_free_equal_open": abs(dv1["largest_free_gb"] - dv0["largest_free_gb"]) < 1e-6,
                    "new_blocks": len(new), "h_last_blocks": len(new) - len(bad), "other_blocks": bad[:40],
@@ -167,7 +197,8 @@ def main():
         out["wall_s"] = round(time.time() - t0, 1)
         out["load_end"] = load_avg()
         json.dump(out, open(a.out, "w"), indent=1, default=str)
-        R.close_mesh(mesh)
+        if mesh is not None:
+            R.close_mesh(mesh)
     print("N52 lazy constants check", "PASS" if ok else "FAIL", out["wall_s"], "s", flush=True)
     return 0 if ok else 1
 

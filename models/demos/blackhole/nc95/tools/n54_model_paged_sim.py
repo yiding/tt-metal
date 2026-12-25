@@ -51,6 +51,12 @@ def main():
     mesh = R.open_mesh(2)
     import ttnn
 
+    if getattr(mesh, "nc95_mode", None) == "sim":  # ttsim lacks topk_large_indices' LLK: the host stand-in (same ids
+        from models.demos.blackhole.nc95.tools.n7_dsa_prefill_check import host_topk  # in both arms)
+
+        ttnn.experimental.topk_large_indices = host_topk(ttnn, mesh)
+        out["host_topk"] = True
+
     from models.demos.blackhole.nc95.tt import paged
     from models.demos.blackhole.nc95.tt import prefix_store as PS
     from models.demos.blackhole.nc95.tt.decode import StepInputs, bucket

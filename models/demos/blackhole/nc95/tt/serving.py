@@ -196,6 +196,8 @@ def keep_front_caches(m, st, mtp: bool) -> dict:
     out = {}
     for s in sts:
         for name in ("k", "v", "ik"):
+            if name == "ik" and isinstance(s, dict) and "pv" in s:
+                continue  # N54: a paged pool's front rows take the PAGED form (paged_keep_front)
             c = s.get(name) if isinstance(s, dict) else None
             if c is not None:
                 out.setdefault(int(tuple(c.padded_shape)[-1]), c)
@@ -219,8 +221,23 @@ def warm_keep_front(m, st, mtp: bool) -> list:
         kv_write.keep_front(x, cache, 0, 1)
         ttnn.deallocate(x)
         out.append(W)
+    pk = paged_keep_front(m, st, mtp)
+    if pk is not None:  # N54: the index-key pool's PAGED keep_front (one program: the table row is a runtime arg)
+        ik, pv = pk
+        W = int(tuple(ik.padded_shape)[-1])
+        x = ttnn.from_torch(torch.zeros(1, 1, 32, W), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
+        kv_write.keep_front(x, ik, 0, 1, pv=pv)
+        ttnn.deallocate(x)
+        out.append(f"{W}p")
     ttnn.synchronize_device(m.mesh)
     return out
+
+
+def paged_keep_front(m, st, mtp: bool):
+    """N54: (ik pool, PageView) of the first paged DSA state, or None (flat caches)"""
+    sts = [st["layers"][bi] for bi, L in sorted(m.layers.items()) if L["kind"] == "dsa"] + ([st["mtp"]] if mtp else [])
+    return next(((s["ik"], s["pv"]) for s in sts if isinstance(s, dict) and "pv" in s), None)
 
 
 def dense_cont_passes(m, st, seg: int, continuation: bool | None = None) -> list:

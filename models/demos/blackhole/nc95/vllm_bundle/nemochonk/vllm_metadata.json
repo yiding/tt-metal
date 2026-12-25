@@ -1,0 +1,4 @@
+{
+  "arch": "NemoChonkForCausalLM",
+  "main_class": "models.demos.blackhole.nc95.tools.nc95_vllm:NC95ForCausalLM"
+}

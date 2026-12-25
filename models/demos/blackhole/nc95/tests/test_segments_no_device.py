@@ -752,3 +752,45 @@ def test_moe_route_remap_cbs_match_the_header_and_fit_l1() -> None:
         total = sum(b * n for _i, _d, b, n in base) + sum(b * n for _i, b, n in r)
         assert total <= 320 * 1024, total
     assert max(i for i, *_ in r) < 32  # NUM_CIRCULAR_BUFFERS (32 on Wormhole, 64 on Blackhole)
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_cut_trace_records_each_overlapped_cut_in_order_and_costs_nothing_when_off(fake_ttnn, on) -> None:
+    """N38 cut trace (q38fn CUT_TRACE_FIELDS + pairs): one record per overlapped expert cut with every timestamp in
+    host order (segment, window, read, kernel, routed, image, write, next segment) and the port's kernel / pairs marks;
+    off (None): no records and no clock reads beyond the counters'."""
+    recorder = SG.SegmentRecorder(mesh_device=object(), overlap=True)
+    port = FakePort(fake_ttnn.events)
+    with recorder.capture("decode") as trace:
+        for layer in (14, 15):
+            recorder.expert_cut(port, layer, 3)
+            recorder.resume_cut(layer, 3)
+    ticks = itertools.count(1000, 10)
+    clock_calls = []
+
+    def clock():
+        clock_calls.append(1)
+        return next(ticks)
+
+    replayer = SG.SegmentReplayer(object(), read_cq_id=1, clock_ns=clock)
+    port.trace_marks = (1, 2, 4)
+    port.trace_image_ns = 0
+    replayer.cut_trace = [] if on else None
+    assert replayer.run(trace) == trace.segments
+    assert len(clock_calls) == 2 * trace.segments + 4 * 2  # the counters' reads only (enqueue 2, service 4), on or off
+    if not on:
+        assert replayer.cut_trace is None and replayer._trace_cut is None and replayer._trace_pending is None
+        return
+    recs = replayer.cut_trace
+    assert [r[:2] for r in recs] == [[14, 3], [15, 3]]
+    F = {n: i for i, n in enumerate(SG.CUT_TRACE_FIELDS)}
+    assert SG.CUT_TRACE_FIELDS[:12] == ("layer", "rows", "segment_enqueued", "shared_enqueued", "read_issued",
+                                        "read_done", "kernel_start", "kernel_end", "routed_done", "image_done",
+                                        "write_done", "next_enqueued")
+    for r in recs:
+        order = [r[F[n]] for n in ("segment_enqueued", "shared_enqueued", "read_issued", "read_done", "routed_done",
+                                   "image_done", "write_done", "next_enqueued")]
+        assert all(v > 0 for v in order) and order == sorted(order), r
+        assert (r[F["kernel_start"]], r[F["kernel_end"]], r[F["pairs"]]) == (1, 2, 4)
+    s = SG.cut_trace_summary(recs)
+    assert s["3_miss"]["cuts"] == 2 and "read" in s["3_miss"] and "handoff" in s["3_miss"]

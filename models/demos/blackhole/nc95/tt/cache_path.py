@@ -455,6 +455,7 @@ class CachePath:
         close at the last cached layer, whose tail work is deferred behind the pass's last segment."""
         from models.demos.blackhole.nc95.tt.fused import moe_route
 
+        self.trace_marks = (0, 0, 0)
         mgr = self.manager
         if mgr is not None:
             if getattr(mgr, "masks_pending", False):  # N38 item 3: the boundary's deferred mask switch must run before any cut's host work
@@ -499,6 +500,7 @@ class CachePath:
                 if layer == self._last:
                     replayer.defer(mgr.pass_tail)
             t3 = clock()
+            self.trace_marks = (t1, t2, pairs) if routed is not None else (0, 0, pairs)  # SegmentReplayer.cut_trace
             p = self.part_ns
             p["pre"] += t1 - t0
             p["kernel"] += t2 - t1
@@ -537,6 +539,7 @@ class CachePath:
         else:
             img = b.image(routed)
         t1 = clock()
+        self.trace_image_ns = t1
         ttnn.copy_host_to_device_tensor(img, b.host_lat, cq_id=cq_id, blocking="nbwrite" not in parts)
         t2 = clock()
         self.part_ns["image"] += t1 - t0

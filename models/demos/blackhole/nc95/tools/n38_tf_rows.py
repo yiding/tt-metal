@@ -92,13 +92,16 @@ def timing(a, m, st, cp, toks, a0, out):
         if cp is not None:
             cp.reset_parts()
             cp.replayer.counters.reset()
+            cp.replayer.cut_trace = [] if a.cut_trace else None  # N38: per-cut host timestamps (segments.CUT_TRACE_FIELDS)
         c0 = _cache_counts(cp)
+        step_ns = []
         load0 = load_avg()
         times, captured, drawn, per_step = [], 0, [], []
         tot = cp.manager.policy.total if cp is not None and cp.manager is not None else None
         for i in range(steps):
             fresh = len(d.traces)
             adm0 = tot.admissions if tot is not None else 0
+            step_ns.append(time.perf_counter_ns())
             t0 = time.perf_counter()
             got = d.step(toks[pos:pos + r], pos, params=prm if r == 1 else None)
             dt = (time.perf_counter() - t0) * 1e3
@@ -120,6 +123,14 @@ def timing(a, m, st, cp, toks, a0, out):
             "load": [load0, load_avg()], "cache": _delta(c0, _cache_counts(cp)), "parts": _block_parts(cp)}
         print(f"rows{r}", json.dumps(out["blocks"][f"rows{r}"]), flush=True)
         out["blocks"][f"rows{r}"]["tokens"] = drawn
+        if cp is not None and cp.replayer.cut_trace is not None:
+            from models.demos.blackhole.nc95.tt import segments as SG
+
+            rec = cp.replayer.cut_trace
+            cp.replayer.cut_trace = None
+            out["blocks"][f"rows{r}"]["cut_trace"] = {"fields": list(SG.CUT_TRACE_FIELDS), "step_ns": step_ns,
+                                                      "records": rec, "summary": SG.cut_trace_summary(rec)}
+            print(f"rows{r} cut_trace", json.dumps(out["blocks"][f"rows{r}"]["cut_trace"]["summary"]), flush=True)
         out["blocks"][f"rows{r}"]["per_step"] = per_step  # the drawn (rows 1) / greedy (rows 3) tokens: arm comparisons
 
 
@@ -266,6 +277,8 @@ def main():
     ap.add_argument("--prof-steps", type=int, default=3, help="prof: measured steps per block")
     ap.add_argument("--max-ctx", type=int, default=0)
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--cut-trace", action=argparse.BooleanOptionalAction, default=True,
+                    help="timing: record the cache's per-cut host timestamps (segments.CUT_TRACE_FIELDS)")
     ap.add_argument("--blocks", type=int, nargs="*", help="block subset (simulator check of the tool only)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--logits", help="logits: the fp32 logits file (0.5 MB per row)")

@@ -237,6 +237,61 @@ def _execute(mesh_device, trace_id, cq_id: int) -> None:
         run(mesh_device, trace_id, cq_id=cq_id, blocking=False)
 
 
+# N38 cut trace (q38fn segments.CUT_TRACE_FIELDS, same names and meanings; nc95 adds ``pairs``): one record per
+# overlapped expert cut (perf_counter_ns), off unless a tool sets ``SegmentReplayer.cut_trace = []`` (n38_tf_rows timing
+# mode): the cut's segment enqueued, the window segment enqueued ("shared_enqueued": q38fn's window is the shared
+# expert), the record read issued / returned, the CPU MoE call's start / end (0 without a call), the miss sum returned,
+# the host_lat image done, its write returned, the next segment enqueued; ``pairs`` = the cut's missed (row, expert)
+# pairs (the port's ``trace_marks``).
+CUT_TRACE_FIELDS = (
+    "layer",
+    "rows",
+    "segment_enqueued",
+    "shared_enqueued",
+    "read_issued",
+    "read_done",
+    "kernel_start",
+    "kernel_end",
+    "routed_done",
+    "image_done",
+    "write_done",
+    "next_enqueued",
+    "pairs",
+)
+CUT_TRACE_SPANS = (
+    ("read", "read_issued", "read_done"),
+    ("pre_kernel", "read_done", "kernel_start"),
+    ("kernel", "kernel_start", "kernel_end"),
+    ("post_kernel", "kernel_end", "routed_done"),
+    ("image", "routed_done", "image_done"),
+    ("write", "image_done", "write_done"),
+    ("handoff", "write_done", "next_enqueued"),
+    ("cut", "read_issued", "next_enqueued"),
+    ("issue_to_read", "segment_enqueued", "read_issued"),
+)
+
+
+def cut_trace_summary(records) -> dict:
+    """Median / mean / p90 microseconds of each span by row count and by miss / no-miss cut (complete records only;
+    the kernel spans only over cuts with a CPU call)."""
+    index = {name: i for i, name in enumerate(CUT_TRACE_FIELDS)}
+    groups: dict[str, list] = {}
+    for r in records:
+        if r[index["next_enqueued"]] and r[index["read_issued"]]:
+            key = f"{int(r[1])}{'_miss' if r[index['pairs']] else '_hit'}"
+            groups.setdefault(key, []).append(r)
+    out: dict = {}
+    for key, group in sorted(groups.items()):
+        entry: dict = {"cuts": len(group)}
+        for name, start, end in CUT_TRACE_SPANS:
+            vals = sorted((r[index[end]] - r[index[start]]) / 1e3 for r in group if r[index[start]] and r[index[end]])
+            if vals:
+                entry[name] = {"median_us": round(vals[len(vals) // 2], 2), "mean_us": round(sum(vals) / len(vals), 2),
+                               "p90_us": round(vals[min(len(vals) - 1, (9 * len(vals)) // 10)], 2)}
+        out[key] = entry
+    return out
+
+
 class SegmentReplayer:
     """Replays segmented traces non-blocking on ``cq_id`` and services their expert cuts in between.
 
@@ -263,6 +318,11 @@ class SegmentReplayer:
         # N38 S4 (q38fn ``wake``): restarts the CPU MoE workers' spin as a segment that ends at an expert cut goes in
         self.wake: Callable[[], None] | None = None
         self._depth = 0
+        # the cut trace (CUT_TRACE_FIELDS): None = off (no clock reads, no records)
+        self.cut_trace: list[list[int]] | None = None
+        self._trace_pending: list[int] | None = None  # serviced, waiting for the next enqueue's time
+        self._trace_cut: list[int] | None = None  # opened by _run, filled by the cut's service
+        self._enqueued_ns = 0
 
     def run(self, trace: SegmentedTrace, start: int = 0) -> int:
         """Replay from segment ``start`` to the next pause or the end; returns the next segment's index
@@ -329,9 +389,16 @@ class SegmentReplayer:
                 self.service(cut)
                 continue
             # overlapped: the window segment goes in now; the read waits only for the segment before the cut
+            if self.cut_trace is not None:
+                record = [0] * len(CUT_TRACE_FIELDS)
+                record[0], record[1], record[2] = int(cut.layer), int(cut.rows), self._enqueued_ns
+                self.cut_trace.append(record)
+                self._trace_pending, self._trace_cut = None, record
             event = None if self.read_cq_id == self.cq_id else ttnn.record_event(self.mesh_device, cq_id=self.cq_id)
             self._enqueue(trace.trace_ids[index])
             index += 1
+            if self._trace_cut is not None:
+                self._trace_cut[3] = self._enqueued_ns
             if event is not None:
                 ttnn.wait_for_event(self.read_cq_id, event)
             self.service(cut, read_cq_id=self.read_cq_id)
@@ -339,8 +406,14 @@ class SegmentReplayer:
     def _enqueue(self, trace_id) -> None:
         started = self.clock_ns()
         _execute(self.mesh_device, trace_id, self.cq_id)
-        self.counters.enqueue_ns += self.clock_ns() - started
+        ended = self.clock_ns()
+        self.counters.enqueue_ns += ended - started
         self.counters.segments += 1
+        if self.cut_trace is not None:
+            self._enqueued_ns = ended
+            if self._trace_pending is not None:
+                self._trace_pending[11] = ended
+                self._trace_pending = None
 
     def service(self, cut: SegmentCut, *, read_cq_id: int | None = None) -> None:
         """Read the cut's record (blocking: completes the segment before it), compute the miss sum on the host and
@@ -355,6 +428,13 @@ class SegmentReplayer:
         computed = clock()
         port.write(cut, routed, self.cq_id)
         written = clock()
+        record = self._trace_cut
+        if record is not None:
+            self._trace_cut = None
+            k0, k1, pairs = getattr(port, "trace_marks", (0, 0, 0))
+            record[4:11] = [started, read, k0, k1, computed, getattr(port, "trace_image_ns", 0) or computed, written]
+            record[12] = pairs
+            self._trace_pending = record
         counters.cuts += 1
         counters.read_ns += read - started
         counters.routed_ns += computed - read

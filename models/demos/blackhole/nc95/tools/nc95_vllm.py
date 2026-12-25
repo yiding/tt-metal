@@ -163,11 +163,19 @@ class NC95DeviceBackend:
             m.kv_idle_release = self._release_idle
 
     def _release_idle(self, lane):
-        """the shared pool takes idle `lane`'s blocks: its history to the host (prefix cache) or dropped"""
+        """the shared pool takes idle `lane`'s blocks: its history to the host (prefix cache) or dropped. The copy
+        stalls the stream that needed the blocks (a prefill: its TTFT; a decode step: a pause in a reply): seconds
+        logged per event with the phase (coordinator: above ~0.5 s per event during decode, trickle copies come
+        first)."""
+        t0 = time.perf_counter()
         rows = 0 if self.cache is None else self.cache.release_idle(lane)
         self._state_changed(lane)
+        sec = time.perf_counter() - t0
         self.stats["idle_releases"] = self.stats.get("idle_releases", 0) + 1
-        logger.info("nc95 shared KV pool: idle lane %d released for another stream (%d rows to the host)", lane, rows)
+        ev = self.stats.setdefault("idle_release_events", [])
+        ev.append({"lane": lane, "rows": rows, "s": round(sec, 3), "during": self._phase})
+        logger.info("nc95 shared KV pool: idle lane %d released for another stream (%d rows to the host) in %.3f s "
+                    "during %s", lane, rows, sec, self._phase)
         return rows
 
     def _state_changed(self, lane):
@@ -239,10 +247,13 @@ class NC95DeviceBackend:
         self.cache.ops.reset(lane)
         self._state_changed(lane)
 
+    _phase = "open"  # what the backend runs when the pool takes an idle lane: "prefill" / "decode"
+
     def prefill(self, lane, prompt, params, spec, logits):
         """N52: one eager section (tt/residency.section: allocation-neutral or every trace is released)"""
         from models.demos.blackhole.nc95.tt import residency as RS
 
+        self._phase = "prefill"
         with RS.section(self.m, "prefill", self._freeable(lane)):
             return self._prefill_section(lane, prompt, params, spec, logits)
 
@@ -278,6 +289,7 @@ class NC95DeviceBackend:
 
     def spec_step(self, steps, masks=None):
         """masks (N53): {lane: the allowed sets of its verify rows, tt/grammar row values} for the structured lanes"""
+        self._phase = "decode"
         kw = {}
         if len(steps) > 1:
             lanes = sorted(steps)
@@ -301,6 +313,7 @@ class NC95DeviceBackend:
     def plain_step(self, lane, t0, p, params, mask=None):
         """mask (N53): vLLM's allowed set of the row; the step then returns its logits and the draw is the host's
         (sampling.host_sample, the model's own fallback law) over the allowed tokens"""
+        self._phase = "decode"
         d = self.plain[lane]
         self.stats["plain"] += 1
         if mask is not None:

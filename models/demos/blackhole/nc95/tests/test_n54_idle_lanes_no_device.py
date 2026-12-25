@@ -297,3 +297,42 @@ def test_a_cold_prompt_takes_an_empty_lane_first_on_the_shared_pool():
     assert core.choose_lane(c, b, [0, 1], True) == 0  # today's rule (no shared pool): the first free lane
     assert core.choose_lane(c, b, [0, 1], True, prefer_empty=True) == 1  # A's history stays on lane 0
     assert core.choose_lane(c, a + _toks(9, 43), [0, 1], True, prefer_empty=True) == 0  # A's follow-up: its own lane
+
+
+def test_a_release_during_the_other_lanes_decode_spills_while_it_waits():
+    """coordinator: the release can come in the middle of the other stream's reply (its decode needs the blocks);
+    the spill then stalls that step. The decoding lane stays busy and keeps its rows; the idle history goes to the
+    host; the stall is counted per event (pool stats seconds, the backend's log line)."""
+    ops, c = _served(nblocks=1 + 24)
+    t = iter(float(i) for i in range(1000))
+    ops.pool.clock = lambda: next(t)
+    a = _toks(800, 51)
+    em_a, _ = _serve_turn(ops, c, 0, a, 6)  # idle with ~806 rows (13 blocks)
+    b = _toks(400, 52)
+    t0, _, d = c.prefill(1, b, mtp=True)
+    assert ops.released == []  # the prompt fit beside A
+    gen, p0 = [t0], len(b)
+    while not ops.released:  # B's reply grows into A's blocks
+        e = [6000 + len(gen) + i for i in range(3)]
+        ops.decode(1, e)
+        gen += e
+    assert ops.released == [(0, 805)] and 1 not in ops.pool.idle and c.lanes[0] is None
+    assert ops.pool.stats["idle_release"] == 1 and ops.pool.stats["idle_release_s"] == 1.0  # one clock tick
+    assert ops.st[1]["kv"][:p0] == b  # the decoding lane's rows are untouched
+    v = (ops.st[1]["pos"] - 3, 2)
+    c.end_turn(1, gen, gen, v)
+    ops.pool.set_idle(1)
+    _, _, d = c.prefill(0, a + em_a + _toks(5, 53), mtp=True)
+    assert (d.mode, d.start) == ("host", 805)
+
+
+def test_backend_logs_each_release_with_its_seconds_and_phase(monkeypatch):
+    nv = pytest.importorskip("models.demos.blackhole.nc95.tools.nc95_vllm")
+    be = nv.NC95DeviceBackend.__new__(nv.NC95DeviceBackend)
+    be.m, be.laws, be.one, be.multi, be.plain = SimpleNamespace(), None, None, None, [None, None]
+    be.stats = {}
+    be.cache = SimpleNamespace(release_idle=lambda lane: 805)
+    be._phase = "decode"
+    assert be._release_idle(0) == 805
+    (ev,) = be.stats["idle_release_events"]
+    assert ev["lane"] == 0 and ev["rows"] == 805 and ev["during"] == "decode" and ev["s"] >= 0

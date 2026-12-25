@@ -98,6 +98,11 @@ def _model(monkeypatch, blocks):
 
     monkeypatch.setattr(kv_write, "keep_front", keep_front)
     monkeypatch.setattr(M, "prefill_need_mb", lambda seg, max_ctx=0: 1.0)
+    # the pool coverage of the warm is checked here; N52's record at open (NC95_TRACE_RESIDENT=1 at import: the suite's
+    # switches-on run) reads the mesh's trace region and is checked by test_n52_residency_no_device
+    from models.demos.blackhole.nc95.tt import residency as RS
+
+    monkeypatch.setattr(RS, "RESIDENT", False)
     return m, cover
 
 

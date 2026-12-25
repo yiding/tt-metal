@@ -220,6 +220,18 @@ class HostStore:
     def drop_lane(self, lane: int):
         self.spill_lane(lane, None)
 
+    def swap_lanes(self, a: int, b: int):
+        """N54 S3b packed slots: the histories on lanes `a` and `b` trade lanes (their device rows moved with them):
+        every lane-resident point follows its rows. Host points and the images are untouched."""
+        if a == b:
+            return
+        wa, wb = f"lane:{a}", f"lane:{b}"
+        for e in self.entries.values():
+            if e.point.where == wa:
+                e.point.where = wb
+            elif e.point.where == wb:
+                e.point.where = wa
+
 
 # ------------------------------------------------------------------------------------------------------ device side
 

@@ -46,7 +46,8 @@ from typing import Callable
 from models.demos.blackhole.nc95.tt.paged import NULL, TABLE_ROWS, BlockPool, lbs_of
 
 MAX_LANES = 4  # data structures: packed slots 0..3, one table row each
-ENABLED_LANES = 2  # what the model wiring enables (N54 S2); more lanes wait for the user
+ENABLED_LANES = 4  # what the model wiring enables (N54 S3b: 3-4 packed lanes, user 2026-12-25 target configuration)
+DEFAULT_LANES = 2  # a pool built without `lanes`
 
 
 class PoolError(ValueError):
@@ -66,15 +67,25 @@ def spec_rows_ahead(k: int) -> int:
     return max(k + 1, 2 * k)
 
 
-def decode_rows_past_vllm(k: int) -> int:
+def decode_rows_past_vllm(k: int, queue: int | None = None) -> int:
     """Rows a decode step may write past vLLM's allocation for the request.
 
     vLLM, at a step whose input token sits at vpos with nd <= k drafts, allocates rows < vpos + 1 + nd + (k + 1) (the
     plugin's spec_lookahead_tokens: K + 1 for a model-owned drafter). The device's lane runs ahead of vpos by its commit
     queue: device_pos = vpos + len(queue), len(queue) <= k at a step (needs_step: nd >= len(queue); ride-along:
     len(queue) < R = k + 1), and the step verifies k drafts whatever nd is (device_drafts completes them). Worst case
-    nd = 0 with a riding-along queue of k: rows < vpos + k + 2k against vLLM's vpos + k + 2."""
-    return max(0, (k + spec_rows_ahead(k)) - (k + 2))
+    nd = 0 with a riding-along queue of k: rows < vpos + k + 2k against vLLM's vpos + k + 2.
+
+    queue (N54 S3b packed lanes): the longest queue a lane steps with. Packed, every live speculating lane rides along
+    while its queue is below 2R (tools/nc95_vllm_core, forced ride-along): queue = 2R - 1 = 2k + 1, so rows < vpos +
+    queue + 2k against vpos + k + 2."""
+    q = k if queue is None else int(queue)
+    return max(0, (q + spec_rows_ahead(k)) - (k + 2))
+
+
+def packed_queue(k: int) -> int:
+    """the longest commit queue a packed lane steps with (forced ride-along below 2R, R = k + 1)"""
+    return 2 * (k + 1) - 1
 
 
 def max_pad(forms) -> int:
@@ -87,8 +98,9 @@ def max_pad(forms) -> int:
 
 def stream_slack(bs: int, k: int, forms) -> int:
     """Rows one live stream may hold beyond vLLM's tokens for it: its last block's unused rows (< bs) plus the rows it
-    writes past vLLM's allocation (prefill pad or decode lookahead, whichever is larger)."""
-    return bs - 1 + max(max_pad(forms), decode_rows_past_vllm(k))
+    writes past vLLM's allocation (prefill pad or decode lookahead, whichever is larger; the lookahead at the packed
+    lanes' longest queue, which covers the 1-2 lane rule)."""
+    return bs - 1 + max(max_pad(forms), decode_rows_past_vllm(k, packed_queue(k)))
 
 
 def vllm_budget(nblocks: int, bs: int, streams: int, k: int, forms) -> int:
@@ -135,7 +147,7 @@ class SharedBlockPool:
     row = BlockPool.row
     runs = BlockPool.runs
 
-    def __init__(self, nblocks: int, bs: int, lane_rows: int, *, lanes: int = ENABLED_LANES, reserve: int = 4,
+    def __init__(self, nblocks: int, bs: int, lane_rows: int, *, lanes: int = DEFAULT_LANES, reserve: int = 4,
                  spill: Callable | None = None, release: Callable | None = None,
                  clock: Callable[[], float] = time.perf_counter):
         lbs_of(bs)
@@ -490,6 +502,30 @@ class SharedBlockPool:
             self.idle[dst] = self.idle.pop(src)
         for l in (src, dst):
             self.gen[l] = self.gen.get(l, 0) + 1
+        self.dirty = True
+
+    def swap(self, a: int, b: int):
+        """N54 S3b packed slots: the streams on table rows `a` and `b` trade rows (either may hold none: then it is a
+        move). Host side only, as `move`: ids, attach rows, idle ticks and both rows' generations; the caller swaps the
+        per-lane device state with them and flushes the table before the next step."""
+        self._idle("swap")
+        for x in (a, b):
+            if not 0 <= x < self.max_lanes:
+                raise PoolError(f"nc95 paged: swap of lanes {a} and {b} (pool lanes {self.max_lanes})")
+        if a == b:
+            return
+        moving = {x for x in (a, b) if x in self.lanes}
+        if any(d in self.lanes[x] for x in moving for _, d, _ in self.copies):
+            raise PoolError(f"nc95 paged: lanes {a} / {b} swapped with a copy on write not run")
+        for d in (self.lanes, self.base, self.idle):
+            va, vb = d.pop(a, None), d.pop(b, None)
+            if va is not None:
+                d[b] = va
+            if vb is not None:
+                d[a] = vb
+        for x in (a, b):
+            self.gen[x] = self.gen.get(x, 0) + 1
+        self.stats["swaps"] = self.stats.get("swaps", 0) + 1
         self.dirty = True
 
     def take_copies(self) -> list[tuple[int, int, int]]:

@@ -76,9 +76,17 @@ def test_states_hold_a_table_row_and_no_blocks_until_a_pass(monkeypatch):
 
 
 def test_more_lanes_than_enabled_are_refused(monkeypatch):
-    m = device(monkeypatch, lanes=3)
-    with pytest.raises(ValueError, match="3 lanes on one shared pool"):
+    # N54 S3b: 4 lanes enabled (packed lanes); one more is refused
+    m = device(monkeypatch, lanes=5)
+    with pytest.raises(ValueError, match="5 lanes on one shared pool"):
         m._paged_lane(None)
+
+
+@pytest.mark.parametrize("lanes", [3, 4])
+def test_three_and_four_lanes_open_one_shared_pool(monkeypatch, lanes):
+    m = device(monkeypatch, lanes=lanes)
+    views = [m._paged_lane(None) for _ in range(lanes)]
+    assert [v.lane for v in views] == list(range(lanes)) and m._pools.pool.max_lanes == lanes
 
 
 def test_s1_and_flat_states_ignore_the_hooks(monkeypatch):

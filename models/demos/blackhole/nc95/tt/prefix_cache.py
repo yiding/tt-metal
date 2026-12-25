@@ -75,6 +75,7 @@ class Partial:
     keys: ChainKeys
     pos: int
     hook: object = None
+    lane: int = -1  # N54 S3b: the lane it is under way on (a lane swap between chunks moves it)
 
 
 @dataclass
@@ -223,13 +224,13 @@ class PrefixCache:
             ops.mtp_row(lane, d.start - 1, tokens[d.start], d.entry.hidden)
         # the lane's state is the prompt under way's until it is done (or aborted): no continuation to offer meanwhile
         self.lanes[lane] = None
-        pa = Partial(tokens, mtp, params, d, ChainKeys(tokens, self.seg), d.start)
+        pa = Partial(tokens, mtp, params, d, ChainKeys(tokens, self.seg), d.start, lane=lane)
         kind = "grid" if d.clean else "cont"
 
         def hook(b):
             pa.pos = b
             if self.save_grid and b % self.seg == 0:
-                self._save(lane, pa.keys, b, kind, tokens[b] if mtp else None)
+                self._save(pa.lane, pa.keys, b, kind, tokens[b] if mtp else None)
 
         pa.hook = hook
         return pa
@@ -298,6 +299,22 @@ class PrefixCache:
         self._release_lane(lane)
         self.stats["idle_releases"] = self.stats.get("idle_releases", 0) + 1
         return rows if self.stats["spills"] > s0 else 0
+
+    def swap_lanes(self, a: int, b: int):
+        """N54 S3b packed slots: the device states of lanes `a` and `b` traded places (the caller moved them: GDP state,
+        snapshots, small caches, KV table rows, position). Relabel what the cache knows of each: its history
+        (LaneState), its KV image mark, a prompt under way (between chunks), and its lane-resident stored points."""
+        if a == b:
+            return
+        self.lanes[a], self.lanes[b] = self.lanes[b], self.lanes[a]
+        self.kv_base[a], self.kv_base[b] = self.kv_base[b], self.kv_base[a]
+        pa, pb = self.partial.pop(a, None), self.partial.pop(b, None)
+        if pa is not None:
+            pa.lane, self.partial[b] = b, pa
+        if pb is not None:
+            pb.lane, self.partial[a] = a, pb
+        self.store.swap_lanes(a, b)
+        self.stats["swaps"] = self.stats.get("swaps", 0) + 1
 
     def forget(self, lane: int):
         """the lane's state is changed by someone else (e.g. a prefill without the cache): drop what it holds"""

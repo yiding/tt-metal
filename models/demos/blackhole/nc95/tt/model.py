@@ -487,6 +487,79 @@ class NC95Device:
         P.sync()
         return pt
 
+    # -- N54 S3b: packed slots (live streams on states 0..n-1; a stream changes slot by a swap of the states' contents)
+    def lane_tensors(self, st) -> list:
+        """the fixed per-lane device tensors of `st` that a slot swap copies (the decoders' traces read them at their
+        addresses, so the contents move, not the tensors): per GDP layer S and the conv window, the verify snapshots
+        and input history once a speculative decoder allocated them; per DSA state (target layers, then the MTP
+        drafter) its small dense K / V (the paged caches are the shared pool's: the lane's table row moves instead);
+        the prefill's last-hidden buffer (N52). Flat (unpaged) caches are refused: swapping them would copy whole
+        contexts."""
+        from models.demos.blackhole.nc95.tt.prefix_store import dsa_states, gdp_states, gdp_tensors
+
+        out = []
+        for s in gdp_states(self, st):
+            out += gdp_tensors(s)
+            snap = dict.get(s, "snap")
+            if snap is not None:
+                out += list(snap) if isinstance(snap, list) else [snap]
+                out.append(dict.get(s, "hist"))
+        for s in dsa_states(self, st):
+            if "pv" not in s:
+                raise ValueError("nc95: a slot swap needs the shared paged pool (NC95_KV_PAGED=1, 3-4 streams)")
+            out += [s["k"], s["v"]]
+        if st.get("h_last_buf") is not None:
+            out.append(st["h_last_buf"])
+        return out
+
+    def swap_lane_states(self, sa, sb, one_way: bool = False):
+        """N54 S3b: the streams on states `sa` and `sb` trade slots: their fixed device tensors (lane_tensors) swap
+        contents through one scratch tensor per shape (eager copies; the programs are warmed at the serving open, the
+        scratch freed again: allocation-neutral), the shared pool's table rows swap (flushed here), and so do the host
+        fields (position, the prefill's hidden). one_way: `sb`'s contents are copied into `sa` only (sb held nothing
+        the caller keeps; it is left as a copy). No step may be in flight; a pending folded commit is settled first."""
+        from models.demos.blackhole.nc95.tt.prefix_store import gdp_states, settle
+
+        if sa is sb:
+            return 0
+        pooled = bool(self.paged_shared_blocks) and not self._kv_warm
+        if pooled and one_way and sa["lane"] in self._pools.pool.lanes:
+            raise ValueError(f"nc95: a one-way slot move onto lane {sa['lane']}, which still holds blocks")
+        settle(gdp_states(self, sa) + gdp_states(self, sb))
+        ta, tb = self.lane_tensors(sa), self.lane_tensors(sb)
+        if len(ta) != len(tb):
+            raise ValueError(f"nc95: slot swap of states with {len(ta)} / {len(tb)} tensors")
+        scratch = {}
+        try:
+            for x, y in zip(ta, tb):
+                if one_way:
+                    ttnn.copy(y, x)
+                    continue
+                key = (tuple(x.shape), x.dtype, x.layout)
+                t = scratch.get(key)
+                if t is None:
+                    t = scratch[key] = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)), x.dtype, x.layout,
+                                                                     self.mesh, x.memory_config())
+                ttnn.copy(x, t)
+                ttnn.copy(y, x)
+                ttnn.copy(t, y)
+        finally:
+            for t in scratch.values():
+                ttnn.deallocate(t)
+        if pooled:
+            self._pools.pool.swap(sa["lane"], sb["lane"])
+            self._pools.sync()
+        sa["pos"], sb["pos"] = sb["pos"], (sb["pos"] if one_way else sa["pos"])
+        if "h_last_buf" not in sa:  # (with the buffer, h_last is that buffer: its contents moved above)
+            ha, hb = sa.get("h_last"), sb.get("h_last")
+            if one_way:  # sb keeps no reference (its next prefill would free the tensor sa now holds)
+                if ha is not None and ha is not hb:
+                    ttnn.deallocate(ha)
+                sa["h_last"], sb["h_last"] = hb, None
+            else:
+                sa["h_last"], sb["h_last"] = hb, ha
+        return len(ta) * (1 if one_way else 3)
+
     def new_state(self, mtp: bool = True, lane: int | None = None):
         from models.demos.blackhole.nc95.tt import paged
 

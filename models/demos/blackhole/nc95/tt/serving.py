@@ -430,12 +430,19 @@ def record_resident(m, decoders) -> dict:
     does not execute the commands and warm_decoder already ran every program, so capture-only would be sound, but it
     needs a branch in decode.SpecDecoder._exec and lanes._Traced._exec for ~0.03 s per key (one or two keys per live
     count in mode 2). At spec_warm_pos (the step's rows end inside the lane); on a shared pool the caller runs it inside
-    warm_blocks. The states are reset by the caller. Returns {decoder: {"keys": [...], "s": wall}}."""
+    warm_blocks. The states are reset by the caller. Returns {decoder: {"keys": [...], "s": wall}}.
+
+    An entry (SpecDecoder, "chain") records the chain unit only (N54 S3b packed lanes, N52's key plan: lanes 1..3's
+    start(); they never step alone): start (eager), sampled step (eager: no step key captured), start (captures
+    chain_h)."""
     from models.demos.blackhole.nc95.tt import residency as RS
 
     out = {}
-    for i, d in enumerate(decoders):
-        name = f"{i}:{type(d).__name__}"
+    for i, item in enumerate(decoders):
+        d, only = item if isinstance(item, tuple) else (item, None)
+        name = f"{i}:{type(d).__name__}" + ("" if only is None else f":{only}")
+        if only not in (None, "chain") or (only == "chain" and not isinstance(d, SpecDecoder)):
+            raise ValueError(f"record_resident: entry {name} ({only!r}: 'chain' takes a SpecDecoder)")
         if not isinstance(d, (SpecDecoder, LaneSpecDecoder)) or not d.dev or not d.use_trace:
             continue
         cls = buckets(d.smax, d.R)
@@ -449,7 +456,8 @@ def record_resident(m, decoders) -> dict:
             drafts = d.start(_g0(m), p)
             _, drafts = d.step(tok, drafts, p, params=DEV_PARAMS)
             drafts = d.start(_g0(m), p)
-            d.step(tok, drafts, p, params=DEV_PARAMS)
+            if only is None:
+                d.step(tok, drafts, p, params=DEV_PARAMS)
         else:
             ps = [p] * d.B
             drafts = [[tok] * d.k for _ in range(d.B)]
@@ -678,14 +686,28 @@ def warm_blocks(m, states, info: dict | None = None):
             info["warm_blocks"] = {"lanes": lanes, "blocks": width, "pool_free": len(pool.free), "released": held}
 
 
+def warm_swaps(m, states) -> dict:
+    """N54 S3b: the lane swap's programs (model.swap_lane_states: one copy program per tensor shape, both ways and one
+    way), run once on states 0 and 1 while misses are allowed. Inside warm_blocks (the pool's table rows are not
+    touched); the caller resets the states afterwards."""
+    if len(states) < 2:
+        return {}
+    t = time.time()
+    n = m.swap_lane_states(states[0], states[1])
+    n += m.swap_lane_states(states[0], states[1], one_way=True)
+    ttnn.synchronize_device(m.mesh)
+    return {"copies": n, "tensors": len(m.lane_tensors(states[0])), "s": round(time.time() - t, 3)}
+
+
 def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True,
-                 rollback: bool = False, record=None) -> dict:
+                 rollback: bool = False, record=None, swaps: bool = False) -> dict:
     """Warm every serving program of model `m` for `states` (the sequence states, all allocated) and `decoders`
     (Decoder / SpecDecoder / LaneDecoder / LaneSpecDecoder / LaneDriver), reset the states, then (forbid) make any
     later program-cache miss an error. seg: the prefill pass rows (default m.prefill_seg(): call after every buffer
     is allocated). rollback (N35: a prefix cache will run): also the overshoot rollback's program (warm_rollback).
     record (N52, NC95_TRACE_RESIDENT=1 only): the decoders whose sampled step traces are captured at the open
-    (record_resident; default: the spec decoders of `decoders`).
+    (record_resident; default: the spec decoders of `decoders`). swaps (N54 S3b packed lanes): also the lane swap's
+    copy programs (warm_swaps).
     Returns the open record (times, program entries, DRAM / L1_SMALL use of the warmed programs)."""
     from models.demos.blackhole.nc95.tt import residency as RS
 
@@ -749,6 +771,8 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             t2 = time.time()
             info["rollback_warm"] = warm_rollback(m, states)
             info["rollback_warm_s"] = round(time.time() - t2, 3)
+        if swaps:
+            info["swap_warm"] = warm_swaps(m, states)
         m.release_traces()
         for st in states:
             m.reset_state(st)

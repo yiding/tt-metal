@@ -122,7 +122,8 @@ def test_lane_table_rows_are_the_lanes_ids_and_null_elsewhere():
         pool.admit(2)
     with pytest.raises(S.PoolError, match="hold up to 4"):
         S.SharedBlockPool(8, BS, 512, lanes=5)
-    assert S.SharedBlockPool(8, BS, 512, lanes=4).max_lanes == 4 and S.ENABLED_LANES == 2
+    # N54 S3b: the model wiring enables the 4 lanes the data structures hold (packed lanes)
+    assert S.SharedBlockPool(8, BS, 512, lanes=4).max_lanes == 4 and S.ENABLED_LANES == 4
 
 
 def test_lane_table_mirror_uploads_only_a_changed_row():

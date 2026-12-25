@@ -67,8 +67,10 @@ def collectives():
 
 # N22: trace region per card for traced decode (MB). Measured peaks (resident traces of one key bucket): B=1 spec 10.3,
 # B=2 spec 11.9, 2 x 131k 13.6, 262k 12.1 (depth 2 and 3, device-embedding step included); 64 leaves ~4.7x headroom
-# (sampling traces will add some). Was 256 (B=1 tools) / 384 (B=2 tools).
-TRACE_MB = int(os.environ.get("NC95_TRACE_MB", "64"))
+# (sampling traces will add some). Was 256 (B=1 tools) / 384 (B=2 tools). N52: with NC95_TRACE_RESIDENT=1 the default
+# is 192 (every key class of the 4-stream target config resident; user 12-25, more trace storage is on the table);
+# NC95_TRACE_MB still overrides. tools/nc95_vllm_serve.sh applies the same rule to the plugin's trace_region_size.
+TRACE_MB = int(os.environ.get("NC95_TRACE_MB") or (192 if os.environ.get("NC95_TRACE_RESIDENT", "0") == "1" else 64))
 
 
 # N41: kernel-config ring (q38fn GL1, [[2026-12-17 - q38fn gdn scan launch gap]]). tt-metal's trace allocator places each

@@ -13,12 +13,14 @@ misses forbidden, the lazy constants made: NC95Device.make_constants) those rele
   inside `section()`: the DRAM / L1 / L1_SMALL block tables at exit must hold no block that was not allocated at entry,
   except the outputs of traces captured inside the section. Any other block (whatever made it: a tensor, a program's
   binaries or semaphores, which tt-metal's trace tracker does not see) -> logged, every trace released (force; today's
-  behaviour), counted (`stats["mismatch"]`; gates fail on any). Cost: two table reads per section (~4-5 ms each, 5.4k
-  DRAM blocks at 262k).
-- Recorded, not enforced: entry blocks no longer allocated at exit (`stats["freed"]`): a persistent buffer freed in
-  a section (and perhaps re-made elsewhere, inside another freed block) would pass the containment check; the buffers
-  traces read are allocated before any capture and only the embedding table is ever moved (forced release), so a
-  count above 0 is a lead to read, not a failure (r2 12-25 did not record it).
+  behaviour), counted (`stats["mismatch"]`; gates fail on any). The entry table is the one checked last (`State.ref`:
+  after the last section, capture or the open), less the trace outputs (resident or released: memory that was free at
+  a capture, so possibly an earlier trace's scratch): one table read per section (~5 ms, 5.4k DRAM blocks at 262k).
+- Freed-block rule: an entry block not allocated (same address and size) at exit releases every trace (counted,
+  `stats["freed_unexpected"]`; gates fail on any) unless the caller named it freeable (NC95DeviceBackend._freeable:
+  the lane's h_last when its state has no h_last_buf, the device embedding table). Without it, a persistent buffer
+  freed and made again inside another freed entry block passes the containment check while a trace still reads its
+  old place. Every freed entry block is recorded (`stats["freed"]`, `stats["freed_last"]`).
 - NC95_TRACE_CHECK=1 (debug / gates): also before every replay, against the table after the last section or capture
   (raises on a new block).
 - Region budget: the opened trace region (read from the allocator, not a constant). Before a capture, the least
@@ -26,7 +28,13 @@ misses forbidden, the lazy constants made: NC95Device.make_constants) those rele
   REGION_GUESS_MB) fits: in total and contiguously (below).
 
 Table addresses are relative to the allocator's bank start offset, tensor buffer addresses are absolute: the checks
-compare table snapshots with each other only (no tensor or trace address is matched against a table).
+compare table snapshots with each other; the freeable tensors are matched through `table_addr` (offset found once,
+at the open).
+
+Region size: tt/runtime.TRACE_MB is 192 MB with NC95_TRACE_RESIDENT=1 (64 otherwise; NC95_TRACE_MB overrides), the
+serve script likewise. Recording at open (serving.record_resident, NC95_DSA_RT_WIDTH=2): each live count's sampled
+step + each lane's chain unit, so no sampled reply captures; other kinds are captured at first use. Sizes are kept per
+(decoder type, kind, live count) (`size_key`).
 
 Region budget, contiguity: a trace buffer is one range per DRAM bank, so after evictions of keys of different sizes the
 region can hold enough bytes in total and no hole that fits. A key fits when the region in use plus its size (plus the
@@ -145,8 +153,9 @@ class State:
     def __init__(self):
         self.lru = OrderedDict()  # (id(dec), key) -> dec, oldest first
         self.allowed = {}  # (id(dec), key) -> {type: [blocks]} the outputs a capture left allocated
-        self.sizes = {}  # (decoder type, kind) -> MB of region the last capture of that kind took
-        self.ref = None  # table after the last section / capture (CHECK)
+        self.sizes = {}  # size_key (decoder type, kind, live count) -> MB of region the last capture of that kind took
+        self.ref = None  # table after the last section / capture / open: the next section's entry, CHECK's base
+        self.dead = {}  # {type: [blocks]} outputs of released traces that may still be alive (not entry memory)
         self.leak_mb = 0.0  # trace-size counter tt-metal keeps for failed placements (module docstring)
         self.stats = {"sections": 0, "mismatch": 0, "evicted": 0, "captures": 0, "checked_replays": 0,
                       "capture_failed": 0, "last": []}
@@ -171,40 +180,107 @@ def _kind(key):
     return k if isinstance(k, str) else "step"
 
 
+def table_offset(mesh) -> int:
+    """the DRAM allocator's bank start offset: get_memory_view's block table lists addresses relative to it, while
+    Tensor.buffer_address() is absolute. Found once per mesh: a scratch tensor's single new table block vs its buffer
+    address (tools/n52_lazy_constants_check.py table_offset); the scratch is freed again (neutral in any section)."""
+    k = id(mesh)
+    if k not in _OFFSET:
+        before = set(snapshot(mesh)["DRAM"])
+        t = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
+                                           ttnn.DRAM_MEMORY_CONFIG)
+        new = sorted(set(snapshot(mesh)["DRAM"]) - before)
+        addr = int(ttnn.get_device_tensors(t)[0].buffer_address())
+        ttnn.deallocate(t)
+        if len(new) != 1:
+            raise RuntimeError(f"nc95 residency: table offset: {len(new)} new blocks for one scratch tensor")
+        _OFFSET[k] = addr - new[0][0]
+    return _OFFSET[k]
+
+
+_OFFSET = {}
+
+
+def table_addr(mesh, t) -> int:
+    """a DRAM tensor's address as the block table lists it"""
+    return int(ttnn.get_device_tensors(t)[0].buffer_address()) - table_offset(mesh)
+
+
+def _minus(table: dict, drop: dict) -> dict:
+    return {bt: [b for b in bs if b not in set(drop.get(bt, ()))] for bt, bs in table.items()}
+
+
+def _gone(entry: dict, after: dict) -> dict:
+    """entry blocks not allocated (exactly: same address and size) at exit"""
+    out = {}
+    for bt, bs in entry.items():
+        now = set(after.get(bt, ()))
+        g = [b for b in bs if b not in now]
+        if g:
+            out[bt] = g
+    return out
+
+
 @contextlib.contextmanager
-def section(m, name: str):
+def section(m, name: str, freeable=()):
     """an eager section of the backend (prefill incl. prefix restore / start, release incl. save / rollback):
-    allocation-neutral or every trace is released"""
+    allocation-neutral or every trace is released (module docstring). Entry table: the table after the last section /
+    capture / open (`State.ref`), less the resident traces' outputs and the released ones' (`State.dead`): a block
+    made inside one of those is not covered by the induction (they lie in memory that was free at a capture, i.e. in
+    an earlier trace's scratch). `freeable`: (reason, tensor) pairs whose DRAM block may be freed in the section (the
+    caller names each; NC95DeviceBackend.prefill); any other entry block gone at exit -> every trace released, counted
+    (`stats["freed_unexpected"]`): a persistent buffer freed and made again elsewhere (inside another freed block,
+    which the containment check accepts) would otherwise leave a trace reading the old place."""
     if not active(m):
         yield
         return
     s = state(m)
-    before = snapshot(m.mesh)
-    allowed0 = s.allowed_all()
+    ref = s.ref if s.ref is not None else snapshot(m.mesh)
+    outs0 = s.allowed_all()
+    entry = _minus(_minus(ref, outs0), s.dead)
+    ok_gone = {}
+    for why, t in freeable:
+        if t is not None:
+            ok_gone[table_addr(m.mesh, t)] = why
     try:
         yield
     finally:
         after = snapshot(m.mesh)
         s.stats["sections"] += 1
-        new = extra(before, after, s.allowed_all())
-        gone = extra(after, before, allowed0)  # entry blocks not allocated at exit (not capture outputs): recorded only
+        allow = s.allowed_all()
+        for bt, bs in s.dead.items():
+            allow.setdefault(bt, []).extend(bs)
+        new = extra(entry, after, allow)
+        gone = _gone(entry, after)
+        bad = {bt: [b for b in bs if not (bt == "DRAM" and b[0] in ok_gone)] for bt, bs in gone.items()}
+        bad = {bt: bs for bt, bs in bad.items() if bs}
         if gone:
             s.stats["freed"] = s.stats.get("freed", 0) + 1
-            s.stats["freed_last"] = {"section": name, "blocks": {bt: bs[:8] for bt, bs in gone.items()}}
-        if new:
-            s.stats["mismatch"] += 1
+            s.stats["freed_last"] = {"section": name, "blocks": {bt: bs[:8] for bt, bs in gone.items()},
+                                     "named": sorted({ok_gone[b[0]] for b in gone.get("DRAM", ()) if b[0] in ok_gone})}
+        if new or bad:
+            if new:
+                s.stats["mismatch"] += 1
+            if bad:
+                s.stats["freed_unexpected"] = s.stats.get("freed_unexpected", 0) + 1
             rec = {"section": name, "blocks": {bt: bs[:16] for bt, bs in new.items()},
-                   "n": sum(len(b) for b in new.values())}
+                   "n": sum(len(b) for b in new.values()), "freed": {bt: bs[:16] for bt, bs in bad.items()}}
             s.stats["last"] = (s.stats["last"] + [rec])[-8:]
-            logger.error("nc95 residency: %s left %d new block(s) %s: releasing every trace", name, rec["n"],
-                         rec["blocks"])
+            logger.error("nc95 residency: %s left %d new block(s) %s, freed %s: releasing every trace", name, rec["n"],
+                         rec["blocks"], rec["freed"])
             m.release_traces(force=True)
             after = snapshot(m.mesh)
+        s.dead = {bt: [b for b in bs if b in set(after.get(bt, ()))] for bt, bs in s.dead.items()}
         s.ref = after
 
 
+def size_key(dec, key) -> tuple:
+    """(decoder type, kind, live count): lanes' B=1 and B=2 keys differ by ~2 MB (r2: step_s 11.1 vs 12.2 MB)"""
+    return type(dec).__name__, _kind(key), int(getattr(dec, "B", 1) or 1)
+
+
 def _need(s, dec, key) -> float:
-    k = (type(dec).__name__, _kind(key))
+    k = size_key(dec, key)
     return s.sizes[k] + MARGIN_MB if k in s.sizes else REGION_GUESS_MB
 
 
@@ -288,7 +364,7 @@ def capturing(dec, key):
     after = snapshot(m.mesh)
     r1, _ = region_mb(m.mesh)
     s.allowed[(id(dec), key)] = extra(before, after)
-    kk = (type(dec).__name__, _kind(key))
+    kk = size_key(dec, key)
     s.sizes[kk] = max(r1 - r0, s.sizes.get(kk, 0.0))  # the kind's largest (buckets differ a little)
     s.lru[(id(dec), key)] = dec
     s.stats["captures"] += 1
@@ -318,6 +394,9 @@ def forget(dec, key=None):
     s = getattr(dec.m, "_residency", None)
     if s is None:
         return
+    for k in [k for k in s.allowed if k[0] == id(dec) and (key is None or k[1] == key)]:
+        s.lru.pop(k, None)
+        for bt, bs in s.allowed.pop(k).items():
+            s.dead.setdefault(bt, []).extend(bs)
     for k in [k for k in s.lru if k[0] == id(dec) and (key is None or k[1] == key)]:
         s.lru.pop(k, None)
-        s.allowed.pop(k, None)

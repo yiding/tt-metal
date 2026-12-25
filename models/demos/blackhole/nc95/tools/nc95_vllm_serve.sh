@@ -199,7 +199,16 @@ if ((kc_extra > 0)); then
     l1_kwargs=", \"worker_l1_size\": $((1460288 - kc_extra * 1024))"
     l1_note="worker_l1_size $((1460288 - kc_extra * 1024)) (kernel-config ring +$kc_extra KiB)"
 fi
-TT_CONFIG='{"tt": {"l1_small_size": 24576, "trace_region_size": 67108864, "sample_on_device_mode": "all"'"$l1_kwargs"'}}'
+# trace region (MB per card): NC95_TRACE_MB, else 192 with NC95_TRACE_RESIDENT=1 (N52), else 64 (tt/runtime.TRACE_MB)
+trace_mb="${NC95_TRACE_MB:-}"
+if [[ -z "$trace_mb" ]]; then
+    if [[ "${NC95_TRACE_RESIDENT:-0}" == 1 ]]; then trace_mb=192; else trace_mb=64; fi
+fi
+if [[ ! "$trace_mb" =~ ^[0-9]{1,4}$ ]]; then
+    echo "nc95_vllm_serve.sh: NC95_TRACE_MB must be an integer (MB), got '$trace_mb'" >&2
+    exit 2
+fi
+TT_CONFIG='{"tt": {"l1_small_size": 24576, "trace_region_size": '"$((10#$trace_mb * 1048576))"', "sample_on_device_mode": "all"'"$l1_kwargs"'}}'
 spec_args=()
 spec_kwargs=""
 if [[ "$mtp" == 1 ]]; then

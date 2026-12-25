@@ -146,40 +146,174 @@ def test_section_on_exception_still_checks(monkeypatch, resident):
     assert d.released == 1
 
 
+def _device(monkeypatch, blocks):
+    """the device's DRAM table as a mutable list: snapshot() reads it (sections, captures)"""
+    cur = {"DRAM": sorted(blocks), "L1": [], "L1_SMALL": []}
+    monkeypatch.setattr(RS, "snapshot", lambda mesh: {bt: sorted(bs) for bt, bs in cur.items()})
+    return cur
+
+
 def test_chat_sections_negative_control(monkeypatch, resident):
-    """r2 b1_neg (12-25) and its replacement. A 4-turn chat's prefill sections, each against its own entry table:
+    """r2 b1_neg (12-25) and its replacement. A 4-turn chat's prefill sections, each against the table after the last
+    section (State.ref):
     - h_last without the state's buffer: absent at the first entry (new block: caught), then freed at each prefill
-      start and re-made where it was (inside a block allocated at entry): neutral, not caught (reading 1: the layout
-      returns to the same state; nothing a trace uses moved);
+      start and re-made where it was (the same block at exit): neutral, not caught (reading 1: the layout returns to
+      the same state; nothing a trace uses moved);
     - the new control: one extra buffer kept in turn 3's section: caught there and only there (later entries hold it)."""
     m = _model()
     d = _Dec(m)
     base = [(0, 1000)]
     H, X = (5000, 24576), (90000, 65536)
-    entry_exit = [  # (entry, exit) per turn
-        (base, base + [H]),  # turn 1: h_last appears
-        (base + [H], base + [H]),  # turn 2: freed and re-made at the same place
-        (base + [H], base + [H, X]),  # turn 3: the kept extra buffer
-        (base + [H, X], base + [H, X]),  # turn 4
-    ]
+    cur = _device(monkeypatch, base)
+    exits = [base + [H], base + [H], base + [H, X], base + [H, X]]
     seen = []
-    for t, (a, b) in enumerate(entry_exit, 1):
-        tb = lambda blocks: {"DRAM": sorted(blocks), "L1": [], "L1_SMALL": []}  # noqa: E731
-        _tables(monkeypatch, [tb(a), tb(b), tb(b)])
+    for b in exits:
         mm0 = RS.state(m).stats["mismatch"]
         with RS.section(m, "prefill"):
-            pass
+            cur["DRAM"] = sorted(b)
         seen.append(RS.state(m).stats["mismatch"] - mm0)
     assert seen == [1, 0, 1, 0] and d.released == 2
     # with the turn-1 cause gone (the state's buffer allocated at open), only the chosen turn fires
+    m = _model()
+    cur = _device(monkeypatch, base + [H])
     seen = []
-    for t, (a, b) in enumerate(entry_exit[1:], 2):
-        _tables(monkeypatch, [{"DRAM": sorted(a), "L1": [], "L1_SMALL": []}, {"DRAM": sorted(b), "L1": [], "L1_SMALL": []}] * 2)
+    for b in exits[1:]:
         mm0 = RS.state(m).stats["mismatch"]
         with RS.section(m, "prefill"):
-            pass
+            cur["DRAM"] = sorted(b)
         seen.append(RS.state(m).stats["mismatch"] - mm0)
     assert seen == [0, 1, 0]
+
+
+def test_entry_is_the_last_checked_table(monkeypatch, resident):
+    """the section's entry table is State.ref (one table read per section): a block allocated after the last section
+    / capture / open and alive at the next section's exit is new (a fresh entry snapshot would have hidden it)"""
+    m = _model()
+    d = _Dec(m)
+    cur = _device(monkeypatch, [(0, 1000)])
+    RS.state(m).ref = RS.snapshot("mesh")  # open_serving's end
+    reads = []
+    real = RS.snapshot
+    monkeypatch.setattr(RS, "snapshot", lambda mesh: reads.append(1) or real(mesh))
+    cur["DRAM"] = sorted(cur["DRAM"] + [(4000, 64)])  # made between sections (outside any check)
+    with RS.section(m, "release"):
+        pass
+    assert RS.state(m).stats["mismatch"] == 1 and d.released == 1
+    assert len(reads) == 2  # the exit, the table after the forced release (no entry read)
+
+
+def test_freed_block_rule(monkeypatch, resident):
+    """a persistent buffer freed in a section and made again inside another freed block passes the containment check
+    (the new place lies inside an entry block) but a trace would read the old place: any entry block gone at exit
+    that the caller did not name as freeable releases every trace (counted); a named one (h_last without its buffer,
+    the embedding table) does not"""
+    monkeypatch.setattr(RS, "table_addr", lambda mesh, t: t)  # the fake "tensors" are their table addresses
+    base, A, F = (0, 1000), (2000, 100), (5000, 24576)
+    # 1: A freed and re-made inside F (F freed too, named): caught
+    m = _model()
+    d = _Dec(m)
+    cur = _device(monkeypatch, [base, A, F])
+    with RS.section(m, "prefill", [("h_last", F[0])]):
+        cur["DRAM"] = sorted([base, (5000, 100)])
+    s = RS.state(m).stats
+    assert s["mismatch"] == 0 and s["freed_unexpected"] == 1 and d.released == 1
+    assert s["last"][-1]["freed"] == {"DRAM": [A]}
+    # 2: only the named block freed (h_last re-made elsewhere inside it): no release
+    m = _model()
+    d = _Dec(m)
+    cur = _device(monkeypatch, [base, A, F])
+    with RS.section(m, "prefill", [("h_last", F[0])]):
+        cur["DRAM"] = sorted([base, A, (5000 + 4096, 24576 - 4096)])
+    s = RS.state(m).stats
+    assert s.get("freed_unexpected", 0) == 0 and s["mismatch"] == 0 and d.released == 0 and s["freed"] == 1
+    assert s["freed_last"]["named"] == ["h_last"]
+    # 3: the same block freed but not named: released
+    m = _model()
+    d = _Dec(m)
+    cur = _device(monkeypatch, [base, A, F])
+    with RS.section(m, "prefill"):
+        cur["DRAM"] = sorted([base, A])
+    assert RS.state(m).stats["freed_unexpected"] == 1 and d.released == 1
+
+
+def test_released_trace_outputs_are_not_entry_memory(monkeypatch, resident):
+    """a capture's outputs lie in memory that was free at that capture (an earlier trace's scratch): once the trace is
+    released, a block made inside its old output is new, not covered by the entry table"""
+    m = _model()
+    a, b = _Dec(m), _Dec(m)
+    monkeypatch.setattr(RS, "region_mb", lambda mesh: (0.0, 64.0))
+    cur = _device(monkeypatch, [(0, 1000)])
+    with RS.capturing(a, ("step_s", 1)):
+        cur["DRAM"] = sorted(cur["DRAM"] + [(3000, 4096)])  # its output
+    a.traces[("step_s", 1)] = (1, None)
+    with RS.capturing(b, ("chain_h", 1)):
+        pass
+    b.traces[("chain_h", 1)] = (2, None)
+    a.release_key(("step_s", 1))
+    with RS.section(m, "prefill"):
+        cur["DRAM"] = sorted([(0, 1000), (3000, 512)])  # the output freed, a persistent block made inside it
+    s = RS.state(m).stats
+    assert s["mismatch"] == 1 and b.released == 1
+    # the old output still alive at exit (the tensor not yet collected) is not new
+    m = _model()
+    a, b = _Dec(m), _Dec(m)
+    cur = _device(monkeypatch, [(0, 1000)])
+    with RS.capturing(a, ("step_s", 1)):
+        cur["DRAM"] = sorted(cur["DRAM"] + [(3000, 4096)])
+    with RS.capturing(b, ("chain_h", 1)):
+        pass
+    a.release_key(("step_s", 1))
+    with RS.section(m, "prefill"):
+        pass
+    assert RS.state(m).stats["mismatch"] == 0 and RS.state(m).dead == {"DRAM": [(3000, 4096)]}
+
+
+def test_size_key_has_the_live_count(monkeypatch, resident):
+    m = _model()
+    a = _Dec(m)
+    a.B = 2
+    region = {"used": 0.0}
+    monkeypatch.setattr(RS, "region_mb", lambda mesh: (region["used"], 192.0))
+    _device(monkeypatch, [(0, 1000)])
+    with RS.capturing(a, ("step_s", (4096, 4096))):
+        region["used"] = 12.2
+    s = RS.state(m)
+    assert s.sizes == {("_Dec", "step_s", 2): 12.2}
+    assert RS._need(s, a, ("step_s", (8192, 8192))) == 12.2 + RS.MARGIN_MB
+    a.B = 1
+    assert RS._need(s, a, ("step_s", 4096)) == RS.REGION_GUESS_MB
+
+
+def test_trace_region_default(monkeypatch):
+    """192 MB with NC95_TRACE_RESIDENT=1 (NC95_TRACE_MB unset), 64 otherwise; the serve script follows the same rule"""
+    import importlib
+
+    from models.demos.blackhole.nc95.tt import runtime as R
+
+    for env, want in (({"NC95_TRACE_RESIDENT": "1"}, 192), ({}, 64), ({"NC95_TRACE_RESIDENT": "1", "NC95_TRACE_MB": "96"}, 96)):
+        for k in ("NC95_TRACE_RESIDENT", "NC95_TRACE_MB"):
+            monkeypatch.delenv(k, raising=False)
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        assert importlib.reload(R).TRACE_MB == want
+    monkeypatch.delenv("NC95_TRACE_RESIDENT", raising=False)
+    monkeypatch.delenv("NC95_TRACE_MB", raising=False)
+    importlib.reload(R)
+    sh = _src("tools/nc95_vllm_serve.sh")
+    assert '"trace_region_size": \'"$((10#$trace_mb * 1048576))"\'' in sh and "trace_mb=192" in sh
+
+
+def test_record_at_open_placement():
+    """recording at open: after the end-of-open embedding check (the table's served address final), before the fit
+    record; residency active while it runs; the first section's entry is the opened table"""
+    from models.demos.blackhole.nc95.tt import serving as S
+
+    src = inspect.getsource(S.open_serving)
+    i_emb, i_rec, i_fit = src.index("emb.moved:  # (N33)"), src.index("record_resident("), src.index("prefill_margin(m")
+    assert i_emb < i_rec < i_fit
+    assert "m.serving = info  # residency active" in src and "RS.state(m).ref = RS.snapshot(m.mesh)" in src
+    rr = inspect.getsource(S.record_resident)
+    assert "params=DEV_PARAMS" in rr and "len(cls) != 1" in rr
 
 
 def test_inactive_section_reads_nothing(monkeypatch):
@@ -203,7 +337,7 @@ def test_capture_outputs_allowed_and_lru(monkeypatch, resident):
         region["used"] = 12.0
     s = RS.state(m)
     assert s.allowed[(id(a), ("step_s", 4096))] == {"DRAM": [(200, 10)]}
-    assert s.sizes[("_Dec", "step_s")] == 12.0
+    assert s.sizes[("_Dec", "step_s", 1)] == 12.0
     # a section whose exit holds the capture's output is neutral
     _tables(monkeypatch, [t1, t1])
     with RS.section(m, "release"):
@@ -301,7 +435,7 @@ def test_failed_capture_releases_and_the_eager_result_stands(monkeypatch, reside
     s = RS.state(m)
     assert ran_after and calls["release"] == [77] and calls["end"] == 1
     assert s.stats["capture_failed"] == 1 and a.released == 1 and b.released == 1
-    assert s.sizes[("_Dec", "step_s")] == 12.0 and ("step_s", 2) not in b.traces
+    assert s.sizes[("_Dec", "step_s", 1)] == 12.0 and ("step_s", 2) not in b.traces
     assert s.leak_mb == pytest.approx(30.0 - 12.0)  # the counter after the bump minus the region in use
     region["used"] = 0.0
     # the body failed while recording: ended (it places: no leak), released, swallowed
@@ -434,7 +568,7 @@ def test_backend_eager_entry_points_in_sections():
     from models.demos.blackhole.nc95.tools import nc95_vllm as V
 
     B = V.NC95DeviceBackend
-    assert 'RS.section(self.m, "prefill")' in inspect.getsource(B.prefill)
+    assert 'RS.section(self.m, "prefill", self._freeable(lane))' in inspect.getsource(B.prefill)
     assert 'RS.section(self.m, "release")' in inspect.getsource(B.release)
     src = inspect.getsource(B)
     callers = {name for name, fn in inspect.getmembers(B, inspect.isfunction) if "self._prefill(" in inspect.getsource(fn)}
@@ -463,3 +597,21 @@ def test_default_off():
     if "NC95_TRACE_RESIDENT" not in os.environ:
         assert RS.RESIDENT is False and RS.CHECK is False
     assert not RS.active(SimpleNamespace(serving={"x": 1})) or RS.RESIDENT
+
+
+def test_gate_proof_recorded_at_open():
+    """the gate's proof with recording at open: every reply captures nothing; any capture after the open fails"""
+    from models.demos.blackhole.nc95.tools.n52_residency_gate import res_proof
+
+    st = {"sections": 8, "mismatch": 0, "capture_failed": 0, "evicted": 0, "captures": 2}
+    out = {"residency": st, "traces": {"SpecDecoder@0": ["('step_s', 8192)", "('chain_h', 8192)"]},
+           "args": {"lanes": 1}, "captures_open": 2, "replies": [{"captures": 0}] * 4}
+    assert all(res_proof(out).values())
+    bad = dict(out, replies=[{"captures": 1}] + [{"captures": 0}] * 3, residency=dict(st, captures=3),
+               traces={"SpecDecoder@0": ["a", "b", "c"]})
+    p = res_proof(bad)
+    assert not p["no_capture_after_open"] and p["third_reply_on_captures_nothing"]
+    assert not res_proof(dict(out, residency=dict(st, freed_unexpected=1)))["no_freed_unexpected"]
+    lanes = dict(out, args={"lanes": 2}, captures_open=5, residency=dict(st, captures=5),
+                 traces={"x": ["1", "2", "3", "4", "5"]})
+    assert all(res_proof(lanes).values())

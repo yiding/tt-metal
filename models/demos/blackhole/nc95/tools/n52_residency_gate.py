@@ -25,6 +25,11 @@ releases every trace, today's behaviour). (The earlier control, the h_last buffe
 at the first prefill: from the second on the fresh h_last is re-made where the previous one was, inside a block
 allocated at entry, which is neutral and safe; r2 b1_neg, 12-25.)
 
+Recorded at open (NC95_TRACE_RESIDENT=1 with NC95_DSA_RT_WIDTH=2: serving.record_resident): the proof adds
+recorded_at_open (a step_s key per live count + chain_h per lane at the open) and no_capture_after_open (every reply's
+first step is a replay). Every resident proof also requires no_freed_unexpected (residency.section's freed-block rule).
+The open record (open_s, dsa_s, decode_s per unit, record / record_s / record_trace_mb, fit) is saved under "open".
+
 Compare arms: tokens bitwise per (lane, turn), first-step walls (n52_residency_gate --cmp a.json b.json).
 Prompts above 2048 keys by default (ctx8k; lane 1 its first 6000 tokens), so with NC95_DSA_RT_WIDTH=1 every turn
 stays in one key class and a resident arm captures nothing after the first reply.
@@ -65,7 +70,9 @@ def res_proof(out, evict=False):
     the decoder is not warm, so the second start is the first that records it.)"""
     st = out["residency"]
     proof = {"sections": st["sections"] > 0, "no_mismatch": st["mismatch"] == 0,
-             "no_capture_failed": st.get("capture_failed", 0) == 0}
+             "no_capture_failed": st.get("capture_failed", 0) == 0,
+             "no_freed_unexpected": st.get("freed_unexpected", 0) == 0}
+    rec_open = out.get("captures_open", 0)
     if evict:
         proof["evicted"] = st["evicted"] > 0
     else:
@@ -76,6 +83,10 @@ def res_proof(out, evict=False):
         proof["no_eviction"] = st["evicted"] == 0
         proof["each_key_captured_once"] = st["captures"] == keys
         proof["third_reply_on_captures_nothing"] = bool(later) and all(r["captures"] == 0 for r in later)
+        if rec_open:  # recorded at open: every reply's first step is a replay, nothing captured after the open
+            L = out["args"].get("lanes", 1)
+            proof["recorded_at_open"] = rec_open == 2 * L + (L > 1)  # step_s + chain_h per lane, the lanes' step_s
+            proof["no_capture_after_open"] = st["captures"] == rec_open and all(r["captures"] == 0 for r in out["replies"])
     if out.get("check"):
         proof["checked_replays"] = st["checked_replays"] > 0
     return proof
@@ -102,7 +113,7 @@ def main():
     ap.add_argument("--new", type=int, default=24)
     ap.add_argument("--extra", type=int, default=40, help="new user tokens per turn")
     ap.add_argument("--blocks", default="all")
-    ap.add_argument("--trace-mb", type=int, default=64)
+    ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB, help="default: tt/runtime.TRACE_MB (192 resident, 64 off)")
     ap.add_argument("--negctl", type=int, default=0, metavar="TURN",
                     help="negative control: inside lane 0's prefill section of turn TURN, one extra DRAM buffer is "
                          "allocated and kept (a block that was not there at entry): the check must fire in that "
@@ -130,6 +141,10 @@ def main():
         be = NC95DeviceBackend(m, a.lanes, a.depth, True, seg=None, open_serving=True)
         out["open_s"] = round(time.time() - t0, 1)
         out["region_mb"] = RS.region_mb(mesh)
+        sv = be.serving or {}
+        out["open"] = {k: sv.get(k) for k in ("open_s", "dsa_s", "dsa_combos", "decode_s", "decode_unit_s", "record",
+                                               "record_s", "record_trace_mb", "fit")}
+        out["captures_open"] = RS.state(m).stats["captures"] if RS.RESIDENT else 0
         kept = []
         if a.negctl:
             assert RS.RESIDENT, "--negctl: resident arm only"
@@ -221,7 +236,8 @@ def main():
             rest = [r for r in out["replies"] if not (r["lane"] == 0 and r["turn"] == a.negctl)]
             proof = {"sections": st["sections"] > 0, "kept_one": len(kept) == 1,
                      "mismatch_in_that_reply": len(hit) == 1 and hit[0]["mismatch"] >= 1,
-                     "no_mismatch_elsewhere": all(r["mismatch"] == 0 for r in rest) and st["mismatch"] == 1}
+                     "no_mismatch_elsewhere": all(r["mismatch"] == 0 for r in rest) and st["mismatch"] == 1,
+                     "no_freed_unexpected": st.get("freed_unexpected", 0) == 0}
         else:
             proof = res_proof(out, a.evict)
         out["proof"] = proof

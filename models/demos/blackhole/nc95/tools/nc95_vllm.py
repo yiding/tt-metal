@@ -143,7 +143,10 @@ class NC95DeviceBackend:
 
             decs = [d for d in ((self.one or [None])[0], self.multi, self.plain[0]) if d is not None]
             # rollback: the prefix cache's overshoot rollback program is warmed too (N35)
-            self.serving = _open(m, self.states, decs, seg=seg, rollback=self.cache_mode != "off")
+            # N52 (NC95_TRACE_RESIDENT=1): every live count's sampled step recorded at the open (each lane's B=1
+            # decoder, the all-lanes one)
+            rec = [d for d in list(self.one or []) + [self.multi] if d is not None]
+            self.serving = _open(m, self.states, decs, seg=seg, rollback=self.cache_mode != "off", record=rec)
         # the prefill segment: the model's rule (NC95Device.prefill_seg: NC95_PREFILL_SEG, else the largest segment
         # whose worst-case transient fits the free DRAM after the states and decoders), as the n35_refs references
         self.seg = self.serving["seg"] if self.serving is not None else (seg or m.prefill_seg())
@@ -229,8 +232,26 @@ class NC95DeviceBackend:
         """N52: one eager section (tt/residency.section: allocation-neutral or every trace is released)"""
         from models.demos.blackhole.nc95.tt import residency as RS
 
-        with RS.section(self.m, "prefill"):
+        with RS.section(self.m, "prefill", self._freeable(lane)):
             return self._prefill_section(lane, prompt, params, spec, logits)
+
+    def _freeable(self, lane):
+        """N52: the entry buffers a prefill section may free (tt/residency.section; any other freed entry block
+        releases every trace): the lane's h_last when its state has no h_last_buf (model._prefill_fixed frees and
+        re-makes it per prefill; no trace reads it), the device embedding table (released for an evicting prefill
+        and uploaded again; a move releases every trace itself, model.prefill)"""
+        from models.demos.blackhole.nc95.tt import residency as RS
+
+        if not RS.active(self.m):
+            return ()
+        st = self.states[lane]
+        out = []
+        if "h_last_buf" not in st and st.get("h_last") is not None:
+            out.append(("h_last", st["h_last"]))
+        emb = getattr(self.m, "emb_dev", None)
+        if emb is not None and emb.w is not None:
+            out.append(("embedding", emb.w))
+        return out
 
     def _prefill_section(self, lane, prompt, params, spec, logits):
         self._state_changed(lane)  # a new sequence on the lane: no decoder's device inputs continue it

@@ -354,6 +354,57 @@ def warm_masks(m, decoders) -> list:
     return rows
 
 
+def record_resident(m, decoders) -> dict:
+    """N52 (NC95_TRACE_RESIDENT=1, called by open_serving with m.serving set, after every program ran and the
+    embedding table is at its served address): capture the traces every sampled reply replays, so no reply pays a
+    capture. Per decoder (a live count: each lane's SpecDecoder, the LaneSpecDecoder of all lanes): the sampled step
+    unit ("step_s", Sp) and, for a SpecDecoder, the chain unit of start() ("chain_h", Sp). Only when the run-time width
+    maps every position to one key class (NC95_DSA_RT_WIDTH=2: buckets() == [smax]); else nothing (first use, LRU).
+    Greedy, plain (Decoder / LaneDecoder) and logprobs keys stay first-use.
+
+    Driven through the decoders' own calls (start, sampled step), as a reply does: start (eager), sampled step
+    (eager), start (captures chain_h), sampled step (captures step_s). Each capture site runs the unit eagerly before
+    capturing (`_exec`), so every key costs one extra eager unit (~25-35 ms) over a capture-only recording; capture
+    does not execute the commands and warm_decoder already ran every program, so capture-only would be sound, but it
+    needs a branch in decode.SpecDecoder._exec and lanes._Traced._exec for ~0.03 s per key (one or two keys per live
+    count in mode 2). The states are reset by the caller. Returns {decoder: {"keys": [...], "s": wall}}."""
+    from models.demos.blackhole.nc95.tt import residency as RS
+
+    out = {}
+    for i, d in enumerate(decoders):
+        name = f"{i}:{type(d).__name__}"
+        if not isinstance(d, (SpecDecoder, LaneSpecDecoder)) or not d.dev or not d.use_trace:
+            continue
+        cls = buckets(d.smax, d.R)
+        if len(cls) != 1:
+            out[name] = {"keys": [], "skipped": f"{len(cls)} key classes (NC95_DSA_RT_WIDTH=2 records at open)"}
+            continue
+        t0 = time.time()
+        n0 = RS.state(m).stats["captures"]
+        p, tok = cls[0] - d.R, WARM_TOKEN
+        if isinstance(d, SpecDecoder):
+            drafts = d.start(_g0(m), p)
+            _, drafts = d.step(tok, drafts, p, params=DEV_PARAMS)
+            drafts = d.start(_g0(m), p)
+            d.step(tok, drafts, p, params=DEV_PARAMS)
+        else:
+            ps = [p] * d.B
+            drafts = [[tok] * d.k for _ in range(d.B)]
+            _, drafts = d.step([tok] * d.B, drafts, ps, params=[DEV_PARAMS] * d.B)
+            d.step([tok] * d.B, drafts, ps, params=[DEV_PARAMS] * d.B)
+        ttnn.synchronize_device(m.mesh)
+        for k, v in (("_dev_next", None), ("_dev_kind", "g"), ("_s_ran", False)):  # host step state (not the traces)
+            if hasattr(d, k):
+                setattr(d, k, v)
+        if getattr(d, "sctl", None) is not None:
+            d.sctl.invalidate()
+        if isinstance(getattr(d, "stats", None), dict) and "steps" in d.stats:
+            d.stats = {k: (0 if k == "steps" else []) for k in d.stats}
+        out[name] = {"keys": [str(k) for k in d.traces], "captures": RS.state(m).stats["captures"] - n0,
+                     "s": round(time.time() - t0, 3)}
+    return out
+
+
 def place_embedding(m, info: dict | None = None):
     """(N32 / N33) allocate the device embedding table as the last large buffer: after the states, decoder / lane
     buffers and every persistent tensor and program of the first prefills (the prefill warm), so an eviction of the
@@ -438,12 +489,16 @@ def open_kv_staging(m, states) -> dict:
 
 
 def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True,
-                 rollback: bool = False) -> dict:
+                 rollback: bool = False, record=None) -> dict:
     """Warm every serving program of model `m` for `states` (the sequence states, all allocated) and `decoders`
     (Decoder / SpecDecoder / LaneDecoder / LaneSpecDecoder / LaneDriver), reset the states, then (forbid) make any
     later program-cache miss an error. seg: the prefill pass rows (default m.prefill_seg(): call after every buffer
     is allocated). rollback (N35: a prefix cache will run): also the overshoot rollback's program (warm_rollback).
+    record (N52, NC95_TRACE_RESIDENT=1 only): the decoders whose sampled step traces are captured at the open
+    (record_resident; default: the spec decoders of `decoders`).
     Returns the open record (times, program entries, DRAM / L1_SMALL use of the warmed programs)."""
+    from models.demos.blackhole.nc95.tt import residency as RS
+
     t0 = time.time()
     states = list(states)
     seg = seg or m.prefill_seg()
@@ -516,6 +571,18 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
         # N33: the prefill budgets with the table resident / released (model._prefill_evicts)
         m._budget_mb = (M.PREFILL_SEG_FRAC * dv["largest_free_gb"] * 1e3, M.PREFILL_SEG_FRAC * v1["largest_free_gb"] * 1e3)
         info["budget_mb"] = [round(x, 1) for x in m._budget_mb]
+    if RS.RESIDENT:  # N52: record at open (after the table's served address is final, before the fit record)
+        t3 = time.time()
+        m.serving = info  # residency active: the policy releases inside the decoders' first calls are skipped
+        try:
+            info["record"] = record_resident(m, flat if record is None else record)
+            for st in states:
+                m.reset_state(st)
+            m.masks.clear()
+        finally:
+            m.serving = None
+        info["record_s"] = round(time.time() - t3, 2)
+        info["record_trace_mb"] = round(RS.region_mb(m.mesh)[0], 2)
     prefill_margin(m, seg, info, v1 if emb is not None else None)
     if forbid:
         m.mesh.set_program_cache_misses_allowed(False)
@@ -523,6 +590,9 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     info.update(ring_record(m.mesh))
     info["open_s"] = round(time.time() - t0, 2)
     m.serving = info
+    if RS.RESIDENT:  # N52: the table offset (freeable blocks) found now; the first section's entry is the opened layout
+        RS.table_offset(m.mesh)
+        RS.state(m).ref = RS.snapshot(m.mesh)
     print("nc95: serving open", {k: v for k, v in info.items() if k not in ("before", "after", "after_prefill")}, flush=True)
     return info
 

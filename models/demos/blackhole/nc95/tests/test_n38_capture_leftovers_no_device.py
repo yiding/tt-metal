@@ -91,6 +91,7 @@ def _open(m, n_records=8):
     for i in range(n_records):
         FR.capture_unit(m, SimpleNamespace(traces={}), ("step_s", i), mb=12.0)
     s.ref = RS.snapshot(m.mesh)
+    RS.opened(m)
     return s.stats["captures"]
 
 
@@ -183,3 +184,30 @@ def test_every_lanes_plain_decoder_gets_its_logits_tile_before_the_open(monkeypa
     i = src.index("for d in self.plain[1:]:")
     j = src.index("self.serving = _open(")
     assert i < j and "host_logits_buf()" in src[i:j]
+
+
+def test_one_recording_line_per_capture(m, capsys):
+    """N38 soak: residency.capturing prints one "nc95 recording: {...}" line per recording (the soak client fails a
+    (decoder, key) recorded twice without an eviction for room); make_room's evictions are named in the line"""
+    import json
+
+    _open(m, n_records=2)
+    capsys.readouterr()
+    d = _unit(m, Dc.SpecDecoder)
+    m.decoders.append(d)
+    d._exec(("verify", 4096), lambda: DevTensor(m.mesh, HIDDEN_B))
+    d.release_key(("verify", 4096))
+    RS.state(m).sizes[RS.size_key(d, ("verify", 4096))] = 1e4  # bigger than the region: the LRU must evict
+    other = _unit(m, LN.LaneSpecDecoder)
+    m.decoders.append(other)
+    other._exec(("step_s", 4096), lambda: None)
+    RS.state(m).sizes.clear()
+    RS.state(m).sizes[RS.size_key(d, ("verify", 4096))] = 1e4
+    d._exec(("verify", 4096), lambda: DevTensor(m.mesh, HIDDEN_B))
+    lines = [json.loads(x.split("nc95 recording: ", 1)[1]) for x in capsys.readouterr().out.splitlines()
+             if x.startswith("nc95 recording: {")]
+    assert [(x["dec"], x["key"], x["since_open"]) for x in lines] == [
+        ("SpecDecoder#0", "('verify', 4096)", 1), ("LaneSpecDecoder#1", "('step_s', 4096)", 2),
+        ("SpecDecoder#0", "('verify', 4096)", 3)]
+    assert lines[2]["evicted"] == [["LaneSpecDecoder#1", "('step_s', 4096)"]] and lines[0]["evicted"] == []
+    assert all(x["s"] >= 0 and "trace_mb" in x and x["n"] == x["since_open"] + 2 for x in lines)

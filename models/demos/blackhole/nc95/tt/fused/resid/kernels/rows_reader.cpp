@@ -45,9 +45,9 @@ void kernel_main() {
         cb_reserve_back(cb_nw, reads * DT);
         const uint32_t ln = get_write_ptr(cb_nw);
         for (uint32_t k = 0; k < DT; ++k) {
-            noc_async_read(NW0.get_noc_addr(k), ln + k * bf16_tile_bytes, bf16_tile_bytes);
+            noc_async_read(NW0.get_noc_addr(column(k, me, DT)), ln + k * bf16_tile_bytes, bf16_tile_bytes);
             if constexpr (reads > 1) {
-                noc_async_read(NW1.get_noc_addr(k), ln + (DT + k) * bf16_tile_bytes, bf16_tile_bytes);
+                noc_async_read(NW1.get_noc_addr(column(k, me, DT)), ln + (DT + k) * bf16_tile_bytes, bf16_tile_bytes);
             }
         }
         cb_reserve_back(cb_one, 1);
@@ -63,18 +63,19 @@ void kernel_main() {
         for (uint32_t c0 = 0; c0 < DT; c0 += KC) {
             cb_reserve_back(cb_s, NS * KC);
             const uint32_t ls = get_write_ptr(cb_s);
-            for (uint32_t s = 0; s < NS; ++s) {
+            for (uint32_t s = 0; do_read && s < NS; ++s) {
                 for (uint32_t k = 0; k < KC; ++k) {
-                    noc_async_read(S.get_noc_addr((s * RT + rt) * DT + c0 + k), ls + (s * KC + k) * fp32_tile_bytes,
-                                   fp32_tile_bytes);
+                    noc_async_read(S.get_noc_addr((s * RT + rt) * DT + column(c0 + k, me, DT)),
+                                   ls + (s * KC + k) * fp32_tile_bytes, fp32_tile_bytes);
                 }
             }
             if constexpr (do_write) {
                 cb_reserve_back(cb_y, YP * KC);
                 const uint32_t ly = get_write_ptr(cb_y);
-                for (uint32_t p = 0; p < YP; ++p) {
+                for (uint32_t p = 0; do_read && p < YP; ++p) {
                     for (uint32_t k = 0; k < KC; ++k) {
-                        noc_async_read(Y.get_noc_addr((p * RT + rt) * DT + c0 + k), ly + (p * KC + k) * y_bytes, y_bytes);
+                        noc_async_read(Y.get_noc_addr((p * RT + rt) * DT + column(c0 + k, me, DT)),
+                                       ly + (p * KC + k) * y_bytes, y_bytes);
                     }
                 }
             }

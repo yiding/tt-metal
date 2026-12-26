@@ -39,10 +39,10 @@ void kernel_main() {
             for (uint32_t c0 = 0; c0 < DT; c0 += KC) {
                 cb_wait_front(cb_sn, 3 * KC);
                 const uint32_t l = get_read_ptr(cb_sn);
-                for (uint32_t s = 0; s < 3; ++s) {
+                for (uint32_t s = 0; to_dram && s < 3; ++s) {
                     for (uint32_t k = 0; k < KC; ++k) {
-                        noc_async_write(l + (s * KC + k) * fp32_tile_bytes, SN.get_noc_addr((s * RT + rt) * DT + c0 + k),
-                                        fp32_tile_bytes);
+                        noc_async_write(l + (s * KC + k) * fp32_tile_bytes,
+                                        SN.get_noc_addr((s * RT + rt) * DT + column(c0 + k, me, DT)), fp32_tile_bytes);
                     }
                 }
                 noc_async_write_barrier();
@@ -53,8 +53,8 @@ void kernel_main() {
             for (uint32_t c0 = 0; c0 < DT; c0 += KC) {
                 cb_wait_front(cb_out, KC);
                 const uint32_t l = get_read_ptr(cb_out);
-                for (uint32_t k = 0; k < KC; ++k) {
-                    const uint32_t t = rt * DT + c0 + k;
+                for (uint32_t k = 0; to_dram && k < KC; ++k) {
+                    const uint32_t t = rt * DT + column(c0 + k, me, DT);
                     noc_async_write(l + k * bf16_tile_bytes, r == 0 ? O0.get_noc_addr(t) : O1.get_noc_addr(t),
                                     bf16_tile_bytes);
                 }

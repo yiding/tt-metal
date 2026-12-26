@@ -24,4 +24,26 @@ constexpr uint32_t cb_rsf = 11;  // fp32 [1] copy: rsqrt statistic over the colu
 constexpr uint32_t cb_out = 12;  // bf16 [2 KC]: normed read output -> writer
 constexpr uint32_t cb_acc1 = 13; // fp32 [2] copy: running sum of squares, read 1
 constexpr uint32_t fp32_tile_bytes = 4096, bf16_tile_bytes = 2048;
+
+// Measurement only (resid.ROWS_DEFINES, tools/rows_limits.py; off by default). ROWS_SPREAD: core `me` takes its columns
+// from me % 8 on, round the row, so that the cores begin at different DRAM banks. The squares are then added in another
+// order. ROWS_NO_READ, ROWS_NO_WRITE: the streams and the block output are not read / nothing is written.
+constexpr uint32_t column(uint32_t c, [[maybe_unused]] uint32_t me, [[maybe_unused]] uint32_t dt) {
+#ifdef ROWS_SPREAD
+    c += me % 8;
+    return c < dt ? c : c - dt;
+#else
+    return c;
+#endif
+}
+#ifdef ROWS_NO_READ
+constexpr bool do_read = false;
+#else
+constexpr bool do_read = true;
+#endif
+#ifdef ROWS_NO_WRITE
+constexpr bool to_dram = false;
+#else
+constexpr bool to_dram = true;
+#endif
 }  // namespace resid_rows

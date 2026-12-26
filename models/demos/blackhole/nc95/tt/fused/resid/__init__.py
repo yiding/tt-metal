@@ -300,6 +300,7 @@ def norm(x, nw_rep, cores: int | None = None, shard=None):
 # bf16 mixes of the row tile stay in L1 for the second (normalize) pass; norm weights are bf16 (exact: the checkpoint's
 # norm weights are bf16 values), rows replicated, resident per core.
 ROWS_KC = int(os.environ.get("NC95_RESID_ROWS_KC", "4"))
+ROWS_DEFINES = ()  # measurement only: ROWS_SPREAD, ROWS_NO_READ, ROWS_NO_WRITE (kernels/rows_cbs.h, tools/rows_limits.py)
 _BF16_NW = {}
 
 
@@ -363,12 +364,13 @@ def run_rows(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None
     out_t = outs + [sn_t] * (2 - nr)
     named = {"ns": NS, "yp": YP, "kc": KC, "dt": DT, "rt": RT, "write": int(write), "reads": nr,
              "y_bytes": fp.TILE_BYTES[y_dtype], "inv_d_bits": f32bits(1.0 / D)}
+    rows_defs = [(d, "1") for d in ROWS_DEFINES]
     r_in = (S, y_t, *nw_t)
     rd = F.reader(F.kernel_source("resid", "rows_reader.cpp"), crs, [v for t in r_in for v in F.accessor_args(t)],
-                  [(w.core, [t.buffer_address() for t in r_in] + [w.index, nc]) for w in work], named=named)
+                  [(w.core, [t.buffer_address() for t in r_in] + [w.index, nc]) for w in work], named=named, defines=rows_defs)
     w_out = (sn_t, *out_t)
     wt = F.writer(F.kernel_source("resid", "rows_writer.cpp"), crs, [v for t in w_out for v in F.accessor_args(t)],
-                  [(w.core, [t.buffer_address() for t in w_out] + [w.index, nc]) for w in work], named=named)
+                  [(w.core, [t.buffer_address() for t in w_out] + [w.index, nc]) for w in work], named=named, defines=rows_defs)
     c_rt = [f32bits(v) for v in (list(ret) if write else [0.0] * 3) + (list(wr) if write else [0.0] * 3)]
     for f, _ in reads:
         assert len(f) == NS

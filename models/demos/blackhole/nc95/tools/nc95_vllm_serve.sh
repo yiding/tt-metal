@@ -66,9 +66,11 @@
 #   of each row and their weights) in safe Rust, with the same toolchain (tt/fused/moe_route/rust.py): 0.4 ms per decode
 #   step faster at 1 stream, 1.2 to 1.4 at 4. The same experts, the weights not bit-identical, closer to float64.
 #
-# NC95_DSA_SELECT_RUST* (0: default, the ops; 1: Rust) runs the DSA's selection of all lanes in one program in safe Rust
-#   (tt/fused/dsa_select/rust.py), with the same toolchain, 87c4877 or later. Without the paged
-#   KV pool (NC95_KV_PAGED=0) the ops run whatever it says.
+# NC95_DSA_SELECT_RUST* (1: default, the user's decision of 2026-12-26; 0: the ops, the way back) runs the DSA's selection
+#   of all lanes in one program in safe Rust (tt/fused/dsa_select/rust.py), with the same toolchain, 87c4877 or later:
+#   about 1.1 ms per decode step faster at 4 streams, 0.7 at 3, 0.3 at 2, nothing measurable at 1. Rows of equal score are
+#   ordered by their place, which the ops don't do, so replies aren't token for token those of the ops; as close to the
+#   reference. Without the paged KV pool (NC95_KV_PAGED=0) the ops run whatever it says.
 #
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
@@ -138,7 +140,7 @@ fi
 # The GDP step, the router tail and the DSA's selection in Rust and their toolchain (see NC95_GDP_STEP_RUST,
 # NC95_ROUTE_RUST and NC95_DSA_SELECT_RUST above)
 export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}" NC95_ROUTE_RUST="${NC95_ROUTE_RUST:-1}"
-export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-0}"
+export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}"
 for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST; do
     if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
         echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
@@ -156,7 +158,6 @@ if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT
 fi
 if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)"; fi
 if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
-if [[ "$NC95_DSA_SELECT_RUST" == 1 ]]; then select_note="DSA selection in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else select_note="DSA selection by the ops (NC95_DSA_SELECT_RUST=0)"; fi
 
 # The target set-up is the default (N38; the user made it the server's default 2026-12-25): the shared paged KV pool
 # on (NC95_KV_PAGED* 1) with NC95_KV_POOL_TOKENS* 524288 rows, --max-num-seqs 4 (packed lanes on that pool; 1 with
@@ -172,6 +173,9 @@ if [[ "$NC95_KV_PAGED" != 0 && "$NC95_KV_PAGED" != 1 ]]; then
     echo "nc95_vllm_serve.sh: NC95_KV_PAGED must be 0 or 1, got '$NC95_KV_PAGED'" >&2
     exit 2
 fi
+if [[ "$NC95_DSA_SELECT_RUST" == 0 ]]; then select_note="DSA selection by the ops (NC95_DSA_SELECT_RUST=0)"
+elif [[ "$NC95_KV_PAGED" == 0 ]]; then select_note="DSA selection by the ops (NC95_KV_PAGED=0: the Rust kernel needs the paged pool)"
+else select_note="DSA selection in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
 max_num_seqs=1
 if [[ "$NC95_KV_PAGED" == 1 ]]; then
     export NC95_KV_POOL_TOKENS="${NC95_KV_POOL_TOKENS:-524288}"

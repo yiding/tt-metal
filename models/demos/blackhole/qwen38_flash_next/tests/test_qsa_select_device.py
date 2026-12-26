@@ -161,12 +161,10 @@ def constants_of(mesh):
     return [upload(mesh, made[name], U32, layout=RM) for name in ("sentinel_pad", "block_offsets")]
 
 
-def wanted(case, tensors, plan, constants, owned):
-    if SIMULATOR:
-        return uint32_bits(case.without_sort())
-    owned.append(three(tensors, plan, constants))
-    want = uint32_bits(download_replica(owned[-1]))
-    # and the reference is right as far as it can be told: the tail after 512 (or all) whole blocks of the context
+def check_reference(case, want):
+    """The three programs' rows are of this case: whole blocks of its context, each once, then the tail. (Rows left from
+    another step would be the same in both forms.)"""
+
     for r, row in enumerate(case.logical(want)[0, 0]):
         context = case.position + r + 1
         whole, tail = min(context // 4, qsa.BLOCK_TOPK) * 4, context % 4
@@ -176,6 +174,14 @@ def wanted(case, tensors, plan, constants, owned):
         assert (
             torch.equal(row[whole : whole + tail], torch.arange(end, context)) and (row[whole + tail :] == NONE).all()
         )
+
+
+def wanted(case, tensors, plan, constants, owned):
+    if SIMULATOR:
+        return uint32_bits(case.without_sort())
+    owned.append(three(tensors, plan, constants))
+    want = uint32_bits(download_replica(owned[-1]))
+    check_reference(case, want)
     return want
 
 
@@ -223,7 +229,7 @@ def test_trace_replays_other_positions_and_tables(mesh_device, rows):
         steps += [(2036 + 3 * i, 32759 + i) for i in range(1 if SIMULATOR else 9)]
     if not SIMULATOR:
         steps += [(196607, 100003), (100004, 196612), (0, tokens - rows)]
-    constants = constants_of(mesh)
+    constants, rows_seen = constants_of(mesh), set()
     make = lambda positions: [Case(p, rows, tokens // 4, 2048, KINDS[i], rng) for i, p in enumerate(positions)]
     try:
         first = make((99, 12289))
@@ -237,7 +243,10 @@ def test_trace_replays_other_positions_and_tables(mesh_device, rows):
         def check(outputs, cases):
             for lane, ((got, reference), case) in enumerate(zip(outputs, cases)):
                 want = uint32_bits(case.without_sort() if SIMULATOR else download_replica(reference))
+                if not SIMULATOR:
+                    check_reference(case, want)
                 assert_tensors_equal(uint32_bits(download_replica(got)), want, f"lane {lane} at {case.position}")
+                rows_seen.add(tuple(want.flatten().tolist()))
 
         outputs = run()
         owned += [t for pair in outputs for t in pair if t is not None]
@@ -258,6 +267,8 @@ def test_trace_replays_other_positions_and_tables(mesh_device, rows):
             ttnn.synchronize_device(mesh)
             check(outputs, cases)
         assert mesh.num_program_cache_entries() == cached, "a replayed step or the second lane made another program"
+        assert len(rows_seen) == 2 * (len(steps) + 1), "a step's rows are another step's"
+        print(f"{len(steps)} steps of 2 lanes, {rows} rows, 3 replays each: equal, all rows different")
     finally:
         if trace is not None:
             ttnn.release_trace(mesh, trace)

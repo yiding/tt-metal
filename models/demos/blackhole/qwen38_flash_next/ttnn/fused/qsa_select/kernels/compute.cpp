@@ -172,7 +172,7 @@ void kernel_main() {
 #ifdef NO_SORT
     MATH((_llk_math_eltwise_unary_sfpu_params_(in_order, 1, VectorMode::RC_custom)));
 #endif
-    uint32_t gain[16];  // MAX_CORE_CHUNKS
+    [[maybe_unused]] uint32_t gain[16];  // MAX_CORE_CHUNKS; only the math core uses it
     cb_wait_front(cb_table, 1);
     for (uint32_t c = 0; c < w.mine.num_chunks; ++c) {
         gain[c] = read_tile_value(cb_table, 0, c);

@@ -359,6 +359,14 @@ def run_rows(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None
     Sn = F.allocate(list(tuple(S.shape)), FP32, ttnn.TILE_LAYOUT, mesh) if write else None
     outs = [F.allocate(list(tuple(S.shape)[:1]) + [1] + list(tuple(S.shape)[2:]), BF16, ttnn.TILE_LAYOUT, mesh)
             for _ in range(nr)]
+    from models.demos.blackhole.nc95.tt.fused.resid import rust
+
+    why = rust.unsupported_rows(rows=int(tuple(S.shape)[2]), padded=Tp, tiles=DT, parts=YP if write else 0, fp32=y_dtype == FP32, tile_layout=not y_rm)
+    if rust.select("rows", why or ("measurement defines" if ROWS_DEFINES else None)):
+        rust.run_rows(S, y, Sn, [(f, w) for (f, _), w in zip(reads, nws)], outs, ret=ret, wr=wr, work=work, mesh=mesh)
+        for t in ([Sn] if write else []) + outs:
+            t.update_tensor_topology(S.tensor_topology())
+        return Sn, outs
     y_t = y if write else S
     sn_t = Sn if write else S
     out_t = outs + [sn_t] * (2 - nr)

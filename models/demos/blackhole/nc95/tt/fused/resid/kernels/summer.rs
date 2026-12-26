@@ -5,8 +5,9 @@
 //! It starts when all sums are there, and adds them in the order of the cores, whatever the order in which they came: the result has the same bits in each run, and those of the C++ kernels.
 #![forbid(unsafe_code)]
 use crate::safe::*;
+mod statistic;
 mod sums;
-use sums::*;
+use {statistic::{as_the_fpu, inverse_root}, sums::*};
 
 kernel! {
     summer
@@ -68,22 +69,6 @@ fn total(v: &WholeLanes<1>, place: u32) -> vFloat {
 fn down(x: vFloat, lane: u32) -> vFloat {
     let (rows, _) = transpose([x, x, x, x], [x, x, x, x]);
     rows[lane as usize - 1]
-}
-/// 1 / sqrt(x) for x > 0: the steps of tt-metal's `rsqrt_tile` for 32 bits (ckernel_sfpu_sqrt.h), without its cases for 0, infinity and x < 0. The statistic has EPS in it.
-#[inline(always)]
-fn inverse_root(x: vFloat) -> vFloat {
-    let y = as_float(isub(splat(0x5f1110a0i32), as_int(shft(as_uint(x), -1))));
-    let c = mul(neg(y), mul(x, y));
-    let y = mul(y, mad(c, add(c, 2.2533049), 2.2825186));
-    let rest = mad(neg(y), mul(x, y), 1.0);
-    mad(rest, addexp(y, -1), y)
-}
-/// x without the bits that it loses in the C++ kernels. They repeat a statistic over the columns with the FPU, as hi * 1 + lo * 1, where hi has 9 bits after the point, and lo, the exact rest, goes through
-/// SrcB, which keeps 10. `copy_column` keeps all bits; this is only to give the same ones.
-#[inline(always)]
-fn as_the_fpu(x: vFloat) -> vFloat {
-    let hi = as_float(and(as_int(x), !0x3fffi32));
-    add(hi, as_float(and(as_int(sub(x, hi)), !0x1fffi32)))
 }
 /// Each sum to the first row of its place
 #[inline(always)]

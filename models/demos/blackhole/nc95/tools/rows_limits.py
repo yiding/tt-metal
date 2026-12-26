@@ -8,6 +8,7 @@ variants that leave out one part each, on one card.
 - no_read, no_write, neither: the streams and the block output are not read, nothing is written, both ("neither" is the
   time of the compute threads and of L1). Their numbers mean nothing
 - spread: each core begins at another DRAM bank; spread_no_write, spread_no_read: with only the reads, only the writes
+- rust, rust2, rust_spread: the kernels in Rust (NC95_RESID_ROWS_RUST)
 - kc8, kc8_spread: 8 columns between two barriers instead of 4
 
 ms per call: median over --reps rounds of --calls calls, enqueued one after the other. base2 must have the bits of base,
@@ -18,6 +19,7 @@ kc8 as well; spread adds the squares in another order: the same streams, and rea
 
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -29,8 +31,8 @@ from models.demos.blackhole.nc95.tt import runtime as R
 READ, WRITE, SPREAD = "ROWS_NO_READ", "ROWS_NO_WRITE", "ROWS_SPREAD"
 ARMS = {"base": (4, ()), "no_read": (4, (READ,)), "no_write": (4, (WRITE,)), "neither": (4, (READ, WRITE)), "spread": (4, (SPREAD,)),
         "spread_no_write": (4, (SPREAD, WRITE)), "spread_no_read": (4, (SPREAD, READ)), "kc8": (8, ()), "kc8_spread": (8, (SPREAD,)),
-        "base2": (4, ())}
-NUMBERS = {"base2": 0.0, "kc8": 0.0, "spread": 1e-3, "kc8_spread": 1e-3}  # arm: the part of the reads that may differ from base
+        "base2": (4, ()), "rust": (4, ()), "rust_spread": (4, (SPREAD,)), "rust2": (4, ())}
+NUMBERS = {"base2": 0.0, "rust": 0.0, "rust_spread": 1e-3, "rust2": 0.0, "kc8": 0.0, "spread": 1e-3, "kc8_spread": 1e-3}  # arm: the part of the reads that may differ from base
 FORMS = {"w1": (True, 1), "w2": (True, 2), "r2": (False, 2)}
 
 
@@ -47,6 +49,7 @@ def main():
     import ttnn
 
     from models.demos.blackhole.nc95.tt.fused import resid
+    from models.demos.blackhole.nc95.tt.fused.resid import rust
 
     res, D = {"args": vars(a), "grid": str(mesh.compute_with_storage_grid_size()), "runs": []}, 3072
     g = torch.Generator().manual_seed(0)
@@ -63,6 +66,9 @@ def main():
 
                 def call(arm):
                     resid.ROWS_KC, resid.ROWS_DEFINES = ARMS[arm]
+                    os.environ["NC95_RESID_ROWS_RUST"] = str(int(arm.startswith("rust")))
+                    if arm.startswith("rust"):
+                        resid.ROWS_DEFINES, rust.ROWS_SPREAD = (), arm == "rust_spread"
                     Sn, outs = resid.run_rows(S, y=y if write else None, ret=(0.9, 1.1, 0.7), wr=(0.3, 0.5, 1.2),
                                               reads=[(f, w) for f, w in zip(fs[:n], nw)])
                     return ([Sn] if write else []) + outs
@@ -104,6 +110,7 @@ def main():
                 ttnn.deallocate(t)
     finally:
         R.close_mesh(mesh)
+    res["ran"] = rust.RAN["rows"]
     res["ok"] = all(not r["bad"] and r["new_programs"] == 0 and "base" in r["ms"] for r in res["runs"])
     json.dump(res, open(a.out, "w"), indent=1)
     print("RESULT", "OK" if res["ok"] else "FAIL", flush=True)

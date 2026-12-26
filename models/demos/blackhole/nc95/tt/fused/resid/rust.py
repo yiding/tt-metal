@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The norms in safe Rust: ln (NC95_LN_RUST=1), with the core that adds the sums of all cores (kernels/summer.rs).
+"""The norms in safe Rust: ln (NC95_LN_RUST=1), with the core that adds the sums of all cores (kernels/summer.rs), and the
+residual program's prompt form (NC95_RESID_ROWS_RUST=1, kernels/rows.rs), in which each core has whole rows.
 
-Same tensors and the same bits as the C++ kernels in the rows that the step has; the other rows of the output are 0 (the
+ln: same tensors and the same bits as the C++ kernels in the rows that the step has; the other rows of the output are 0 (the
 C++ kernels leave there what the input has). The hidden is split over the same number of cores, and one more core adds
 their sums, computes the statistic once and gives it back.
 
@@ -20,13 +21,14 @@ import ttnn
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
-SOURCES = {n: os.path.join(KDIR, f"{n}.rs") for n in ("ln", "summer")}
-SWITCHES = {"ln": "NC95_LN_RUST"}
+SOURCES = {n: os.path.join(KDIR, f"{n}.rs") for n in ("ln", "summer", "rows")}
+SWITCHES = {"ln": "NC95_LN_RUST", "rows": "NC95_RESID_ROWS_RUST"}
 MAX_CORES, PAGE, ADDED = 32, 1024, 1  # as in kernels/sums.rs
 # How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
 # switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in SWITCHES}
 _SUMS = fp.MeshCache()
+_ROWS_PLANS, ROWS_PLANS_MAX = fp.MeshCache(), 1024  # a plan for each residual write of the model and each row count
 
 
 def enabled(name: str) -> bool:
@@ -58,6 +60,19 @@ def unsupported_ln(*, rows: int, bf16: bool, n: int) -> str | None:
         return "an input that isn't bfloat16"
     if n > MAX_CORES:
         return f"{n} cores"
+    return None
+
+
+def unsupported_rows(*, rows: int, padded: int, tiles: int, parts: int, fp32: bool, tile_layout: bool) -> str | None:
+    """Why this prompt form takes the C++ path, or None. tiles: of a row. parts: of y (0: no write)"""
+    if rows != padded:
+        return f"{rows} of {padded} rows"
+    if tiles % 12:
+        return f"{tiles} tiles in a row"
+    if parts > 2:
+        return f"{parts} parts of y"
+    if parts and not (fp32 and tile_layout):
+        return "y is not in tiles of float32"
     return None
 
 
@@ -152,3 +167,47 @@ def ln(x, w_rep, b_rep, eps: float, *, n: int, shard=None):
     for t in outs:
         t.update_tensor_topology(x.tensor_topology())
     return out, sht
+
+
+# Measurement only (tools/rows_limits.py): each core begins its rows at another DRAM bank. The squares are then added in another order.
+ROWS_SPREAD = False
+
+
+def rows_program(S, y, new, reads, outs, *, ret, wr, work, mesh):
+    """run_rows' ProgramDescriptor. reads: [(factors, bf16 norm weight)], work: the cores."""
+    rust = helper("rows")
+    NS, Tp, D = (int(v) for v in tuple(S.padded_shape)[1:])
+    parts, none = int(tuple(y.shape)[0]) if y is not None else 1, [None] * (2 - len(reads))
+    k = rust.kernel(SOURCES["rows"], NS=NS, WRITE=int(y is not None), YP=parts, READS=len(reads), DT=D // 32, RT=Tp // 32)
+    tensors = dict(s=S, y=y, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none)
+    three = lambda f: tuple(float(v) for v in f) + (0.0,) * (3 - len(f))  # noqa: E731
+    factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < len(reads) else ()) for i in range(2)})
+
+    def build():
+        config = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
+        args = [((int(w.core.x), int(w.core.y)), k.Args(row=w.index, step=len(work), first=w.index % 8 if ROWS_SPREAD else 0, **factors)) for w in work]
+        return rust.fused([k.part(tensors, args, compute=config)])
+
+    from models.demos.blackhole.nc95.tt.fused.moe_route import rust as plans
+
+    mode = fp.plans_mode()
+    if mode == "off":
+        return build()
+    compile_time, addresses = rust.safe_program.tensor_args(k.KERNEL, tensors)
+    key = (ROWS_SPREAD, len(work), *k.constants.values(), *compile_time, *(v for f in factors.values() for v in f))
+    plan = _ROWS_PLANS.get(mesh, *key)
+    if plan is None:
+        if len(_ROWS_PLANS) >= ROWS_PLANS_MAX:
+            _ROWS_PLANS.clear()
+        plan = _ROWS_PLANS.put(mesh, plans.Plan(build(), [addresses]), *key)
+    desc = plan.descriptor([addresses])
+    if mode == "check":
+        new_desc = build()
+        if (new_desc.custom_program_hash, fp.describe(new_desc)) != (desc.custom_program_hash, fp.describe(desc)):
+            raise RuntimeError(f"the planned program of the prompt form is not the one that a new build gives: {key[:8]}")
+    return desc
+
+
+def run_rows(S, y, new, reads, outs, *, ret, wr, work, mesh):
+    d = rows_program(S, y, new, reads, outs, ret=ret, wr=wr, work=work, mesh=mesh)
+    fp.run_program([S] + ([y] if y is not None else []) + [w for _, w in reads] + ([new] if new is not None else []) + list(outs), d)

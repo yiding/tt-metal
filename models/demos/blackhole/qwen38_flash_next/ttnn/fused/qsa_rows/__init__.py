@@ -160,21 +160,11 @@ def score_pages_rows(local_scores, rows: int, bound, width: int | None = None):
     return paged, count
 
 
-def score_blocks_rows_live(local_scores, mask, bound, *, cluster_axis: int):
-    """Program 1, live form (QW1): the masked block scores ``[1, 1, R, W]`` of the first R = ``mask.shape[2]`` local
-    score rows, bitwise :func:`score_blocks_rows` on the R-row slice for every column below the live pages'
-    ``ceil(bound / 1024) * 1024`` (the columns past them unwritten; only the bounded top-k reads the result).
+def gather_score_pages_live(local_scores, rows: int, width: int, bound, *, cluster_axis: int):
+    """Program 1, live form, up to the merge: the live 1024-column pages of the first ``rows`` local score rows
+    (score_pages_rows), all-gathered over their device-side length: ``[1, 1, DEVICES * rows * P, 1024]``, device d's row
+    r chunk c at page ``d * rows * P + c * rows + r``, the pages past the live ones unwritten."""
 
-    score_pages_rows, the all-gather of the live page prefix (device-side length), qsa_block.score_merge_live."""
-
-    qsa_block.require_geometry(NAME, DEVICES in (2, 4), "one device has no score pages to merge")
-    rows = int(mask.shape[2])
-    width = int(mask.shape[3])
-    if tuple(mask.shape)[:2] != (1, 1) or width > int(local_scores.shape[3]):
-        raise ValueError(
-            f"the mask must be [1, 1, R, W], W at most the scores' width {int(local_scores.shape[3])}, "
-            f"got {tuple(mask.shape)}"
-        )
     paged, count = score_pages_rows(local_scores, rows, bound, width)
     gathered = ttnn.all_gather(
         paged,
@@ -190,6 +180,25 @@ def score_blocks_rows_live(local_scores, mask, bound, *, cluster_axis: int):
         raise RuntimeError(
             f"gathered score pages have shape {tuple(gathered.shape)}, expected [1, 1, {DEVICES * rows * pages}, {PAGE}]"
         )
+    return gathered
+
+
+def score_blocks_rows_live(local_scores, mask, bound, *, cluster_axis: int):
+    """Program 1, live form (QW1): the masked block scores ``[1, 1, R, W]`` of the first R = ``mask.shape[2]`` local
+    score rows, bitwise :func:`score_blocks_rows` on the R-row slice for every column below the live pages'
+    ``ceil(bound / 1024) * 1024`` (the columns past them unwritten; only the bounded top-k reads the result).
+
+    score_pages_rows, the all-gather of the live page prefix (device-side length), qsa_block.score_merge_live."""
+
+    qsa_block.require_geometry(NAME, DEVICES in (2, 4), "one device has no score pages to merge")
+    rows = int(mask.shape[2])
+    width = int(mask.shape[3])
+    if tuple(mask.shape)[:2] != (1, 1) or width > int(local_scores.shape[3]):
+        raise ValueError(
+            f"the mask must be [1, 1, R, W], W at most the scores' width {int(local_scores.shape[3])}, "
+            f"got {tuple(mask.shape)}"
+        )
+    gathered = gather_score_pages_live(local_scores, rows, width, bound, cluster_axis=cluster_axis)
     masked = qsa_block.score_merge_live(gathered, mask, bound, rows)
     ttnn.deallocate(gathered)
     return masked
@@ -419,6 +428,7 @@ __all__ = [
     "main_tail_rows_composed",
     "score_blocks_rows",
     "score_blocks_rows_composed",
+    "gather_score_pages_live",
     "score_blocks_rows_live",
     "score_pages_rows",
     "live_score_width_enabled",

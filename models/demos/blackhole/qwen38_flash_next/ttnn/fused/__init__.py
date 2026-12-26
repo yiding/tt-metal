@@ -6,7 +6,7 @@
 ``program`` builds and runs one program from Python; ``registry`` names each fused kernel with the composed ttnn chain
 it replaces. Each registered kernel is a sub-package ``<name>/`` with its ``kernels/*.cpp`` and registers itself on
 import; ``gr_fold``, ``gdn_pre_rows``, ``gdn_post_rows`` and ``untilize_rows`` are programs the kernels use and register
-nothing. Add new ones to the import list below.
+nothing, as does ``qsa_select``, which has its own switch. Add new ones to the import list below.
 """
 
 from . import program
@@ -62,6 +62,7 @@ from . import gdn_slab_rows  # after gdn_rows_wrap: the slab body composes gdn_p
 from . import gdn_body  # after gdn_slab_rows: the row-group body runs its pass programs at row offsets
 from . import ple_slab
 from . import qsa_slab
+from . import qsa_select  # QWEN38_QSA_SELECT_ONE: after qsa_block, whose merge and selection it stands in for
 from . import qsa_score_topk  # after qsa_slab: its composed form runs score_merge_slab
 from . import line_gather  # after gr_fold: its transports use gr_fold's line geometry
 from . import gr_rows  # after gr_slab: its composed references run gr_slab's programs

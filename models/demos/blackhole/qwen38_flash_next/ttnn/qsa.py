@@ -7181,6 +7181,67 @@ class Qwen38TTNNQSA:
             and self._rows_fused.live_score_width_enabled()
         )
 
+    def _local_scores_live(self, index_query, state, chunk):
+        """The indexer call of the live-row score: this device's halves of the 32-row tile's block scores."""
+
+        return ttnn.experimental.indexer_score_dsa(
+            index_query,
+            state.compressed_index_cache,
+            self.index_gate,
+            chunk_start_idx=self.indexer_chunk_start,
+            compute_kernel_config=self.indexer_compute_config,
+            seq_shard_axes=[STAGING_AXIS],
+            **_indexer_bound(chunk.topk_valid_length),
+            **_paged_indexer_kwargs(state, self.allocated_compressed_blocks),
+        )
+
+    def _select_one_plan(self, state, verify, live_mask):
+        """The shape of ``qsa_select``'s program for this call, or None: the three programs (score merge, top-k,
+        selection) serve. It takes the calls whose three programs all run in their live form (``live_mask``, the live
+        score width, the multi-core top-k) on a paged state with the position on device; ``qsa_select.plan`` has the
+        limits of the program itself. Host constants only, so a trace keeps the form it was captured with."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_select
+
+        if (
+            not qsa_select.enabled()
+            or live_mask is None
+            or verify.position is None
+            or not self._live_score_width(verify.chunk)
+            or not _qsa_state_paged(state)
+        ):
+            return None
+        paged = _paged_kwargs(state)
+        return qsa_select.plan(
+            rows=_shape(live_mask)[2],
+            blocks=self.allocated_compressed_blocks,
+            requested=self._topk_row_splits(verify.rows, verify=True),
+            page_size=paged["page_size"],
+            entries=_shape(paged["page_table"])[3],
+            grid=state.compressed_index_cache.device().compute_with_storage_grid_size(),
+        )
+
+    def _sparse_indices_one(self, index_query, state, verify, live_mask):
+        """QWEN38_QSA_SELECT_ONE: the verify rows' sparse indices ``[1, 1, R, 2080]`` from one program after the score
+        gather, bitwise :meth:`_score_blocks_live` and :meth:`_materialize_rows_chunk`; None where those serve."""
+
+        plan = self._select_one_plan(state, verify, live_mask)
+        if plan is None:
+            return None
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_select
+
+        local_scores = self._local_scores_live(index_query, state, verify.chunk)
+        gathered = self._rows_fused.gather_score_pages_live(
+            local_scores, plan.rows, plan.blocks, verify.chunk.topk_valid_length, cluster_axis=TP_AXIS
+        )
+        _deallocate(local_scores)
+        sparse_indices = qsa_select.select_one(gathered, verify.position, _paged_kwargs(state)["page_table"], plan)
+        _deallocate(gathered)
+        _require_shape(sparse_indices, (1, 1, plan.rows, SPARSE_INDEX_CAPACITY), "one-program QSA sparse indices")
+        _retag_tensor(sparse_indices, reference=self.sentinel_pad, shard_dim=None)
+        self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
+        return sparse_indices
+
     def _score_blocks_live(self, index_query, state, chunk, live_mask):
         """:meth:`_score_blocks_chunk` on the 32-row verify tile with only its first R score rows gathered and merged
         (qsa_rows program 1 at R rows, ``live_mask`` the pass's R-row block mask): ``[1, 1, R, blocks]``."""
@@ -7189,16 +7250,7 @@ class Qwen38TTNNQSA:
         blocks = self.allocated_compressed_blocks
         live_rows = _shape(live_mask)[2]
         _require_shape(live_mask, (1, 1, live_rows, blocks), "live QSA block mask")
-        local_scores = ttnn.experimental.indexer_score_dsa(
-            index_query,
-            state.compressed_index_cache,
-            self.index_gate,
-            chunk_start_idx=self.indexer_chunk_start,
-            compute_kernel_config=self.indexer_compute_config,
-            seq_shard_axes=[STAGING_AXIS],
-            **_indexer_bound(chunk.topk_valid_length),
-            **_paged_indexer_kwargs(state, blocks),
-        )
+        local_scores = self._local_scores_live(index_query, state, chunk)
         if self._live_score_width(chunk):
             # QW1: only the live pages below the top-k's device bound are copied, gathered and merged
             masked = self._rows_fused.score_blocks_rows_live(
@@ -8814,11 +8866,14 @@ class Qwen38TTNNQSA:
             and sdpa_key_splits(verify.rows, self._sdpa_role(verify.rows)) is not None
             else None
         )
-        masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk, live_mask=live_mask)
+        sparse_indices = self._sparse_indices_one(index_query, state, verify, live_mask)
+        if sparse_indices is None:
+            masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk, live_mask=live_mask)
         _deallocate(index_query)
-        sparse_indices = self._materialize_rows_chunk(
-            masked_scores, verify.chunk, constants, live_rows=verify.rows, state=state
-        )
+        if sparse_indices is None:
+            sparse_indices = self._materialize_rows_chunk(
+                masked_scores, verify.chunk, constants, live_rows=verify.rows, state=state
+            )
 
         # main_tail_rows writes the flat cache or (D40, TP2) the paged pool through table row 0; its sparse query has
         # 32 heads, which only the live rows' key-split sdpa takes at TP2 (a one-core-per-row call wants 16)
@@ -9073,11 +9128,14 @@ class Qwen38TTNNQSA:
                         and sdpa_key_splits(verify.rows, self._sdpa_role(verify.rows)) is not None
                         else None
                     )
-                    masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk, live_mask=live_mask)
+                    sparse_indices = self._sparse_indices_one(index_query, state, verify, live_mask)
+                    if sparse_indices is None:
+                        masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk, live_mask=live_mask)
                     _deallocate(index_query)
-                    sparse_indices = self._materialize_rows_chunk(
-                        masked_scores, verify.chunk, lane_constants, live_rows=verify.rows, state=state
-                    )
+                    if sparse_indices is None:
+                        sparse_indices = self._materialize_rows_chunk(
+                            masked_scores, verify.chunk, lane_constants, live_rows=verify.rows, state=state
+                        )
                     sparse_query, gate, qg_ws = self._main_tail_rows_step(
                         full_hidden,
                         rope.cos,

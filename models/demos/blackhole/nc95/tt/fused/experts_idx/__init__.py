@@ -57,6 +57,11 @@ SWEEP = int(os.environ.get("NC95_XIDX_SWEEP", "1"))
 # transaction id) instead of after the slot grouping with their own barrier; the first w1 unit's barrier covers them.
 # Reader only; the same bytes (kernels: reader.cpp).
 LAT_EARLY = int(os.environ.get("NC95_XIDX_LAT_EARLY", "1"))
+# The semaphores' cores as few rectangles (fp.cells_to_ranges) instead of one range per core. The dispatcher writes a
+# semaphore's first value to each range by itself (it merges those of kernels and circular buffers): 96 ranges make the
+# launch 35 us longer when no program before it hides that, i.e. at a trace segment's start or after a wait for the host
+# (tools/sem_probe.py on q38fn/nc95-prof; q38fn's dg9). Same cores, same kernels: bitwise by construction. Default 0.
+RECTS = int(os.environ.get("NC95_XIDX_RECTS", "0"))
 
 
 def f32bits(v: float) -> int:
@@ -147,7 +152,8 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
              (6, BF4, W2_SLOTS * KQ), (7, FP32, 2), (8, FP32, k), (9, FP32, k), (10, FP32, 1), (11, FP32, max(Qs - 1, 1)),
              (12, FP32, 1), (13, U32, 1), (14, U32, 1), (15, FP32, WST), (16, BF16, 1))
     cbs = [fp.cb_descriptor(i, dt, tb[dt], n, crs) for i, dt, n in table]
-    sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
+    sem_crs = fp.cells_to_ranges(cs) if RECTS else crs
+    sems = [fp.semaphore_descriptor(0, sem_crs), fp.semaphore_descriptor(1, sem_crs)]
     if not gather:
         wdefs = [("XIDX_OUT_RM", "1")] if rows_out else ()
         writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=list(wdefs) + xd if xd else wdefs)
@@ -155,7 +161,8 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
         out.update_tensor_topology(lat.tensor_topology())
         return out
     noc_of = [noc[(t.x, t.y)] for t in links]
-    every = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in list(cs) + links])
+    every = list(cs) + links
+    every = fp.cells_to_ranges(every) if RECTS else ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in every])
     defs = [("XIDX_OUT_RM", "1"), ("XIDX_GATHER", "1"), ("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))] + xd
 
     def build(rank, connections):

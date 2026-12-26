@@ -11,6 +11,7 @@
 //! of w2. What it has to fill in for the end is done while a read is under way. The order of the cores (../__init__.py) and `column` keep the banks and the NoC's links evenly busy.
 //!
 //! The slots of an expert follow each other in h, and there are no gaps for slots of the other card, so fewer tiles go through relu^2, over the NoC and through the second product.
+//! The rows of a column's last tile that no slot has are 0.
 //! Each sum has its order from the slot's rank and the quarter, so a row doesn't depend on other rows, on where its slots are in h, or on when something arrives.
 #![forbid(unsafe_code)]
 use crate::safe::{*, sfpu::*};
@@ -26,7 +27,7 @@ const PAIRS: u32 = HIDDEN / 2;
 const SLOTS: u32 = ROWS * K;
 /// Tiles for one hidden column of all slots.
 const TILES: u32 = SLOTS.div_ceil(32);
-/// The rows that are read, as the SFPU computes with four together.
+/// The SFPU computes with four rows together. Those after the last one count as rows without an expert, so nothing old gets into a sum.
 const LIVE: u32 = ROWS.next_multiple_of(4);
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
 const BANKS: u32 = 8;
@@ -230,10 +231,11 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let experts = &experts[..groups];
 
             // Row t of tile j has the weight of the expert with rank j in all columns.
-            let (mut weights, mut left) = (b.weights.tx.reserve(s).by_rows(), 0..SLOTS);
+            let (mut weights, mut left) = (b.weights.tx.reserve(s).by_rows(), 0..LIVE * K);
+            let mut fill = |slot| weights.fill_row(slot % K, slot / K, if slot < SLOTS { weight(slot) } else { Element::new(0.0) });
             let mut idle = || {
                 latent.poll();
-                if let Some(slot) = left.next() { weights.fill_row(slot % K, slot / K, weight(slot)) }
+                if let Some(slot) = left.next() { fill(slot) }
             };
             if let Some(Columns { pair, .. }) = a.columns {
                 let mut to = b.w1.tx.blocks(s);
@@ -241,7 +243,7 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             }
             read_parts(s, &mut b.w2.tx.blocks(s), &t.w2, a.column * QUARTERS + a.quarter, LATENT * QUARTERS, experts, &mut idle);
             latent.wait();
-            for slot in left { weights.fill_row(slot % K, slot / K, weight(slot)) }
+            for slot in left { fill(slot) }
             weights.done().push();
         });
         if let Role::Owner { partials, .. } = a.role { b.get_partials.receive(dm, partials).push() }
@@ -324,27 +326,33 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let route = Route(|i| route.get(i).value());
             let (slots, groups) = (route.slots(), route.groups());
             // Rows of experts that are not here count as 0. They are filled in while this waits for something.
-            let mut here = [0u32; TILES as usize];
+            let mut here = [0u32; (LIVE * K).div_ceil(32) as usize];
             for i in 0..slots { let (row, rank) = route.slot(i); let slot = row * K + rank; here[slot as usize / 32] |= 1 << slot % 32 }
-            let mut absent = (0..SLOTS).filter(|&i| here[i as usize / 32] >> i % 32 & 1 == 0);
+            let mut absent = (0..LIVE * K).filter(|&i| here[i as usize / 32] >> i % 32 & 1 == 0);
             let mut ranked = b.ranked.tx.reserve(s).by_rows();
 
             if let Some(Columns { to, .. }) = a.columns {
                 let (mut compact, mut steps) = (b.compact.tx.blocks(s), b.send_hidden.steps(s, to));
                 let mut left = 2 * slots.div_ceil(32);
                 for _ in 0..2 {
-                    let mut to = None;
+                    let (mut to, mut i) = (None, 0);
+                    // The last tile's rows without a slot
+                    let mut empty = slots..slots.next_multiple_of(32);
                     for g in 0..groups {
                         while !b.product.rx.ready(s) {
                             if b.squares.rx.ready(s) { steps.send(s, &b.squares.rx.wait(s)); left -= 1 }
-                            else if let Some(i) = absent.next() { ranked.fill_row(i % K, i / K, Element::new(0.0)) }
+                            else if i / 32 == slots / 32 && (to.is_some() || compact.ready()) && let Some(row) = empty.next() {
+                                to.get_or_insert_with(|| compact.next(s).by_rows()).fill_row(0, row % 32, Element::new(0.0))
+                            } else if let Some(i) = absent.next() { ranked.fill_row(i % K, i / K, Element::new(0.0)) }
                         }
                         let product = b.product.rx.wait(s);
                         let product = product.view(s, 0);
-                        for i in route.first(g)..route.first(g + 1) {
+                        while i < route.first(g + 1) {
                             let mut rows = to.take().unwrap_or_else(|| compact.next(s).by_rows());
                             rows.copy_row(0, i % 32, &product, route.slot(i).0);
-                            if i % 32 == 31 || i + 1 == slots { rows.done().push() } else { to = Some(rows) }
+                            i += 1;
+                            if i == slots { for row in empty.by_ref() { rows.fill_row(0, row % 32, Element::new(0.0)) } }
+                            if i % 32 == 0 || i == slots { rows.done().push() } else { to = Some(rows) }
                         }
                     }
                 }

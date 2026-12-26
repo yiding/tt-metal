@@ -639,9 +639,23 @@ def _gate(monkeypatch, tmp_path, join, tokens=8192, run=True):
     be.m._first_token = lambda *a: None
     m = Adapter(be, lanes=4, depth=2, speculative=True, max_model_len=262144 - 100, vocab=4000)
     monkeypatch.setattr(SG.TR, "counters", lambda m_, be_: {"captures": 0, "mismatch": 0})
-    monkeypatch.setattr(PG, "gdp_digest", lambda m_, be_: [repr(hash(s["gdp"])) for s in ops.st])
+    pending = set()  # as on the cards (N29): a decode step leaves its commit pending; the state can't be read before it is settled
+
+    def digest(m_, be_):
+        assert not pending, ("GDP states read with a pending commit, lanes", pending)
+        return [repr(hash(s["gdp"])) for s in ops.st]
+
+    decode = ops.decode
+    ops.decode = lambda lane, e: pending.add(lane) or decode(lane, e)
+
+    def settle(m_, be_):
+        assert all(r is None for r in m.reqs), "settled while replies are open: the next step would not run as served"
+        pending.clear()
+
+    monkeypatch.setattr(SG, "settle_idle", settle)
+    monkeypatch.setattr(PG, "gdp_digest", digest)
     monkeypatch.setattr(PG, "kv_digest", lambda m_, be_: [hash(tuple(s["kv"][: s["pos"]])) for s in ops.st])
-    monkeypatch.setattr(PG, "Device", lambda *a, **k: None)
+    monkeypatch.setattr(PG, "Device", lambda *a, null_block: SimpleNamespace(null_check=lambda: {"bad": [], "checked": 1}))
     monkeypatch.setattr(SG, "Capture", _gate_capture(SG))
     path = tmp_path / "prompts.json"
     rng = random.Random(5)

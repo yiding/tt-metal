@@ -184,6 +184,15 @@ class Capture:
         return {r["slot"]: r for r in got.values()}
 
 
+def settle_idle(m, be) -> None:
+    """the last step of a finished reply may have left its GDP commit pending (N29), and then nobody can read the state"""
+    from models.demos.blackhole.nc95.tt import residency as RS
+    from models.demos.blackhole.nc95.tt.prefix_store import gdp_states, settle
+
+    with RS.section(m, "release"):
+        settle([s for st in be.states for s in gdp_states(m, st)])
+
+
 def store_points(be) -> list:
     return sorted([p.h, p.key.hex() if isinstance(p.key, bytes) else str(p.key), p.kind]
                   for p in (e.point for e in be.cache.store.entries.values()))
@@ -205,7 +214,9 @@ def check(a, m, be, ad, out):
     P = {p["id"]: p["tokens"] for p in json.load(open(a.prompts))}
     text = Texts(P["ctx262k"])
     cap = Capture(m, be, ad)
-    pz = PG.Poisoner(PG.Device(None if a.fake_mesh else m.mesh, m, be), PG.POISON[a.poison])
+    # (null_block False: the pool's block 0 is read as zeros by design; it is checked to be zero at the end instead)
+    dev = PG.Device(None if a.fake_mesh else m.mesh, m, be, null_block=False)
+    pz = PG.Poisoner(dev, PG.POISON[a.poison])
     srv = Server(ad, DEPTH, pz.before)
     if pz.on:  # before each prompt or group, on the lanes it will use
         one, many = be.prefill, be.prefill_group
@@ -229,6 +240,7 @@ def check(a, m, be, ad, out):
         for _ in range(steps):
             srv.decode()
         srv.end([s])
+        settle_idle(m, be)
         cap.take()
         old[sid] = s
         return s
@@ -289,8 +301,9 @@ def check(a, m, be, ad, out):
             for _ in range(a.steps):
                 srv.decode()
             rec["tokens"] = {s.id: s.gen for s in ss}
-            rec["gdp_after"] = PG.gdp_digest(m, be)
         srv.end(ss)
+        settle_idle(m, be)
+        rec["gdp_after"] = PG.gdp_digest(m, be)
         old.update({s.id: s for s in ss})
         d = TR.delta(c0, TR.counters(m, be))
         rec["cache"] = {k: d.get(k) for k in ("hits", "misses", "admissions", "evictions", "dropped")}
@@ -310,6 +323,8 @@ def check(a, m, be, ad, out):
     v = out["verdict"]
     v["groups"] = all(i["groups_ok"] for i in out["info"].values()) and not out["group_failures"]
     v["starts"] = all(i["modes_ok"] for i in out["info"].values()) and (bool(a.rounds) or MODES <= seen)
+    nb = out["null_block"] = dev.null_check()
+    v["null_zero"] = not nb["bad"] and nb["checked"] > 0
     v["no_recording"] = not any(i["captures"] or i["mismatch"] for i in out["info"].values())
     if pz.on:
         v["fill_full"] = (set(pz.stats["coverage"]) == {"DRAM", "L1"} and all(c.get("readback_ok") for c in pz.stats["coverage"].values())

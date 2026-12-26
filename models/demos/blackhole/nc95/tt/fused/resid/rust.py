@@ -65,7 +65,7 @@ def unsupported_ln(*, rows: int, bf16: bool, n: int) -> str | None:
 
 def unsupported_rows(*, rows: int, padded: int, tiles: int, parts: int, fp32: bool, tile_layout: bool) -> str | None:
     """Why this prompt form takes the C++ path, or None. tiles: of a row. parts: of y (0: no write)"""
-    if rows != padded:
+    if not 0 <= padded - rows < 32:
         return f"{rows} of {padded} rows"
     if tiles % 12:
         return f"{tiles} tiles in a row"
@@ -178,7 +178,8 @@ def rows_program(S, y, new, reads, outs, *, ret, wr, work, mesh):
     rust = helper("rows")
     NS, Tp, D = (int(v) for v in tuple(S.padded_shape)[1:])
     parts, none = int(tuple(y.shape)[0]) if y is not None else 1, [None] * (2 - len(reads))
-    k = rust.kernel(SOURCES["rows"], NS=NS, WRITE=int(y is not None), YP=parts, READS=len(reads), DT=D // 32, RT=Tp // 32)
+    k = rust.kernel(SOURCES["rows"], NS=NS, WRITE=int(y is not None), YP=parts, READS=len(reads), DT=D // 32, RT=Tp // 32,
+                    LAST=int(tuple(S.shape)[2]) - (Tp - 32))
     tensors = dict(s=S, y=y, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none)
     three = lambda f: tuple(float(v) for v in f) + (0.0,) * (3 - len(f))  # noqa: E731
     factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < len(reads) else ()) for i in range(2)})

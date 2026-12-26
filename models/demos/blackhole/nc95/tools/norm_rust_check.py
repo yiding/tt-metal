@@ -11,7 +11,7 @@ For each of --rows:
   poison  the same call with NaN, inf and 3e38 in the unused rows of all inputs, in free L1 and in the summer's page from
           before: the same bits
   again   the same call twice more: the same bits
---kernels rows: the residual program's prompt form, each of --forms. All of its rows are the step's.
+--kernels rows: the residual program's prompt form, each of --forms, also with NaN, inf and 3e38 in the last 5 rows: the others keep their bits.
 --trace: a trace of the calls replayed with other inputs gives what calls without a trace give, and no program is built after the first call.
 Then `controls`: one number of a result changed in its last bit, and one number of padding, have to be noticed.
 --expect-diff: with TT_METAL_RUST_FLAGS=--wrong, each case has to differ from C++.
@@ -159,7 +159,16 @@ class Rows:
         return [self.b.host(x, self.b.ttnn.float32) for x in xs]
 
     def dev(self, xs, planted=False):
-        return [self.b.ttnn.to_device(h, self.b.mesh, memory_config=self.b.ttnn.DRAM_MEMORY_CONFIG) for h in self.hosts(xs)]
+        t, r = self.b.ttnn, []
+        for x in xs:
+            a, b, n, w = x.shape
+            full = torch.zeros(a, b, -(-n // 32) * 32, w)
+            if planted:
+                full = torch.tensor(RUBBISH)[torch.arange(full.numel()) % len(RUBBISH)].reshape(full.shape).clone()
+            full[:, :, :n] = x
+            d = t.to_device(self.b.host(full, t.float32), self.b.mesh, memory_config=t.DRAM_MEMORY_CONFIG)
+            r.append(d if n % 32 == 0 else t.reshape(d, t.Shape([a, b, n, w]), t.Shape(list(full.shape))))
+        return r
 
     def call(self, arm, dev):
         self.b.switch(arm, self.name)
@@ -216,6 +225,15 @@ def one(b, case, rows, keep):
     for _ in range(2):
         same("again", outs(b, case, "rust", dev))
     same("poison", outs(b, case, "rust", case.dev(xs, planted=True), dirty=True))
+    if case.name == "rows":  # the last rows of a chunk that is longer than its text: what they have doesn't reach the others
+        spoilt, k = [x.clone() for x in xs], max(1, rows - 5)
+        for x in spoilt:
+            x[:, :, k:] = torch.tensor(RUBBISH)[torch.arange(x[:, :, k:].numel()) % len(RUBBISH)].reshape(x[:, :, k:].shape)
+        other = outs(b, case, "rust", case.dev(spoilt))
+        cut = lambda o: [[x[..., :k, :].contiguous() for x in t] for t in o]  # noqa: E731
+        r["bad"] |= {f"rubbish in the last rows, {n}": x for n, x in judge(cut(rust), cut(other), k).items()}
+        if all(torch.isfinite(x).all() for t in other for x in t):
+            r["bad"]["rubbish in the last rows"] = "did nothing"
     if len(rust) > 1 and case.name == "ln" and different(rust[0][0], rust[1][0]):
         r["bad"]["the shard isn't the output"] = True
     keep.append((cpp, rust, rows))
@@ -263,7 +281,7 @@ def controls(keep):
     r = {"part": "controls", "bad": {}}
     for name, row in (("a live number", rows - 1), ("padding", rows)):
         if row >= rust[0][0].shape[-2]:
-            continue  # the prompt form has no padding
+            continue  # no padding with whole tiles
         wrong = [[x.clone() for x in o] for o in rust]
         bits(wrong[0][0])[0, 0, row, 5] ^= 1
         if not judge(cpp, wrong, rows):

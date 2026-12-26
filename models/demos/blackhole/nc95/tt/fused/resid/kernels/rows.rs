@@ -29,8 +29,8 @@ const _: () = assert!(DT % COLUMNS == 0 && DT % SQUARES == 0 && DT % (OUT * COLU
 
 kernel! {
     rows
-    // NS: streams. YP: gathered parts of y. DT, RT: tiles of a row, and rows of tiles
-    constants { NS, WRITE, YP, READS, DT, RT }
+    // NS: streams. YP: gathered parts of y. DT, RT: tiles of a row, and rows of tiles. LAST: rows of the last row tile that this step has; the others are 0 in all outputs, whatever the inputs have there
+    constants { NS, WRITE, YP, READS, DT, RT, LAST }
     buffers {
         // Stream after stream
         s:      S      = 0, Fp32, Reader => Compute, push NS * COLUMNS, pop NS * COLUMNS, depth 3 * NS * COLUMNS, unpack_to Dst;
@@ -71,7 +71,8 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     }));
     k.compute(|c| {
         let weight = (READS > 0).then(|| b.weight.rx.wait(c));
-        for _ in mine() {
+        for row in mine() {
+            let partial = LAST < 32 && row == RT - 1;
             for _ in 0..DT / COLUMNS {
                 let s = { zone!("wait for reads"); b.s.rx.wait(c) };
                 let y = (WRITE == 1).then(|| b.y.rx.wait(c));
@@ -93,6 +94,10 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                         let v = if WRITE == 1 { c.sfpu.columns(ALL, v, #[inline(always)] |v| write(v, a.keep, a.add)) } else { v };
                         let v = if READS > 0 { c.sfpu.columns(ALL, v, #[inline(always)] |v| mix::<{ at(Y) }>(v, a.mix0)) } else { v };
                         let v = if READS > 1 { c.sfpu.columns(ALL, v, #[inline(always)] |v| mix::<{ at(Y + 1) }>(v, a.mix1)) } else { v };
+                        let v = if partial { c.sfpu.columns(ALL, v, #[inline(always)] |v| {
+                            macro_rules! places { ($($t:literal)*) => { $(if $t < PLACES { no_other_rows::<{ at($t) }, _>(v) })* } }
+                            places!(0 1 2 3 4);
+                        }) } else { v };
                         v.into()
                     }, |v| {
                         if WRITE == 1 { for v in &v[..Y] { c.pack.tile(v, b.new.tx.reserve(&c.on)).push() } }
@@ -119,7 +124,9 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                         });
                         drop(copy);
                         let s = c.unpack.copy_column().tile(s, &found, 0);
-                        let [x0, x1, x2, ..] = c.sfpu.columns(ALL, [x0, x1, x2, w0, w1, w2, s], normalize);
+                        let v = c.sfpu.columns(ALL, [x0, x1, x2, w0, w1, w2, s], normalize);
+                        // 0 times a negative weight is -0.
+                        let [x0, x1, x2, ..] = if partial { c.sfpu.columns(ALL, v, #[inline(always)] |v| { no_other_rows::<0, _>(v); no_other_rows::<1, _>(v); no_other_rows::<2, _>(v) }) } else { v };
                         [x0, x1, x2].into()
                     }).push();
                 }
@@ -156,6 +163,15 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
 
 macro_rules! rows { ($f:ident) => { $f!(0); $f!(4); $f!(8); $f!(12); $f!(16); $f!(20); $f!(24); $f!(28); } }
 
+/// 0 in the rows of place T from LAST on
+#[inline(always)]
+fn no_other_rows<const T: usize, const N: usize>(v: &Lanes<N>) {
+    macro_rules! row { ($r:literal) => { if $r + 4 > LAST {
+        let x = if $r >= LAST { splat(0.0) } else { select(lt(row(), LAST - $r), v.load::<vFloat, T, $r>(), 0.0) };
+        v.store::<T, $r>(x);
+    } } }
+    rows!(row);
+}
 /// The new streams in the places of the old ones, and the sum of y's parts in that of the first one
 #[inline(always)]
 fn write(v: &Lanes<PLACES>, keep: [f32; 3], add_: [f32; 3]) {

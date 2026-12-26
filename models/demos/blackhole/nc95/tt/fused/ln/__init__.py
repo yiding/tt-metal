@@ -7,6 +7,8 @@ the row sums of x and x^2 are exchanged as in tt/fused/resid and summed in core 
 against Ops.layer_norm: one-pass variance (E[x^2] - mean^2) and a different summation order (~1e-7 relative), output
 rounded to bf16 (what both consumers do next).
 
+NC95_LN_RUST=1 (default 0): the same in safe Rust (tt/fused/resid/rust.py), the same bits.
+
 w_rep, b_rep: fp32 [1, 1, 32, D] (resid.replicate_rows of the host vectors).
 """
 
@@ -18,6 +20,7 @@ import struct
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused.resid import rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/ln/kernels"
@@ -41,6 +44,9 @@ def run(x, w_rep, b_rep, eps: float, cores: int | None = None, shard=None):
     DT = D // 32
     N = cores or max(n for n in range(1, min(CORES, DT) + 1) if DT % n == 0)
     assert DT % N == 0
+    if rust.select("ln", rust.unsupported_ln(rows=rows, bf16=x.dtype == BF16, n=N)):
+        out, sht = rust.ln(x, w_rep, b_rep, eps, n=N, shard=shard)
+        return out if shard is None else (out, sht)
     K = DT // N
     G = (N + 3) // 4
     cs = resid.cores_for(mesh, N)

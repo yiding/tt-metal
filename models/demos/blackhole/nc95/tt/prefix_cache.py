@@ -82,6 +82,24 @@ class Partial:
     lane: int = -1  # N54 S3b: the lane it is under way on (a lane swap between chunks moves it)
 
 
+class PromptKeys:
+    """SP1: a waiting prompt as `cached_start` reads it: its tokens and prefix keys, each key hashed once however often
+    the scheduler asks."""
+
+    def __init__(self, tokens, seg: int):
+        import numpy as np
+
+        self.array = np.asarray(tokens, dtype="<u4")
+        self.tokens = self.array.tolist()
+        self._chain, self._keys = ChainKeys(self.array, seg), {}
+
+    def key(self, h: int) -> bytes:
+        k = self._keys.get(h)
+        if k is None:
+            k = self._keys[h] = self._chain.key(h)
+        return k
+
+
 @dataclass
 class Decision:
     mode: str  # own / lane / host / cold
@@ -144,6 +162,29 @@ class PrefixCache:
             if mode == "copy":
                 best.info["copy_from"] = int(e.point.where.split(":")[1])
         return best
+
+    def cached_start(self, prompt: PromptKeys, free, mtp: bool = False):
+        """SP1: where a prefill of the waiting `prompt` would start on the best of the `free` lanes, as decide() on each
+        of them would find, without touching anything: (start, the point it starts from or None). With no lane free (a
+        request that just ended is released only by the next step) the stored points alone count."""
+        P, best = len(prompt.tokens), 0
+        if not self.strict_cold:
+            for lane in free:
+                L = self.lanes[lane]
+                if L is not None and best < L.pos < P and L.tokens[: L.pos] == prompt.tokens[: L.pos]:
+                    best = L.pos
+        kinds = ("grid",) if self.strict_cold else KINDS
+        mine = {f"lane:{lane}" for lane in free}
+
+        def usable(e):
+            if e.point.kind not in kinds:
+                return False
+            if self.strict_cold and mtp and e.point.drafter_token != prompt.tokens[e.point.h]:
+                return False
+            return e.point.where in mine or (e.point.h >= self.min_host and (e.kv is not None or self.copy_lanes))
+
+        e = self.store.peek_entry(prompt, P - 1, best, usable)
+        return (best, None) if e is None else (e.point.h, e)
 
     # ---------------------------------------------------------------------------------------------- prefill
     def prefill(self, lane: int, tokens, mtp: bool = False, params=None, cold: bool = False):
@@ -266,7 +307,12 @@ class PrefixCache:
             self.stats["chunks"] = self.stats.get("chunks", 0) + 1
             return None
         t0, g = self.ops.prefill(lane, pa.tokens, pa.mtp, pa.params, pa.hook)
-        del self.partial[lane]
+        return self._finish(lane, t0, g)
+
+    def _finish(self, lane: int, t0: int, g):
+        """the prompt under way on `lane` has run all its passes: what the lane now holds, its end point, the counts"""
+        pa = self.partial.pop(lane)
+        P = len(pa.tokens)
         d, tokens, mtp, keys = pa.d, pa.tokens, pa.mtp, pa.keys
         self.lanes[lane] = LaneState(tokens + [t0], P, d.clean, None)
         if self.save_prompt:
@@ -279,6 +325,58 @@ class PrefixCache:
         if mtp and d.start > 0:
             s["drafter"][d.drafter] = s["drafter"].get(d.drafter, 0) + 1
         return t0, g, d
+
+    def prefill_group(self, items, mtp: bool = False, fits=None):
+        """SP1: prefill whole prompts together, items: (lane, tokens, params) in order. Decisions and state setups run
+        in that order, as one after another; then the prompts' passes in lockstep (ops.prefill_group), then each one's
+        records. fits(forms of every prompt's passes): whether prompts may run at once; one that no longer fits (its
+        cached start shrank since the caller looked: a setup before it evicted the point) runs alone after the others.
+        Returns per item {"t0", "decision", "order" (its place among the first tokens drawn), "copies": (from, to),
+        "shared": (from, to)}: ranges of the transfer logs its own setup wrote. The drafter output of each last row is
+        kept in the lane's buffer (ops.prefill_group / ops.keep_g_last). A raise leaves every lane of the group
+        forgotten."""
+        T = getattr(self.ops, "T", None)
+        marks = lambda: (len(T.timings) if T is not None else 0,  # noqa: E731
+                         len(T.shared) if T is not None and hasattr(T, "shared") else 0)
+        lanes = [lane for lane, _, _ in items]
+        assert len(set(lanes)) == len(lanes) and not any(lane in self.partial for lane in lanes), ("group lanes", lanes)
+        out = []
+        try:
+            for lane, tokens, params in items:
+                tokens = [int(t) for t in tokens]
+                n0, s0 = marks()
+                d = self.decide(lane, tokens, mtp)
+                self.partial[lane] = self._setup(lane, tokens, mtp, params, d)
+                n1, s1 = marks()
+                out.append({"decision": d, "copies": (n0, n1), "shared": (s0, s1)})
+            together, alone, forms = [], [], []
+            for i, lane in enumerate(lanes):
+                f = self.ops.pass_forms(len(self.partial[lane].tokens), self.partial[lane].pos)
+                if fits is not None and forms and not fits(forms + [f]):
+                    alone.append(i)
+                else:
+                    together.append(i)
+                    forms.append(f)
+            pas = [self.partial[lanes[i]] for i in together]
+            res = self.ops.prefill_group([(pa.lane, pa.tokens, pa.params, pa.hook) for pa in pas], mtp)
+            for i, (t0, order) in zip(together, res):
+                out[i].update(t0=t0, order=order)
+                self._finish(lanes[i], t0, None)
+            for k, i in enumerate(alone):
+                t0, g, _ = self._run(lanes[i], None)
+                if mtp:
+                    self.ops.keep_g_last(lanes[i], g)
+                out[i].update(t0=t0, order=len(together) + k)
+        except BaseException:
+            for lane in lanes:  # as begin(): rows and GDP state are unknown after a raise
+                self.partial.pop(lane, None)
+                self.forget(lane)
+            raise
+        s = self.stats
+        s["groups"] = s.get("groups", 0) + 1
+        s["grouped"] = s.get("grouped", 0) + len(together)
+        s["group_late"] = s.get("group_late", 0) + len(alone)
+        return out
 
     def end_turn(self, lane: int, emitted, raw=None, verify=None):
         """A generation on `lane` ended. emitted: the tokens the frontend got (t0 first); raw: every token the decode
@@ -552,3 +650,22 @@ class DeviceOps:
         self._changed(lane)
         h = None if hook is None else (lambda st, b: hook(b))
         return self.m.prefill(tokens, self.states[lane], seg=self.seg, mtp=mtp, params=params, hook=h, stop=stop)
+
+    # ---- SP1: prompts in lockstep
+    def pass_forms(self, P: int, start: int) -> tuple:
+        from models.demos.blackhole.nc95.tt.model import plan_continue
+
+        return tuple(p[3] for p in plan_continue(P, start, self.seg, self.m.cache_rows()))
+
+    def prefill_group(self, jobs, mtp):
+        """jobs: (lane, tokens, params, hook), as prefill's; [(first token, its place in their order)]"""
+        out = []
+        for lane, tokens, params, hook in jobs:
+            settle(gdp_states(self.m, self.states[lane]))
+            self._changed(lane)
+            h = None if hook is None else (lambda st, b, hook=hook: hook(b))
+            out.append({"tokens": tokens, "st": self.states[lane], "params": params, "hook": h})
+        return self.m.prefill_group(out, self.seg, mtp)
+
+    def keep_g_last(self, lane, g):
+        self.m.keep_g_last(self.states[lane], g)

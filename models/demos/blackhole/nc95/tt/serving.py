@@ -718,6 +718,8 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     m.release_traces()
     for F in serve_forms(m, seg):  # the per-form row masks and the host-draw buffers: allocated before any capture
         m.row_mask(F, 0)
+    if M.JOIN and m.lanes > 1:
+        m.join_masks(serve_forms(m, seg), seg)  # SP1: a group's equal forms
     m.samp_host()
     consts = m.make_constants()  # N52: before the warm and the fit check (and while the embedding table is resident)
     for d in decoders:  # the plain decoders' host-draw logits tiles (fixed buffers, not trace outputs)

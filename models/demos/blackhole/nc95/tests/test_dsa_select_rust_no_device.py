@@ -283,6 +283,53 @@ def test_forms():
                 D.deal([262143 - rows] * lanes, rows, 109, MOST)
 
 
+def test_lanes_of_different_shapes_take_the_ops():
+    assert rust.unsupported(**FORM, alike=False) == "lanes of different shapes"
+
+
+def test_arguments_of_the_cores():
+    """The kernel's arguments have each core's partners as `peers` says, the same for both trees, and nothing about positions."""
+    from types import SimpleNamespace
+
+    noc = [(100 + c, 200 + c) for c in range(109)]
+    args = rust.core_args(SimpleNamespace(Args=SimpleNamespace), noc, pages=[2, 0], first=[0, 3])
+    for c, a in enumerate(args):
+        senders, to = D.peers(c, 109)
+        assert a.core == c and a.runs == a.blocks == [noc[s] for s in senders]
+        assert a.run == a.block == (None if to is None else (noc[to[0]], to[1]))
+        assert a.pages == [2, 0, 0, 0] and a.first == [0, 3, 0, 0]
+
+
+def test_calls_that_share_an_output(monkeypatch):
+    """Each lane's rows go to their place in the output of its call (sparse_attend.call_plan)."""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.nc95.tt.fused.sparse_attend import call_plan
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
+
+    mesh = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
+    ran = []
+    monkeypatch.setattr(rust, "RAN", {"rust": 0, "cpp": 0, "cpp_because": {}})
+    monkeypatch.setattr(rust, "run", lambda lanes, mesh: ran.append(lanes))
+    monkeypatch.setattr(fp, "allocate", lambda shape, *_: tuple(shape))
+    table = object()
+    for lanes in range(1, 5):
+        for rows in (1, 3):
+            sc = [SimpleNamespace(shape=(1, 1, rows, 262144), device=lambda: mesh) for _ in range(lanes)]
+            views = [SimpleNamespace(table=table, bs=2048, lane=l) for l in range(lanes)]
+            calls = call_plan(lanes, rows)
+            monkeypatch.setenv(rust.SWITCH, "0")
+            assert rust.pool_rows(sc, list(range(lanes)), views, calls) is None and not ran
+            monkeypatch.setenv(rust.SWITCH, "1")
+            outs = rust.pool_rows(sc, list(range(lanes)), views, calls)
+            assert [o[-2] for o in outs] == [n for _, n, _ in calls]
+            (got,) = ran
+            assert [p for _, p, _, _, _ in got] == list(range(lanes))
+            of = [i for i, (_, _, ls) in enumerate(calls) for _ in ls]
+            assert [(o, r) for *_, o, r in got] == [(outs[i], l * rows - calls[i][0]) for l, i in enumerate(of)]
+            ran.clear()
+
+
 HOST = """
 mod deal;
 use std::io::Read;

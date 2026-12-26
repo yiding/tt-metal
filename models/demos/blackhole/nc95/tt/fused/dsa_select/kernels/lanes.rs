@@ -6,7 +6,8 @@ use crate::safe::*;
 
 /// The lanes' positions, then their shares as words. The rest is 0.
 pub type Lanes16 = Line<U32, 16>;
-link! { Where = semaphore 0 { 0: Lanes16, 1 }; }
+// Semaphores 0 to 3 are those of the trees in select.rs.
+link! { Where = semaphore 4 { 0: Lanes16, 1 }; }
 
 /// The line, from the positions
 #[allow(dead_code)]

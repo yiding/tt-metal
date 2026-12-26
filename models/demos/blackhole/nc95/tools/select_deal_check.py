@@ -38,6 +38,27 @@ def words(w):
     return [w.lane, w.row, w.block, w.place, w.first, w.chunks, w.tail, w.children, w.others, 1] if w else [0] * 10
 
 
+def times(mesh, progs, io, reps, calls=30):
+    """us per call, median, with the positions sent and with every core reading them, each measured twice"""
+    import ttnn
+
+    tids, us = {}, {}
+    for n in ("sent", "alone", "sent2", "alone2"):
+        tids[n], us[n] = ttnn.begin_trace_capture(mesh, cq_id=0), []
+        for _ in range(calls):
+            ttnn.generic_op(io, progs[n.rstrip("2")])
+        ttnn.end_trace_capture(mesh, tids[n], cq_id=0)
+    for rep in range(reps + 1):  # the first round does not count
+        for n, t in tids.items():
+            t0 = time.perf_counter()
+            ttnn.execute_trace(mesh, t, cq_id=0, blocking=True)
+            if rep:
+                us[n].append((time.perf_counter() - t0) * 1e6 / calls)
+    for t in tids.values():
+        ttnn.release_trace(mesh, t)
+    return {n: round(sorted(x)[len(x) // 2], 2) for n, x in us.items()}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -45,6 +66,7 @@ def main(argv=None) -> int:
     ap.add_argument("--lanes", type=int, nargs="+", default=[1, 2, 3, 4])
     ap.add_argument("--rows", type=int, nargs="+", default=[1, 3])
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--time", type=int, default=0, help="replays of a trace of 30 calls for each way, twice")
     a = ap.parse_args(argv)
     import ttnn
 
@@ -54,7 +76,7 @@ def main(argv=None) -> int:
     rust = SR.helper()
     source = os.path.join(SR.KDIR, "deal_check.rs")
     res = {"args": vars(a), "cases": [], "error": None}
-    mesh = R.open_mesh(1)
+    mesh = R.open_mesh(1, trace_region_size=16 << 20)
     try:
         g = mesh.compute_with_storage_grid_size()
         n = g.x * g.y
@@ -67,10 +89,12 @@ def main(argv=None) -> int:
                 k = rust.kernel(source, LANES=lanes, ROWS=rows, CORES=n, CHUNKS=128)
                 out = ttnn.from_torch(torch.zeros(1, 1, n, 16, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh)
                 r, t0, programs = random.Random(f"{a.seed} {lanes} {rows}"), time.perf_counter(), {}
+                progs = {}
                 for alone in (False, True):
                     role = k.Role.Alone() if alone else k.Role.Told()
                     parts = [k.part({**SR.lane_tensors("p", pos), "out": out}, [((c.x, c.y), k.Args(core=i, role=role)) for i, c in enumerate(cores[:-1])])]
                     prog = rust.fused(parts + ([] if alone else [SR.dealer(pos, cores, rows=rows, chunks=128, mesh=mesh)]))
+                    progs["alone" if alone else "sent"] = prog
                     wrong = 0
                     todo = sets(lanes, a.sets if not alone else 3, rows, r)
                     for ps in todo:
@@ -86,6 +110,8 @@ def main(argv=None) -> int:
                                 c = next(c for c in range(n) if got[c] != want[c])
                                 print("WRONG", ps, "core", c, got[c], want[c], flush=True)
                     programs["alone" if alone else "sent"] = {"sets": len(todo), "wrong": wrong}
+                if a.time:
+                    programs["us"] = times(mesh, progs, [*pos, out], a.time)
                 res["cases"].append({"lanes": lanes, "rows": rows, **programs, "s": round(time.perf_counter() - t0, 1)})
                 print("CASE", res["cases"][-1], flush=True)
     except Exception as e:  # noqa: BLE001 (recorded; exit 3)

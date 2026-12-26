@@ -20,7 +20,7 @@ impl Share {
 
 /// The chunks with a score of a row at this position. `most`: those that the score tensor has room for
 #[inline(always)]
-fn chunks_of(position: u32, most: u32) -> u32 { Ord::min((position >> K_BITS) + 1, most) }
+pub fn chunks_of(position: u32, most: u32) -> u32 { Ord::min((position >> K_BITS) + 1, most) }
 #[inline(always)]
 fn blocks_of(chunks: u32) -> u32 { (chunks + BLOCK - 1) >> BLOCK_BITS }
 /// The smallest b with n <= 1 << b. n is at most BLOCK.

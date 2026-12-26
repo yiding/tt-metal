@@ -298,10 +298,10 @@ def test_a_prompts_keys_are_hashed_once(monkeypatch):
     real = PX.chain_hash
     monkeypatch.setattr(PX, "chain_hash", lambda *x, **k: calls.append(1) or real(*x, **k))
     p, q = np.array(a + [1], dtype=np.int32), np.array(a[:500] + [1], dtype=np.int32)
-    assert be.tokens_left(p, [0, 1]) == 1 and calls
+    assert be.tokens_left(p, [1]) == 1 and calls  # (lane 0 itself is compared by its tokens, without a key)
     assert be.tokens_left(q, [0]) == 501 - 384
     calls.clear()
-    assert be.tokens_left(p, [0, 1]) == 1 and be.tokens_left(q, [0]) == 117 and not calls
+    assert be.tokens_left(p, [1]) == 1 and be.tokens_left(q, [0]) == 117 and not calls
 
 
 # --------------------------------------------------------------------------------------------- backend and adapter
@@ -583,3 +583,101 @@ def test_a_failed_block_drops_the_shards_and_raises(monkeypatch):
     with pytest.raises(RuntimeError, match="block"):
         m.prefill_group([{"tokens": _toks(9, i), "st": state(i), "params": None, "hook": None} for i in range(2)], SEG, True)
     assert m.log[-1] == ("drop",)
+
+
+# ------------------------------------------------------------------------------------------------------ the gate's tool
+GRID = 8192
+
+
+class LongOps(GroupOps):
+    def __init__(self, lanes):
+        super().__init__(lanes)
+        self.seg, self.room = GRID, 262144
+
+
+def _gate(monkeypatch, tmp_path, join, tokens=8192):
+    """sp1_group_gate's check over the host fakes: the rounds, their groups and starts"""
+    import json
+
+    from models.demos.blackhole.nc95.tools import n35_sim_smoke as SM
+    from models.demos.blackhole.nc95.tools import pad_poison_gate as PG
+    from models.demos.blackhole.nc95.tools import sp1_group_gate as SG
+
+    monkeypatch.setenv("NC95_TRACE_RESIDENT", "1")
+    monkeypatch.setattr(core, "spec_types", lambda: SimpleNamespace(DraftOutput=SM.DraftOutput, VerifyOutput=SM.VerifyOutput))
+    env = {"NC95_KV_PAGED": "1", "NC95_PREFILL_JOIN": "1" if join else "0", "NC95_PREFILL_JOIN_TOKENS": str(tokens)}
+
+    class Adapter(core.NC95VLLMAdapter):
+        model_capabilities = core.capabilities(env)
+
+    ops = LongOps(4)
+    cache = PC.PrefixCache(ops, 4, GRID, budget=1 << 40)
+    be = backend(ops, cache, joins=join)
+    be.seg = GRID
+
+    def spec_step(steps, masks=None):
+        out = {}
+        for lane, (_, dr, p, _) in steps.items():
+            e = [int(dr[0]), (int(dr[0]) * 7 + p) % 3000 + 10]
+            ops.decode(lane, e)
+            out[lane] = (e, [(p * 3) % 3000 + 10, 5])
+        return out
+
+    def swap(a, b):
+        ops.st[a], ops.st[b] = ops.st[b], ops.st[a]
+        cache.swap_lanes(a, b)
+
+    be.spec_step, be.swap_lanes = spec_step, swap
+    pool = SimpleNamespace(stats={"idle_release_rows": 0}, idle=[])
+
+    def release_idle(lane):
+        pool.stats["idle_release_rows"] += cache.lanes[lane].pos
+        cache.release_idle(lane)
+
+    pool._release_idle = release_idle
+    be.m._pools = SimpleNamespace(pool=pool, sync=lambda: None)
+    be.m._first_token = lambda *a: None
+    m = Adapter(be, lanes=4, depth=2, speculative=True, max_model_len=262144 - 100, vocab=4000)
+    monkeypatch.setattr(SG.TR, "counters", lambda m_, be_: {"captures": 0, "mismatch": 0})
+    monkeypatch.setattr(PG, "gdp_digest", lambda m_, be_: [repr(hash(s["gdp"])) for s in ops.st])
+    monkeypatch.setattr(PG, "kv_digest", lambda m_, be_: [hash(tuple(s["kv"][: s["pos"]])) for s in ops.st])
+    monkeypatch.setattr(PG, "Device", lambda *a, **k: None)
+    monkeypatch.setattr(SG, "Capture", _gate_capture(SG))
+    path = tmp_path / "prompts.json"
+    rng = random.Random(5)
+    path.write_text(json.dumps([{"id": "ctx262k", "tokens": [rng.randrange(10, 3000) for _ in range(180_000)]}]))
+    a = SG.arguments(["--mode", "check", "--prompts", str(path), "--out", "x", "--steps", "6"])
+    a.fake_mesh = True
+    out = {"verdict": {}}
+    SG.check(a, be.m, be, m, out)
+    return SG, out
+
+
+def _gate_capture(SG):
+    class Capture(SG.Capture):
+        def __init__(self, m, be, ad):
+            self.got, admit = {}, ad._admit
+
+            def admitted(req, result, host, out, seed, started, prefix, note):
+                self.got[req.lane] = {**{k: prefix[k] for k in ("mode", "start")}, "slot": req.slot, "lane": req.lane}
+                return admit(req, result, host, out, seed, started, prefix, note)
+
+            ad._admit = admitted
+
+    return Capture
+
+
+def test_the_card_gates_rounds_have_the_groups_and_starts_they_name(monkeypatch, tmp_path):
+    SG, one = _gate(monkeypatch, tmp_path, False)
+    SG, many = _gate(monkeypatch, tmp_path, True)
+    print({n: (r["prefill_groups"], r["prefill_joined"]) for n, r in many["info"].items()}, many["modes"])
+    assert all(one["verdict"].values()) and all(many["verdict"].values()), (one["verdict"], many["verdict"], many["info"])
+    assert not SG.differences(one["rounds"], many["rounds"])
+    assert SG.differences({"a": [1, 2]}, {"a": [1, 3]}) == ["/a[1]"] and SG.differences({}, {"b": 1}) == ["/b missing"]
+
+
+def test_the_timed_points():
+    from models.demos.blackhole.nc95.tools import sp1_group_gate as SG
+
+    assert SG.sizes_of("1x2000+3x100") == [2000, 100, 100, 100] and SG.sizes_of("1x100+1x2000") == [100, 2000]
+    assert len(SG.POINTS) == 23 and all(len(SG.sizes_of(p)) <= 4 for p in SG.POINTS)

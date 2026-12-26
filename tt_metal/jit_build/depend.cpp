@@ -6,6 +6,7 @@
 #include "build_cache_telemetry.hpp"
 #include "common/stable_hash.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -84,20 +85,67 @@ uint64_t hash_file_content(std::istream& file) {
     return hasher.digest();
 }
 
+// Calls `use` with every text in `line` that is after `open` and before the next `close`.
+template <typename Use>
+void for_each_between(const std::string& line, std::string_view open, char close, const Use& use) {
+    for (size_t at = line.find(open); at != std::string::npos; at = line.find(open, at)) {
+        at += open.size();
+        const size_t end = line.find(close, at);
+        if (end == std::string::npos) {
+            return;
+        }
+        use(line.substr(at, end - at));
+    }
+}
+
+// What find_sources needs of a file.
+struct SourceFile {
+    uint64_t hash = 0;
+    std::vector<std::string> names;    // of files that it may include
+    std::vector<std::string> modules;  // of Rust
+    bool readable = true;              // without an #include of a macro
+};
+
+SourceFile read_source_file(std::istream& file) {
+    constexpr auto blank = " \t";
+    const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    std::istringstream lines(text);
+    SourceFile source{.hash = hash_file_content(lines)};
+    lines.clear();
+    lines.seekg(0);
+    auto add_name = [&source](std::string name) { source.names.push_back(std::move(name)); };
+    for (std::string line; std::getline(lines, line);) {
+        // Whatever is between two quotes, for __has_include, #embed, include!, #[path] and macros too
+        for_each_between(line, "\"", '"', add_name);
+        if (const size_t at = line.find("include"); at != std::string::npos) {
+            for_each_between(line, "<", '>', add_name);
+            const size_t name = line.find_first_not_of(blank, line.find_first_of(" \t\"<", at));
+            if (line[line.find_first_not_of(blank)] == '#' && name != std::string::npos && line[name] != '"' &&
+                line[name] != '<') {
+                source.readable = false;
+            }
+        }
+        for_each_between(line, "mod ", ';', [&](std::string name) { source.modules.push_back(std::move(name)); });
+    }
+    return source;
+}
+
 struct PathHash {
     size_t operator()(const std::filesystem::path& p) const {
         return std::hash<std::filesystem::path::string_type>{}(p.native());
     }
 };
 
-class FileHashCache {
+// What `read` makes of each file, until the file changes.
+template <typename Value, Value (*read)(std::istream&)>
+class FileCache {
 public:
-    static FileHashCache& instance() {
-        static FileHashCache cache;
+    static FileCache& instance() {
+        static FileCache cache;
         return cache;
     }
 
-    std::pair<uint64_t, bool> get_or_compute(const std::filesystem::path& path) {
+    std::pair<Value, bool> get_or_compute(const std::filesystem::path& path) {
         std::shared_ptr<Entry> entry;
         {
             std::lock_guard<std::mutex> lock(map_mutex_);
@@ -110,28 +158,28 @@ public:
 
         auto metadata = get_metadata(path);
         if (!metadata.has_value()) {
-            return {0, false};
+            return {Value{}, false};
         }
 
         std::lock_guard<std::mutex> entry_lock(entry->mutex);
         if (entry->ready && entry->metadata == metadata) {
-            return {entry->hash, entry->valid};
+            return {entry->value, entry->valid};
         }
 
         std::ifstream dep_file(path, std::ios::binary);
         if (!dep_file.is_open()) {
-            return {0, false};
+            return {Value{}, false};
         }
-        uint64_t hash = hash_file_content(dep_file);
+        Value value = read(dep_file);
         if (dep_file.fail() && !dep_file.eof()) {
-            return {0, false};
+            return {Value{}, false};
         }
 
-        entry->hash = hash;
+        entry->value = std::move(value);
         entry->valid = true;
         entry->metadata = metadata;
         entry->ready = true;
-        return {entry->hash, entry->valid};
+        return {entry->value, entry->valid};
     }
 
     void clear() {
@@ -150,7 +198,7 @@ private:
     struct Entry {
         std::mutex mutex;
         bool ready{false};
-        uint64_t hash{0};
+        Value value{};
         bool valid{false};
         std::optional<Metadata> metadata;
     };
@@ -172,18 +220,8 @@ private:
     std::unordered_map<std::filesystem::path, std::shared_ptr<Entry>, PathHash> cache_;
 };
 
-// Calls `use` with every text in `line` that is after `open` and before the next `close`.
-template <typename Use>
-void for_each_between(const std::string& line, std::string_view open, char close, const Use& use) {
-    for (size_t at = line.find(open); at != std::string::npos; at = line.find(open, at)) {
-        at += open.size();
-        const size_t end = line.find(close, at);
-        if (end == std::string::npos) {
-            return;
-        }
-        use(line.substr(at, end - at));
-    }
-}
+using FileHashCache = FileCache<uint64_t, hash_file_content>;
+using SourceFileCache = FileCache<SourceFile, read_source_file>;
 
 }  // namespace
 
@@ -196,7 +234,6 @@ SourceTree find_sources(
     const std::filesystem::path& root,
     const std::filesystem::path& kernel,
     const std::vector<std::filesystem::path>& include_dirs) {
-    constexpr auto blank = " \t";
     SourceTree tree{.root = root, .kernel = kernel};
     std::vector<std::filesystem::path> unread;
     auto add = [&](const std::filesystem::path& path) {
@@ -214,40 +251,29 @@ SourceTree find_sources(
     while (!unread.empty()) {
         const std::filesystem::path path = std::move(unread.back());
         unread.pop_back();
-        std::ifstream file(path, std::ios::binary);
-        const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-        if (!file.is_open() || file.bad()) {
+        const auto [source, valid] = SourceFileCache::instance().get_or_compute(path);
+        if (!valid || !source.readable) {
             return {};
         }
-        for (const std::string& part : {path.lexically_relative(root).string(), text}) {
-            hasher.update(static_cast<uint64_t>(part.size()));
-            hasher.update(part);
-        }
+        const std::string file = path.lexically_relative(root).string();
+        hasher.update(static_cast<uint64_t>(file.size()));
+        hasher.update(file);
+        hasher.update(source.hash);
 
         auto add_name = [&](const std::string& name) {
             add(path.parent_path() / name);
             for (const auto& dir : include_dirs) {
-                add(dir / name);
-            }
-        };
-        std::istringstream lines(text);
-        for (std::string line; std::getline(lines, line);) {
-            // Whatever is between two quotes, for __has_include, #embed, include!, #[path] and macros too
-            for_each_between(line, "\"", '"', add_name);
-            if (const size_t at = line.find("include"); at != std::string::npos) {
-                for_each_between(line, "<", '>', add_name);
-                const size_t name = line.find_first_not_of(blank, line.find_first_of(" \t\"<", at));
-                if (line[line.find_first_not_of(blank)] == '#' && name != std::string::npos && line[name] != '"' &&
-                    line[name] != '<') {
-                    return {};
+                if (dir != path.parent_path()) {
+                    add(dir / name);
                 }
             }
-            if (path.extension() == ".rs") {
-                for_each_between(line, "mod ", ';', [&](const std::string& name) {
-                    add_name(name + ".rs");
-                    add_name(name + "/mod.rs");
-                    add_name(path.stem().string() + "/" + name + ".rs");
-                });
+        };
+        std::ranges::for_each(source.names, add_name);
+        if (path.extension() == ".rs") {
+            for (const std::string& name : source.modules) {
+                add_name(name + ".rs");
+                add_name(name + "/mod.rs");
+                add_name(path.stem().string() + "/" + name + ".rs");
             }
         }
     }
@@ -406,6 +432,9 @@ bool dependencies_up_to_date_file(const std::string& hash_file_path) {
     return dependencies_up_to_date(hash_file);
 }
 
-void clear_file_hash_cache() { FileHashCache::instance().clear(); }
+void clear_file_hash_cache() {
+    FileHashCache::instance().clear();
+    SourceFileCache::instance().clear();
+}
 
 }  // namespace tt::jit_build

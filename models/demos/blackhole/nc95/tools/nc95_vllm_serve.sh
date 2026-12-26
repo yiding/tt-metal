@@ -49,6 +49,12 @@
 #   87) first on the server's PYTHONPATH and checks it before the launch (a refusal stops the launch, exit 2).
 #   /v1/completions does not need it. The launch line says whether it is on.
 #
+# NC95_VLLM_PARSER_CACHE* (1: default, approved by the user 2026-12-26; 0: vLLM's own function, the way back): vLLM 0.31.0
+#   compiles the tokenizer's ~1000 special tokens into a table for each of the three parsers of a chat, about 0.15 s before
+#   the scheduler sees it. 1 keeps the table (tools/vllm_compat/nc95_parser_table.py), the same replies. If vLLM's files
+#   aren't the ones it was written for, vLLM's function stays and the launch line and the log say so. Part of the shim
+#   above: with NC95_VLLM_MISTRAL_COMPAT=0 it is off.
+#
 # NC95_VLLM_PREFIX_CACHE* (1: default; 0; strict) prefix reuse in the model (N34's tt/prefix_cache.PrefixCache, N35
 #   stage 5): 1 continues a lane's own conversation or restores a saved point (on the lane, or spilled to the host
 #   store: NC95_VLLM_PREFIX_BUDGET_GB*, default 32), statistical vs a cold prefill off the 8192 grid; strict reuses
@@ -60,7 +66,7 @@
 #   float64, not bit-identical. tt-metal compiles it with its Rust toolchain, TT_METAL_RUST_TOOLCHAIN* (default: the
 #   fixed copy below, one folder per commit of the library that nobody changes afterwards), whose python/ goes last on
 #   PYTHONPATH. A toolchain that isn't there stops the launch here (exit 2), not the open. With 0 here, in
-#   NC95_ROUTE_RUST and in NC95_DSA_SELECT_RUST neither variable is touched.
+#   NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST and NC95_XIDX_RUST neither variable is touched.
 #
 # NC95_ROUTE_RUST* (1: default; 0: the C++ kernels, the way back) runs the router tail's kernels (the ten best experts
 #   of each row and their weights) in safe Rust, with the same toolchain (tt/fused/moe_route/rust.py): 0.4 ms per decode
@@ -71,6 +77,22 @@
 #   about 1.1 ms per decode step faster at 4 streams, 0.7 at 3, 0.3 at 2, nothing measurable at 1. Rows of equal score are
 #   ordered by their place, which the ops don't do, so replies aren't token for token those of the ops; as close to the
 #   reference. Without the paged KV pool (NC95_KV_PAGED=0) the ops run whatever it says.
+#
+# NC95_XIDX_RUST* (1: default, the user's decision of 2026-12-26; 0: the C++ kernels, the way back) runs the kernels of the
+#   MoE layers' experts in safe Rust, with the same toolchain, 87c4877 or later (tt/fused/experts_idx/rust.py). Bit for
+#   bit the same results. Per decode step 0.2 ms faster at 1 stream, 0.3 at 4, the same at 3, 0.1 ms slower at 2.
+#
+# NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
+#   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
+#   JOIN: waiting prompts that have at most NC95_PREFILL_JOIN_TOKENS (2048) tokens left to compute in total are prefilled
+#   together and share the upload of the streamed experts: the same tokens, the last of them starts sooner, running
+#   replies pause once and longer instead of several times. SKIP_CACHED: a long prompt's chunks start at its cached prefix.
+#   Both need the plugin of q38fn/prefill-join-plugin. With an older one under NC95_VLLM_PLUGIN_SRC the default is 0; a 1
+#   given by hand is kept and changes no schedule. The launch line says which it is.
+#
+# TT_METAL_SHARE_KERNEL_CACHE* (1: default; 0: the way back, each checkout compiles its own) takes the kernels in
+#   tt-metal's cache that another checkout compiled from the same sources, so the first start from a new folder doesn't
+#   compile them all again. A ttnn build from before the switch ignores it.
 #
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
@@ -137,27 +159,36 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
     exit 2
 fi
 
-# The GDP step, the router tail and the DSA's selection in Rust and their toolchain (see NC95_GDP_STEP_RUST,
-# NC95_ROUTE_RUST and NC95_DSA_SELECT_RUST above)
+# The GDP step, the router tail, the DSA's selection and the experts in Rust and their toolchain (see NC95_GDP_STEP_RUST,
+# NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST and NC95_XIDX_RUST above)
 export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}" NC95_ROUTE_RUST="${NC95_ROUTE_RUST:-1}"
-export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}"
-for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST; do
+export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}" NC95_XIDX_RUST="${NC95_XIDX_RUST:-1}"
+for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RUST; do
     if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
         echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
         exit 2
     fi
 done
-if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 ]]; then
+if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ]]; then
     export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-87c4877}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
-            "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0 and NC95_DSA_SELECT_RUST=0 for the C++ kernels" >&2
+            "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0 and NC95_XIDX_RUST=0 for the C++ kernels" >&2
         exit 2
     fi
     export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
 fi
 if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)"; fi
 if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
+if [[ "$NC95_XIDX_RUST" == 1 ]]; then xidx_note="experts in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else xidx_note="experts in C++ (NC95_XIDX_RUST=0)"; fi
+
+export TT_METAL_SHARE_KERNEL_CACHE="${TT_METAL_SHARE_KERNEL_CACHE:-1}"
+if [[ "$TT_METAL_SHARE_KERNEL_CACHE" != 0 && "$TT_METAL_SHARE_KERNEL_CACHE" != 1 ]]; then
+    echo "nc95_vllm_serve.sh: TT_METAL_SHARE_KERNEL_CACHE must be 0 or 1, got '$TT_METAL_SHARE_KERNEL_CACHE'" >&2
+    exit 2
+fi
+if [[ "$TT_METAL_SHARE_KERNEL_CACHE" == 1 ]]; then share_note="compiled kernels shared between checkouts, if the ttnn build can (TT_METAL_SHARE_KERNEL_CACHE=1)"
+else share_note="compiled kernels per checkout (TT_METAL_SHARE_KERNEL_CACHE=0)"; fi
 
 # The target set-up is the default (N38; the user made it the server's default 2026-12-25): the shared paged KV pool
 # on (NC95_KV_PAGED* 1) with NC95_KV_POOL_TOKENS* 524288 rows, --max-num-seqs 4 (packed lanes on that pool; 1 with
@@ -214,6 +245,23 @@ if ((user_spec)); then
     echo "nc95_vllm_serve.sh: the launcher sets --speculative-config (K = NC95_SPEC_DEPTH; NC95_VLLM_MTP=0 for none)" >&2
     exit 2
 fi
+# Short prompts together and skipped chunks (NC95_PREFILL_JOIN, NC95_PREFILL_SKIP_CACHED above)
+prefill_default=0
+prefill_why=""
+if [[ "$NC95_KV_PAGED" != 1 ]]; then prefill_why=": needs the paged pool"
+elif ((max_num_seqs < 2)); then prefill_why=": one stream"
+elif [[ ! -f "$plugin_src/vllm_tt_plugin/prefill_join.py" || ! -f "$plugin_src/vllm_tt_plugin/prefill_hint.py" ]]; then
+    prefill_why=": the plugin can't, it needs q38fn/prefill-join-plugin"
+else prefill_default=1; fi
+export NC95_PREFILL_JOIN="${NC95_PREFILL_JOIN:-$prefill_default}"
+export NC95_PREFILL_SKIP_CACHED="${NC95_PREFILL_SKIP_CACHED:-$prefill_default}"
+for name in NC95_PREFILL_JOIN NC95_PREFILL_SKIP_CACHED; do
+    if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
+        echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
+        exit 2
+    fi
+done
+prefill_note="short prompts together $NC95_PREFILL_JOIN, cached chunks skipped $NC95_PREFILL_SKIP_CACHED$prefill_why"
 default_len=262080
 # N54 S2: with the paged KV pool (NC95_KV_PAGED=1) the lanes share one pool sized from --max-model-len, so either
 # stream may reach the B=1 length; without it two lanes hold 131k each, as before
@@ -269,6 +317,14 @@ elif [[ "$NC95_VLLM_MISTRAL_COMPAT" != 0 ]]; then
     echo "nc95_vllm_serve.sh: NC95_VLLM_MISTRAL_COMPAT must be 0 or 1" >&2
     exit 2
 fi
+table_default="$NC95_VLLM_MISTRAL_COMPAT"  # NC95_VLLM_PARSER_CACHE above
+export NC95_VLLM_PARSER_CACHE="${NC95_VLLM_PARSER_CACHE:-$table_default}"
+if [[ "$NC95_VLLM_PARSER_CACHE" != 0 && "$NC95_VLLM_PARSER_CACHE" != 1 ]]; then
+    echo "nc95_vllm_serve.sh: NC95_VLLM_PARSER_CACHE must be 0 or 1, got '$NC95_VLLM_PARSER_CACHE'" >&2
+    exit 2
+fi
+if [[ "$NC95_VLLM_MISTRAL_COMPAT" == 0 ]]; then table_note="parser table 0 (NC95_VLLM_MISTRAL_COMPAT=0: the shim is not loaded)"
+else table_note="$(python -c 'import nc95_parser_table as t; print(t.describe())')" || table_note="parser table unknown (its check failed)"; fi
 export NC95_VLLM_MODEL="$VIEW"
 
 # Kernel-config ring (N41, q38fn GL1): NC95_KERNEL_CONFIG_EXTRA_KIB* (default 64, 0-512) KiB more per-core L1 for the
@@ -377,7 +433,7 @@ else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
 if [[ "$NC95_DSA_SELECT_RUST" == 0 ]]; then select_note="DSA selection by the ops (NC95_DSA_SELECT_RUST=0)"
 elif [[ "$NC95_KV_PAGED" == 0 ]]; then select_note="DSA selection by the ops (NC95_KV_PAGED=0: the Rust kernel needs the paged pool)"
 else select_note="DSA selection in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $compat_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $xidx_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

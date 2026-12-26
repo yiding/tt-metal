@@ -90,6 +90,8 @@ def main():
     ap.add_argument("--lens", type=int, nargs="*", default=[1, 45, 700, 2100], help="paged: lane prompt lengths (1-4)")
     ap.add_argument("--fused-attn", type=int, default=None, help="paged: dsa.FUSED_ATTN (default: as set)")
     ap.add_argument("--prefill-select", type=int, default=None, help="paged: dsa.PREFILL_SELECT (default: as set)")
+    ap.add_argument("--banked", action="store_true",
+                    help="xidx, xidx_iso: the weights in the served banked layout (the Rust kernels serve only that one)")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
     import ttnn
@@ -113,6 +115,14 @@ def main():
         ttnn.synchronize_device(mesh)
         for t in held:
             ttnn.deallocate(t)
+
+    def expert_layout(w1, w2):
+        if not a.banked:
+            return w1, w2
+        from models.demos.blackhole.nc95.tt.fused import experts_idx
+        from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+        return XL.Banked(*XL.relayout(w1, 1, 1, 0)), XL.Banked(*XL.relayout(w2, 1, experts_idx.Q, 0))
 
     def pad_fill(t, v):
         ttnn.fill_implicit_tile_padding(t, v)
@@ -169,6 +179,7 @@ def main():
             k, H, L, clamp, E = 10, 4096, 768, 16.0, 8
             w1 = ttnn.from_torch(torch.randn(1, E, L, H, generator=g) * 0.05, dtype=ttnn.bfloat4_b, **kw)
             w2 = ttnn.from_torch(torch.randn(1, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b, **kw)
+            w1, w2 = expert_layout(w1, w2)
             for T in a.rows:
                 S = k * T
                 lat_h = torch.randn(1, 1, T, L, generator=g)
@@ -200,6 +211,7 @@ def main():
             k, H, L, clamp, E = 10, 4096, 768, 16.0, 8
             w1 = ttnn.from_torch(torch.randn(1, E, L, H, generator=g) * 0.05, dtype=ttnn.bfloat4_b, **kw)
             w2 = ttnn.from_torch(torch.randn(1, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b, **kw)
+            w1, w2 = expert_layout(w1, w2)
             for Bn, Rr in ((2, 3), (4, 3)):
                 T, S = Bn * Rr, k * Bn * Rr
                 lat_h = torch.randn(1, 1, T, L, generator=g)

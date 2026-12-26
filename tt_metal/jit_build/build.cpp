@@ -929,13 +929,18 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     fs::remove(log_file.path());
     bool result = tt::jit_build::utils::exec_command(args, out_dir, log_file.path());
     report_result(this->target_name_, "compile", fmt::format("{}", fmt::join(args, " ")), log_file.path(), result);
-    jit_build::write_dependency_hashes(out_dir, obj_temp_path, obj_temp_path + ".dephash", recipe.pch_umbrella);
+    jit_build::write_dependency_hashes(
+        out_dir,
+        obj_temp_path,
+        obj_temp_path + ".dephash",
+        recipe.pch_umbrella,
+        settings ? settings->get_source_tree() : jit_build::SourceTree{});
     fs::remove(temp_d_path);  // .d file not needed after hash is written
 }
 
-bool JitBuildState::need_compile(const string& out_dir, const string& obj) const {
+bool JitBuildState::need_compile(const string& out_dir, const string& obj, const fs::path& source_root) const {
     return env_.get_rtoptions().get_force_jit_compile() || !fs::exists(out_dir + obj) ||
-           !jit_build::dependencies_up_to_date(out_dir, obj);
+           !jit_build::dependencies_up_to_date(out_dir, obj, source_root);
 }
 
 std::bitset<JitBuildState::kMaxBuildBitset> JitBuildState::compile(
@@ -949,8 +954,9 @@ std::bitset<JitBuildState::kMaxBuildBitset> JitBuildState::compile(
 
     std::bitset<kMaxBuildBitset> compiled;
     std::vector<std::shared_future<void>> events;
+    const fs::path source_root = settings ? settings->get_source_tree().root : fs::path{};
     for (size_t i = 0; i < this->srcs_.size(); ++i) {
-        if (state_changed || need_compile(out_dir, this->objs_[i])) {
+        if (state_changed || need_compile(out_dir, this->objs_[i], source_root)) {
             compiled.set(i);
             launch_build_step([this, &out_dir, settings, i] { this->compile_one(out_dir, settings, i); }, events);
         } else {
@@ -1264,6 +1270,10 @@ tt::jit_build::TargetRecipe JitBuildState::export_target_recipe(const JitBuildSe
         // shell-free as one verbatim argv element with literal quotes (the unified/remote-JIT
         // path does no shell expansion).
         defines.push_back(fmt::format(R"(-DFULL_KERNEL_NAME="{}")", settings->get_full_kernel_name()));
+        // For the generated files, which are the same for all checkouts that share the kernel's binaries.
+        if (const auto& tree = settings->get_source_tree(); !tree.root.empty()) {
+            defines.push_back(fmt::format(R"(-DKERNEL_SOURCE_FILE="{}")", tree.kernel.string()));
+        }
         settings->process_compile_time_args([&defines](const std::vector<uint32_t>& values) {
             if (!values.empty()) {
                 defines.push_back(fmt::format("-DKERNEL_COMPILE_TIME_ARGS={}", fmt::join(values, ",")));

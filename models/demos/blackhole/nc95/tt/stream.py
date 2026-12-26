@@ -156,10 +156,13 @@ class Plan:
         self.owner = [None] * STREAM_BUFFERS  # ordinal whose bytes are (or will be) in the buffer
         self.used = [False] * STREAM_BUFFERS  # a MoE read the buffer since its last upload (an upload must wait)
         self.issued: dict[int, bool] = {}  # j -> uploaded in this pass (False: already resident)
+        self.users = 1  # prompts that read every layer of this pass (SP1: a group in lockstep)
+        self.reads: dict[int, int] = {}  # j -> done() calls of the pass's users so far (users > 1)
         self.log: list[tuple] = []
 
-    def begin(self) -> None:
+    def begin(self, users: int = 1) -> None:
         self.issued = {}
+        self.users, self.reads = int(users), {}
         for j in range(min(STREAM_BUFFERS, len(self.order))):
             self.issue(j)
 
@@ -182,12 +185,18 @@ class Plan:
             self.log.append(("wait_upload", j))
         return j % STREAM_BUFFERS
 
-    def done(self, ordinal: int) -> None:
+    def done(self, ordinal: int) -> bool:
+        """one user has read the layer; its last user frees the buffer for the next upload. Returns whether it did."""
         j = self.pos[ordinal]
+        if self.users > 1:
+            self.reads[j] = self.reads.get(j, 0) + 1
+            if self.reads[j] < self.users:
+                return False
         b = j % STREAM_BUFFERS
         self.used[b] = True
         self.log.append(("free", b))
         self.issue(j + STREAM_BUFFERS)
+        return True
 
 
 class Streamer:
@@ -328,11 +337,12 @@ class Streamer:
             ttnn.event_synchronize(ev)
             self.fences += 1
 
-    def begin(self) -> None:
+    def begin(self, users: int = 1) -> None:
+        """users: the prompts whose passes run in lockstep and read each layer once each (SP1)"""
         self.fence()  # a pass that ended by an exception may have left uploads unfenced
         self.passes += 1
         self._pass_ns = 0
-        self.plan.begin()
+        self.plan.begin(users)
         self._apply(0)
 
     def weights(self, ordinal: int):
@@ -341,7 +351,8 @@ class Streamer:
         return self.buffers[b]["w1"], self.buffers[b]["w2"]
 
     def done(self, ordinal: int) -> None:
-        self.plan.done(ordinal)
+        if not self.plan.done(ordinal):
+            return  # another prompt of the group still reads this layer
         self._apply(0)
         if self.plan.pos[ordinal] == len(self.plan.order) - 1:  # the pass's last streamed layer: the cq 1 fence
             self.fence()

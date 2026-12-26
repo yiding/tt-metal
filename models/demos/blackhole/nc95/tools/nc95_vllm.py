@@ -274,16 +274,8 @@ class NC95DeviceBackend:
             return None
         t0, g_last, d = r
         self.loading.pop(lane, None)
-        self.last_prefix = {"mode": d.mode, "start": d.start, "drafter": d.drafter}
-        if T is not None and len(T.timings) > n0:
-            kv = {}
-            for what, nb, sec in T.timings[n0:]:
-                k = kv.setdefault(what, [0, 0.0])
-                k[0] += int(nb)
-                k[1] += float(sec)
-            self.last_prefix["copies"] = {k: [round(v[0] / 1e6, 1), round(v[1], 3)] for k, v in kv.items()}  # MB, s
-            if hasattr(T, "shared") and len(T.shared) > s0:
-                self.last_prefix["shared_chunks"] = [list(x) for x in T.shared[s0:]]
+        self.last_prefix = self._prefix_record(d, T, (n0, len(T.timings) if T is not None else 0),
+                                               (s0, len(T.shared) if T is not None and hasattr(T, "shared") else 0))
         return t0, g_last
 
     def _retry_cold(self, lane, prompt, d, e):
@@ -349,6 +341,109 @@ class NC95DeviceBackend:
         self._phase = "prefill"
         with RS.section(self.m, "prefill", self._freeable(lane)):
             return self._prefill_section(lane, prompt, params, spec, logits)
+
+    # -- SP1: several prompts of one vLLM step in lockstep, and the scheduler's question how much a prompt has left
+    def can_join(self) -> bool:
+        """prompts can run together on this launch: the model can (NC95Device.can_join) and a prefix cache keeps their
+        records"""
+        return self.cache is not None and self.serving is not None and self.m.can_join()
+
+    def join_candidate(self, lane, prompt):
+        """`prompt` as the group rule sees it (tt/prefill_join.Candidate) when prefilled on `lane` now"""
+        from models.demos.blackhole.nc95.tt.prefill_join import Candidate
+
+        start = self.cache.decide(lane, prompt, self.spec).start
+        return Candidate(prompt, start, self.cache.ops.pass_forms(len(prompt), start))
+
+    def join_fits(self, forms) -> bool:
+        from models.demos.blackhole.nc95.tt.prefill_join import round_rows
+
+        return self.m.group_fits(round_rows(forms), self.seg)
+
+    def tokens_left(self, tokens, free):
+        """the tokens a prefill of `tokens` on one of the `free` lanes still has to compute, or None without a prefix
+        cache. Host only. The point it would start from is held (never evicted) until drop_holds(). tokens: the same
+        object for an unchanged prompt, so its keys are hashed once."""
+        from models.demos.blackhole.nc95.tt.prefix_cache import PromptKeys
+
+        if self.cache is None:
+            return None
+        asked = self.__dict__.setdefault("_asked", [])  # [(the caller's object, PromptKeys)], latest last
+        keys = next((k for t, k in asked if t is tokens), None)
+        if keys is None:
+            keys = PromptKeys(tokens, self.seg)
+            asked.append((tokens, keys))
+            del asked[: -2 * core.MAX_LANES]
+        start, point = self.cache.cached_start(keys, free, self.spec)
+        held = self.cache.store.held
+        if point is not None and not any(point is e for e in held):
+            held.append(point)
+        return len(keys.tokens) - start
+
+    def drop_holds(self):
+        if self.cache is not None:
+            self.cache.store.held.clear()
+
+    def prefill_group(self, jobs, logits):
+        """SP1: whole prompts in lockstep. jobs: (lane, prompt, params, spec) in order; logits: vLLM samples every first
+        token of the call. Returns per job (t0, logits, next drafts, prefix record), as prefill() and last_prefix give
+        for one; or None after a failure: every lane of the group is then empty and reset, and the caller prefills each
+        prompt alone. One eager section (N52)."""
+        from models.demos.blackhole.nc95.tt import residency as RS
+        from models.demos.blackhole.nc95.tt.model import release_failed_pass
+
+        self._phase = "prefill"
+        freeable = [x for lane, _, _, _ in jobs for x in self._freeable(lane)]
+        with RS.section(self.m, "prefill", freeable):
+            try:
+                return self._group_section(jobs, logits)
+            except Exception as e:  # noqa: BLE001 (contained as _prefill's: each prompt still gets its own prefill)
+                release_failed_pass(e, getattr(self.m, "masks", None))
+                self.stats["group_failures"] = self.stats.get("group_failures", 0) + 1
+                logger.error("nc95 prefill: a group of %d prompts on lanes %s failed (%s: %s); each is prefilled alone",
+                             len(jobs), [j[0] for j in jobs], type(e).__name__, str(e)[:300])
+                for lane, _, _, _ in jobs:
+                    self.cache.forget(lane)
+                    self.cache.ops.reset(lane)
+                    self._state_changed(lane)
+                return None
+
+    def _group_section(self, jobs, logits):
+        for lane, _, _, _ in jobs:
+            assert lane not in self.loading, ("a group on a lane with a prompt under way", lane)
+            self._state_changed(lane)
+            self.m.kv_busy(self.states[lane])  # all of them before any setup takes blocks from an idle lane
+        T = getattr(self.cache.ops, "T", None)
+        items = [(lane, prompt, self.logits_params if logits else params) for lane, prompt, params, _ in jobs]
+        with host_logits() if logits else contextlib.nullcontext() as got:
+            res = self.cache.prefill_group(items, mtp=self.spec, fits=self.join_fits)
+        out = []
+        for (lane, prompt, _, spec), r in zip(jobs, res):  # every prompt's passes are done: traces may replay now
+            nxt = None
+            if spec and not logits:
+                nxt = self.one[lane].start(self.m.take_g_last(self.states[lane]), len(prompt))
+            rec = self._prefix_record(r["decision"], T, r["copies"], r["shared"])
+            out.append((None, got[r["order"]], None, rec) if logits else (int(r["t0"]), None, nxt, rec))
+        self.stats["prefill"] += len(jobs)
+        self.stats["prefill_groups"] = self.stats.get("prefill_groups", 0) + 1
+        return out
+
+    @staticmethod
+    def _prefix_record(d, T, copies, shared):
+        """what the prefill log line says of a prompt's cached prefix: its decision and the host <-> device copies in
+        the given ranges of the transfer logs"""
+        rec = {"mode": d.mode, "start": d.start, "drafter": d.drafter}
+        if T is None or copies[1] <= copies[0]:
+            return rec
+        kv = {}
+        for what, nb, sec in T.timings[copies[0] : copies[1]]:
+            k = kv.setdefault(what, [0, 0.0])
+            k[0] += int(nb)
+            k[1] += float(sec)
+        rec["copies"] = {k: [round(v[0] / 1e6, 1), round(v[1], 3)] for k, v in kv.items()}  # MB, s
+        if shared[1] > shared[0]:
+            rec["shared_chunks"] = [list(x) for x in T.shared[shared[0] : shared[1]]]
+        return rec
 
     def _freeable(self, lane):
         """N52: the entry buffers a prefill section may free (tt/residency.section; any other freed entry block

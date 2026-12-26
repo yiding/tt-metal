@@ -52,6 +52,7 @@ enum class EnvVarID {
     // ========================================
 
     TT_METAL_CACHE,                           // Cache directory for compiled kernels
+    TT_METAL_SHARE_KERNEL_CACHE,              // Share compiled kernels between checkouts with equal sources
     TT_METAL_RUST_TOOLCHAIN,                  // Directory of the toolchain for kernels in Rust
     TT_METAL_RUST_FLAGS,                      // Options for the toolchain for kernels in Rust
     TT_METAL_KERNEL_PATH,                     // Path to kernel source files
@@ -513,6 +514,15 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_CACHE:
             this->is_cache_dir_env_var_set = true;
             this->cache_dir_ = normalize_path(value, "tt-metal-cache");
+            break;
+
+        // TT_METAL_SHARE_KERNEL_CACHE
+        // Use the kernels in the cache that another checkout compiled from the same sources. A checkout is the working
+        // directory, if the kernels are found through it and TT_METAL_HOME (the same for all) is somewhere else.
+        // Default: false (each checkout compiles its own)
+        // Usage: export TT_METAL_SHARE_KERNEL_CACHE=1
+        case EnvVarID::TT_METAL_SHARE_KERNEL_CACHE:
+            this->share_kernel_cache = (std::strncmp(value, "0", 1) != 0);
             break;
 
         // TT_METAL_RUST_TOOLCHAIN

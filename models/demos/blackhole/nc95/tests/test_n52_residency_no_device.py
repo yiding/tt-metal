@@ -598,12 +598,18 @@ def test_backend_eager_entry_points_in_sections():
     # N54 S3b packed lanes: a lane swap (eager copies between steps) is its own section
     callers = {name for name, fn in inspect.getmembers(B, inspect.isfunction) if ".swap_lane_states(" in inspect.getsource(fn)}
     assert callers == {"swap_lanes"} and 'RS.section(self.m, "swap")' in inspect.getsource(B.swap_lanes)
-    assert src.count("RS.section(") == 4
+    # SP1: prompts prefilled together (their setups, passes, decoder starts), one section
+    callers = {name for name, fn in inspect.getmembers(B, inspect.isfunction) if "self._group_section(" in inspect.getsource(fn)}
+    assert callers == {"prefill_group"} and 'RS.section(self.m, "prefill", freeable)' in inspect.getsource(B.prefill_group)
+    assert src.count("RS.section(") == 5
 
 
 def test_h_last_buffer_and_g_last(monkeypatch):
-    src = inspect.getsource(M.NC95Device._prefill_fixed)
+    src = inspect.getsource(M.NC95Device._first_token)
     assert 'ttnn.copy(hl, st["h_last_buf"])' in src and "ttnn.deallocate(hl)" in src
+    for fn in (M.NC95Device._prefill_fixed, M.NC95Device._group_round):  # alone, and with other prompts (SP1)
+        assert "self._first_token(h, f + n - 1, st, " in inspect.getsource(fn)
+    src = inspect.getsource(M.NC95Device._prefill_fixed)
     assert 'old is not st.get("h_last_buf")' in src
     assert 'st["h_last_buf"] = ttnn.allocate_tensor_on_device' in inspect.getsource(M.NC95Device._residency_buffers)
     assert "return st" not in inspect.getsource(M.NC95Device.new_state)  # flat and paged (N54) states both take it

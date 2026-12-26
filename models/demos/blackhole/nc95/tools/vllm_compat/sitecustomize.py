@@ -14,3 +14,10 @@ except Exception as e:  # noqa: BLE001 (anything here means the shim is wrong fo
     sys.stderr.write(f"nc95 mistral compat shim: {type(e).__name__}: {e}\n")
     sys.stderr.flush()
     os._exit(87)
+
+try:  # NC95_VLLM_PARSER_CACHE=1: vLLM's parser table built once; without it the server is slower, never wrong: no exit
+    import nc95_parser_table as _table
+
+    _table.install()
+except Exception as e:  # noqa: BLE001
+    sys.stderr.write(f"nc95 parser table off: {type(e).__name__}: {e}\n")

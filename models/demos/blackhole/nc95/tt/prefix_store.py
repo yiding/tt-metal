@@ -97,6 +97,7 @@ class HostStore:
         self.entries: OrderedDict[tuple[int, bytes], Entry] = OrderedDict()  # oldest first
         self.used = 0
         self.stats = StoreStats()
+        self.held: list[Entry] = []  # SP1: points a scheduler was told about; not evicted until its step ran
 
     # ---------------------------------------------------------------------------------------------- accounting
     def _image_cost(self, kv: KVImage | None) -> int:
@@ -107,7 +108,8 @@ class HostStore:
         if nbytes > self.budget:
             return False
         while self.used + nbytes > self.budget:
-            victim = next((k for k, e in self.entries.items() if e.pins == 0 and k not in keep), None)
+            victim = next((k for k, e in self.entries.items() if e.pins == 0 and k not in keep
+                           and not any(e is x for x in self.held)), None)
             if victim is None:
                 return False
             self._drop(victim)
@@ -168,6 +170,15 @@ class HostStore:
             self.entries.move_to_end(k)
             self.stats.hits += 1
             return e
+        return None
+
+    def peek_entry(self, keys, limit: int, floor: int, usable) -> Entry | None:
+        """SP1: the point of the prompt behind `keys` (ChainKeys) with the largest h in (floor, limit] for which
+        usable(entry); nothing is touched (no LRU move, no counter)"""
+        for h in sorted({h for h, _ in self.entries if floor < h <= limit}, reverse=True):
+            e = self.entries.get((h, keys.key(h)))
+            if e is not None and usable(e):
+                return e
         return None
 
     @staticmethod

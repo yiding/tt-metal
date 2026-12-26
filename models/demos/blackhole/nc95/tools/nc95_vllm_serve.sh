@@ -131,7 +131,7 @@ export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}"
 case "$NC95_GDP_STEP_RUST" in
     0) gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)" ;;
     1)
-        export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-COMMIT}"
+        export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-013a66d}"
         if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
             echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
                 "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0 for the C++ kernels" >&2

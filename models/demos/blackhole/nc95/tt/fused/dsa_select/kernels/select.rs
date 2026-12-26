@@ -150,6 +150,8 @@ impl Search<'_> {
         let best = self.sfpu.runs(self.unpack).split(best, to, 0);
         best.renumber(self.sfpu, #[inline(always)] |score, place| {
             let block = lookup(shft(place, -11), &table);
+            // TT_METAL_RUST_FLAGS=--wrong takes the row before each odd one in its place, for the check.
+            let place = if cfg!(wrong) { and(place, !1) } else { place };
             select(eq(as_uint(score), NO_SCORE), splat(NONE), or(shft(block, 11), and(place, K - 1)))
         })
     }

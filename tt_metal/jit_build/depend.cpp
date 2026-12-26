@@ -12,9 +12,12 @@
 #include <fstream>
 #include <istream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <tt-logger/tt-logger.hpp>
 
@@ -169,18 +172,111 @@ private:
     std::unordered_map<std::filesystem::path, std::shared_ptr<Entry>, PathHash> cache_;
 };
 
+// Calls `use` with every text in `line` that is after `open` and before the next `close`.
+template <typename Use>
+void for_each_between(const std::string& line, std::string_view open, char close, const Use& use) {
+    for (size_t at = line.find(open); at != std::string::npos; at = line.find(open, at)) {
+        at += open.size();
+        const size_t end = line.find(close, at);
+        if (end == std::string::npos) {
+            return;
+        }
+        use(line.substr(at, end - at));
+    }
+}
+
 }  // namespace
+
+std::filesystem::path path_in(const std::filesystem::path& root, const std::filesystem::path& path) {
+    const auto relative = path.lexically_normal().lexically_relative(root);
+    return relative.empty() || *relative.begin() == ".." ? std::filesystem::path{} : path.lexically_relative(root);
+}
+
+SourceTree find_sources(
+    const std::filesystem::path& root,
+    const std::filesystem::path& kernel,
+    const std::vector<std::filesystem::path>& include_dirs) {
+    constexpr auto blank = " \t";
+    SourceTree tree{.root = root, .kernel = kernel};
+    std::vector<std::filesystem::path> unread;
+    auto add = [&](const std::filesystem::path& path) {
+        std::error_code ec;
+        const auto file = path_in(root, path.lexically_normal());
+        if (!file.empty() && std::filesystem::is_regular_file(root / file, ec) && tree.files.insert(file).second) {
+            unread.push_back(root / file);
+        }
+    };
+    add(kernel);
+    if (tree.files.empty()) {
+        return {};
+    }
+    tt::StableHasher hasher;
+    while (!unread.empty()) {
+        const std::filesystem::path path = std::move(unread.back());
+        unread.pop_back();
+        std::ifstream file(path, std::ios::binary);
+        const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        if (!file.is_open() || file.bad()) {
+            return {};
+        }
+        for (const std::string& part : {path.lexically_relative(root).string(), text}) {
+            hasher.update(static_cast<uint64_t>(part.size()));
+            hasher.update(part);
+        }
+
+        auto add_name = [&](const std::string& name) {
+            add(path.parent_path() / name);
+            for (const auto& dir : include_dirs) {
+                add(dir / name);
+            }
+        };
+        std::istringstream lines(text);
+        for (std::string line; std::getline(lines, line);) {
+            // Whatever is between two quotes, for __has_include, #embed, include!, #[path] and macros too
+            for_each_between(line, "\"", '"', add_name);
+            if (const size_t at = line.find("include"); at != std::string::npos) {
+                for_each_between(line, "<", '>', add_name);
+                const size_t name = line.find_first_not_of(blank, line.find_first_of(" \t\"<", at));
+                if (line[line.find_first_not_of(blank)] == '#' && name != std::string::npos && line[name] != '"' &&
+                    line[name] != '<') {
+                    return {};
+                }
+            }
+            if (path.extension() == ".rs") {
+                for_each_between(line, "mod ", ';', [&](const std::string& name) {
+                    add_name(name + ".rs");
+                    add_name(name + "/mod.rs");
+                    add_name(path.stem().string() + "/" + name + ".rs");
+                });
+            }
+        }
+    }
+    tree.hash = hasher.digest();
+    return tree;
+}
 
 void write_dependency_hashes(
     const ParsedDependencies& dependencies,
     const std::string& out_dir,
     const std::string& obj,
-    std::ostream& hash_file) {
+    std::ostream& hash_file,
+    const SourceTree& tree) {
     auto iter = dependencies.find(obj);
     if (iter == dependencies.end()) {
         log_warning(tt::LogBuildKernels, "Cannot cache JIT build, no dependencies found for {}.", obj);
         hash_file.setstate(std::ios::badbit);
         return;
+    }
+    const auto path_in_tree = [&tree](const std::filesystem::path& path) {
+        return tree.root.empty() ? std::filesystem::path{} : path_in(tree.root, path);
+    };
+    for (const auto& dep : iter->second) {
+        const auto file = path_in_tree(dep);
+        if (!tree.is_home && !file.empty() && !tree.files.contains(file.lexically_normal())) {
+            log_warning(tt::LogBuildKernels, "{} is always compiled, because {} is not in its cache key.", obj, dep);
+            tt::tt_metal::BuildCacheTelemetry::inst().record_kernel_sharing("always compiled, with unknown files");
+            return;
+        }
     }
     for (const auto& dep : iter->second) {
         // Need to handle two cases:
@@ -197,8 +293,15 @@ void write_dependency_hashes(
             return;
         }
         // Always write absolute path to the hash file, so when reading back we don't need to
-        // worry about relative paths
-        hash_file << dep_path << '\t' << hash << '\n';
+        // worry about relative paths, except for files in a tree, which the reader has in its own
+        const auto file = path_in_tree(dep_path);
+        if (file.empty() || tree.is_home) {
+            hash_file << dep_path << '\t' << hash << '\n';
+        }
+        // runtime/ has the toolchain and build products, which only TT_METAL_HOME needs
+        if (!file.empty() && !(tree.is_home && *file.begin() == "runtime")) {
+            hash_file << file << '\t' << hash << '\n';
+        }
     }
 }
 
@@ -206,7 +309,8 @@ void write_dependency_hashes(
     const std::string& out_dir,
     const std::string& obj,
     const std::string& hash_path,
-    const std::string& extra_dependency) {
+    const std::string& extra_dependency,
+    const SourceTree& tree) {
     std::filesystem::path obj_path = obj;
     if (obj_path.is_relative()) {
         obj_path = out_dir / obj_path;
@@ -227,7 +331,7 @@ void write_dependency_hashes(
         if (!extra_dependency.empty() && dependencies.contains(obj)) {
             dependencies.at(obj).push_back(extra_dependency);
         }
-        write_dependency_hashes(dependencies, out_dir, obj, hash_file);
+        write_dependency_hashes(dependencies, out_dir, obj, hash_file, tree);
     }
     hash_file.close();
     if (hash_file.fail()) {
@@ -236,7 +340,7 @@ void write_dependency_hashes(
     }
 }
 
-bool dependencies_up_to_date(std::istream& hash_file) {
+bool dependencies_up_to_date(std::istream& hash_file, const std::filesystem::path& root) {
     size_t count = 0;
     std::filesystem::path dep;
     while (hash_file >> dep) {
@@ -246,6 +350,7 @@ bool dependencies_up_to_date(std::istream& hash_file) {
             log_warning(tt::LogBuildKernels, "Cannot use JIT build cache because dependency hash file is malformed.");
             return false;
         }
+        dep = root / dep;  // stays the same if absolute
         auto [dep_hash, valid] = FileHashCache::instance().get_or_compute(dep);
         if (!valid) {
             // It is a valid case that a dependency file no longer exists, for example a header file is no longer used.
@@ -275,7 +380,7 @@ bool dependencies_up_to_date(std::istream& hash_file) {
     return count > 0;
 }
 
-bool dependencies_up_to_date(const std::string& out_dir, const std::string& obj) {
+bool dependencies_up_to_date(const std::string& out_dir, const std::string& obj, const std::filesystem::path& root) {
     auto t0 = std::chrono::steady_clock::now();
     std::filesystem::path hash_path = std::filesystem::path(out_dir) / (obj + ".dephash");
     std::ifstream hash_file(hash_path);
@@ -284,7 +389,7 @@ bool dependencies_up_to_date(const std::string& out_dir, const std::string& obj)
         return false;
     }
 
-    auto up_to_date = dependencies_up_to_date(hash_file);
+    auto up_to_date = dependencies_up_to_date(hash_file, root);
 
     auto elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     static auto& tok = tt::tt_metal::BuildCacheTelemetry::inst().get_or_register_metric("dependencies_up_to_date");

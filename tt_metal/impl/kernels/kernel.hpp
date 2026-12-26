@@ -330,6 +330,7 @@ public:
     std::string get_rust_source() const override {
         return this->kernel_src_.is_rust() ? this->kernel_src_.path_.string() : std::string();
     }
+    const jit_build::SourceTree& get_source_tree() const override { return this->source_tree_; }
     std::string get_observability_event_src_id() const override {
         return this->kernel_src_.observability_event_src_id();
     }
@@ -497,6 +498,8 @@ protected:
     int watcher_kernel_id_{};
     KernelSource kernel_src_;
     std::string kernel_full_name_;  // Name + hash
+    // As it was for the last compute_hash()
+    mutable jit_build::SourceTree source_tree_;
     CoreRangeSet core_range_set_;
     std::vector<uint32_t> compile_time_args_;
     std::unordered_map<std::string, uint32_t> named_compile_time_args_;

@@ -92,6 +92,9 @@ public:
     // Counter for future genfile cache reuse; generation paths currently always rewrite files.
     void record_genfile_merge(uint32_t count);
     void record_jit_once_dedup();
+    // One kernel looked up with TT_METAL_SHARE_KERNEL_CACHE: whether it is shared with other checkouts, and if not,
+    // why.
+    void record_kernel_sharing(std::string_view outcome);
 
     uint32_t get_srcs_count() const;
     uint32_t get_compile_count() const;

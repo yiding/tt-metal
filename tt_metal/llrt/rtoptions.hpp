@@ -191,6 +191,9 @@ class RunTimeOptions {
     std::string rust_toolchain_dir;
     std::string rust_flags;
 
+    // Share compiled kernels between checkouts with equal sources
+    bool share_kernel_cache = false;
+
     std::string logs_dir_ = (std::filesystem::current_path() / "").string();
 
     bool is_kernel_dir_env_var_set = false;
@@ -1056,6 +1059,9 @@ public:
     void set_rust_toolchain_dir(const std::string& dir) { rust_toolchain_dir = dir; }
     const std::string& get_rust_flags() const { return rust_flags; }
     void set_rust_flags(const std::string& flags) { rust_flags = flags; }
+
+    bool get_share_kernel_cache() const { return share_kernel_cache; }
+    void set_share_kernel_cache(bool enable) { share_kernel_cache = enable; }
 
     bool get_force_jit_compile() const { return force_jit_compile; }
     void set_force_jit_compile(bool enable) { force_jit_compile = enable; }

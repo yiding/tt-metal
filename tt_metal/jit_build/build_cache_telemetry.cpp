@@ -96,12 +96,14 @@ struct BuildCacheTelemetryImpl {
     std::atomic<int64_t> build_window_first_ns{std::numeric_limits<int64_t>::max()};
     std::atomic<int64_t> build_window_last_ns{std::numeric_limits<int64_t>::min()};
 
-    // Guards busy_clocks and tightest_programs.
+    // Guards busy_clocks, tightest_programs and kernel_sharing.
     std::mutex summary_mutex;
     // By clock name.
     std::map<std::string, BusyClock, std::less<>> busy_clocks;
     // By core type.
     std::map<std::string, TightestProgram, std::less<>> tightest_programs;
+    // By outcome.
+    std::map<std::string, uint32_t, std::less<>> kernel_sharing;
 };
 
 BuildCacheTelemetry::BuildCacheTelemetry() {
@@ -197,6 +199,14 @@ void BuildCacheTelemetry::record_jit_once_dedup() {
         return;
     }
     impl_->jit_once_dedup_count.fetch_add(1, std::memory_order_release);
+}
+
+void BuildCacheTelemetry::record_kernel_sharing(std::string_view outcome) {
+    if (!impl_) {
+        return;
+    }
+    std::lock_guard lk(impl_->summary_mutex);
+    ++impl_->kernel_sharing.try_emplace(std::string(outcome)).first->second;
 }
 
 uint32_t BuildCacheTelemetry::get_srcs_count() const {
@@ -360,6 +370,10 @@ void BuildCacheTelemetry::log_compile_summary() const {
         dedup,
         artifacts,
         genfiles);
+    std::lock_guard lk(impl_->summary_mutex);
+    for (const auto& [outcome, count] : impl_->kernel_sharing) {
+        log_info(tt::LogBuildKernels, "JIT cache sharing: {} kernels {}", count, outcome);
+    }
 }
 
 TelemetryToken& BuildCacheTelemetry::get_or_register_metric(

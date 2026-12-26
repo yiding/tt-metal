@@ -39,8 +39,11 @@ MAX_ROWS = 12
 # CORE_ORDER[i], row by row, 11 a row. The same 96 cores as without it. Row by row, part i's weight reads of all cores meet on
 # a few NoC 0 links; this order loads the busiest link least (w1 3.52 against 3.84 us per expert, w2 2.56 against 4.05), and the
 # h exchange's (NoC 1) not more than before. Searched with tools/xfwd_links.py (q38fn/nc95-prof) for the p150's DRAM places and Tensix
-# columns 7 and 10 fused off, which both cards have. Any order gives the same bits. Default 0.
-ORDER = int(os.environ.get("NC95_XIDX_ORDER", "0"))
+# columns 7 and 10 fused off, which both cards have. Any order gives the same bits. Default 1 since 12-26, together with W2_SLOTS 2 and
+# RECTS: 1.46 / 0.18 ms per step shorter at 4 streams / 1 stream, the same tokens, hits and misses. With W2_SLOTS 6 the order alone is
+# 1.17 shorter at 4 streams and 0.14 longer at 1: change the two together. The way back to the form before, all three by the environment:
+# NC95_XIDX_ORDER=0 NC95_XIDX_W2_SLOTS=6 NC95_XIDX_RECTS=0.
+ORDER = int(os.environ.get("NC95_XIDX_ORDER", "1"))
 CORE_ORDER = (1, 65, 93, 30, 48, 51, 22, 39, 3, 9, 15, 76, 80, 53, 44, 61, 33, 42, 27, 18, 69, 43, 2, 87,
               25, 4, 20, 50, 11, 78, 32, 95, 12, 89, 52, 73, 23, 88, 85, 19, 0, 90, 28, 83, 13, 57, 10, 21,
               77, 81, 17, 8, 55, 24, 84, 6, 26, 67, 29, 72, 34, 14, 86, 74, 79, 40, 91, 31, 82, 75, 68, 92,
@@ -50,7 +53,9 @@ CORE_ORDER = (1, 65, 93, 30, 48, 51, 22, 39, 3, 9, 15, 76, 80, 53, 44, 61, 33, 4
 # and only ~1.3% faster: the kernel is not math-bound (N11 card probe).
 FIDELITY = os.environ.get("NC95_XIDX_FIDELITY", "HiFi3")
 W1_SLOTS = int(os.environ.get("NC95_XIDX_W1_SLOTS", "4"))  # cb_w1 depth in slots (w1 column reads ahead of compute)
-W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "6"))  # cb_w2 depth in slots (w2 reads run ahead of h)
+# cb_w2 depth in slots (w2 reads run ahead of h). 2 since 12-26 (6 before; NC95_XIDX_W2_SLOTS=6 is the way back, with NC95_XIDX_ORDER=0): the
+# 32 cores without hidden columns start with w2 while the others read w1, all of them from banks 2, 3, 6 and 7. 73.7 KB of L1 less.
+W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "2"))
 # N20: verify-row expert dedup: the valid slots of one call that route to the same expert share one w1 / w2 read (and
 # one h / o tile matmul; each slot keeps its own row, so bitwise the per-slot program). 0: one read per slot.
 DEDUP = int(os.environ.get("NC95_XIDX_DEDUP", "1"))
@@ -70,8 +75,9 @@ LAT_EARLY = int(os.environ.get("NC95_XIDX_LAT_EARLY", "1"))
 # The semaphores' cores as few rectangles (fp.cells_to_ranges) instead of one range per core. The dispatcher writes a
 # semaphore's first value to each range by itself (it merges those of kernels and circular buffers): 96 ranges make the
 # launch 35 us longer when no program before it hides that, i.e. at a trace segment's start or after a wait for the host
-# (tools/sem_probe.py on q38fn/nc95-prof; q38fn's dg9). Same cores, same kernels: bitwise by construction. Default 0.
-RECTS = int(os.environ.get("NC95_XIDX_RECTS", "0"))
+# (tools/sem_probe.py on q38fn/nc95-prof; q38fn's dg9). Same cores, same kernels: bitwise by construction. Default 1 since 12-26
+# (0.03-0.06 ms per step on top of the two above, within the noise); NC95_XIDX_RECTS=0 is the way back.
+RECTS = int(os.environ.get("NC95_XIDX_RECTS", "1"))
 
 
 def f32bits(v: float) -> int:

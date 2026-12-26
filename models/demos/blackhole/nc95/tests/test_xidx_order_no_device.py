@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""experts_idx's core order (NC95_XIDX_ORDER): off by default, the same 96 cores, no other grid touched."""
+"""experts_idx's core order (NC95_XIDX_ORDER): on by default with 2 w2 units ahead and merged ranges, the same 96 cores, no other grid touched."""
 
 import os
 from types import SimpleNamespace
@@ -17,9 +17,11 @@ def test_order_is_a_permutation_of_the_served_cores():
     from models.demos.blackhole.nc95.tt.fused import experts_idx as XI
 
     if "NC95_XIDX_ORDER" not in os.environ:
-        assert XI.ORDER == 0
+        assert XI.ORDER == 1
     if "NC95_XIDX_W2_SLOTS" not in os.environ:
-        assert XI.W2_SLOTS == 6
+        assert XI.W2_SLOTS == 2
+    if "NC95_XIDX_RECTS" not in os.environ:
+        assert XI.RECTS == 1
     cs = _cells(96, 11)
     out = XI.ordered(cs)
     assert sorted(XI.CORE_ORDER) == list(range(96))

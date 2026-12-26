@@ -6,6 +6,10 @@ scores, selection and attention with the switch on, against the same with it off
 in the order that the kernel has to give for these scores. So the attention's output has to be the same bit for bit, on each
 card. Above 65,536 positions blocks may order equal scores in another way, so there it takes positions below, or --unsorted.
 
+The ids that the attention gets are compared too, and that their marks are one tail, which sparse_sdpa needs: it looks for the
+first mark by bisection. Without the sort the marks of a row with less than 2048 keys are anywhere, so --unsorted moves these
+rows to 2047 and on. (select_rust_check.py has the short rows.)
+
 The control: with two lanes' page views swapped the output has to differ.
 
 Simulator: --unsorted (it can't sort: both sides then have the first chunk's numbers).
@@ -57,6 +61,7 @@ def main(argv=None) -> int:
     from models.demos.blackhole.nc95.tt import dsa as DSA
     from models.demos.blackhole.nc95.tt import paged as P
     from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
+    from models.demos.blackhole.nc95.tt.fused import sparse_attend as SA
     from models.demos.blackhole.nc95.tt.fused.dsa_select import deal as D
     from models.demos.blackhole.nc95.tt.fused.dsa_select import rust as SR
     from models.demos.blackhole.nc95.tt.ops import Ops
@@ -83,6 +88,20 @@ def main(argv=None) -> int:
         return up(ids.view(1, 1, len(x), D.K), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
 
     DS.topk = topk_host
+    given, real_attend, real_lanes = [], SA.attend, SA.attend_lanes  # the ids of each call of the attention, all cards
+
+    def ids_of(idxs):
+        given.append([torch.cat([ttnn.to_torch(ttnn.get_device_tensors(i)[c]).to(torch.int64).view(-1, D.K) & D.NONE for i in idxs]) for c in range(a.tp)])
+
+    def attend(q, idx, *x):
+        ids_of([idx])
+        return real_attend(q, idx, *x)
+
+    def attend_lanes(q, idxs, *x):
+        ids_of(idxs)
+        return real_lanes(q, idxs, *x)
+
+    SA.attend, SA.attend_lanes = attend, attend_lanes
 
     class _Ops:
         bf16 = staticmethod(Ops.bf16)
@@ -93,6 +112,8 @@ def main(argv=None) -> int:
     try:
         for name in a.cases:
             R, pos = CASES[name]
+            if a.unsorted:
+                pos = [max(p, D.K - 1) for p in pos]
             B, t0 = len(pos), time.perf_counter()
             pool = P.BlockPool(sum((p + R - 1) // D.K + 1 for p in pos) + 3, D.K, order=a.seed)
             for l, p in enumerate(pos):
@@ -120,16 +141,19 @@ def main(argv=None) -> int:
                 return got, len(asked)
 
             before = dict(SR.RAN)
+            given.clear()
             (on, left_on), (off, left_off) = out("1"), out("0")
             c = {"case": name, "rows": R, "positions": pos, "rust": SR.RAN["rust"] - before["rust"], "cpp": SR.RAN["cpp"] - before["cpp"],
-                 "equal": [torch.equal(x, y) for x, y in zip(on, off)], "topk_calls": [B - left_on, B - left_off]}
+                 "equal": [torch.equal(x, y) for x, y in zip(on, off)], "topk_calls": [B - left_on, B - left_off],
+                 "ids_equal": [torch.equal(x, y) for x, y in zip(*given[:2])],
+                 "marks_at_the_end": all(bool(((x == D.NONE).int().diff(dim=1) >= 0).all()) for side in given[:2] for x in side)}
             if B > 1:
                 same = lambda x, y: all(torch.equal(i, j) for i, j in zip(x, y))  # noqa: E731
                 real, SR_views = SR.pool_rows, lambda sc, i32, views, calls: real(sc, i32, [views[1], views[0], *views[2:]], calls)
                 SR.pool_rows = SR_views  # only the selection has the wrong pages
                 c["swapped_differs"] = not same(out("1")[0], off)
                 SR.pool_rows = real
-            c["ok"] = all(c["equal"]) and len(c["equal"]) == a.tp and c["rust"] == c["cpp"] == 1 and c["topk_calls"] == [0, B] and c.get("swapped_differs", True)
+            c["ok"] = all(c["equal"] + c["ids_equal"]) and len(c["equal"]) == len(c["ids_equal"]) == a.tp and c["marks_at_the_end"] and len(given) == (3 if B > 1 else 2) and c["rust"] == c["cpp"] == 1 and c["topk_calls"] == [0, B] and c.get("swapped_differs", True)
             c["s"] = round(time.perf_counter() - t0, 1)
             res["cases"].append(c)
             print("LAYER", json.dumps(c), flush=True)
@@ -142,7 +166,7 @@ def main(argv=None) -> int:
         res["error"] = f"{type(e).__name__}: {e}"
         traceback.print_exc()
     finally:
-        SR.run, DS.topk = real_run, real_topk
+        SR.run, DS.topk, SA.attend, SA.attend_lanes = real_run, real_topk, real_attend, real_lanes
         os.environ.pop(SR.SWITCH, None)
         RT.close_mesh(mesh)
     res["ok"] = res["error"] is None and len(res["cases"]) == len(a.cases) and all(c["ok"] for c in res["cases"])

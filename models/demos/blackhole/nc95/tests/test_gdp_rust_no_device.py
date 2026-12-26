@@ -105,6 +105,46 @@ def test_parts(lanes):
     assert all(p == list(range(lanes - 1)) for p in lane_places.values()) and len(lane_places) == (24 if lanes > 1 else 0)
 
 
+def _descriptor(addresses, core=0):
+    """two lanes' kernels, as ttnn_rust makes them: three with the same tensors for each lane"""
+    at = [ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(i, core), ttnn.CoreCoord(i, core))]) for i in range(2)]
+    kernels = [ttnn.KernelDescriptor(kernel_source="step.rs", core_ranges=at[i], compile_time_args=[1], common_runtime_args=addresses[i],
+                                     runtime_args=[(ttnn.CoreCoord(i, core), [i, 7])], config=config)
+               for i in range(2) for config in (ttnn.ReaderConfigDescriptor(), ttnn.ComputeConfigDescriptor(), ttnn.WriterConfigDescriptor())]
+    desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[])
+    desc.custom_program_hash = 5
+    return desc
+
+
+def test_plans(monkeypatch):
+    """a planned program is the built one with this call's addresses; one mesh's plan isn't another's"""
+    monkeypatch.setattr(rust, "PLANS", rust.fp.MeshCache())
+    monkeypatch.delenv(rust.fp.PLANS_ENV, raising=False)
+    mesh, built = object(), []
+    ask = lambda addresses, key=("k",), m=mesh, **k: rust.planned(lambda: built.append(1) or _descriptor(addresses, **k), key, addresses, m)  # noqa: E731
+    first = ask([[1, 2], [3, 4]])
+    second = ask([[5, 6], [7, 8]])
+    assert len(built) == 1 and second.custom_program_hash == 5
+    assert rust.fp.describe(second) == rust.fp.describe(_descriptor([[5, 6], [7, 8]]))
+    assert rust.fp.describe(first) == rust.fp.describe(_descriptor([[1, 2], [3, 4]]))  # not changed by the second call
+    ask([[1, 2], [3, 4]], key=("other",))
+    ask([[1, 2], [3, 4]], m=object())
+    assert len(built) == 3
+    monkeypatch.setenv(rust.fp.PLANS_ENV, "check")
+    ask([[9, 9], [7, 8]])
+    with pytest.raises(RuntimeError, match="not the one"):
+        ask([[9, 9], [7, 8]], core=1)  # something that isn't in the key
+    monkeypatch.setenv(rust.fp.PLANS_ENV, "off")
+    n = len(built)
+    ask([[9, 9], [7, 8]])
+    assert len(built) == n + 1
+
+
+def test_plan_needs_the_addresses_where_they_are():
+    with pytest.raises(AssertionError):
+        rust.Plan(_descriptor([[1, 2], [3, 4]]), [[1, 2], [3, 5]])
+
+
 def test_kernel_is_safe_rust():
     src = Path(rust.SOURCE)
     assert "#![forbid(unsafe_code)]" in src.read_text()

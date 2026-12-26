@@ -85,6 +85,7 @@ import torch
 
 from models.demos.blackhole.nc95.tools.nc95_vllm_guard import media_present
 from models.demos.blackhole.nc95.tt import grammar as GR
+from models.demos.blackhole.nc95.tt import prefill_join as PJ
 from models.demos.blackhole.nc95.tt.sampling import GREEDY, SamplingParams
 
 logger = logging.getLogger("vllm.nc95")  # under "vllm": the server's logging config shows its info lines
@@ -143,6 +144,18 @@ def chunked_prefill(environ: Mapping[str, str] | None = None) -> bool:
     return kv_paged(environ)
 
 
+# SP1: several short prompts in one step, prefilled in lockstep, and prompts whose cached part is not chunked. All off
+# by default. The plugin (its docs/SCHEDULING.md) reads JOIN_CAPABILITY from the class and calls the adapter's
+# prefill_tokens_left.
+JOIN_ENV = "NC95_PREFILL_JOIN"  # 1: short prompts of one step run together
+JOIN_TOKENS_ENV = "NC95_PREFILL_JOIN_TOKENS"  # the tokens such a group may still have to compute, in total
+SKIP_ENV = "NC95_PREFILL_SKIP_CACHED"  # 1: a long prompt's chunks start at its cached prefix
+JOIN_CAPABILITY = "joined_prefill_limits"
+# Measured (note 2026-12-26 - nc95 sp1 prompts in lockstep, k2): together, the mean first-token time was shorter at
+# every measured group of up to 2048 tokens; interpolated, it breaks even at about 2600 (two prompts) to 4000 (four).
+JOIN_TOKENS = 2048
+
+
 def capabilities(environ: Mapping[str, str] | None = None) -> dict:
     """the class's declarations, read once at import: BASE_CAPABILITIES, plus chunked prefill with the paged pool"""
     caps = dict(BASE_CAPABILITIES)
@@ -150,6 +163,8 @@ def capabilities(environ: Mapping[str, str] | None = None) -> dict:
         caps["supports_chunked_prefill"] = True
         # every prefill row carries its whole sequence (sequence_lens): a chunk runs passes of the whole prompt's plan
         caps["prefill_reads_whole_sequence"] = True
+        if PJ.switch(JOIN_ENV, environ):
+            caps[JOIN_CAPABILITY] = {"prompts": MAX_LANES, "tokens": PJ.positive(JOIN_TOKENS_ENV, JOIN_TOKENS, environ)}
     return caps
 
 
@@ -812,6 +827,9 @@ class NC95VLLMAdapter:
         self.last_moves: dict | None = None
         self.records: dict[int, list[int]] = {}  # lane -> the released request's reuse record (N34)
         self.counters = Counter()
+        self.join_limits = self.model_capabilities.get(JOIN_CAPABILITY)  # SP1
+        self.answers_left = ((self.join_limits is not None or PJ.switch(SKIP_ENV))
+                             and callable(getattr(backend, "tokens_left", None)))
         self.calls = 0
         self.closed = False
         self.pending: DecodeCall | None = None  # N53: the one deferred decode
@@ -982,6 +1000,9 @@ class NC95VLLMAdapter:
         if chunked and rows > 1 and (self.partial is not None or any(e < t for e, t in zip(ends, totals))):
             raise NC95VLLMError(f"{rows} prefill rows with a prompt under way (prefill_reads_whole_sequence: one "
                                 "prefilling request at a time; docs/SCHEDULING.md)")
+        if rows > 1 and chunked and self._joins():
+            self._prefill_rows_joined(tokens, totals, starts, slots, sampling_params, out)
+            return out
         for r in range(rows):
             slot = slots[r]
             if not 0 <= slot < self.n_lanes:
@@ -1029,12 +1050,7 @@ class NC95VLLMAdapter:
                 logger.info("nc95 chunked prefill: lane %d slot %d, chunk %d to %d of %d tokens, %.3f s", pa.lane, slot,
                             pa.chunks, end, P, time.perf_counter() - t)
                 continue
-            api_seed = row_seed(sampling_params, r)
-            seed = api_seed if api_seed is not None else secrets.randbits(63)
-            rs = row_sampling(sampling_params, r, seed, self.vocab)
-            mode = "spec" if self.speculative and rs.speculates else "plain"
-            if host and self.speculative and self.device_grammar_enabled:
-                mode = "pending"  # N53: vLLM samples a structured request's first token; its decode may speculate
+            api_seed, seed, rs, mode = self._row_mode(sampling_params, r)
             lane = self._choose_lane(prompt, mode != "plain") if pa is None else pa.lane
             req = LaneRequest(lane=lane, slot=slot, prompt=prompt, mode=mode, kind=rs.kind, params=rs.params,
                               seed=None if host else seed)
@@ -1042,25 +1058,120 @@ class NC95VLLMAdapter:
             if pa is not None:
                 self.partial = None  # the backend's prefill below ends the prompt under way on its lane
                 self.counters["prefill_chunked"] += 1
-            t0, logits, nxt = self.backend.prefill(lane, prompt, rs.params, mode != "plain", host)
-            self.counters[f"prefill_{mode}_{rs.kind}"] += 1
-            if host:
-                if logits is None:
-                    raise NC95VLLMError("the backend returned no logits for a host-sampled prefill")
-                out[r, 0] = logits.reshape(-1)[: self.vocab]
-            else:
-                req.toks.append(int(t0))
-                req.emitted_at[0] = self.calls
-                out[r, 0] = int(t0)
-            req.nxt = None if nxt is None else [int(t) for t in nxt]
-            self.reqs[lane] = req
-            self.slot_lane[slot] = lane
-            # the API seed: a seeded request's device draws are keyed by its tile row, i.e. by this lane too
-            logger.info("nc95 prefill: lane %d slot %d, %d tokens, %s (%s), seed %s, %.3f s, prefix %s%s", lane, slot,
-                        len(prompt), mode, rs.kind, api_seed, time.perf_counter() - started,
-                        getattr(self.backend, "last_prefix", None),
+            result = self.backend.prefill(lane, prompt, rs.params, mode != "plain", host)
+            self._admit(req, result, host, out[r, 0:1], api_seed, started, getattr(self.backend, "last_prefix", None),
                         "" if pa is None else f", {pa.chunks + 1} chunks")
+        self._drop_holds()
         return out
+
+    def _row_mode(self, sampling_params, r: int) -> tuple:
+        """row r's (API seed or None, seed, RowSampling, mode)"""
+        api_seed = row_seed(sampling_params, r)
+        seed = api_seed if api_seed is not None else secrets.randbits(63)
+        rs = row_sampling(sampling_params, r, seed, self.vocab)
+        mode = "spec" if self.speculative and rs.speculates else "plain"
+        if sampling_params is None and self.speculative and self.device_grammar_enabled:
+            mode = "pending"  # N53: vLLM samples a structured request's first token; its decode may speculate
+        return api_seed, seed, rs, mode
+
+    def _admit(self, req, result, host: bool, out, api_seed, started: float, prefix, note: str) -> None:
+        """the prompt of `req` is prefilled on its lane: its output row (`out`), its records, its log line"""
+        t0, logits, nxt = result
+        self.counters[f"prefill_{req.mode}_{req.kind}"] += 1
+        if host:
+            if logits is None:
+                raise NC95VLLMError("the backend returned no logits for a host-sampled prefill")
+            out[0] = logits.reshape(-1)[: self.vocab]
+        else:
+            req.toks.append(int(t0))
+            req.emitted_at[0] = self.calls
+            out[0] = int(t0)
+        req.nxt = None if nxt is None else [int(t) for t in nxt]
+        self.reqs[req.lane] = req
+        self.slot_lane[req.slot] = req.lane
+        # the API seed: a seeded request's device draws are keyed by its tile row, i.e. by this lane too
+        logger.info("nc95 prefill: lane %d slot %d, %d tokens, %s (%s), seed %s, %.3f s, prefix %s%s", req.lane,
+                    req.slot, len(req.prompt), req.mode, req.kind, api_seed, time.perf_counter() - started, prefix, note)
+
+    # -- SP1: several prompts of one step
+    def _joins(self) -> bool:
+        can = getattr(self.backend, "can_join", None)
+        return self.join_limits is not None and can is not None and bool(can())
+
+    def _drop_holds(self) -> None:
+        """the step a prefill_tokens_left answer was given for has run: its cached points may be evicted again"""
+        if self.answers_left:
+            self.backend.drop_holds()
+
+    def prefill_tokens_left(self, tokens) -> int | None:
+        """SP1, the plugin's optional hook, asked by the scheduler between steps: how many of a waiting request's
+        `tokens` (its whole sequence) a prefill would still compute, after the model's own prefix cache. None: no
+        statement (the switches are off, or no prefix cache). A hint: prefill_forward decides again. Host only; it
+        changes nothing but a mark that keeps the point it counted on from being evicted before the next step has run."""
+        if not self.answers_left or self.closed or len(tokens) < 1:
+            return None
+        return self.backend.tokens_left(tokens, [lane for lane in range(self.n_lanes) if self._free(lane)])
+
+    def _prefill_rows_joined(self, tokens, totals, starts, slots, sampling_params, out) -> None:
+        """SP1: the whole prompts of one call, in row order: those the group rule lets join run in lockstep; the others
+        as groups of one, exactly as without the switch. Every row is checked before any runs."""
+        rows, host = [], sampling_params is None
+        for r, slot in enumerate(slots):
+            P = totals[r]
+            if not 0 <= slot < self.n_lanes:
+                raise NC95VLLMError(f"row {r}: slot {slot} outside the {self.n_lanes} lanes")
+            if not 0 < P <= tokens.shape[1] or starts[r] != 0:
+                raise NC95VLLMError(f"row {r}: prefill span [{starts[r]}, {P}) (tokens {tuple(tokens.shape)}): prompts "
+                                    "that share a step are whole")
+            if P + 1 > self.max_model_len:
+                raise NC95VLLMError(f"row {r}: a {P}-token prompt leaves no room in max_model_len {self.max_model_len}")
+            if self.slot_lane[slot] is not None:
+                raise NC95VLLMError(f"row {r}: slot {slot} still holds a request (no release_request)")
+            rows.append((r, slot, [int(t) for t in tokens[r, :P].tolist()], *self._row_mode(sampling_params, r)))
+        rule = PJ.Rule(max_tokens=self.join_limits["tokens"], max_rows=self.backend.seg, grid=self.backend.seg,
+                       max_prompts=self.join_limits["prompts"])
+        group: list = []  # [(row, lane, Candidate)]
+
+        def choose(row):
+            taken = {lane for _, lane, _ in group}
+            free = [lane for lane in range(self.n_lanes) if self._free(lane) and lane not in taken]
+            if not free:
+                raise NC95VLLMError(f"no free lane ({self.n_lanes} busy)")
+            lane = int(self.backend.choose_lane(row[2], free, row[6] != "plain"))
+            return row, lane, self.backend.join_candidate(lane, row[2])
+
+        for row in rows:
+            m = choose(row)
+            if group and not (rule.admits([c for _, _, c in group], m[2])
+                              and self.backend.join_fits([c.forms for _, _, c in group] + [m[2].forms])):
+                self._run_group(group, host, out)
+                group.clear()
+                m = choose(row)  # the group's prompts are in the cache now
+            group.append(m)
+        self._run_group(group, host, out)
+        self._drop_holds()
+
+    def _run_group(self, group, host: bool, out) -> None:
+        reqs = []
+        for (r, slot, prompt, api_seed, seed, rs, mode), lane, _ in group:
+            reqs.append((r, api_seed, LaneRequest(lane=lane, slot=slot, prompt=prompt, mode=mode, kind=rs.kind,
+                                                  params=rs.params, seed=None if host else seed)))
+        started = time.perf_counter()
+        done = None
+        if len(reqs) > 1:
+            done = self.backend.prefill_group([(q.lane, q.prompt, q.params, q.mode != "plain") for _, _, q in reqs], host)
+        if done is None:  # one prompt, or a failed group (its lanes are empty): each prompt as without the switch
+            for r, api_seed, q in reqs:
+                started = time.perf_counter()
+                result = self.backend.prefill(q.lane, q.prompt, q.params, q.mode != "plain", host)
+                self._admit(q, result, host, out[r, 0:1], api_seed, started, getattr(self.backend, "last_prefix", None), "")
+            return
+        left = sum(c.left for _, _, c in group)
+        self.counters["prefill_groups"] += 1
+        self.counters["prefill_joined"] += len(reqs)
+        for (r, api_seed, q), (*result, prefix) in zip(reqs, done):
+            self._admit(q, result, host, out[r, 0:1], api_seed, started, prefix,
+                        f", joined {len(reqs)} prompts {left} tokens")
 
     # -- decode
     def decode_forward(self, *, tokens: torch.Tensor, start_pos: Any, page_table: Any = None, kv_cache: Any = None,
@@ -1070,6 +1181,7 @@ class NC95VLLMAdapter:
                        sampling_params: Any = None, prompt_tokens: Any = None, output_tokens: Any = None,
                        **kwargs: Any) -> Any:
         self._require_open()
+        self._drop_holds()
         kwargs.pop("early_next_pass", None)  # the plugin's prelaunch gate (nothing to prelaunch here)
         spec_mode = kwargs.pop("spec_mode", None)
         num_valid = kwargs.pop("num_valid_drafts", None)

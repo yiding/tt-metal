@@ -72,6 +72,14 @@
 #   ordered by their place, which the ops don't do, so replies aren't token for token those of the ops; as close to the
 #   reference. Without the paged KV pool (NC95_KV_PAGED=0) the ops run whatever it says.
 #
+# NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
+#   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
+#   JOIN: waiting prompts that have at most NC95_PREFILL_JOIN_TOKENS (2048) tokens left to compute in total are prefilled
+#   together and share the upload of the streamed experts: the same tokens, the last of them starts sooner, running
+#   replies pause once and longer instead of several times. SKIP_CACHED: a long prompt's chunks start at its cached prefix.
+#   Both need the plugin of q38fn/prefill-join-plugin. With an older one under NC95_VLLM_PLUGIN_SRC the default is 0; a 1
+#   given by hand is kept and changes no schedule. The launch line says which it is.
+#
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
 # logprobs (vLLM's host sampler) and top_p < 1 / top_k (the model's host fallback) decode one token per step without
@@ -214,6 +222,23 @@ if ((user_spec)); then
     echo "nc95_vllm_serve.sh: the launcher sets --speculative-config (K = NC95_SPEC_DEPTH; NC95_VLLM_MTP=0 for none)" >&2
     exit 2
 fi
+# Short prompts together and skipped chunks (NC95_PREFILL_JOIN, NC95_PREFILL_SKIP_CACHED above)
+prefill_default=0
+prefill_why=""
+if [[ "$NC95_KV_PAGED" != 1 ]]; then prefill_why=": needs the paged pool"
+elif ((max_num_seqs < 2)); then prefill_why=": one stream"
+elif [[ ! -f "$plugin_src/vllm_tt_plugin/prefill_join.py" || ! -f "$plugin_src/vllm_tt_plugin/prefill_hint.py" ]]; then
+    prefill_why=": the plugin can't, it needs q38fn/prefill-join-plugin"
+else prefill_default=1; fi
+export NC95_PREFILL_JOIN="${NC95_PREFILL_JOIN:-$prefill_default}"
+export NC95_PREFILL_SKIP_CACHED="${NC95_PREFILL_SKIP_CACHED:-$prefill_default}"
+for name in NC95_PREFILL_JOIN NC95_PREFILL_SKIP_CACHED; do
+    if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
+        echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
+        exit 2
+    fi
+done
+prefill_note="short prompts together $NC95_PREFILL_JOIN, cached chunks skipped $NC95_PREFILL_SKIP_CACHED$prefill_why"
 default_len=262080
 # N54 S2: with the paged KV pool (NC95_KV_PAGED=1) the lanes share one pool sized from --max-model-len, so either
 # stream may reach the B=1 length; without it two lanes hold 131k each, as before
@@ -377,7 +402,7 @@ else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
 if [[ "$NC95_DSA_SELECT_RUST" == 0 ]]; then select_note="DSA selection by the ops (NC95_DSA_SELECT_RUST=0)"
 elif [[ "$NC95_KV_PAGED" == 0 ]]; then select_note="DSA selection by the ops (NC95_KV_PAGED=0: the Rust kernel needs the paged pool)"
 else select_note="DSA selection in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $compat_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $prefill_note; $compat_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

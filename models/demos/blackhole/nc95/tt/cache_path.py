@@ -376,10 +376,11 @@ class CachePath:
             self.manager.mask_arrays = "mask" in parts
 
     # ------------------------------------------------------------------------------------------- S5 streaming
-    def stream_begin(self) -> None:
-        """A prefill pass (> 16 rows) starts: the first two streamed layers' uploads go in now."""
+    def stream_begin(self, users: int = 1) -> None:
+        """A prefill pass (> 16 rows) starts: the first two streamed layers' uploads go in now. users (SP1): the
+        prompts whose passes run in lockstep on these uploads."""
         if self.streamer is not None:
-            self.streamer.begin()
+            self.streamer.begin(users)
 
     def stream_weights(self, moe):
         """The streamed layer's full (w1, w2) for its grouped experts (queue 0 waits for its upload)."""

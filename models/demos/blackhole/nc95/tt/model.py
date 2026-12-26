@@ -22,6 +22,7 @@ from models.demos.blackhole.nc95 import config as C
 from models.demos.blackhole.nc95.reference.checkpoint import Checkpoint
 from models.demos.blackhole.nc95.tt import dsmm
 from models.demos.blackhole.nc95.tt import expert_cache
+from models.demos.blackhole.nc95.tt import prefill_join as PJ
 from models.demos.blackhole.nc95.tt import residency as RS
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import weights as Wt
@@ -177,6 +178,11 @@ MTP_AR_FOLD = os.environ.get("NC95_MTP_AR_FOLD", "1") != "0"
 # lanes position (tt/lanes.LanePos) and run every row-wise op on all B x rows rows, the mixers per lane.
 LANES = int(os.environ.get("NC95_LANES", "1"))
 LANE_MAX_CTX = 131072
+
+
+# SP1: short prompts of one vLLM step run their prefill in lockstep (NC95Device.prefill_group). 0 (default): never, and
+# nothing is allocated for it.
+JOIN = PJ.switch("NC95_PREFILL_JOIN")
 
 
 def lane_layer(st, bi):
@@ -581,6 +587,9 @@ class NC95Device:
         if RS.RESIDENT:  # N52: the prefill's last target hidden lives in one buffer per state (allocated before captures)
             st["h_last_buf"] = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, self.d.dim]), ttnn.bfloat16,
                                                               ttnn.TILE_LAYOUT, self.mesh, DRAM)
+            if JOIN and self.lanes > 1:  # SP1: a group member's drafter hidden waits here for its decoder's start()
+                st["g_last_buf"] = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, self.d.dim]), ttnn.bfloat16,
+                                                                  ttnn.TILE_LAYOUT, self.mesh, DRAM)
         return st
 
     def reset_state(self, st):
@@ -756,25 +765,38 @@ class NC95Device:
     def cache_rows(self) -> int:
         return (self.max_ctx + 31) // 32 * 32
 
-    def row_mask(self, F: int, n: int, front: int = 0):
+    def row_mask(self, F: int, n: int, front: int = 0, slot: int = 0):
         """[1, 1, F, 1] bf16 device row mask (1 on rows front..n-1), one persistent buffer per form (values written per
-        pass: no program); None when every row is real (n == F, front 0)."""
+        pass: no program); None when every row is real (n == F, front 0). slot (SP1): passes of one form that run in
+        lockstep hold different values, so each has its own buffer (0: the one every single pass uses)."""
         if n == F and not front:
             return None
         masks = self.__dict__.setdefault("_rowmask", {})
-        if F not in masks:
-            masks[F] = ttnn.from_torch(torch.zeros(1, 1, F, 1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+        key = (F, slot) if slot else F
+        if key not in masks:
+            masks[key] = ttnn.from_torch(torch.zeros(1, 1, F, 1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                        device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
                                        memory_config=DRAM)
         r = torch.arange(F)
         v = ((r >= front) & (r < n)).to(torch.float32).view(1, 1, F, 1)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(v, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                                                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)), masks[F])
-        return masks[F]
+                                                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)), masks[key])
+        return masks[key]
 
-    def pass_pos(self, a: int, n: int, F: int, seg: int, front: int = 0) -> PrefillPos:
+    def pass_pos(self, a: int, n: int, F: int, seg: int, front: int = 0, slot: int = 0) -> PrefillPos:
         """n: the pass's real end row (front rows included)"""
-        return PrefillPos(a, n, dsa_gran(seg), self.row_mask(F, n, front), front)
+        return PrefillPos(a, n, dsa_gran(seg), self.row_mask(F, n, front, slot), front)
+
+    def join_masks(self, forms, seg: int) -> int:
+        """SP1: the row masks of a group's equal forms beyond the first, allocated at the open (a group's rows are at
+        most `seg`). Returns how many."""
+        n = 0
+        for F in forms:
+            for slot in range(1, self.lanes):
+                if F * (slot + 1) <= seg:
+                    self.row_mask(F, 0, slot=slot)
+                    n += 1
+        return n
 
     def _prefill_fixed(self, tokens, st, seg, mtp, params, hook=None, passes=None):
         """prefill() on the fixed row forms: passes from plan_prefill; pad rows carry PAD_TOKEN (target)
@@ -798,16 +820,7 @@ class NC95Device:
             st["pos"] = b
             self.masks.clear()
             if b == P:
-                hl = row_pick.run(h, f + n - 1)
-                if params is None or params.greedy:
-                    t0 = int(self.pick_top1(R.card_tensors(self.head_top1(hl, self.vocab_ar))[0])[0])
-                else:  # N23: the first token sampled under `params` (keyed by P; pad rows never reach a draw)
-                    t0 = self.sample_first(hl, params, P)
-                if "h_last_buf" in st:  # N52 residency: an exact copy into the state's buffer, the pick freed
-                    ttnn.copy(hl, st["h_last_buf"])
-                    ttnn.deallocate(hl)
-                    hl = st["h_last_buf"]
-                st["h_last"] = hl  # N34: the target hidden of row P-1 (a prompt-end point's drafter-row input)
+                t0 = self._first_token(h, f + n - 1, st, params, P)
             if mtp:
                 nxt = tokens[s0 + 1 : b + 1] if b < P else tokens[s0 + 1 : P] + [t0]
                 g = self.mtp_x(self.embed(pad_f + nxt + pad_t), h, st, pos, own_e=True)
@@ -819,6 +832,141 @@ class NC95Device:
             if hook is not None and b < P:
                 hook(st, b)
         return t0, g_last
+
+    def _first_token(self, h, row: int, st, params, P: int) -> int:
+        """the prompt's first token from row `row` of its last pass's hidden; that hidden stays as st["h_last"]"""
+        from models.demos.blackhole.nc95.tt.fused import row_pick
+
+        hl = row_pick.run(h, row)
+        if params is None or params.greedy:
+            t0 = int(self.pick_top1(R.card_tensors(self.head_top1(hl, self.vocab_ar))[0])[0])
+        else:  # N23: the first token sampled under `params` (keyed by P; pad rows never reach a draw)
+            t0 = self.sample_first(hl, params, P)
+        if "h_last_buf" in st:  # N52 residency: an exact copy into the state's buffer, the pick freed
+            ttnn.copy(hl, st["h_last_buf"])
+            ttnn.deallocate(hl)
+            hl = st["h_last_buf"]
+        st["h_last"] = hl  # N34: the target hidden of row P-1 (a prompt-end point's drafter-row input)
+        return t0
+
+    # ------------------------------------------------------------------------------------------------ SP1 lockstep
+    def can_join(self) -> bool:
+        """prompts may run in lockstep on this model as opened: the switch, resident traces (the per-state buffers),
+        streamed experts (else there is no upload to share) and the fused prefill of the whole model"""
+        return bool(JOIN and self.lanes > 1 and RS.active(self) and getattr(self, "cache_path", None) is not None
+                    and self.cache_path.streamer is not None and RESID_FUSED and RESID_PREFILL
+                    and len(self.layers) == len(self.d.blocks))
+
+    def group_fits(self, rows: int, seg: int) -> bool:
+        """`rows` (the forms of a round, summed) need no more memory than one served pass, with the embedding table
+        where it is"""
+        return rows <= seg and not self._prefill_evicts(rows, seg, rows)
+
+    def prefill_group(self, jobs, seg: int, mtp: bool):
+        """SP1: prefill several prompts in lockstep: every prompt runs block n before any runs block n + 1, so a streamed
+        layer is uploaded once for all of them. Each prompt keeps its own passes (plan_continue), row forms, programs
+        and state: the bits are those of `prefill` one after another. jobs: dicts with `tokens`, `st`, `params` and
+        `hook` (as prefill's). Round r runs pass r of every prompt that has one; the grid hook of a pass runs after its
+        round's blocks. Returns, per job, (first token, its place in the order the first tokens were taken). The drafter
+        output of each last row is in st["g_last_buf"]: a loose tensor would lie in memory that a decoder's start()
+        may overwrite (it replays a trace), so the starts come after all prompts, from the buffers (take_g_last)."""
+        plans = []
+        for j in jobs:
+            P, st = len(j["tokens"]), j["st"]
+            assert 0 <= st["pos"] < P and "h_last_buf" in st and "g_last_buf" in st, (st["pos"], P)
+            plans.append(chunk_passes(P, st["pos"], seg, self.cache_rows()))
+        rows = PJ.round_rows([[p[3] for p in plan] for plan in plans])
+        assert self.can_join() and self.group_fits(rows, seg), ("the group may not run in lockstep", rows, seg)
+        self.release_traces()
+        self.cache_path.note_prompt()
+        for j in jobs:
+            j["st"].pop("h_last", None)  # (always the state's h_last_buf here)
+        out: list = [None] * len(jobs)
+        taken = 0
+        for r in range(max(len(plan) for plan in plans)):
+            members = [(i, plan[r]) for i, plan in enumerate(plans) if r < len(plan)]
+            for i, t0 in self._group_round(jobs, members, seg, mtp):
+                out[i] = (t0, taken)
+                taken += 1
+        return out
+
+    def _group_round(self, jobs, members, seg, mtp):
+        """one pass of each member (job index, (a, front, n, F)) in lockstep; [(job index, first token)] of the
+        prompts that ended"""
+        from models.demos.blackhole.nc95.tt.fused import row_pick
+
+        if self.paged_shared_blocks:
+            for i, (a, _, _, F) in members:  # every member's blocks before any pass is under way
+                self.kv_grow(jobs[i]["st"], a + F)
+        run, used = [], {}
+        for i, (a, f, n, F) in members:
+            pos = self.pass_pos(a, f + n, F, seg, f, slot=used.get(F, 0))
+            used[F] = used.get(F, 0) + 1
+            run.append({"i": i, "a": a, "f": f, "n": n, "F": F, "pos": pos})
+        order = sorted(self.layers)
+        try:
+            for k, u in enumerate(run):
+                s0 = u["a"] + u["f"]
+                pad = [PAD_TOKEN] * u["f"], [PAD_TOKEN] * (u["F"] - u["f"] - u["n"])
+                x = self.embed(pad[0] + jobs[u["i"]]["tokens"][s0 : s0 + u["n"]] + pad[1])
+                u["S"] = ttnn.multiply(x, self.ones3)
+                if k == 0:
+                    self.cache_path.stream_begin(users=len(run))
+                if PREFILL_FREE:
+                    ttnn.deallocate(x)
+                del x
+            for u in run:
+                _, outs = resid.run(u["S"], reads=self._reads_of(order[0]), shards=None)
+                u["outs"] = self._ds_att(outs)
+                del outs
+            for q, bi in enumerate(order):
+                nxt = order[q + 1] if q + 1 < len(order) else None
+                for u in run:
+                    u["S"], u["outs"] = self._fused_block(bi, u["S"], u["outs"], jobs[u["i"]]["st"], u["pos"], nxt, None,
+                                                          PREFILL_FREE, None)
+        finally:
+            self.ops.ds_drop()
+        self.masks.clear()
+        ended = []
+        for u in run:
+            u.pop("S")
+        for u in run:
+            h = u.pop("outs")[0]
+            j = jobs[u["i"]]
+            tokens, st, P = j["tokens"], j["st"], len(j["tokens"])
+            f, n, s0 = u["f"], u["n"], u["a"] + u["f"]
+            b = s0 + n
+            st["pos"] = b
+            t0 = None
+            if b == P:
+                t0 = self._first_token(h, f + n - 1, st, j["params"], P)
+                ended.append((u["i"], t0))
+            if mtp:
+                nxt = tokens[s0 + 1 : b + 1] if b < P else tokens[s0 + 1 : P] + [t0]
+                e = self.embed([PAD_TOKEN] * f + nxt + [PAD_TOKEN] * (u["F"] - f - n))
+                g = self.mtp_x(e, h, st, u["pos"], own_e=True)
+                self.masks.clear()
+                if b == P:
+                    self.keep_g_last(st, row_pick.run(g, f + n - 1))
+                ttnn.deallocate(g)
+            ttnn.deallocate(h)
+        for u in run:
+            j, b = jobs[u["i"]], u["a"] + u["f"] + u["n"]
+            if j["hook"] is not None and b < len(j["tokens"]):
+                j["hook"](j["st"], b)
+        return ended
+
+    def keep_g_last(self, st, g_last) -> None:
+        """SP1: a prompt's drafter output of its last row into its state's buffer; the loose tensor is freed"""
+        ttnn.copy(g_last, st["g_last_buf"])
+        ttnn.deallocate(g_last)
+
+    def take_g_last(self, st):
+        """SP1: that output as a tensor of its own, for the decoder's start(), which frees what it is given"""
+        t = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, self.d.dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
+                                           DRAM)
+        ttnn.copy(st["g_last_buf"], t)
+        return t
 
     def mtp_row(self, st, j: int, token: int, hidden, seg: int | None = None):
         """N34: rewrite the drafter KV row j = (token j+1 = `token`, target hidden j = `hidden`, bf16 [1, 1, 1, D]

@@ -50,6 +50,14 @@ def test_step_forms():
     assert all(rust.unsupported_step(**dict(form, **x)) for x in (dict(rows=0), dict(rows=17), dict(n=48), dict(reads=0), dict(parts=3), dict(y_parts=4), dict(fp32=False)))
 
 
+def test_a_step_needs_a_toolchain_with_segments(tmp_path, monkeypatch):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "tt-rust-kernel").touch()
+    monkeypatch.setenv("TT_METAL_RUST_TOOLCHAIN", str(tmp_path))
+    with pytest.raises(RuntimeError, match="r.segments"):
+        rust.helper("step")
+
+
 def test_prompt_forms():
     form = dict(rows=8192, padded=8192, tiles=96, parts=2, fp32=True, tile_layout=True)
     assert not any(rust.unsupported_rows(**dict(form, **x)) for x in (dict(), dict(parts=1), dict(parts=0), dict(parts=0, fp32=False), dict(rows=8161)))

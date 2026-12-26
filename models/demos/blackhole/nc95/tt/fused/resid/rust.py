@@ -45,6 +45,10 @@ def helper(name: str):
     if not root or not os.path.isfile(os.path.join(root, "bin", "tt-rust-kernel")):
         raise RuntimeError(f"{SWITCHES[name]}=1 needs TT_METAL_RUST_TOOLCHAIN to be tt-metal's toolchain for Rust kernels "
                            f"(a folder with bin/tt-rust-kernel), it is {root!r}")
+    if name == "step":  # y in row-major parts is read with it
+        library = os.path.join(root, "rust", "safe", "data_movement.rs")
+        if not (os.path.isfile(library) and "pub fn segments<" in open(library).read()):
+            raise RuntimeError(f"{SWITCHES[name]}=1 needs a toolchain with r.segments, {root} has none")
     try:
         import ttnn_rust
     except ImportError as e:

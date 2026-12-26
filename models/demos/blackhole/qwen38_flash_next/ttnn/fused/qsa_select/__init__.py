@@ -168,4 +168,6 @@ def select_one(gathered, position, page_table, plan: SelectPlan):
     _expect(position, (1, 1, 1, 1), ttnn.uint32, "the position")
     page_table_entries(page_table)  # validates the table
     out = fp.allocate((1, 1, plan.rows, SLOTS), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, gathered.device())
-    return fp.run_program([gathered, position, page_table, out], select_one_program(gathered, position, page_table, out, plan))
+    return fp.run_program(
+        [gathered, position, page_table, out], select_one_program(gathered, position, page_table, out, plan)
+    )

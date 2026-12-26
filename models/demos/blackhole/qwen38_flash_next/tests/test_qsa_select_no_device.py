@@ -7,7 +7,9 @@ its cores, tree, buffers and arguments, and what is in its program-cache key.
 QWEN38_TP=1 / 2 / 4 [QWEN38_MODEL=qwen4-35b-a3b] pytest .../tests/test_qsa_select_no_device.py"""
 
 import re
+from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -165,6 +167,69 @@ def test_calls_that_keep_the_three_programs(layer, monkeypatch, why):
     elif why == "top-k switch":
         monkeypatch.setattr(qsa, "TOPK_MULTICORE_ROLES", {"decode": True, "verify": False, "draft": True})
     assert made._select_one_plan(state, verify, mask) is None
+
+
+@served_only
+def test_each_lane_has_its_own_position_and_table(layer, monkeypatch):
+    """forward_verify_shared itself, with everything around the selection stubbed: lane u's program gets lane u's
+    position, scores and, inside lane u's context, lane u's page table (of which it reads row 0)."""
+
+    made, _state, _ask = layer
+    seen, current = [], []
+
+    @contextmanager
+    def lane_context(u):  # as mtp_batch's paged_view: the lane's table is the state's only in here
+        lanes[u][0].paged.page_table.tensor = SimpleNamespace(shape=(1, 1, 32, 128), lane=u)
+        current.append(u)
+        yield
+        current.pop()
+        lanes[u][0].paged.page_table.tensor = None
+
+    def lane(u):
+        state = SimpleNamespace(
+            paged=SimpleNamespace(page_table=SimpleNamespace(tensor=None), paging=SimpleNamespace(page_size=2048)),
+            compressed_index_cache=SimpleNamespace(
+                device=lambda: SimpleNamespace(compute_with_storage_grid_size=lambda: GRID)
+            ),
+            packed_kv_cache="kv",
+        )
+        chunk = SimpleNamespace(topk_valid_length=f"bound {u}", indexer_neg_mask="mask")
+        mask = SimpleNamespace(shape=(1, 1, 5, CONTEXT // 4))
+        verify = SimpleNamespace(rows=5, position=f"position {u}", chunk=chunk, live_neg_mask=mask, paged=True)
+        constants = SimpleNamespace(allocated_compressed_blocks=CONTEXT // 4, rows=32)
+        return state, MagicMock(), MagicMock(), verify, constants
+
+    lanes = [lane(0), lane(1)]
+    stub = MagicMock()
+    stub.weights.source_kind, stub.weights.merged_only = "backbone", True
+    stub._sdpa_role.return_value = "verify"
+    stub._main_tail_rows_step.return_value = (MagicMock(), MagicMock(), MagicMock())
+    stub.allocated_compressed_blocks = CONTEXT // 4
+    stub._rows_fused.live_score_width_enabled.return_value = True
+    stub._local_scores_live = lambda query, state, chunk: chunk.topk_valid_length
+    stub._rows_fused.gather_score_pages_live = lambda scores, rows, width, bound, cluster_axis: (scores, bound)
+    for name in ("_topk_row_splits", "_live_score_width", "_select_one_plan", "_sparse_indices_one"):
+        setattr(stub, name, getattr(qsa.Qwen38TTNNQSA, name).__get__(stub))
+    for name in ("_deallocate", "_require_shape", "_retag_tensor"):
+        monkeypatch.setattr(qsa, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(qsa, "_shape", lambda tensor: tuple(tensor.shape))
+    monkeypatch.setattr(qsa, "ttnn", MagicMock())
+    monkeypatch.setattr(
+        qsa_select,
+        "select_one",
+        lambda gathered, position, table, plan: seen.append((current[-1], gathered, position, table.lane, plan.rows))
+        or "tokens",
+    )
+    call = lambda: qsa.Qwen38TTNNQSA.forward_verify_shared(
+        stub, MagicMock(), lanes, extract=MagicMock(), merge=MagicMock(), lane_context=lane_context
+    )
+    call()
+    assert seen == [(u, (f"bound {u}", f"bound {u}"), f"position {u}", u, 5) for u in (0, 1)]
+    assert not stub._score_blocks_chunk.called and not stub._materialize_rows_chunk.called
+    seen.clear()
+    monkeypatch.setenv(qsa_select.ENV, "0")
+    call()
+    assert not seen and stub._score_blocks_chunk.call_count == stub._materialize_rows_chunk.call_count == 2
 
 
 def test_bound_is_the_models():

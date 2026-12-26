@@ -36,6 +36,7 @@ SIMULATOR = bool(os.environ.get("TT_METAL_SIMULATOR"))
 TRACED = {**MESH_PARAMS, "trace_region_size": 4_000_000}
 BF16, U32, I32, RM = ttnn.bfloat16, ttnn.uint32, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT
 KINDS = ("random", "coarse", "zero", "sparse")  # the last three have many equal scores
+NONE = 0xFFFFFFFF
 TOKENS = (4096, 32768) if SIMULATOR else (32768, 262144)
 # the context before the call: ends of blocks, chunks (2048 tokens), score pages (4096), table lines (32768)
 EDGES = (0, 1, 3, 99, 515, 1800, 2042, 2043, 2044, 2045, 2047, 2048, 2101, 4091, 4095, 4096, 8187, 8191, 12289, 21000)
@@ -77,6 +78,11 @@ class Case:
         self.pool = (torch.randperm(4 * blocks // page_size + 40, generator=rng) + 1)[: 4 * blocks // page_size]
         table = torch.zeros(1, 1, 32, entries, dtype=torch.int32)
         table[0, 0, :, : len(self.pool)] = self.pool.to(torch.int32)
+        # pages past the context may not be allocated: whatever is there must not matter
+        used = -(-(position + rows) // page_size)
+        garbage = torch.randint(-(2**31), 2**31 - 1, (entries - used,), generator=rng)
+        garbage[::3] = torch.tensor([0x7FFFFFFF, -1, 0])[torch.arange(len(garbage[::3])) % 3]
+        table[0, 0, 0, used:] = garbage.to(torch.int32)
         table[0, 0, 1:] += 7  # only row 0 counts
         stack = lambda name: torch.cat([row[name] for row in inputs], dim=2)
         self.host = {
@@ -104,9 +110,18 @@ class Case:
 
     def without_sort(self):
         offsets = torch.arange(2048).reshape(1, 1, 1, 2048).expand(1, 1, self.rows, 2048)  # blocks 0 to 511
-        padded = torch.nn.functional.pad(offsets, (0, 32), value=0xFFFFFFFF)
+        padded = torch.nn.functional.pad(offsets, (0, 32), value=NONE)
         logical = (padded & self.host["keep"][0]) | self.host["fill"][0]
         return qsa_paged.translate_ids_host(logical, self.pool, self.page_size)
+
+    def logical(self, rows):
+        """Pool rows back as tokens of the context (none stays)."""
+
+        page_of = torch.full((int(self.pool.max()) + 1,), 1 << 40)
+        page_of[self.pool] = torch.arange(len(self.pool))
+        none = rows == NONE
+        safe = torch.where(none, int(self.pool[0]) * self.page_size, rows)
+        return torch.where(none, rows, page_of[safe // self.page_size] * self.page_size + safe % self.page_size)
 
 
 def plan_of(mesh, case):
@@ -151,12 +166,16 @@ def wanted(case, tensors, plan, constants, owned):
         return uint32_bits(case.without_sort())
     owned.append(three(tensors, plan, constants))
     want = uint32_bits(download_replica(owned[-1]))
-    # not only equal: each row has its own complete blocks once (tokens of a whole block come four at a time)
-    for r, row in enumerate(want[0, 0]):
+    # and the reference is right as far as it can be told: the tail after 512 (or all) whole blocks of the context
+    for r, row in enumerate(case.logical(want)[0, 0]):
         context = case.position + r + 1
-        used = row[row != 0xFFFFFFFF]
-        whole = min(context // 4, qsa.BLOCK_TOPK) * 4
-        assert len(used) == whole + context % 4 and len(used.unique()) == len(used)
+        whole, tail = min(context // 4, qsa.BLOCK_TOPK) * 4, context % 4
+        blocks, end = row[:whole].reshape(-1, 4), context - tail
+        assert (blocks == blocks[:, :1] + torch.arange(4)).all() and len(blocks[:, 0].unique()) == len(blocks)
+        assert whole == 0 or (int(blocks.max()) < end and (blocks[:, 0] % 4 == 0).all())
+        assert (
+            torch.equal(row[whole : whole + tail], torch.arange(end, context)) and (row[whole + tail :] == NONE).all()
+        )
     return want
 
 
@@ -198,8 +217,10 @@ def test_trace_replays_other_positions_and_tables(mesh_device, rows):
     that each form runs after the other). Every replay changes all of it."""
 
     mesh, rng, owned, trace = mesh_device, torch.Generator().manual_seed(77 + rows), [], None
-    tokens = TOKENS[-1]
+    tokens = TOKENS[-1] if not SIMULATOR else 32768
     steps = [(5, 2043), (2045, 8190), (40001 % (tokens - 9), 3), (tokens - rows, 2101), (4095, tokens // 2 - 3)]
+    if rows == 5:  # one pass after the other over the border of a chunk and page, and of a line of the table
+        steps += [(2036 + 3 * i, 32759 + i) for i in range(1 if SIMULATOR else 9)]
     if not SIMULATOR:
         steps += [(196607, 100003), (100004, 196612), (0, tokens - rows)]
     constants = constants_of(mesh)
@@ -219,7 +240,7 @@ def test_trace_replays_other_positions_and_tables(mesh_device, rows):
                 assert_tensors_equal(uint32_bits(download_replica(got)), want, f"lane {lane} at {case.position}")
 
         outputs = run()
-        owned += [t for pair in outputs for t in pair]
+        owned += [t for pair in outputs for t in pair if t is not None]
         check(outputs, first)
         cached = mesh.num_program_cache_entries()
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -227,12 +248,14 @@ def test_trace_replays_other_positions_and_tables(mesh_device, rows):
             outputs = run()
         finally:
             ttnn.end_trace_capture(mesh, trace, cq_id=0)
-        owned += [t for pair in outputs for t in pair]
+        owned += [t for pair in outputs for t in pair if t is not None]
         for positions in steps:
             cases = make(positions)
             for case, tensors in zip(cases, lanes):
                 case.write(mesh, tensors)
-            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            for _ in range(3):  # at once after each other: every launch must start with its semaphores at 0
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
             check(outputs, cases)
         assert mesh.num_program_cache_entries() == cached, "a replayed step or the second lane made another program"
     finally:

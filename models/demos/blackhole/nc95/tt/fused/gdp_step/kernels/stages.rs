@@ -47,9 +47,9 @@ pub fn gates(c: &mut Trisc, logits: &Front<impl Input>, constants: &Front<impl I
 fn conv<'d, const N: usize>(on: &On<Compute>, unpack: &mut Unpack, sfpu: &mut Sfpu, to: [Slot<'d>; N], x: &mut Consumer<impl Input>, taps: &mut Consumer<impl Input>) -> [Value<'d>; N] {
     let mut mul = unpack.mul_row();
     let sums = to.map(#[inline(always)] |sum| {
-        let (x, taps, mut sum) = (x.wait(on), taps.wait(on), sum.into());
-        for i in 0..4 { sum = mul.tile(sum, &x, i, &taps, i) }
-        sum
+        let (x, taps, mut sum) = (x.wait(on), taps.wait(on), Sum::from(sum));
+        for i in 0..4 { sum = mul.tile(sum, &x, i, &taps, i).into() }
+        sum.value()
     });
     let mut silu = sfpu.silu_rows::<LIVE>();
     sums.map(#[inline(always)] |x| silu.apply(x))
@@ -110,19 +110,18 @@ fn norm_rows<const ROW: u32>(v: &Lanes<1>, scale: f32, eps: f32) { v.store::<0, 
 pub fn unit_norm(c: &mut Trisc, halves: &Front<impl Input>, out: &mut Producer<impl Output>) {
     /// value 0 = (FIRST ? 0 : value 0) + x^2, where x is in value 1 for the first 16 rows, and in value 2 for the others
     #[inline(always)]
-    fn add_square<const FIRST: bool, const ROW: u32>(v: &Lanes<3>) {
+    fn add_square<const FIRST: bool, const ROW: u32>(v: &Lanes<3, impl Marks>) {
         let x = match ROW { 0 => v.load::<vFloat, 1, 0>(), 4 => v.load::<vFloat, 1, 4>(), 8 => v.load::<vFloat, 1, 8>(), 12 => v.load::<vFloat, 1, 12>(),
             16 => v.load::<vFloat, 2, 0>(), 20 => v.load::<vFloat, 2, 4>(), 24 => v.load::<vFloat, 2, 8>(), _ => v.load::<vFloat, 2, 12>() };
         v.store::<0, ROW>(if FIRST { mul(x, x) } else { mad(x, x, v.load::<vFloat, 0, ROW>()) });
     }
     let block = out.reserve(c);
     c.dst.fill(c.pack.to(block), |[sum, a, b], _| {
-        // Not loaded before it is stored: FIRST.
-        let (mut sum, mut a, mut b) = (sum.into(), Spent::from(a), Spent::from(b));
-        for i in 0..4 {
-            let (x, y) = { let mut copy = c.unpack.copy(); (copy.tile(a, halves, i), copy.tile(b, halves, 4 + i)) };
-            let [s, x, y] = if i == 0 { c.sfpu.columns(ALL, [sum, x, y], |v| { zero_dead(v); stacked!(add_square [true] (v)) }) } else { c.sfpu.columns(ALL, [sum, x, y], |v| stacked!(add_square [false] (v))) };
-            (sum, a, b) = (s, x.spent(), y.spent());
+        let (x, y) = { let mut copy = c.unpack.copy(); (copy.tile(a, halves, 0), copy.tile(b, halves, 4)) };
+        let (mut sum, mut x, mut y) = c.sfpu.columns(ALL, (sum, x, y), |v| { zero_dead(v); stacked!(add_square [true] (v)) });
+        for i in 1..4 {
+            (x, y) = { let mut copy = c.unpack.copy(); (copy.tile(x.spent(), halves, i), copy.tile(y.spent(), halves, 4 + i)) };
+            [sum, x, y] = c.sfpu.columns(ALL, [sum, x, y], |v| stacked!(add_square [false] (v)));
         }
         let sum = c.sfpu.sum_row().apply(sum);
         let [sum] = c.sfpu.columns(Set::from_bits(1), [sum], |v| stacked!(norm_rows [] (v, 1.0, EPS_UNIT)));
@@ -131,7 +130,7 @@ pub fn unit_norm(c: &mut Trisc, halves: &Front<impl Input>, out: &mut Producer<i
 }
 /// 0 in the groups of rows of value 0 that `stacked!` leaves out
 #[inline(always)]
-fn zero_dead<const N: usize>(v: &Lanes<N>) {
+fn zero_dead<const N: usize>(v: &Lanes<N, impl Marks>) {
     if ROWS <= 4 { let zero = splat(0.0); v.store::<0, 4>(zero); v.store::<0, 12>(zero); v.store::<0, 20>(zero); v.store::<0, 28>(zero) }
 }
 /// The stacked rows of q and k with length 1, as pairs hi, lo of 4 tiles: `halves * norm`
@@ -163,10 +162,10 @@ pub fn transpose(c: &mut Trisc, x: &Front<impl Input>, out: &mut Producer<impl O
 }
 /// `sum + a * b` for a row of N pairs and a column of N pairs of tiles: hi hi, then lo hi and hi lo
 #[inline(always)]
-fn dot<'d, A: Input, B: Input, S: Amount<A>, T: Amount<B>, const N: u32>(m: &mut MatMul<'_, A, B>, sum: impl Into<Value<'d>>, a: &Front<A, S>, first: u32, b: &Front<B, T>) -> Value<'d> {
+fn dot<'d, A: Input, B: Input, S: Amount<A>, T: Amount<B>, const N: u32>(m: &mut MatMul<'_, A, B>, sum: impl Into<Sum<'d>>, a: &Front<A, S>, first: u32, b: &Front<B, T>) -> Value<'d> {
     let mut sum = sum.into();
-    for (x, y) in [(0, 0), (1, 0), (0, 1)] { for i in 0..N { sum = m.tile(sum, a, 2 * (first + i) + x, b, 2 * i + y) } }
-    sum
+    for (x, y) in [(0, 0), (1, 0), (0, 1)] { for i in 0..N { sum = m.tile(sum, a, 2 * (first + i) + x, b, 2 * i + y).into() } }
+    sum.value()
 }
 /// The products of all stacked rows with each other
 pub fn products(c: &mut Trisc, rows: &Front<impl Input>, columns: &Front<impl Input>, out: &mut Producer<impl Output>) {
@@ -194,7 +193,7 @@ pub fn split_state(c: &mut Trisc, state: &Front<impl Input>, decay: f32, out: &m
         let block = out.reserve(c);
         c.dst.fill(c.pack.to(block), |[x, y], _| {
             let x = c.unpack.copy().tile(x, state, i);
-            let [hi, lo] = c.sfpu.columns(ALL, [x, Spent::from(y).scratch()], |v| {
+            let (hi, lo) = c.sfpu.columns(ALL, (x, y), |v| {
                 macro_rules! rows { ($($r:literal)*) => { $({ let (hi, lo) = split(mul(v.load::<vFloat, 0, $r>(), decay)); v.store::<0, $r>(hi); v.store::<1, $r>(lo); })* } }
                 rows!(0 4 8 12 16 20 24 28);
             });
@@ -211,7 +210,7 @@ pub fn solve<const FIRST: bool>(
 ) {
     /// Q: 0 for rows 0 to 3 of the groups, 4 for 4 to 7. K0 to K2: Q + 8, 16 and 24
     #[inline(always)]
-    fn columns<const FIRST: bool, const Q: u32, const K0: u32, const K1: u32, const K2: u32>(v: &Lanes<3>, a: &Row) {
+    fn columns<const FIRST: bool, const Q: u32, const K0: u32, const K1: u32, const K2: u32>(v: &Lanes<3, impl Marks>, a: &Row) {
         let d0 = mul(sub(v.load::<vFloat, 1, K0>(), v.load::<vFloat, 0, K0>()), a.beta[0]);
         let d1 = mul(nmad(d0, a.k1_k0, sub(v.load::<vFloat, 1, K1>(), v.load::<vFloat, 0, K1>())), a.beta[1]);
         // TT_METAL_RUST_FLAGS=--wrong leaves out a product, for the check.
@@ -226,7 +225,7 @@ pub fn solve<const FIRST: bool>(
     }
     /// 0 in the other groups of rows: Q to K2 are those that `columns` doesn't have.
     #[inline(always)]
-    fn others<const FIRST: bool, const Q: u32, const K0: u32, const K1: u32, const K2: u32>(v: &Lanes<3>) {
+    fn others<const FIRST: bool, const Q: u32, const K0: u32, const K1: u32, const K2: u32>(v: &Lanes<3, impl Marks>) {
         let zero = splat(0.0);
         v.store::<0, 0>(zero); v.store::<0, 4>(zero); v.store::<1, 0>(zero); v.store::<1, 4>(zero);
         v.store::<0, K0>(zero); v.store::<0, K1>(zero); v.store::<0, K2>(zero); v.store::<1, K0>(zero); v.store::<1, K1>(zero); v.store::<1, K2>(zero);
@@ -239,8 +238,14 @@ pub fn solve<const FIRST: bool>(
         let mut copy = c.unpack.copy();
         let v = copy.tile(v, values, 0);
         drop(copy);
-        let o = match &before { Some(before) => c.unpack.copy().tile(o, before, 0), None => Spent::from(o).scratch() };
-        c.sfpu.columns(ALL, [r, v, o], |v| if ROWS > 4 && a.t >= 4 { columns::<FIRST, 4, 12, 20, 28>(v, a); others::<FIRST, 0, 8, 16, 24>(v) } else { columns::<FIRST, 0, 8, 16, 24>(v, a); others::<FIRST, 4, 12, 20, 28>(v) }).into()
+        #[inline(always)]
+        fn change<const FIRST: bool>(v: &Lanes<3, impl Marks>, a: &Row) {
+            if ROWS > 4 && a.t >= 4 { columns::<FIRST, 4, 12, 20, 28>(v, a); others::<FIRST, 0, 8, 16, 24>(v) } else { columns::<FIRST, 0, 8, 16, 24>(v, a); others::<FIRST, 4, 12, 20, 28>(v) }
+        }
+        match &before {
+            Some(before) => { let o = c.unpack.copy().tile(o, before, 0); c.sfpu.columns(ALL, [r, v, o], |v| change::<false>(v, a)).into() }
+            None => c.sfpu.columns(ALL, (r, v, o), |v| change::<true>(v, a)).into(),
+        }
     }, |[hi, lo, sum]| (c.pack.tiles([hi, lo], delta), c.pack.tile(sum, o)));
     delta.push();
     o.push();
@@ -253,7 +258,7 @@ pub fn update<S: Input, const LAST: bool>(
     c: &mut Trisc, state: &Front<S>, decay: f32, columns: &Front<impl Input>, delta: &Front<impl Input>, new: &mut Producer<impl Output>, next_decay: f32, next: &mut Producer<impl Output>,
 ) {
     #[inline(always)]
-    fn rows<const LAST: bool, const ROW: u32>(v: &Lanes<3>, decay: f32, next_decay: f32) {
+    fn rows<const LAST: bool, const ROW: u32>(v: &Lanes<3, impl Marks>, decay: f32, next_decay: f32) {
         let new = mad(v.load::<vFloat, 1, ROW>(), decay, v.load::<vFloat, 0, ROW>());
         v.store::<0, ROW>(new);
         if !LAST { let (hi, lo) = split(mul(new, next_decay)); v.store::<1, ROW>(hi); v.store::<2, ROW>(lo) }
@@ -264,7 +269,7 @@ pub fn update<S: Input, const LAST: bool>(
         let (new, pair) = c.dst.section(|[sum, x, y]| {
             let sum = dot::<_, _, _, _, 1>(&mut c.unpack.matmul(), sum, columns, i, delta);
             let x = c.unpack.copy().tile(x, state, i);
-            c.sfpu.columns(ALL, [sum, x, Spent::from(y).scratch()], |v| {
+            c.sfpu.columns(ALL, (sum, x, y), |v| {
                 macro_rules! all { ($($r:literal)*) => { $(rows::<LAST, $r>(v, decay, next_decay);)* } }
                 all!(0 4 8 12 16 20 24 28);
             }).into()

@@ -59,7 +59,12 @@
 #   step's kernel in safe Rust (tt/fused/gdp_step/rust.py): about 2 ms per decode step faster, as accurate against
 #   float64, not bit-identical. tt-metal compiles it with its Rust toolchain, TT_METAL_RUST_TOOLCHAIN* (default: the
 #   fixed copy below, one folder per commit of the library that nobody changes afterwards), whose python/ goes last on
-#   PYTHONPATH. A toolchain that isn't there stops the launch here (exit 2), not the open. 0 touches neither variable.
+#   PYTHONPATH. A toolchain that isn't there stops the launch here (exit 2), not the open. With 0 here and in
+#   NC95_ROUTE_RUST neither variable is touched.
+#
+# NC95_ROUTE_RUST* (1: default; 0: the C++ kernels, the way back) runs the router tail's kernels (the ten best experts
+#   of each row and their weights) in safe Rust, with the same toolchain (tt/fused/moe_route/rust.py): 0.4 ms per decode
+#   step faster at 1 stream, 1.2 to 1.4 at 4. The same experts, the weights not bit-identical, closer to float64.
 #
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
@@ -126,25 +131,25 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
     exit 2
 fi
 
-# The GDP step in Rust and its toolchain (see NC95_GDP_STEP_RUST above)
-export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}"
-case "$NC95_GDP_STEP_RUST" in
-    0) gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)" ;;
-    1)
-        export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-105f273}"
-        if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
-            echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
-                "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0 for the C++ kernels" >&2
-            exit 2
-        fi
-        export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
-        gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"
-        ;;
-    *)
-        echo "nc95_vllm_serve.sh: NC95_GDP_STEP_RUST must be 0 or 1, got '$NC95_GDP_STEP_RUST'" >&2
+# The GDP step and the router tail in Rust and their toolchain (see NC95_GDP_STEP_RUST and NC95_ROUTE_RUST above)
+export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}" NC95_ROUTE_RUST="${NC95_ROUTE_RUST:-1}"
+for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST; do
+    if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
+        echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
         exit 2
-        ;;
-esac
+    fi
+done
+if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 ]]; then
+    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-105f273}"
+    if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
+        echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
+            "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0 and NC95_ROUTE_RUST=0 for the C++ kernels" >&2
+        exit 2
+    fi
+    export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
+fi
+if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)"; fi
+if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
 
 # The target set-up is the default (N38; the user made it the server's default 2026-12-25): the shared paged KV pool
 # on (NC95_KV_PAGED* 1) with NC95_KV_POOL_TOKENS* 524288 rows, --max-num-seqs 4 (packed lanes on that pool; 1 with
@@ -361,7 +366,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
 # (the 1-2 stream text as before S3b: a launch without the pool stays byte-identical)
 if ((max_num_seqs > 2)); then v1_note="max_num_seqs 2-4 slow the other requests' steps too"
 else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $compat_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $compat_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

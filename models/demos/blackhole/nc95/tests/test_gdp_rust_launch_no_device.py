@@ -18,7 +18,7 @@ import pytest
 SERVE = Path(__file__).resolve().parents[1] / "tools" / "nc95_vllm_serve.sh"
 CHECKPOINT = os.environ.get("NC95_CHECKPOINT", "/data/models/NemoChonk-Nano-95B-A7B-Preview")
 VENV = os.environ.get("NC95_VLLM_VENV", "/data/venvs/vllm-q38fn")
-OWNED = ("NC95_GDP_STEP_RUST", "NC95_ROUTE_RUST", "NC95_DSA_SELECT_RUST", "TT_METAL_RUST_TOOLCHAIN")
+OWNED = ("NC95_GDP_STEP_RUST", "NC95_ROUTE_RUST", "NC95_DSA_SELECT_RUST", "NC95_XIDX_RUST", "TT_METAL_RUST_TOOLCHAIN")
 
 
 def _launch(**extra):

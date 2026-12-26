@@ -60,7 +60,7 @@
 #   float64, not bit-identical. tt-metal compiles it with its Rust toolchain, TT_METAL_RUST_TOOLCHAIN* (default: the
 #   fixed copy below, one folder per commit of the library that nobody changes afterwards), whose python/ goes last on
 #   PYTHONPATH. A toolchain that isn't there stops the launch here (exit 2), not the open. With 0 here, in
-#   NC95_ROUTE_RUST and in NC95_DSA_SELECT_RUST neither variable is touched.
+#   NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST and NC95_XIDX_RUST neither variable is touched.
 #
 # NC95_ROUTE_RUST* (1: default; 0: the C++ kernels, the way back) runs the router tail's kernels (the ten best experts
 #   of each row and their weights) in safe Rust, with the same toolchain (tt/fused/moe_route/rust.py): 0.4 ms per decode
@@ -71,6 +71,9 @@
 #   about 1.1 ms per decode step faster at 4 streams, 0.7 at 3, 0.3 at 2, nothing measurable at 1. Rows of equal score are
 #   ordered by their place, which the ops don't do, so replies aren't token for token those of the ops; as close to the
 #   reference. Without the paged KV pool (NC95_KV_PAGED=0) the ops run whatever it says.
+#
+# NC95_XIDX_RUST* (0: default, the C++ kernels; 1) runs the kernels of the MoE layers' experts in safe Rust, with the same
+#   toolchain, 87c4877 or later (tt/fused/experts_idx/rust.py). Bit for bit the same results.
 #
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
@@ -137,27 +140,28 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
     exit 2
 fi
 
-# The GDP step, the router tail and the DSA's selection in Rust and their toolchain (see NC95_GDP_STEP_RUST,
-# NC95_ROUTE_RUST and NC95_DSA_SELECT_RUST above)
+# The GDP step, the router tail, the DSA's selection and the experts in Rust and their toolchain (see NC95_GDP_STEP_RUST,
+# NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST and NC95_XIDX_RUST above)
 export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}" NC95_ROUTE_RUST="${NC95_ROUTE_RUST:-1}"
-export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}"
-for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST; do
+export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}" NC95_XIDX_RUST="${NC95_XIDX_RUST:-0}"
+for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RUST; do
     if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
         echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
         exit 2
     fi
 done
-if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 ]]; then
+if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ]]; then
     export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-87c4877}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
-            "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0 and NC95_DSA_SELECT_RUST=0 for the C++ kernels" >&2
+            "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0 and NC95_XIDX_RUST=0 for the C++ kernels" >&2
         exit 2
     fi
     export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
 fi
 if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)"; fi
 if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
+if [[ "$NC95_XIDX_RUST" == 1 ]]; then xidx_note="experts in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else xidx_note="experts in C++ (NC95_XIDX_RUST=0)"; fi
 
 # The target set-up is the default (N38; the user made it the server's default 2026-12-25): the shared paged KV pool
 # on (NC95_KV_PAGED* 1) with NC95_KV_POOL_TOKENS* 524288 rows, --max-num-seqs 4 (packed lanes on that pool; 1 with
@@ -377,7 +381,7 @@ else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
 if [[ "$NC95_DSA_SELECT_RUST" == 0 ]]; then select_note="DSA selection by the ops (NC95_DSA_SELECT_RUST=0)"
 elif [[ "$NC95_KV_PAGED" == 0 ]]; then select_note="DSA selection by the ops (NC95_KV_PAGED=0: the Rust kernel needs the paged pool)"
 else select_note="DSA selection in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $compat_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $xidx_note; $compat_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

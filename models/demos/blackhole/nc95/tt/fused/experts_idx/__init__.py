@@ -35,12 +35,27 @@ NA_COLS = int(os.environ.get("NC95_XIDX_NA", "2"))  # hidden columns per A core
 # N54 S3b: 12 rows = 4 spec lanes x R 3 verify rows in one program (was 8; the kernels take T <= 16 and S <= 128
 # slots, ids <= 512 B; every CB size and compile arg derives from T, so T <= 8 programs are unchanged)
 MAX_ROWS = 12
+# Which physical core plays which part: part i of the 96 (A core i, output column i % 24 of k quarter i / 24) on worker
+# CORE_ORDER[i], row by row, 11 a row. The same 96 cores as without it. Row by row, part i's weight reads of all cores meet on
+# a few NoC 0 links; this order loads the busiest link least (w1 3.52 against 3.84 us per expert, w2 2.56 against 4.05), and the
+# h exchange's (NoC 1) not more than before. Searched with tools/xfwd_links.py (q38fn/nc95-prof) for the p150's DRAM places and Tensix
+# columns 7 and 10 fused off, which both cards have. Any order gives the same bits. Default 1 since 12-26, together with W2_SLOTS 2 and
+# RECTS: 1.46 / 0.18 ms per step shorter at 4 streams / 1 stream, the same tokens, hits and misses. With W2_SLOTS 6 the order alone is
+# 1.17 shorter at 4 streams and 0.14 longer at 1: change the two together. The way back to the form before, all three by the environment:
+# NC95_XIDX_ORDER=0 NC95_XIDX_W2_SLOTS=6 NC95_XIDX_RECTS=0.
+ORDER = int(os.environ.get("NC95_XIDX_ORDER", "1"))
+CORE_ORDER = (1, 65, 93, 30, 48, 51, 22, 39, 3, 9, 15, 76, 80, 53, 44, 61, 33, 42, 27, 18, 69, 43, 2, 87,
+              25, 4, 20, 50, 11, 78, 32, 95, 12, 89, 52, 73, 23, 88, 85, 19, 0, 90, 28, 83, 13, 57, 10, 21,
+              77, 81, 17, 8, 55, 24, 84, 6, 26, 67, 29, 72, 34, 14, 86, 74, 79, 40, 91, 31, 82, 75, 68, 92,
+              70, 16, 46, 62, 36, 64, 37, 54, 35, 94, 5, 71, 45, 49, 56, 47, 66, 60, 58, 63, 59, 7, 38, 41)
 # N11 item 2: math fidelity of both expert matmuls. HiFi3 is bitwise HiFi4 here (bf4 weights fit the high srcA bits;
 # the third phase covers the bf16 activations' low bits) and ~1% faster; HiFi2 / LoFi are not exact (err 1% vs 0.13%)
 # and only ~1.3% faster: the kernel is not math-bound (N11 card probe).
 FIDELITY = os.environ.get("NC95_XIDX_FIDELITY", "HiFi3")
 W1_SLOTS = int(os.environ.get("NC95_XIDX_W1_SLOTS", "4"))  # cb_w1 depth in slots (w1 column reads ahead of compute)
-W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "6"))  # cb_w2 depth in slots (w2 reads run ahead of h)
+# cb_w2 depth in slots (w2 reads run ahead of h). 2 since 12-26 (6 before; NC95_XIDX_W2_SLOTS=6 is the way back, with NC95_XIDX_ORDER=0): the
+# 32 cores without hidden columns start with w2 while the others read w1, all of them from banks 2, 3, 6 and 7. 73.7 KB of L1 less.
+W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "2"))
 # N20: verify-row expert dedup: the valid slots of one call that route to the same expert share one w1 / w2 read (and
 # one h / o tile matmul; each slot keeps its own row, so bitwise the per-slot program). 0: one read per slot.
 DEDUP = int(os.environ.get("NC95_XIDX_DEDUP", "1"))
@@ -57,10 +72,23 @@ SWEEP = int(os.environ.get("NC95_XIDX_SWEEP", "1"))
 # transaction id) instead of after the slot grouping with their own barrier; the first w1 unit's barrier covers them.
 # Reader only; the same bytes (kernels: reader.cpp).
 LAT_EARLY = int(os.environ.get("NC95_XIDX_LAT_EARLY", "1"))
+# The semaphores' cores as few rectangles (fp.cells_to_ranges) instead of one range per core. The dispatcher writes a
+# semaphore's first value to each range by itself (it merges those of kernels and circular buffers): 96 ranges make the
+# launch 35 us longer when no program before it hides that, i.e. at a trace segment's start or after a wait for the host
+# (tools/sem_probe.py on q38fn/nc95-prof; q38fn's dg9). Same cores, same kernels: bitwise by construction. Default 1 since 12-26
+# (0.03-0.06 ms per step on top of the two above, within the noise); NC95_XIDX_RECTS=0 is the way back.
+RECTS = int(os.environ.get("NC95_XIDX_RECTS", "1"))
 
 
 def f32bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+def ordered(cs) -> list:
+    """the cores of parts 0..95 in CORE_ORDER; unchanged unless there are 96 of them, 11 a row"""
+    if len(cs) != len(CORE_ORDER) or max(int(c.x) for c in cs) != 10:
+        return cs
+    return [cs[w] for w in CORE_ORDER]
 
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
@@ -91,6 +119,9 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     CT = (S + 31) // 32
     WST = (S + 31) // 32
     cs = resid.cores_for(mesh, N)
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
+    if ORDER:
+        cs = ordered(cs)
     noc = resid.noc_coords(mesh)
     assert not gather or rows_out, "gather: the rows form"
     if gather:
@@ -106,7 +137,6 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
         out = fp.allocate([2, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     else:
         out = fp.allocate([1, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT if rows_out else ttnn.TILE_LAYOUT, mesh)
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     ids_bytes = (2 * S + 63) // 64 * 64
     lat_face = (T + 1) // 2 * 64
     r_cta = [T, k, LT, HT, KQ, Qs, CT, WST, ids_bytes, lat_face]
@@ -147,7 +177,8 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
              (6, BF4, W2_SLOTS * KQ), (7, FP32, 2), (8, FP32, k), (9, FP32, k), (10, FP32, 1), (11, FP32, max(Qs - 1, 1)),
              (12, FP32, 1), (13, U32, 1), (14, U32, 1), (15, FP32, WST), (16, BF16, 1))
     cbs = [fp.cb_descriptor(i, dt, tb[dt], n, crs) for i, dt, n in table]
-    sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
+    sem_crs = fp.cells_to_ranges(cs) if RECTS else crs
+    sems = [fp.semaphore_descriptor(0, sem_crs), fp.semaphore_descriptor(1, sem_crs)]
     if not gather:
         wdefs = [("XIDX_OUT_RM", "1")] if rows_out else ()
         writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=list(wdefs) + xd if xd else wdefs)
@@ -155,7 +186,8 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
         out.update_tensor_topology(lat.tensor_topology())
         return out
     noc_of = [noc[(t.x, t.y)] for t in links]
-    every = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in list(cs) + links])
+    every = list(cs) + links
+    every = fp.cells_to_ranges(every) if RECTS else ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in every])
     defs = [("XIDX_OUT_RM", "1"), ("XIDX_GATHER", "1"), ("XIDX_GATHER_READY_SEM", str(LG.READY_SEM))] + xd
 
     def build(rank, connections):

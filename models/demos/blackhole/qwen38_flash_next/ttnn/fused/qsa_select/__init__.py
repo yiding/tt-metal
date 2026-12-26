@@ -6,7 +6,7 @@
 ``topk_large_indices`` (the 512 blocks with the largest scores of each row) and ``qsa_block.selection_row`` (4 tokens of
 each block, the tokens after the last whole block, then 0xFFFFFFFF, all as pool rows). Its one reader is sparse_sdpa.
 
-``QWEN38_QSA_SELECT_ONE=1`` turns it on; the default 0 keeps the three programs. Where :func:`plan` says no, the three
+On by default; ``QWEN38_QSA_SELECT_ONE=0`` brings back the three programs. Where :func:`plan` says no, the three
 programs serve with the switch on too. The tokens and their order are the three programs' (BITWISE): the cores per row,
 the deal of the 512-block chunks and the merge tree are the top-k's, so equal scores are ordered as there.
 
@@ -62,7 +62,7 @@ def enabled(environ: Mapping[str, str] | None = None) -> bool:
     value = (os.environ if environ is None else environ).get(ENV, "").strip()
     if value not in ("", "0", "1"):
         raise ValueError(f"{ENV} must be 0 or 1, got {value!r}")
-    return value == "1"
+    return value != "0"
 
 
 @dataclass(frozen=True)

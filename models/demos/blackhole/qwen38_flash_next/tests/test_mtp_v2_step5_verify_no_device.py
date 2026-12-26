@@ -590,7 +590,7 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         # D40 A: the live-row score / selection serves when the R-row top-k and sparse_sdpa splits do
         "_topk_row_splits",
         "_sdpa_role",
-        "_sparse_indices_one",  # QWEN38_QSA_SELECT_ONE: in place of the next two where it serves, off by default
+        "_sparse_indices_one",  # QWEN38_QSA_SELECT_ONE: in place of the next two where it serves
         "_score_blocks_chunk",
         "_materialize_rows_chunk",
         # the qsa_rows family: the fused main tail of the verify rows, then the attention on its query; the chain's

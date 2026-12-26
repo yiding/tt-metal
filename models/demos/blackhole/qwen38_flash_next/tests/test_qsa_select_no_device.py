@@ -33,8 +33,8 @@ def planned(rows=5, context=CONTEXT, requested=64, page_size=2048, entries=None,
 
 
 def test_switch():
-    assert not qsa_select.enabled({})
-    for value, on in (("", False), ("0", False), ("1", True), (" 1 ", True)):
+    assert qsa_select.enabled({})  # on by default
+    for value, on in (("", True), ("0", False), ("1", True), (" 1 ", True)):
         assert qsa_select.enabled({qsa_select.ENV: value}) == on
     for value in ("yes", "2", "off"):
         with pytest.raises(ValueError):
@@ -138,11 +138,10 @@ def test_calls_it_takes(layer, monkeypatch):
         made.weights.source_kind = source_kind
         assert made._select_one_plan(state, *ask(5)) == qsa_select.SelectPlan(5, 65536, 22, 2048)
         assert made._select_one_plan(state, *ask(1)) == qsa_select.SelectPlan(1, 65536, 32, 2048)
-    for value in ("0", ""):
-        monkeypatch.setenv(qsa_select.ENV, value)
-        assert made._select_one_plan(state, *ask()) is None
+    monkeypatch.setenv(qsa_select.ENV, "0")
+    assert made._select_one_plan(state, *ask()) is None
     monkeypatch.delenv(qsa_select.ENV)
-    assert made._select_one_plan(state, *ask()) is None  # off by default
+    assert made._select_one_plan(state, *ask()) is not None  # on by default
 
 
 @served_only

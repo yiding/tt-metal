@@ -47,7 +47,12 @@ def dealer(positions, cores, *, rows: int, chunks: int, mesh):
     k = rust.kernel(os.path.join(KDIR, "dealer.rs"), LANES=len(positions), ROWS=rows, CORES=n, CHUNKS=chunks)
     to = [(c.x, c.y) for c in map(mesh.worker_core_from_logical_core, cores[:-1])]
     rects = [(*a, *b, (b[0] - a[0] + 1) * (b[1] - a[1] + 1)) for a, b in rust.safe_program.rectangles(to)]
-    return k.part(lane_tensors("p", positions), [((cores[-1].x, cores[-1].y), k.Args(to=(to, rects)))])
+    return k.part({"positions": lane_list(positions)}, [((cores[-1].x, cores[-1].y), k.Args(to=(to, rects)))])
+
+
+def lane_list(tensors) -> list:
+    """a kernel's list of tensors, one per lane: None for lanes that aren't there"""
+    return [*tensors, *[None] * (deal.LANES - len(tensors))]
 
 
 def lane_tensors(name: str, tensors) -> dict:
@@ -86,8 +91,8 @@ def program(lanes, *, mesh, cores=None, defines=()):
     pages = [v.lane for v in views]
     form = dict(LANES=len(lanes), ROWS=rows, CHUNKS=width // deal.K)
     k = rust.kernel(os.path.join(KDIR, "select.rs"), **form, WIDTH=width, TABLE=views[0].width)
-    tensors = {**lane_tensors("s", scores), "table": views[0].table, **lane_tensors("o", outs)}
-    told = lane_tensors("p", positions)
+    tensors = {"scores": lane_list(scores), "table": views[0].table, **lane_tensors("o", outs)}
+    told = {"positions": lane_list(positions)}
     if cores is None:
         cores = resid.cores_for(mesh, cores_of(mesh))
 

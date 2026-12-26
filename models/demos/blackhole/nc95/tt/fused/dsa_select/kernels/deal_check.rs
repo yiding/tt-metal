@@ -24,7 +24,7 @@ kernel! {
     }
     numbers { work: [u32; 10] = 4 from Reader; }
     links { heard: Where, received by Reader: Told; }
-    tensors { p0: Line<I32, 1>, p1: Line<I32, 1>, p2: Line<I32, 1>, p3: Line<I32, 1>, out: Line<U32, 16> }
+    tensors { positions: [Line<I32, 1>; 4], out: Line<U32, 16> }
     args { core: u32, role: Role }
 }
 
@@ -36,7 +36,7 @@ fn deal_check(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 work(&b.told.rx.wait(dm).numbers(dm), a.core, LANES as usize, ROWS, CHUNKS)
             }
             Role::Alone => {
-                dm.reads(|r| r.tiles(b.positions.tx.reserve(r), |x, l| match l { 0 => r.tile(x, &t.p0, 0), 1 => r.tile(x, &t.p1, 0), 2 => r.tile(x, &t.p2, 0), _ => r.tile(x, &t.p3, 0) })).push();
+                dm.reads(|r| r.tiles(b.positions.tx.reserve(r), |x, l| r.tile(x, &t.positions.get(l), 0))).push();
                 let p = b.positions.rx.wait(dm);
                 let p = p.lines(dm);
                 let positions = core::array::from_fn(|l| if (l as u32) < LANES { p.get(l as u32, 0).value() as u32 } else { 0 });

@@ -92,7 +92,7 @@ def main(argv=None) -> int:
                 progs = {}
                 for alone in (False, True):
                     role = k.Role.Alone() if alone else k.Role.Told()
-                    parts = [k.part({**SR.lane_tensors("p", pos), "out": out}, [((c.x, c.y), k.Args(core=i, role=role)) for i, c in enumerate(cores[:-1])])]
+                    parts = [k.part({"positions": SR.lane_list(pos), "out": out}, [((c.x, c.y), k.Args(core=i, role=role)) for i, c in enumerate(cores[:-1])])]
                     prog = rust.fused(parts + ([] if alone else [SR.dealer(pos, cores, rows=rows, chunks=128, mesh=mesh)]))
                     progs["alone" if alone else "sent"] = prog
                     wrong = 0

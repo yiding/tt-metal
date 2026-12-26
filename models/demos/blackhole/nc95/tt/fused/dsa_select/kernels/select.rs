@@ -31,8 +31,8 @@ kernel! {
     }
     numbers { work: [u32; WORDS + 2] = 8 from Reader; table: [u32; 32] = 9 from Reader; }
     links { heard: Where, received by Reader: Told; all_runs: Runs1, collected by Writer: LandedRuns; all_blocks: Blocks, collected by Writer: LandedBlocks; send_run: Runs1, handed by Writer: Run; send_block: Blocks, handed by Writer: Block; }
-    // Of each lane its scores and the tensor for its rows, which lanes can share
-    tensors { s0: Line<Bf16, { WIDTH }>, s1: Line<Bf16, { WIDTH }>, s2: Line<Bf16, { WIDTH }>, s3: Line<Bf16, { WIDTH }>, table: Line<I32, { TABLE }>, o0: Line<U32, 2048>, o1: Line<U32, 2048>, o2: Line<U32, 2048>, o3: Line<U32, 2048> }
+    // Of each lane its scores and the tensor for its rows, which lanes can share. The outputs are no list, as those of one need the same number of rows, and three lanes have one with two lanes and one with one.
+    tensors { scores: [Line<Bf16, { WIDTH }>; 4], table: Line<I32, { TABLE }>, o0: Line<U32, 2048>, o1: Line<U32, 2048>, o2: Line<U32, 2048>, o3: Line<U32, 2048> }
     // `pages`: each lane's page of the table. `first`: that of its first row in its output. A core's partners are the same ones whatever the deal, in both trees: deal.py's `peers`.
     args { core: u32, heard: Takes<Where>, pages: [u32; 4], first: [u32; 4], runs: Turns<Runs1>, blocks: Turns<Blocks>, run: Option<Turn<Runs1>>, block: Option<Turn<Blocks>> }
 }
@@ -62,12 +62,9 @@ fn dsa_select(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let entries = entries.numbers(dm);
             b.table.tx.tell(dm, core::array::from_fn(|i| { let i = work.block * BLOCK + i as u32; if i < TABLE { entries.get(i).value() as u32 } else { 0 } }));
         }
+        let scores = t.scores.get(work.lane);
         for n in work.first..work.first + work.chunks {
-            let first = K * n;
-            dm.reads(|r| {
-                let to = b.scores.tx.reserve(r);
-                match work.lane { 0 => r.numbers(to, t.s0.numbers::<K>(work.row, first)), 1 => r.numbers(to, t.s1.numbers::<K>(work.row, first)), 2 => r.numbers(to, t.s2.numbers::<K>(work.row, first)), _ => r.numbers(to, t.s3.numbers::<K>(work.row, first)) }
-            }).push()
+            dm.reads(|r| r.numbers(b.scores.tx.reserve(r), scores.numbers::<K>(work.row, K * n))).push()
         }
     });
     k.compute(|c| {
@@ -148,12 +145,11 @@ impl Search<'_> {
     }
     /// Takes scores and places apart, and makes rows of the pool of the places.
     fn pooled<'d, const UP: bool>(&mut self, best: Sorted<'d, Fused<2048>, UP>, to: [Spent<'d>; 2], table: &[u32; 32]) -> Sorted<'d, Apart<2048>, UP> {
-        // No place is in a chunk after those of the row, so nothing looks for them.
-        let chunks = self.in_block;
+        // No place is in a chunk after those of the row, so the others' entries aren't needed.
+        let table = LookupTable::<32>::new(&table[..self.in_block as usize]);
         let best = self.sfpu.runs(self.unpack).split(best, to, 0);
         best.renumber(self.sfpu, #[inline(always)] |score, place| {
-            let (chunk, mut block) = (shft(place, -11), splat(0u32));
-            for i in 0..chunks { block = select(eq(chunk, i), splat(table[i as usize]), block) }
+            let block = lookup(shft(place, -11), &table);
             select(eq(as_uint(score), NO_SCORE), splat(NONE), or(shft(block, 11), and(place, K - 1)))
         })
     }

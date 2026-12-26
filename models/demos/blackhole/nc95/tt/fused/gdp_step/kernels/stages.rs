@@ -47,7 +47,7 @@ pub fn gates(c: &mut Trisc, logits: &Front<impl Input>, constants: &Front<impl I
 fn conv<'d, const N: usize>(on: &On<Compute>, unpack: &mut Unpack, sfpu: &mut Sfpu, to: [Slot<'d>; N], x: &mut Consumer<impl Input>, taps: &mut Consumer<impl Input>) -> [Value<'d>; N] {
     let mut mul = unpack.mul_row();
     let sums = to.map(#[inline(always)] |sum| {
-        let (x, taps, mut sum) = (x.wait(on), taps.wait(on), Sum::from(sum));
+        let (x, taps, mut sum) = (x.wait(on), taps.wait(on), FpuSum::from(sum));
         for i in 0..4 { sum = mul.tile(sum, &x, i, &taps, i).into() }
         sum.value()
     });
@@ -162,7 +162,7 @@ pub fn transpose(c: &mut Trisc, x: &Front<impl Input>, out: &mut Producer<impl O
 }
 /// `sum + a * b` for a row of N pairs and a column of N pairs of tiles: hi hi, then lo hi and hi lo
 #[inline(always)]
-fn dot<'d, A: Input, B: Input, S: Amount<A>, T: Amount<B>, const N: u32>(m: &mut MatMul<'_, A, B>, sum: impl Into<Sum<'d>>, a: &Front<A, S>, first: u32, b: &Front<B, T>) -> Value<'d> {
+fn dot<'d, A: Input, B: Input, S: Amount<A>, T: Amount<B>, const N: u32>(m: &mut MatMul<'_, A, B>, sum: impl Into<FpuSum<'d>>, a: &Front<A, S>, first: u32, b: &Front<B, T>) -> Value<'d> {
     let mut sum = sum.into();
     for (x, y) in [(0, 0), (1, 0), (0, 1)] { for i in 0..N { sum = m.tile(sum, a, 2 * (first + i) + x, b, 2 * i + y).into() } }
     sum.value()

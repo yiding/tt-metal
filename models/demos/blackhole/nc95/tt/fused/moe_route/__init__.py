@@ -16,6 +16,8 @@ N38 expert cache (`remap=Remap(...)`, the ROUTE_REMAP build of either form; the 
 the slots of this card's table row (NOT_CACHED -> id 0, weight 0) and the writer (the merge core in the multi-core
 form) also fills the host record (`record_words`, `unpack_record`): the global ids, the slots' fp32 weights and the lat
 rows, for the cut's host read.
+
+NC95_ROUTE_RUST=1 (default 0): the kernels in safe Rust for dense=False (rust.py).
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import struct
 import torch
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused.moe_route import rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/moe_route/kernels"
@@ -130,6 +133,9 @@ def run(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float, dense
     """dense=False: the dense weights are not computed (the returned w is None); ids and ws are unchanged. Only the
     multi-core form skips them."""
     EA = int(tuple(logits.shape)[-1])
+    if rust.select(k=k, experts=EA, rows=int(tuple(logits.shape)[-2]), dense=dense, no_lat=remap is not None and REMAP_NO_LAT,
+                   zones=ZONES, cores=cores):
+        return rust.run(logits, bias_rep, card_off, e_local=e_local, scale=scale, remap=remap)
     C = mc_cores(EA // 32, cores)
     if C > 1:
         return run_mc(logits, bias_rep, card_off, k=k, e_local=e_local, scale=scale, dense=dense, C=C, remap=remap)

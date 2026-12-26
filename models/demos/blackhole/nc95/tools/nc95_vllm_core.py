@@ -151,7 +151,9 @@ JOIN_ENV = "NC95_PREFILL_JOIN"  # 1: short prompts of one step run together
 JOIN_TOKENS_ENV = "NC95_PREFILL_JOIN_TOKENS"  # the tokens such a group may still have to compute, in total
 SKIP_ENV = "NC95_PREFILL_SKIP_CACHED"  # 1: a long prompt's chunks start at its cached prefix
 JOIN_CAPABILITY = "joined_prefill_limits"
-JOIN_TOKENS = 2048  # provisional: derived, not measured (note 2026-12-26 - nc95 sp1 prompts in lockstep)
+# Measured (note 2026-12-26 - nc95 sp1 prompts in lockstep, k2): together, the mean first-token time was shorter at
+# every measured group of up to 2048 tokens; interpolated, it breaks even at about 2600 (two prompts) to 4000 (four).
+JOIN_TOKENS = 2048
 
 
 def capabilities(environ: Mapping[str, str] | None = None) -> dict:

@@ -25,6 +25,7 @@ import struct
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused.experts_idx import rust as XR
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/experts_idx/kernels"
@@ -93,10 +94,11 @@ def ordered(cs) -> list:
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
         fidelity: str | None = None, dedup: int | None = None, rows_out: bool = False, gather: bool = False,
-        sweep: int | None = None, lat_early: int | None = None):
+        sweep: int | None = None, lat_early: int | None = None, rust: bool | None = None):
     """rows_out (N39): the output as row-major fp32 [1, 1, T, L] live rows (an all-reduce input, tt/fused/ar_rows).
     gather (N49 / B1 stage 2, TP2, with rows_out): the TP2 all-gather rides in this program (tt/fused/line_gather):
-    returns the gathered [2, 1, T, L] row-major, byte for byte ttnn.all_gather(dim 0)'s of the rows_out output."""
+    returns the gathered [2, 1, T, L] row-major, byte for byte ttnn.all_gather(dim 0)'s of the rows_out output.
+    rust: the kernels in Rust (rust.py) instead of what NC95_XIDX_RUST says, for checks."""
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     banked = isinstance(w1, XL.Banked)
@@ -137,6 +139,24 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
         out = fp.allocate([2, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     else:
         out = fp.allocate([1, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT if rows_out else ttnn.TILE_LAYOUT, mesh)
+    fid_name = fidelity or FIDELITY
+    if XR.select(rust, banked=banked, rows=T, k=k, L=L, H=H, quarters=Qs, columns=nA, fidelity=fid_name,
+                 dedup=DEDUP if dedup is None else dedup, sweep=SWEEP if sweep is None else sweep,
+                 lat_early=LAT_EARLY if lat_early is None else lat_early, ahead=(W1_SLOTS, W2_SLOTS), zones=ZONES):
+        io = dict(latent=lat, w1=w1.t, w2=w2.t, ids=ids, weights=ws, staging=staging if gather else out, out=out)
+        if not gather:
+            fp.run_program([lat, w1.t, w2.t, ids, ws, out], XR.program(io, cs, XR.LINES if rows_out else XR.TILE, clamp))
+        else:
+            def build_rust(rank, connections):
+                d = XR.program(io, cs, XR.GATHER, clamp, rank=rank, links=links, ready_sem=LG.READY_SEM)
+                snd = LG.sender_kernels(mesh, rank, links, staging, out, T=T, H=GH, producers=per_link, connections=connections)
+                return fp.program_descriptor([*d.kernels, *snd], list(d.cbs), list(d.semaphores))
+
+            LG.launch(build_rust, [lat, w1.t, w2.t, ids, ws, staging, out],
+                      ("experts_idx.gather.rust", T, L, k, N, tuple((c.x, c.y) for c in cs)))
+            ttnn.deallocate(staging)
+        out.update_tensor_topology(lat.tensor_topology())
+        return out
     ids_bytes = (2 * S + 63) // 64 * 64
     lat_face = (T + 1) // 2 * 64
     r_cta = [T, k, LT, HT, KQ, Qs, CT, WST, ids_bytes, lat_face]
@@ -169,7 +189,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, named=[("banked", int(banked)),
                                                               ("dedup", int(DEDUP if dedup is None else dedup))],
                               **({"defines": xd + le} if xd or le else {}))
-    fid = getattr(ttnn.MathFidelity, fidelity or FIDELITY)
+    fid = getattr(ttnn.MathFidelity, fid_name)
     compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid,
                                 **({"defines": zd} if zd else {}))
     tb = fp.TILE_BYTES

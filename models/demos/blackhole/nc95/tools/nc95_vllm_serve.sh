@@ -49,6 +49,12 @@
 #   87) first on the server's PYTHONPATH and checks it before the launch (a refusal stops the launch, exit 2).
 #   /v1/completions does not need it. The launch line says whether it is on.
 #
+# NC95_VLLM_PARSER_CACHE* (1: default, approved by the user 2026-12-26; 0: vLLM's own function, the way back): vLLM 0.31.0
+#   compiles the tokenizer's ~1000 special tokens into a table for each of the three parsers of a chat, about 0.15 s before
+#   the scheduler sees it. 1 keeps the table (tools/vllm_compat/nc95_parser_table.py), the same replies. If vLLM's files
+#   aren't the ones it was written for, vLLM's function stays and the launch line and the log say so. Part of the shim
+#   above: with NC95_VLLM_MISTRAL_COMPAT=0 it is off.
+#
 # NC95_VLLM_PREFIX_CACHE* (1: default; 0; strict) prefix reuse in the model (N34's tt/prefix_cache.PrefixCache, N35
 #   stage 5): 1 continues a lane's own conversation or restores a saved point (on the lane, or spilled to the host
 #   store: NC95_VLLM_PREFIX_BUDGET_GB*, default 32), statistical vs a cold prefill off the 8192 grid; strict reuses
@@ -294,6 +300,14 @@ elif [[ "$NC95_VLLM_MISTRAL_COMPAT" != 0 ]]; then
     echo "nc95_vllm_serve.sh: NC95_VLLM_MISTRAL_COMPAT must be 0 or 1" >&2
     exit 2
 fi
+table_default="$NC95_VLLM_MISTRAL_COMPAT"  # NC95_VLLM_PARSER_CACHE above
+export NC95_VLLM_PARSER_CACHE="${NC95_VLLM_PARSER_CACHE:-$table_default}"
+if [[ "$NC95_VLLM_PARSER_CACHE" != 0 && "$NC95_VLLM_PARSER_CACHE" != 1 ]]; then
+    echo "nc95_vllm_serve.sh: NC95_VLLM_PARSER_CACHE must be 0 or 1, got '$NC95_VLLM_PARSER_CACHE'" >&2
+    exit 2
+fi
+if [[ "$NC95_VLLM_MISTRAL_COMPAT" == 0 ]]; then table_note="parser table 0 (NC95_VLLM_MISTRAL_COMPAT=0: the shim is not loaded)"
+else table_note="$(python -c 'import nc95_parser_table as t; print(t.describe())')" || table_note="parser table unknown (its check failed)"; fi
 export NC95_VLLM_MODEL="$VIEW"
 
 # Kernel-config ring (N41, q38fn GL1): NC95_KERNEL_CONFIG_EXTRA_KIB* (default 64, 0-512) KiB more per-core L1 for the
@@ -402,7 +416,7 @@ else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
 if [[ "$NC95_DSA_SELECT_RUST" == 0 ]]; then select_note="DSA selection by the ops (NC95_DSA_SELECT_RUST=0)"
 elif [[ "$NC95_KV_PAGED" == 0 ]]; then select_note="DSA selection by the ops (NC95_KV_PAGED=0: the Rust kernel needs the paged pool)"
 else select_note="DSA selection in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $prefill_note; $compat_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $prefill_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

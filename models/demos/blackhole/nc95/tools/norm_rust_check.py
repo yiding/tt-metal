@@ -11,6 +11,7 @@ For each of --rows:
   poison  the same call with NaN, inf and 3e38 in the unused rows of all inputs, in free L1 and in the summer's page from
           before: the same bits
   again   the same call twice more: the same bits
+--kernels step: the same for the residual program of a step, each of --step-forms.
 --kernels rows: the residual program's prompt form, each of --forms, also with NaN, inf and 3e38 in the last 5 rows: the others keep their bits.
 --trace: a trace of the calls replayed with other inputs gives what calls without a trace give, and no program is built after the first call.
 Then `controls`: one number of a result changed in its last bit, and one number of padding, have to be noticed.
@@ -133,6 +134,91 @@ class Ln:
         mu = x.mean(-1, keepdim=True)
         y = (x - mu) / torch.sqrt(((x - mu) ** 2).mean(-1, keepdim=True) + EPS) * self.w.double() + self.bias.double()
         return [y] * (2 if self.shard else 1)
+
+
+class Step:
+    """the residual program of a step"""
+
+    name = "step"
+    # streams or parts of the one stream, parts of y (0: none), reads; m: these parts are row-major; z, a: with one; keep; shard: so many reads are written twice; d: the hidden
+    FORMS = {"w1": dict(y=1, r=1), "w1pr": dict(y=2, m=True, r=1), "w2": dict(y=1, r=2), "w2pr": dict(y=2, m=True, r=2), "w2p": dict(y=2, r=2),
+             "w1z": dict(y=2, m=True, z=True, r=1), "w2z": dict(y=2, m=True, z=True, r=2), "w1 shard": dict(y=2, m=True, r=1, shard=1),
+             "w2 shard": dict(y=2, m=True, r=2, shard=2), "w2 one shard": dict(y=2, m=True, r=2, shard=1), "r1": dict(r=1), "r2": dict(r=2), "n1": dict(s=1, r=1), "n2": dict(s=1, r=2),
+             "n1p": dict(s=2, r=1), "n1pr": dict(s=2, m=True, r=1, d=768), "n1pr shard": dict(s=2, m=True, r=1, d=768, shard=1),
+             "f1": dict(s=2, m=True, a=True, keep=True, r=1), "f1 gone": dict(s=2, m=True, a=True, r=1), "f2": dict(s=2, m=True, a=True, keep=True, r=2),
+             "f1z": dict(s=2, m=True, a=True, z=True, keep=True, r=1)}
+
+    def __init__(self, b, form):
+        f = dict(s=0, y=0, m=False, z=False, a=False, keep=False, shard=0, d=3072) | self.FORMS[form]
+        self.b, self.label, self.D, self.f = b, f"step {form}", f["d"], f
+        self.w = [(1 + 0.1 * torch.randn(self.D, generator=b.g)) for _ in range(f["r"])]
+        self.wr = [b.resid.replicate_rows(w, b.mesh) for w in self.w]
+        self.ret, self.wrt, self.by = (0.9, 1.1, 0.7), (0.3, 0.5, 1.2), 0.5
+        self.mix = ((0.2, 0.5, 0.9), (0.6, 0.1, 0.33)) if not f["s"] else ((1.0,), (0.7,))
+
+    def data(self, rows):
+        g, f = self.b.g, self.f
+        size = torch.logspace(-2, 2, rows).view(1, 1, rows, 1)
+        x = [torch.randn(f["s"] or 1, 1 if f["s"] else 3, rows, self.D, generator=g) * size]
+        if f["y"]:
+            x.append(torch.randn(f["y"], 1, rows, self.D, generator=g) * size.flip(2))
+        return x + [torch.randn(1, 1, rows, self.D, generator=g) * size for n in ("a", "z") if f[n]]
+
+    def lines(self, i):
+        """whether input i is row-major: it has no other rows then"""
+        return self.f["m"] and i == (0 if self.f["s"] else 1)
+
+    def hosts(self, xs):
+        t = self.b.ttnn
+        return [self.b.host(x, t.float32, t.ROW_MAJOR_LAYOUT if self.lines(i) else None) for i, x in enumerate(xs)]
+
+    def dev(self, xs, planted=False):
+        t = self.b.ttnn
+        return [t.to_device(self.b.host(x, t.float32, t.ROW_MAJOR_LAYOUT), self.b.mesh, memory_config=t.DRAM_MEMORY_CONFIG) if self.lines(i)
+                else self.b.rows_dev(x, t.float32, planted) for i, x in enumerate(xs)]
+
+    def config(self):
+        t = self.b.ttnn
+        per, cards = self.D // 32 // 8, [t.CoreCoord(x, 0) for x in range(8)]
+        spec = t.ShardSpec(t.CoreRangeSet([t.CoreRange(cards[0], cards[-1])]), [32, 32 * per], t.ShardOrientation.ROW_MAJOR)
+        return t.MemoryConfig(t.TensorMemoryLayout.WIDTH_SHARDED, t.BufferType.L1, spec)
+
+    def call(self, arm, dev):
+        self.b.switch(arm, self.name)
+        resid, f, rest = self.b.resid, self.f, list(dev[1:])
+        s, kw = dev[0], {}
+        if f["y"]:
+            kw = dict(y=rest.pop(0), ret=self.ret, wr=self.wrt)
+        if f["a"]:
+            kw = dict(add=rest.pop(0), keep=f["keep"])
+        if f["z"]:
+            z = rest.pop(0)
+            if f["y"]:
+                kw["y"] = resid.ZParts(kw["y"], z, self.by)
+            else:
+                s = resid.ZParts(s, z, self.by)
+        new, outs_ = resid.run(s, reads=list(zip(self.mix, self.wr)), shards=[self.config()] * f["shard"], **kw)
+        return ([new] if new is not None else []) + [t for o in outs_ for t in (o if isinstance(o, tuple) else (o,))]
+
+    def reference(self, xs):
+        f, xs, out = self.f, [x.double() for x in xs], []
+        s, rest = xs[0], xs[1:]
+        three = lambda f: torch.tensor(f, dtype=torch.float64).view(1, -1, 1, 1)  # noqa: E731
+        y = rest.pop(0) if f["y"] else None
+        a = rest.pop(0) if f["a"] else None
+        z = rest.pop(0) * self.by if f["z"] else 0.0
+        if y is not None:
+            s = s * three(self.ret) + (y + z).sum(0, keepdim=True) * three(self.wrt)
+            out.append(s)
+        elif f["s"]:
+            s = (s + z).sum(0, keepdim=True)
+            if a is not None:
+                s = s + a
+                out += [s] if f["keep"] else []
+        for i, (m, w) in enumerate(zip(self.mix, self.w)):
+            x = (s * three(m)).sum(1, keepdim=True)
+            out += [x / torch.sqrt((x**2).mean(-1, keepdim=True) + 1e-5) * w.double()] * (2 if i < f["shard"] else 1)
+        return out
 
 
 class Rows:
@@ -296,6 +382,9 @@ def cases(b, a):
             for w in a.widths:
                 for shard in ((False, True) if w == 3072 else (False,)):
                     yield Ln(b, w, shard)
+        if k == "step":
+            for form in a.step_forms:
+                yield Step(b, form)
         if k == "rows":
             for form in a.forms:
                 yield Rows(b, form, a.cores)
@@ -303,11 +392,12 @@ def cases(b, a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kernels", nargs="*", default=["ln"], choices=["ln", "rows"])
+    ap.add_argument("--kernels", nargs="*", default=["ln"], choices=["ln", "step", "rows"])
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 2, 3, 4, 5, 6, 8, 9, 12, 13, 16])
     ap.add_argument("--prompt-rows", type=int, nargs="*", default=[64], help="for rows")
     ap.add_argument("--cores", type=int, help="for rows: at most so many (default: all)")
     ap.add_argument("--forms", nargs="*", default=list(Rows.FORMS), choices=list(Rows.FORMS))
+    ap.add_argument("--step-forms", nargs="*", default=list(Step.FORMS), choices=list(Step.FORMS))
     ap.add_argument("--widths", type=int, nargs="*", default=[3072, 128])
     ap.add_argument("--tp", type=int, default=1, choices=[1, 2])
     ap.add_argument("--trace", action="store_true")

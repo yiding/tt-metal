@@ -44,25 +44,23 @@ kernel! {
         out:    Out    = 6, Bf16, Compute => Writer, push OUT, pop OUT * COLUMNS, depth 2 * OUT * COLUMNS;
     }
     tensors { s: Fp32, y: Fp32, weight: [Bf16; 2], new: Fp32, out: [Bf16; 2] }
-    // This core has row tiles row, row + step ..., and begins each with column `first`.
-    args { row: u32, step: u32, first: u32, keep: [f32; 3], add: [f32; 3], mix0: [f32; 3], mix1: [f32; 3] }
+    // This core has row tiles row, row + step ...
+    args { row: u32, step: u32, keep: [f32; 3], add: [f32; 3], mix0: [f32; 3], mix1: [f32; 3] }
 }
 const WEIGHTS: u32 = if READS > 0 { READS * DT } else { 1 };
 
 fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
-    // The page of a row of tiles for the c-th column of this core
-    let column = |c: u32| { let c = c + a.first; if c < DT { c } else { c - DT } };
     let mine = || (a.row..RT).step_by(a.step as usize);
     k.reader(|dm| dm.scope(|s| {
         if READS > 0 {
-            s.start_reads(|r| r.tiles(b.weight.tx.reserve(r), |tile, i| r.tile(tile, &t.weight.get(i / DT), column(i % DT)))).wait().push();
+            s.start_reads(|r| r.tiles(b.weight.tx.reserve(r), |tile, i| r.tile(tile, &t.weight.get(i / DT), i % DT))).wait().push();
         }
         let (mut to, mut to_y) = (b.s.tx.blocks(s), b.y.tx.blocks(s));
         // Two groups of columns are under way at any time.
         let mut before = None;
         for row in mine() {
             for c in (0..DT).step_by(COLUMNS as usize) {
-                let page = |i: u32| (i / COLUMNS * RT + row) * DT + column(c + i % COLUMNS);
+                let page = |i: u32| (i / COLUMNS * RT + row) * DT + c + i % COLUMNS;
                 let next = s.start_reads(|r| (r.pages(to.next(r), &t.s, page), (WRITE == 1).then(|| r.pages(to_y.next(r), &t.y, page))));
                 if let Some(x) = before.replace(next) { zone!("reads"); let (x, y) = x.wait(); x.push(); if let Some(y) = y { y.push() } }
             }
@@ -141,7 +139,7 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 for c in (0..DT).step_by(COLUMNS as usize) {
                     let block = new.next(s);
                     zone!("write streams");
-                    let next = s.start_writes(|w| w.pages(block, &t.new, |i| (i % 3 * RT + row) * DT + column(c + i / 3)));
+                    let next = s.start_writes(|w| w.pages(block, &t.new, |i| (i % 3 * RT + row) * DT + c + i / 3));
                     if let Some(x) = before.replace(next) { drop(x.wait()) }
                 }
                 if let Some(x) = before { drop(x.wait()) }
@@ -152,7 +150,7 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 for c in (0..DT).step_by((OUT * COLUMNS) as usize) {
                     let block = out.next(s);
                     zone!("write reads");
-                    let next = s.start_writes(|w| w.pages(block, &to, |i| row * DT + column(c + i)));
+                    let next = s.start_writes(|w| w.pages(block, &to, |i| row * DT + c + i));
                     if let Some(x) = before.replace(next) { drop(x.wait()) }
                 }
                 if let Some(x) = before { drop(x.wait()) }

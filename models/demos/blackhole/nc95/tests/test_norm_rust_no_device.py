@@ -44,6 +44,12 @@ def test_ln_forms():
     assert all(rust.unsupported_ln(**dict(form, **x)) for x in (dict(rows=17), dict(rows=0), dict(bf16=False), dict(n=48)))
 
 
+def test_step_forms():
+    form = dict(rows=3, n=32, reads=1, parts=1, y_parts=2, fp32=True)
+    assert not any(rust.unsupported_step(**dict(form, **x)) for x in (dict(), dict(rows=16), dict(reads=2), dict(parts=2), dict(n=24)))
+    assert all(rust.unsupported_step(**dict(form, **x)) for x in (dict(rows=0), dict(rows=17), dict(n=48), dict(reads=0), dict(parts=3), dict(y_parts=4), dict(fp32=False)))
+
+
 def test_prompt_forms():
     form = dict(rows=8192, padded=8192, tiles=96, parts=2, fp32=True, tile_layout=True)
     assert not any(rust.unsupported_rows(**dict(form, **x)) for x in (dict(), dict(parts=1), dict(parts=0), dict(parts=0, fp32=False), dict(rows=8161)))
@@ -92,7 +98,7 @@ def test_constants_are_those_of_the_kernels():
     assert (get("PAGE"), get("ADDED")) == (rust.PAGE, rust.ADDED)
 
 
-@pytest.mark.parametrize("source", ["ln", "summer", "sums", "norm", "rows", "statistic"])
+@pytest.mark.parametrize("source", ["ln", "step", "summer", "sums", "norm", "rows", "statistic"])
 def test_kernels_are_safe(source):
     text = open(os.path.join(rust.KDIR, f"{source}.rs")).read()
     assert "unsafe {" not in text and "unsafe fn" not in text

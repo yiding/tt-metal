@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The norms in safe Rust: ln (NC95_LN_RUST=1), with the core that adds the sums of all cores (kernels/summer.rs), and the
-residual program's prompt form (NC95_RESID_ROWS_RUST=1, kernels/rows.rs), in which each core has whole rows.
+"""The norms in safe Rust: ln (NC95_LN_RUST=1) and the residual program of a step (NC95_RESID_RUST=1, kernels/step.rs), with
+the core that adds the sums of all cores (kernels/summer.rs), and the residual program's prompt form (NC95_RESID_ROWS_RUST=1,
+kernels/rows.rs), in which each core has whole rows.
 
-ln: same tensors and the same bits as the C++ kernels in the rows that the step has; the other rows of the output are 0 (the
+ln and step: same tensors and the same bits as the C++ kernels in the rows that the step has; the other rows of the output are 0 (the
 C++ kernels leave there what the input has). The hidden is split over the same number of cores, and one more core adds
 their sums, computes the statistic once and gives it back.
 
@@ -21,14 +22,14 @@ import ttnn
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
-SOURCES = {n: os.path.join(KDIR, f"{n}.rs") for n in ("ln", "summer", "rows")}
-SWITCHES = {"ln": "NC95_LN_RUST", "rows": "NC95_RESID_ROWS_RUST"}
+SOURCES = {n: os.path.join(KDIR, f"{n}.rs") for n in ("ln", "summer", "step", "rows")}
+SWITCHES = {"ln": "NC95_LN_RUST", "step": "NC95_RESID_RUST", "rows": "NC95_RESID_ROWS_RUST"}
 MAX_CORES, PAGE, ADDED = 32, 1024, 1  # as in kernels/sums.rs
 # How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
 # switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in SWITCHES}
 _SUMS = fp.MeshCache()
-_ROWS_PLANS, ROWS_PLANS_MAX = fp.MeshCache(), 1024  # a plan for each residual write of the model and each row count
+_PLANS, PLANS_MAX = fp.MeshCache(), 2048  # a plan for each residual write of the model and each row count
 
 
 def enabled(name: str) -> bool:
@@ -60,6 +61,21 @@ def unsupported_ln(*, rows: int, bf16: bool, n: int) -> str | None:
         return "an input that isn't bfloat16"
     if n > MAX_CORES:
         return f"{n} cores"
+    return None
+
+
+def unsupported_step(*, rows: int, n: int, reads: int, parts: int, y_parts: int, fp32: bool) -> str | None:
+    """Why this form of a step takes the C++ path, or None. n: the cores that share the hidden. parts: of S. fp32: y is"""
+    if not 1 <= rows <= 16:
+        return f"{rows} rows"
+    if n > MAX_CORES:
+        return f"{n} cores"
+    if not reads:
+        return "no reads"
+    if parts > 2 or y_parts > 2:
+        return f"{max(parts, y_parts)} parts"
+    if not fp32:
+        return "y is not float32"
     return None
 
 
@@ -124,17 +140,41 @@ def sums_page(mesh, summer):
     return t
 
 
-def compute_config(rows: int):
-    # A place in Dst for each group of 4 rows and one more: 13 to 16 rows need more than half of Dst.
-    return ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=rows > 12)
+def compute_config(places: int):
+    """places: in Dst, for the largest section. 4 of 32 bits are half of it."""
+    return ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=places > 4)
 
 
-def program(source: str, name: str, tensors: dict, form: dict, *, n: int, count: int, rows: int, numbers: int, eps: float, norm: int, mesh):
-    """The ProgramDescriptor: the n cores that share the hidden (kernels/SOURCE.rs with the constants `form`), then the
-    summer. count: the sums of each core. numbers: of a row of the hidden. norm: as the summer's NORM."""
-    from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
+def planned(build, key, addresses, mesh):
+    """As moe_route's: build()'s program for these addresses, from the plan under `key`, which has to hold all else that
+    the program depends on. In a cache of its own, as there are many: the factors of a write differ from block to block."""
+    from models.demos.blackhole.nc95.tt.fused.moe_route import rust as plans
 
-    rust = helper(name)
+    mode = fp.plans_mode()
+    if mode == "off":
+        return build()
+    plan = _PLANS.get(mesh, *key)
+    if plan is None:
+        if len(_PLANS) >= PLANS_MAX:
+            _PLANS.clear()
+        plan = _PLANS.put(mesh, plans.Plan(build(), addresses), *key)
+    desc = plan.descriptor(addresses)
+    if mode == "check":
+        new = build()
+        if (new.custom_program_hash, fp.describe(new)) != (desc.custom_program_hash, fp.describe(desc)):
+            raise RuntimeError(f"the planned program of {os.path.basename(str(key[0]))} is not the one that a new build gives: {key[1:8]}")
+    return desc
+
+
+def three(f):
+    return tuple(float(v) for v in f) + (0.0,) * (3 - len(f))
+
+
+def program(source: str, tensors: dict, form: dict, *, n: int, count: int, rows: int, numbers: int, eps: float, norm: int, places: int, mesh, factors=None):
+    """The ProgramDescriptor: the n cores that share the hidden (kernels/SOURCE.rs with the constants `form` and the
+    arguments `factors`), then the summer. count: the sums of each core. numbers: of a row of the hidden. norm: as the
+    summer's NORM. places: in Dst, the most that a section uses."""
+    rust, factors = helper(source), factors or {}
     at, summer = cores(mesh, n)
     page = sums_page(mesh, summer)
     k = rust.kernel(SOURCES[source], **form)
@@ -146,11 +186,12 @@ def program(source: str, name: str, tensors: dict, form: dict, *, n: int, count:
         to = [noc(c) for c in at]
         rects = [(*a, *b, (b[0] - a[0] + 1) * (b[1] - a[1] + 1)) for a, b in rust.safe_program.rectangles(to)]
         return rust.fused([
-            k.part(parts[0][1], [(c, k.Args(core=i, added=noc(summer))) for i, c in enumerate(at)], compute=compute_config(rows)),
+            k.part(parts[0][1], [(c, k.Args(core=i, added=noc(summer), **factors)) for i, c in enumerate(at)], compute=compute_config(places)),
             s.part(parts[1][1], [(summer, s.Args(added=n, to=(to, rects)))], compute=compute_config(1))], semaphores={ADDED: [*at, summer]})
 
     args = [rust.safe_program.tensor_args(x.KERNEL, t) for x, t in parts]
-    key = (SOURCES[source], n, *k.constants.values(), *s.constants.values(), *(w for compile_time, _ in args for w in compile_time))
+    flat = [v for f in factors.values() for v in (f if isinstance(f, tuple) else (f,))]
+    key = (SOURCES[source], n, *k.constants.values(), *s.constants.values(), *(w for compile_time, _ in args for w in compile_time), *flat)
     return planned(build, key, [addresses for _, addresses in args], mesh)
 
 
@@ -160,8 +201,8 @@ def ln(x, w_rep, b_rep, eps: float, *, n: int, shard=None):
     rows, D = (int(v) for v in tuple(x.shape)[-2:])
     out = fp.allocate([1, 1, rows, D], ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
     sht = None if shard is None else fp.allocate([1, 1, rows, D], ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, shard)
-    d = program("ln", "ln", dict(x=x, w=w_rep, b=b_rep, out=out, shard=sht), dict(K=D // 32 // n, ROWS=rows, SHARD=int(sht is not None)),
-                n=n, count=2, rows=rows, numbers=D, eps=eps, norm=1, mesh=mesh)
+    d = program("ln", dict(x=x, w=w_rep, b=b_rep, out=out, shard=sht), dict(K=D // 32 // n, ROWS=rows, SHARD=int(sht is not None)),
+                n=n, count=2, rows=rows, numbers=D, eps=eps, norm=1, places=4 if rows <= 12 else 5, mesh=mesh)
     outs = [out] + ([sht] if sht is not None else [])
     fp.run_program([x, w_rep, b_rep, *outs], d)
     for t in outs:
@@ -169,8 +210,25 @@ def ln(x, w_rep, b_rep, eps: float, *, n: int, shard=None):
     return out, sht
 
 
-# Measurement only (tools/rows_limits.py): each core begins its rows at another DRAM bank. The squares are then added in another order.
-ROWS_SPREAD = False
+def step(S, y, a, z, new, reads, outs, shards, *, ret, wr, by, n: int):
+    """The program of resid.run for a step. S: the streams, or the one stream's gathered parts. y, a, z, new: tensors or
+    None. reads: [(factors, fp32 norm weight)]. by: z's factor."""
+    mesh = S.device()
+    NS, D, rows, R = int(tuple(S.shape)[1]), int(tuple(S.shape)[-1]), int(tuple(S.shape)[-2]), len(reads)
+    in_lines = lambda t: t is not None and t.layout == ttnn.ROW_MAJOR_LAYOUT  # noqa: E731
+    both = lambda name, t: {name: None if in_lines(t) else t, f"{name}_lines": t if in_lines(t) else None}  # noqa: E731
+    none, shards = [None] * (2 - R), list(shards)[:R]
+    SP, YP = int(tuple(S.shape)[0]), int(tuple(y.shape)[0]) if y is not None else 1
+    tensors = dict(**both("s", S), **both("y", y), a=a, z=z, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none, shard=shards + none)
+    form = dict(K=D // 32 // n, NS=NS, SP=SP, YP=YP, WRITE=int(y is not None), FOLD=int(a is not None), KEEP=int(a is not None and new is not None),
+                Z=int(z is not None), READS=R, ROWS=rows, LINES=int(in_lines(S)) + 2 * int(in_lines(y)),
+                SHARD=sum(1 << r for r, t in enumerate(shards) if t is not None), SIZE=D)
+    inputs = NS * SP + (YP if y is not None else 0) + int(a is not None) + int(z is not None)
+    factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < R else ()) for i in range(2)}, by=float(by))
+    d = program("step", tensors, form, n=n, count=R, rows=rows, numbers=D, eps=1e-5, norm=0, places=max(inputs, NS + R, R + -(-rows // 4), 2 * R + 1),
+                mesh=mesh, factors=factors)
+    given = [S, y, a, z, *(w for _, w in reads), new, *outs, *shards]
+    fp.run_program([t for t in given if t is not None], d)
 
 
 def rows_program(S, y, new, reads, outs, *, ret, wr, work, mesh):
@@ -181,32 +239,16 @@ def rows_program(S, y, new, reads, outs, *, ret, wr, work, mesh):
     k = rust.kernel(SOURCES["rows"], NS=NS, WRITE=int(y is not None), YP=parts, READS=len(reads), DT=D // 32, RT=Tp // 32,
                     LAST=int(tuple(S.shape)[2]) - (Tp - 32))
     tensors = dict(s=S, y=y, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none)
-    three = lambda f: tuple(float(v) for v in f) + (0.0,) * (3 - len(f))  # noqa: E731
     factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < len(reads) else ()) for i in range(2)})
 
     def build():
         config = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
-        args = [((int(w.core.x), int(w.core.y)), k.Args(row=w.index, step=len(work), first=w.index % 8 if ROWS_SPREAD else 0, **factors)) for w in work]
+        args = [((int(w.core.x), int(w.core.y)), k.Args(row=w.index, step=len(work), **factors)) for w in work]
         return rust.fused([k.part(tensors, args, compute=config)])
 
-    from models.demos.blackhole.nc95.tt.fused.moe_route import rust as plans
-
-    mode = fp.plans_mode()
-    if mode == "off":
-        return build()
     compile_time, addresses = rust.safe_program.tensor_args(k.KERNEL, tensors)
-    key = (ROWS_SPREAD, len(work), *k.constants.values(), *compile_time, *(v for f in factors.values() for v in f))
-    plan = _ROWS_PLANS.get(mesh, *key)
-    if plan is None:
-        if len(_ROWS_PLANS) >= ROWS_PLANS_MAX:
-            _ROWS_PLANS.clear()
-        plan = _ROWS_PLANS.put(mesh, plans.Plan(build(), [addresses]), *key)
-    desc = plan.descriptor([addresses])
-    if mode == "check":
-        new_desc = build()
-        if (new_desc.custom_program_hash, fp.describe(new_desc)) != (desc.custom_program_hash, fp.describe(desc)):
-            raise RuntimeError(f"the planned program of the prompt form is not the one that a new build gives: {key[:8]}")
-    return desc
+    key = (SOURCES["rows"], len(work), *k.constants.values(), *compile_time, *(v for f in factors.values() for v in f))
+    return planned(build, key, [addresses], mesh)
 
 
 def run_rows(S, y, new, reads, outs, *, ret, wr, work, mesh):

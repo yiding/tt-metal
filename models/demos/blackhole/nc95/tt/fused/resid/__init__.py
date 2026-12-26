@@ -222,6 +222,14 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         sh_cores, tpc = cs_r, sw // 32
         sh_t[r] = fp.allocate([1, 1, rows, D], BF16, ttnn.TILE_LAYOUT, mesh, mc)
         mask |= 1 << r
+    from models.demos.blackhole.nc95.tt.fused.resid import rust
+
+    why = rust.unsupported_step(rows=rows, n=N, reads=nr, parts=SP, y_parts=YP, fp32=y_dtype == FP32)
+    if rust.select("step", why or ("zones" if ZONES else None)):
+        rust.step(S, y, add, z, Sn, reads, outs, sh_t, ret=ret, wr=wr, by=zs if z is not None else 0.0, n=N)
+        for t in ([Sn] if Sn is not None else []) + outs + [t for t in sh_t if t is not None]:
+            t.update_tensor_topology(S.tensor_topology())
+        return Sn, [o if sh_t[r] is None else (o, sh_t[r]) for r, o in enumerate(outs)]
     sh_rt = [t.buffer_address() if t is not None else 0 for t in sh_t] + [len(sh_cores)]
     sh_rt += [v for c in sh_cores for v in noc[(c.x, c.y)]]
 

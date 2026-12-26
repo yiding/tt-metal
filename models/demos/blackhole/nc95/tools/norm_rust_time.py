@@ -18,7 +18,7 @@ import sys
 import time
 
 from models.demos.blackhole.nc95.tools.common import load_avg
-from models.demos.blackhole.nc95.tools.norm_rust_check import Bench, cases, judge
+from models.demos.blackhole.nc95.tools.norm_rust_check import Bench, Step, cases, judge
 from models.demos.blackhole.nc95.tt import runtime as R
 
 ARMS = ("cpp", "rust", "rust2", "cpp2")
@@ -54,8 +54,9 @@ def measure(b, case, rows, calls, reps):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kernels", nargs="*", default=["ln"], choices=["ln"])
+    ap.add_argument("--kernels", nargs="*", default=["ln"], choices=["ln", "step"])
     ap.add_argument("--widths", type=int, nargs="*", default=[3072, 128])
+    ap.add_argument("--step-forms", nargs="*", default=["w1pr", "w2pr", "w1z", "w1 shard", "r1", "n1pr", "n1pr shard"], choices=list(Step.FORMS))
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 3, 6, 9, 12])
     ap.add_argument("--calls", type=int, default=100)
     ap.add_argument("--reps", type=int, default=30)

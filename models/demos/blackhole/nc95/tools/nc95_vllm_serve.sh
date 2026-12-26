@@ -78,8 +78,9 @@
 #   ordered by their place, which the ops don't do, so replies aren't token for token those of the ops; as close to the
 #   reference. Without the paged KV pool (NC95_KV_PAGED=0) the ops run whatever it says.
 #
-# NC95_XIDX_RUST* (0: default, the C++ kernels; 1) runs the kernels of the MoE layers' experts in safe Rust, with the same
-#   toolchain, 87c4877 or later (tt/fused/experts_idx/rust.py). Bit for bit the same results.
+# NC95_XIDX_RUST* (1: default, the user's decision of 2026-12-26; 0: the C++ kernels, the way back) runs the kernels of the
+#   MoE layers' experts in safe Rust, with the same toolchain, 87c4877 or later (tt/fused/experts_idx/rust.py). Bit for
+#   bit the same results. Per decode step 0.2 ms faster at 1 stream, 0.3 at 4, the same at 3, 0.1 ms slower at 2.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -161,7 +162,7 @@ fi
 # The GDP step, the router tail, the DSA's selection and the experts in Rust and their toolchain (see NC95_GDP_STEP_RUST,
 # NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST and NC95_XIDX_RUST above)
 export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}" NC95_ROUTE_RUST="${NC95_ROUTE_RUST:-1}"
-export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}" NC95_XIDX_RUST="${NC95_XIDX_RUST:-0}"
+export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}" NC95_XIDX_RUST="${NC95_XIDX_RUST:-1}"
 for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RUST; do
     if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
         echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2

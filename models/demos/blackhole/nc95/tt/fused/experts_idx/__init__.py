@@ -35,6 +35,16 @@ NA_COLS = int(os.environ.get("NC95_XIDX_NA", "2"))  # hidden columns per A core
 # N54 S3b: 12 rows = 4 spec lanes x R 3 verify rows in one program (was 8; the kernels take T <= 16 and S <= 128
 # slots, ids <= 512 B; every CB size and compile arg derives from T, so T <= 8 programs are unchanged)
 MAX_ROWS = 12
+# Which physical core plays which part: part i of the 96 (A core i, output column i % 24 of k quarter i / 24) on worker
+# CORE_ORDER[i], row by row, 11 a row. The same 96 cores as without it. Row by row, part i's weight reads of all cores meet on
+# a few NoC 0 links; this order loads the busiest link least (w1 3.52 against 3.84 us per expert, w2 2.56 against 4.05), and the
+# h exchange's (NoC 1) not more than before. Searched with tools/xfwd_links.py (q38fn/nc95-prof) for the p150's DRAM places and Tensix
+# columns 7 and 10 fused off, which both cards have. Any order gives the same bits. Default 0.
+ORDER = int(os.environ.get("NC95_XIDX_ORDER", "0"))
+CORE_ORDER = (1, 65, 93, 30, 48, 51, 22, 39, 3, 9, 15, 76, 80, 53, 44, 61, 33, 42, 27, 18, 69, 43, 2, 87,
+              25, 4, 20, 50, 11, 78, 32, 95, 12, 89, 52, 73, 23, 88, 85, 19, 0, 90, 28, 83, 13, 57, 10, 21,
+              77, 81, 17, 8, 55, 24, 84, 6, 26, 67, 29, 72, 34, 14, 86, 74, 79, 40, 91, 31, 82, 75, 68, 92,
+              70, 16, 46, 62, 36, 64, 37, 54, 35, 94, 5, 71, 45, 49, 56, 47, 66, 60, 58, 63, 59, 7, 38, 41)
 # N11 item 2: math fidelity of both expert matmuls. HiFi3 is bitwise HiFi4 here (bf4 weights fit the high srcA bits;
 # the third phase covers the bf16 activations' low bits) and ~1% faster; HiFi2 / LoFi are not exact (err 1% vs 0.13%)
 # and only ~1.3% faster: the kernel is not math-bound (N11 card probe).
@@ -61,6 +71,13 @@ LAT_EARLY = int(os.environ.get("NC95_XIDX_LAT_EARLY", "1"))
 
 def f32bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+def ordered(cs) -> list:
+    """the cores of parts 0..95 in CORE_ORDER; unchanged unless there are 96 of them, 11 a row"""
+    if len(cs) != len(CORE_ORDER) or max(int(c.x) for c in cs) != 10:
+        return cs
+    return [cs[w] for w in CORE_ORDER]
 
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
@@ -91,6 +108,9 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     CT = (S + 31) // 32
     WST = (S + 31) // 32
     cs = resid.cores_for(mesh, N)
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
+    if ORDER:
+        cs = ordered(cs)
     noc = resid.noc_coords(mesh)
     assert not gather or rows_out, "gather: the rows form"
     if gather:
@@ -106,7 +126,6 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
         out = fp.allocate([2, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     else:
         out = fp.allocate([1, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT if rows_out else ttnn.TILE_LAYOUT, mesh)
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     ids_bytes = (2 * S + 63) // 64 * 64
     lat_face = (T + 1) // 2 * 64
     r_cta = [T, k, LT, HT, KQ, Qs, CT, WST, ids_bytes, lat_face]

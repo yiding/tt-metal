@@ -89,8 +89,7 @@ def program(lanes, *, mesh, cores=None, defines=()):
     tensors = {**lane_tensors("s", scores), "table": views[0].table, **lane_tensors("o", outs)}
     told = lane_tensors("p", positions)
     if cores is None:
-        g = mesh.compute_with_storage_grid_size()
-        cores = resid.cores_for(mesh, g.x * g.y)
+        cores = resid.cores_for(mesh, cores_of(mesh))
 
     def build():
         noc = [(c.x, c.y) for c in map(mesh.worker_core_from_logical_core, cores[:-1])]
@@ -138,10 +137,9 @@ def pool_rows(scores, positions, views, calls):
         RAN["cpp"] += 1
         return None
     mesh = scores[0].device()
-    g = mesh.compute_with_storage_grid_size()
     rows, width = (int(x) for x in tuple(scores[0].shape)[-2:])
     paged = all(v is not None for v in views)
-    if not select(lanes=len(scores), rows=rows, width=width, paged=paged, block_rows=views[0].bs if paged else 0, cores=g.x * g.y,
+    if not select(lanes=len(scores), rows=rows, width=width, paged=paged, block_rows=views[0].bs if paged else 0, cores=cores_of(mesh),
                   alike=all(tuple(s.shape) == tuple(scores[0].shape) for s in scores) and len({id(v and v.table) for v in views}) == 1):
         return None
     outs = [fp.allocate([1, 1, n, deal.K], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh) for _, n, _ in calls]
@@ -165,6 +163,11 @@ def unsupported(*, lanes: int, rows: int, width: int, paged: bool, block_rows: i
     if lanes * rows << deal.bits(deal.blocks_of(width // deal.K)) > cores - 1:  # a core for each block of each row
         return f"{lanes} x {rows} rows on {cores} cores"
     return None
+
+
+def cores_of(mesh) -> int:
+    g = mesh.compute_with_storage_grid_size()
+    return g.x * g.y
 
 
 def select(**form) -> bool:

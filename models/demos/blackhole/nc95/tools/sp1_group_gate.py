@@ -386,12 +386,22 @@ def timed(a, m, be, ad, out):
         x = fresh.take(n)
         return [100 + salt % 100_000] + x[1:]
 
+    def warm(n):
+        """the first n histories back on lanes (the reply, or the change to four prompts, may have moved one to the host)"""
+        ss = [Stream(f"warm{i}", hist[i] + text.take(16), False) for i in range(n)]
+        for s in ss:
+            srv.prefill([s])
+        srv.decode()
+        srv.end(ss)
+
     salt = 0
+    warm(LANES - 1)
     for point in points:
         sizes = sizes_of(point)
         if len(sizes) == LANES and runner is not None:
             srv.end([runner])
             runner = None
+            warm(LANES)
         for rep in range(a.reps):
             for arm in ("off", "on", "on", "off"):
                 ss = []

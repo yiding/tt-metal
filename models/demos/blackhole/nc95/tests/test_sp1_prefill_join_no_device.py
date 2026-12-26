@@ -595,7 +595,7 @@ class LongOps(GroupOps):
         self.seg, self.room = GRID, 262144
 
 
-def _gate(monkeypatch, tmp_path, join, tokens=8192):
+def _gate(monkeypatch, tmp_path, join, tokens=8192, run=True):
     """sp1_group_gate's check over the host fakes: the rounds, their groups and starts"""
     import json
 
@@ -645,9 +645,12 @@ def _gate(monkeypatch, tmp_path, join, tokens=8192):
     monkeypatch.setattr(SG, "Capture", _gate_capture(SG))
     path = tmp_path / "prompts.json"
     rng = random.Random(5)
-    path.write_text(json.dumps([{"id": "ctx262k", "tokens": [rng.randrange(10, 3000) for _ in range(180_000)]}]))
+    texts = {"ctx262k": 180_000, "ctx32k": 30_000, "ctx8k": 8000, "ctx8k_b": 8000}
+    path.write_text(json.dumps([{"id": i, "tokens": [rng.randrange(10, 3000) for _ in range(n)]} for i, n in texts.items()]))
     a = SG.arguments(["--mode", "check", "--prompts", str(path), "--out", "x", "--steps", "6"])
     a.fake_mesh = True
+    if not run:
+        return SG, m, be, a
     out = {"verdict": {}}
     SG.check(a, be.m, be, m, out)
     return SG, out
@@ -681,3 +684,17 @@ def test_the_timed_points():
 
     assert SG.sizes_of("1x2000+3x100") == [2000, 100, 100, 100] and SG.sizes_of("1x100+1x2000") == [100, 2000]
     assert len(SG.POINTS) == 23 and all(len(SG.sizes_of(p)) <= 4 for p in SG.POINTS)
+
+
+def test_the_timed_run_over_the_fakes(monkeypatch, tmp_path):
+    """every arm takes its path: one group per point with the switch on, none with it off"""
+    SG, m, be, a = _gate(monkeypatch, tmp_path, True, run=False)
+    a.points, a.reps, out = ["1x64", "2x200", "1x2000+3x100"], 1, {"verdict": {}}
+    m.counters.clear()
+    SG.timed(a, be.m, be, m, out)
+    assert all(out["verdict"].values()) and len(out["times"]) == 12
+    assert [(r["point"], r["arm"], r["joined"], r["pause_s"] is None) for r in out["times"]] == [
+        (p, arm, k if arm == "on" else 0, four) for p, k, four in (("1x64", 0, False), ("2x200", 2, False), ("1x2000+3x100", 4, True))
+        for arm in ("off", "on", "on", "off")]
+    starts = [c for c in be.cache.ops.calls if c[0] == "prefill"][-16:]
+    assert all(c[2] == GRID for c in starts), starts  # every follow-up starts at its history's end

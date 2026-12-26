@@ -4,7 +4,12 @@
 """The DSA's selection for all lanes in one program (tt/fused/dsa_select/deal.py, rust.py), without a device: the deal of the
 cores, and that a row's result depends on nothing but its scores and its position."""
 
+import array
+import glob
+import os
 import random
+import shutil
+import subprocess
 
 import pytest
 import torch
@@ -19,11 +24,11 @@ EDGES = [0, 1, 2045, 2046, 2047, 2048, 6143, 8111, 9000, 32744, 65533, 65534, 65
 
 def cases(n=300, seed=5):
     r = random.Random(seed)
-    yield from (([p], rows, cores) for p in EDGES for rows in (1, 3, 4) for cores in (110, 72, 37))
-    yield from (([p] * 4, rows, cores) for p in EDGES for rows in (1, 3, 4) for cores in (110, 72))
+    yield from (([p], rows, cores) for p in EDGES for rows in (1, 3, 4) for cores in (109, 72, 37))
+    yield from (([p] * 4, rows, cores) for p in EDGES for rows in (1, 3, 4) for cores in (109, 72))
     for _ in range(n):
         lanes = r.randint(1, 4)
-        yield [r.choice((r.choice(EDGES), r.randrange(262142), r.randrange(9000))) for _ in range(lanes)], r.choice((1, 3, 4)), r.choice((110, 96, 72))
+        yield [r.choice((r.choice(EDGES), r.randrange(262142), r.randrange(9000))) for _ in range(lanes)], r.choice((1, 3, 4)), r.choice((109, 96, 72))
 
 
 def works(positions, rows, cores, most=MOST):
@@ -49,6 +54,34 @@ def test_every_chunk_has_one_core():
                 last = seen[l, r, n - 1]
                 assert (n - 1) * D.K + last.tail == min(p + r + 1, MOST * D.K)
                 assert sum(w.root for w in filter(None, all_) if (w.lane, w.row) == (l, r)) == 1
+
+
+def test_each_core_waits_for_what_its_partners_send_in_order():
+    """Both ends count on their own, from the row's position. For each core: the senders of its runs, then those of its blocks,
+    in the order of their turns, are exactly the cores that send to it with these turns; nobody else sends anything, also
+    where a row has a chunk or a block less than its lane's last one, and cores without work are left out. Every sender has a
+    higher number than its receiver, so waiting for turns in order can't go round in a circle."""
+    short = idle = 0
+    for positions, rows, cores in cases():
+        shares, all_ = works(positions, rows, cores)
+        for link in ("run", "block"):
+            to = {}
+            for c, w in enumerate(all_):
+                if w and not w.root and (link == "run") == (w.place != 0):
+                    partner, turn = D.peers(c, cores)[1]
+                    assert partner < c and all_[partner] is not None
+                    to.setdefault(partner, []).append((turn, c))
+            for c, w in enumerate(all_):
+                senders, _ = D.peers(c, cores)
+                if w is None:
+                    assert c not in to
+                    idle += 1
+                    continue
+                split = shares[w.lane].split
+                turns = range(w.children) if link == "run" else range(split, split + w.others)
+                assert [(i, senders[i]) for i in turns] == sorted(to.get(c, []))
+                short += link == "run" and w.place == 0 and w.children < split
+    assert short > 100 and idle > 100
 
 
 def test_each_result_is_sent_and_waited_for():
@@ -84,11 +117,11 @@ def test_the_blocks_depend_only_on_the_position():
 
 
 def test_most_chunks_of_a_core():
-    """the deals that the design note counts with, 110 cores"""
+    """the deals that the design note counts with, 109 cores"""
     want = {(8111,): 1, (32744,): 1, (65000,): 1, (122879,): 2, (250000,): 4, (8111,) * 4: 1, (32744,) * 4: 2, (122879,) * 4: 8, (250000,) * 4: 16,
             (1803, 8111, 32744, 122879): 4}
     for positions, most in want.items():
-        assert max(w.chunks for w in filter(None, works(positions, 3, 110)[1])) == most, positions
+        assert max(w.chunks for w in filter(None, works(positions, 3, 109)[1])) == most, positions
 
 
 def test_too_few_cores():
@@ -242,9 +275,67 @@ def test_switch(monkeypatch):
 def test_forms():
     ok = lambda **k: rust.unsupported(**{**FORM, **k}) is None  # noqa: E731
     assert ok() and ok(rows=1) and ok(lanes=1, rows=4) and ok(rows=4)
-    assert not ok(rows=7) and not ok(lanes=5) and not ok(width=2560) and not ok(width=262144 + 2048) and not ok(block_rows=1024) and not ok(cores=47)
+    assert not ok(rows=7) and not ok(lanes=5) and not ok(width=2560) and not ok(width=262144 + 2048) and not ok(block_rows=1024) and not ok(cores=48) and ok(cores=49)
     # what it takes always has cores, at the greatest depth
     for lanes in range(1, 5):
         for rows in range(1, 17):
             if ok(lanes=lanes, rows=rows):
-                D.deal([262143 - rows] * lanes, rows, 110, MOST)
+                D.deal([262143 - rows] * lanes, rows, 109, MOST)
+
+
+HOST = """
+mod deal;
+use std::io::Read;
+fn main() {
+    let mut x = Vec::new(); std::io::stdin().read_to_end(&mut x).unwrap();
+    let x: Vec<u32> = x.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    let mut out: Vec<u8> = Vec::new();
+    for c in x.chunks(8) {
+        let (lanes, rows, cores, most, p) = (c[0] as usize, c[1], c[2], c[3], &c[4..4 + c[0] as usize]);
+        let shares = deal::deal(p, rows, cores, most).expect("cores");
+        for s in shares { assert_eq!(s, deal::Share::of(s.word())); for w in [s.base, s.span, s.split] { out.extend(w.to_le_bytes()) } }
+        for core in 0..cores {
+            let w = deal::Work::of(core, &shares[..lanes], p, rows, most).map_or([u32::MAX; deal::WORDS], |w| w.words());
+            for w in w { out.extend(w.to_le_bytes()) }
+        }
+    }
+    std::io::Write::write_all(&mut std::io::stdout(), &out).unwrap();
+}
+"""
+
+
+def rusts_deal(tmp_path, sets):
+    """deal.rs, compiled for the host: for each (positions, rows, cores, most), its numbers"""
+    found = [shutil.which("rustc"), *sorted(glob.glob(os.path.expanduser("~/.rustup/toolchains/*/bin/rustc")))]
+    (tmp_path / "none.rs").write_text("fn main() {}")
+    works_ = lambda r: subprocess.run([r, "-o", tmp_path / "none", tmp_path / "none.rs"], capture_output=True).returncode == 0  # noqa: E731
+    rustc = next((r for r in found if r and works_(r)), None)
+    if rustc is None:
+        pytest.skip("no rustc for this machine (the kernels' toolchain has only the one for the cores)")
+    shutil.copy(os.path.join(rust.KDIR, "deal.rs"), tmp_path)
+    (tmp_path / "main.rs").write_text(HOST)
+    subprocess.run([rustc, "--edition", "2021", "-O", "-C", "overflow-checks=on", "-o", tmp_path / "main", tmp_path / "main.rs"], check=True)
+    words = array.array("I", [w for p, rows, cores, most in sets for w in (len(p), rows, cores, most, *p, *[0] * (4 - len(p)))])
+    out = array.array("I")
+    out.frombytes(subprocess.run([tmp_path / "main"], input=words.tobytes(), stdout=subprocess.PIPE, check=True).stdout)
+    return out.tolist()
+
+
+def pythons_deal(positions, rows, cores, most):
+    shares, all_ = works(positions, rows, cores, most)
+    out = [x for s in shares for x in (s.base, s.span, s.split)] + [0] * 3 * (4 - len(shares))
+    for w in all_:
+        out += [w.lane, w.row, w.block, w.place, w.first, w.chunks, w.tail, w.children, w.others] if w else [0xFFFFFFFF] * 9
+    return out
+
+
+def test_rusts_deal(tmp_path):
+    """the kernel's deal against deal.py, on random sets of positions. NC95_SELECT_DEAL_SETS: how many"""
+    n = int(os.environ.get("NC95_SELECT_DEAL_SETS", "3000"))
+    sets = [(*c, most) for most in (MOST, 1, 36, 72) for c in cases(n // 4, seed=most) if most == MOST or len(c[0]) > 1]
+    got, at = rusts_deal(tmp_path, sets), 0
+    for s in sets:
+        want = pythons_deal(*s)
+        assert got[at : at + len(want)] == want, s
+        at += len(want)
+    assert at == len(got) and len(sets) > n // 2

@@ -57,7 +57,7 @@ kernel! {
         weights:  Weights  = 13, Live<Fp32>, Reader  => Compute, push K, pop K, depth K, unpack_to Dst;
         partial:  Partial  = 14, Live<Fp32>, Compute => Writer,  push 1, pop 1, depth 1;
         partials: Partials_ = 15, Live<Fp32>, Partials => Compute, push QUARTERS - 1, pop QUARTERS - 1, depth QUARTERS - 1, unpack_to Dst;
-        // Rows from ROWS on have no meaning.
+        // Rows from ROWS on have no meaning, see the last sum.
         out:      Out      = 16, Fp32,       Compute => Writer,  push 1, pop 1, depth 1;
         zero:     Zero     = 17, Fp32,       Writer  => Writer,  push 1, pop 1, depth 1;
         blank:    Blank_   = 18, Bf16,       Reader  => Reader,  push 1, pop 1, depth 1;
@@ -297,6 +297,9 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             }
         }
         // The products in the order of the ranks, then the other quarters.
+        // Rows from LIVE on are old numbers in `weights` and `ranked`, and so in `partial` and `out`:
+        // no product reads them and they are never written to the output tensor. A new reader of
+        // `out` has to zero them first.
         let (weights, ranked) = (b.weights.rx.wait(&c.on), b.ranked.rx.wait(&c.on));
         c.dst.section(|[x, y, w]| {
             // Rank j's row for each row, times its weight. Gives the place of the weight back.

@@ -13,6 +13,7 @@ Inputs (per card, H heads, C = H*(128 + 3*128 + 3*64) conv channels):
   S      fp32 [1, H, 128, 64]         state S^T (dk rows, dv columns), updated in place
 Outputs: out bf16 [1, 1, rows, 64H] (the gated RMS norm, wo's input); with `snap` / `hist` (a verify): snap fp32
 [R >= rows, H, 128, 64] (state after each row) and hist bf16 [1, 1, R + 3, C] (rows 0..rows+2 = window | rows).
+NC95_GDP_STEP_RUST=1 (default 0): the kernel in safe Rust (rust.py, kernels/step.rs) for the served form.
 One value head per core, or (N19, NC95_GDP_DVS=2, default) per two cores, one dv tile each (compute.cpp has the math).
 """
 
@@ -22,6 +23,7 @@ import os
 
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused.gdp_step import rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/gdp_step/kernels"
@@ -228,6 +230,10 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
     debug = os.environ.get("NC95_GDP_DEBUG") == "1"
     dvs = 1 if debug else DVS
     cores = cores_for(B * H * dvs, mesh.compute_with_storage_grid_size())
+    if rust.select(dvs=dvs, split=qk_split() and dvs == 2, win_pad_zero=WIN_PAD_ZERO):
+        desc = rust.program(P, db, wins, taps, gc, o_norm, Ss, heads=H, rows=rows, snaps=snaps, hists=hists, out=out,
+                            shard=sht, fold=fold, verify=verify, cores=cores, mesh=mesh)
+        return _launch(P, db, wins, taps, gc, o_norm, Ss, snaps, hists, verify, fold, out, sht, desc)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
     def cols(h):
@@ -312,6 +318,10 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         sems.append(fp.semaphore_descriptor(3, crs))
         cbs.append(fp.cb_descriptor(41, BF16, fp.TILE_BYTES[BF16], 1, crs))
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
+    return _launch(P, db, wins, taps, gc, o_norm, Ss, snaps, hists, verify, fold, out, sht, desc)
+
+
+def _launch(P, db, wins, taps, gc, o_norm, Ss, snaps, hists, verify, fold, out, sht, desc):
     io = [P, db, *wins, *taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + ([fold[0]] if fold is not None else []) + [out] + ([sht] if sht is not None else [])
     fp.run_program(io, desc)
     out.update_tensor_topology(P.tensor_topology())

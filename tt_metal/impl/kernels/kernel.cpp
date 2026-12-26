@@ -22,6 +22,7 @@
 #include "base_types.hpp"
 #include "hal_types.hpp"
 #include "jit_build/build.hpp"
+#include "jit_build/build_cache_telemetry.hpp"
 #include "jit_build/jit_build_options.hpp"
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
@@ -36,6 +37,7 @@
 #include <tt-umd/types/core_coordinates.hpp>
 #include "common/stable_hash.hpp"
 #include "kernel.hpp"
+#include "impl/jit_server/jit_compile_rpc_client.hpp"
 #include <impl/debug/watcher_server.hpp>
 
 namespace tt::tt_metal {
@@ -92,6 +94,29 @@ fs::path resolve_path(const fs::path& given_file_name, ContextId context_id) {
     TT_THROW("Kernel file {} doesn't exist in any of the searched paths!", given_file_name);
 }
 
+// The checkout that `source` was found in through the working directory, if its binaries can be shared with others.
+// Otherwise empty, and `reason` is set if they should have been.
+fs::path find_shared_root(const fs::path& source, ContextId context_id, std::string_view& reason) {
+    const auto& rtoptions = MetalContext::instance(context_id).rtoptions();
+    if (!rtoptions.get_share_kernel_cache()) {
+        return {};
+    }
+    const fs::path root = fs::current_path();
+    const fs::path home = fs::weakly_canonical(rtoptions.get_root_dir());
+    if (jit_server::JitCompileRpcClient::enabled()) {
+        reason = "not shared, compiled by a server";  // records its dependencies without the kernel's settings
+    } else if (jit_build::path_in(root, source).empty()) {
+        reason = "not shared, not in the working directory";
+    } else if (
+        (root != home && !(jit_build::path_in(root, home).empty() && jit_build::path_in(home, root).empty())) ||
+        !jit_build::path_in(root, fs::weakly_canonical(get_cache_root(rtoptions))).empty()) {
+        reason = "not shared, TT_METAL_HOME or the cache is in the working directory or around it";
+    } else {
+        return root;
+    }
+    return {};
+}
+
 // Resolve a user-supplied compiler include path (-I):
 //  - Absolute paths pass through unchanged
 //  - Relative paths are resolved against the current working directory
@@ -138,7 +163,12 @@ KernelSource::KernelSource(std::string source, SourceType source_type, fs::path 
 KernelSource KernelSource::from_path(ContextId context_id, const fs::path& path) {
     auto resolved = resolve_path(path, context_id);
     // Keep source_ as the caller-supplied path (metadata/watcher/hash); path_ is the resolved file.
-    return KernelSource(path.string(), FILE_PATH, std::move(resolved));
+    std::string_view reason;
+    auto shared_root = find_shared_root(resolved, context_id, reason);
+    KernelSource kernel_src(path.string(), FILE_PATH, std::move(resolved));
+    kernel_src.shared_root_ = std::move(shared_root);
+    kernel_src.not_shared_reason_ = reason;
+    return kernel_src;
 }
 
 KernelSource KernelSource::from_source(const std::string& source_code) {
@@ -878,7 +908,28 @@ uint64_t Kernel::compute_hash() const {
         }
     }
     ////////////////////////////////////////////////////////////
-    hasher.update(this->kernel_src_.source_);
+    std::vector<fs::path> include_dirs;
+    this->process_include_paths([&](const std::string& path) { include_dirs.emplace_back(path); });
+    this->source_tree_ =
+        this->kernel_src_.shared_root_.empty()
+            ? jit_build::SourceTree{}
+            : jit_build::find_sources(this->kernel_src_.shared_root_, this->kernel_src_.path_, include_dirs);
+    const fs::path& root = this->source_tree_.root;
+    const std::string& home = MetalContext::instance(this->context_id_).rtoptions().get_root_dir();
+    if (!root.empty() || !this->kernel_src_.shared_root_.empty() || !this->kernel_src_.not_shared_reason_.empty()) {
+        BuildCacheTelemetry::inst().record_kernel_sharing(
+            !root.empty()                            ? "shared"
+            : this->kernel_src_.shared_root_.empty() ? this->kernel_src_.not_shared_reason_
+                                                     : "not shared, #include of a macro or unreadable file");
+    }
+    if (root.empty()) {
+        hasher.update(this->kernel_src_.source_);
+    } else {
+        // The kernel's files in the checkout, and the place of all others
+        hasher.update(this->source_tree_.hash);
+        hasher.update(home);
+        this->source_tree_.is_home = root == fs::weakly_canonical(home);
+    }
     hasher.update(this->compile_time_args_.begin(), this->compile_time_args_.end());
     // Prefix length baked into kernel_args_generated.h (array size / accessor bounds).
     // Independent of compile_time_args_ values: same words with a different split must not collide.
@@ -888,12 +939,11 @@ uint64_t Kernel::compute_hash() const {
     // Include paths affect compilation: the gcc -I order is significant (left-to-right
     // header resolution), so different lists or orderings must produce different binaries.
     // Header contents are tracked separately via the per-object .dephash mechanism.
-    size_t num_include_paths = 0;
-    this->process_include_paths([&](const std::string& path) {
-        hasher.update(path);
-        ++num_include_paths;
-    });
-    hasher.update(static_cast<uint64_t>(num_include_paths));
+    for (const fs::path& path : include_dirs) {
+        const fs::path shared = root.empty() ? fs::path{} : jit_build::path_in(root, path);
+        hasher.update(shared.empty() ? path.string() : shared.string());
+    }
+    hasher.update(static_cast<uint64_t>(include_dirs.size()));
     return hasher.digest();
 }
 

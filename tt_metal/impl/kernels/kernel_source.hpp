@@ -22,6 +22,9 @@ struct KernelSource {
     SourceType source_type_;
     // if source_type_ is FILE_PATH, file pointed by path_ exists at time of construction
     std::filesystem::path path_;
+    // The checkout with path_, if the kernel's binaries are shared with other checkouts (TT_METAL_SHARE_KERNEL_CACHE)
+    std::filesystem::path shared_root_;
+    std::string_view not_shared_reason_;
 
     // Resolve path using rtoptions from context_id and construct a FILE_PATH KernelSource.
     static KernelSource from_path(ContextId context_id, const std::filesystem::path& path);

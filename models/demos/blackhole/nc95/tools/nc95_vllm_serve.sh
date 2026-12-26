@@ -86,6 +86,10 @@
 #   Both need the plugin of q38fn/prefill-join-plugin. With an older one under NC95_VLLM_PLUGIN_SRC the default is 0; a 1
 #   given by hand is kept and changes no schedule. The launch line says which it is.
 #
+# TT_METAL_SHARE_KERNEL_CACHE* (1: default; 0: the way back, each checkout compiles its own) takes the kernels in
+#   tt-metal's cache that another checkout compiled from the same sources, so the first start from a new folder doesn't
+#   compile them all again. A ttnn build from before the switch ignores it.
+#
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
 # logprobs (vLLM's host sampler) and top_p < 1 / top_k (the model's host fallback) decode one token per step without
@@ -172,6 +176,14 @@ if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT
 fi
 if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)"; fi
 if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
+
+export TT_METAL_SHARE_KERNEL_CACHE="${TT_METAL_SHARE_KERNEL_CACHE:-1}"
+if [[ "$TT_METAL_SHARE_KERNEL_CACHE" != 0 && "$TT_METAL_SHARE_KERNEL_CACHE" != 1 ]]; then
+    echo "nc95_vllm_serve.sh: TT_METAL_SHARE_KERNEL_CACHE must be 0 or 1, got '$TT_METAL_SHARE_KERNEL_CACHE'" >&2
+    exit 2
+fi
+if [[ "$TT_METAL_SHARE_KERNEL_CACHE" == 1 ]]; then share_note="compiled kernels shared between checkouts, if the ttnn build can (TT_METAL_SHARE_KERNEL_CACHE=1)"
+else share_note="compiled kernels per checkout (TT_METAL_SHARE_KERNEL_CACHE=0)"; fi
 
 # The target set-up is the default (N38; the user made it the server's default 2026-12-25): the shared paged KV pool
 # on (NC95_KV_PAGED* 1) with NC95_KV_POOL_TOKENS* 524288 rows, --max-num-seqs 4 (packed lanes on that pool; 1 with
@@ -416,7 +428,7 @@ else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
 if [[ "$NC95_DSA_SELECT_RUST" == 0 ]]; then select_note="DSA selection by the ops (NC95_DSA_SELECT_RUST=0)"
 elif [[ "$NC95_KV_PAGED" == 0 ]]; then select_note="DSA selection by the ops (NC95_KV_PAGED=0: the Rust kernel needs the paged pool)"
 else select_note="DSA selection in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $prefill_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

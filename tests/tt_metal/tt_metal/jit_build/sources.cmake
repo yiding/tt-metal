@@ -15,6 +15,7 @@ set(UNIT_TESTS_JIT_BUILD_SRC
     test_pch_build.cpp
     test_rust_kernel.cpp
     test_sfpu_replay_opt_out.cpp
+    test_shared_kernel_cache.cpp
     test_sync_build_steps.cpp
     test_trisc2_rvv.cpp
 )

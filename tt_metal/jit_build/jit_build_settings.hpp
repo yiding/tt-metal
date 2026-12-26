@@ -18,6 +18,7 @@
 #include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt_stl/assert.hpp>
 #include "impl/metal2_host_api/llk_metadata.hpp"
+#include "jit_build/depend.hpp"
 
 // Host-side mirror of the device SemScope enum.
 // Codegen spells the scope by name.
@@ -212,6 +213,12 @@ public:
     // Path of the source file if the kernel is in Rust, otherwise empty. Such a kernel is compiled and linked by the
     // Rust toolchain (JitBuildEnv::get_rust_compiler) and not by GCC.
     virtual std::string get_rust_source() const { return {}; }
+
+    // The kernel's files in the checkout, if its binaries are shared with others. Otherwise empty.
+    virtual const jit_build::SourceTree& get_source_tree() const {
+        static const jit_build::SourceTree k_empty;
+        return k_empty;
+    }
     // Returns the compiler optimization level
     virtual std::string_view get_compiler_opt_level() const = 0;
     // Returns the linker optimization level

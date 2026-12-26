@@ -166,7 +166,8 @@ protected:
 
     bool build_state_matches(const std::string& out_dir) const;
 
-    bool need_compile(const std::string& out_dir, const std::string& obj) const;
+    bool need_compile(
+        const std::string& out_dir, const std::string& obj, const std::filesystem::path& source_root) const;
     std::bitset<kMaxBuildBitset> compile(
         const std::string& out_dir, const JitBuildSettings* settings, bool state_changed) const;
     void compile_one(const std::string& out_dir, const JitBuildSettings* settings, size_t src_index) const;

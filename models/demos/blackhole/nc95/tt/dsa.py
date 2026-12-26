@@ -329,7 +329,7 @@ class DSALayer:
                                  pv=st.get("pv"))  # N54: a paged state's index keys through the lane's table row
         from models.demos.blackhole.nc95.tt.fused.dsa_select import rust as select_rust
 
-        chosen = select_rust.pool_rows([scores], [dp.i32[0]], [st.get("pv")], [(0, c, [0])])  # NC95_DSA_SELECT_RUST
+        chosen = select_rust.pool_rows([scores], [dp.i32], [st.get("pv")], [(0, c, [0])])  # NC95_DSA_SELECT_RUST
         idx = DS.topk(scores, bound) if chosen is None else chosen[0]
         ttnn.deallocate(scores)
         if chosen is None and "pv" in st:  # N54: logical ids -> pool rows (order and sentinels kept)
@@ -410,7 +410,7 @@ class DSALayer:
             if scored is None:
                 scored = [DS.score(qib, wf, s["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None, pv=s["pv"], row0=l * R, rows=R)
                           for l, (s, dp) in enumerate(zip(sts, lp.lanes))]
-            idxs = select_rust.pool_rows([s for s, _ in scored], [dp.i32[0] for dp in lp.lanes], [s["pv"] for s in sts], plan)
+            idxs = select_rust.pool_rows([s for s, _ in scored], [dp.i32 for dp in lp.lanes], [s["pv"] for s in sts], plan)
             if idxs is not None:
                 for s, _ in scored:
                     ttnn.deallocate(s)

@@ -128,7 +128,8 @@ def run(lanes, *, mesh, cores=None, defines=()):
 
 def pool_rows(scores, positions, views, calls):
     """Each call's pool rows (uint32 row-major [1, 1, rows, 2048]) for sparse_attend, or None: then the ops have to do it.
-    scores, positions, views: of each lane, as for `program`, the view None if the lane has no pages. calls: call_plan's."""
+    scores, positions, views: of each lane, as for `program`, but the positions as DevPos.i32, a tensor for each row, and the
+    view None if the lane has no pages. calls: call_plan's. With the switch off nothing is looked at."""
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
     import ttnn
@@ -144,7 +145,7 @@ def pool_rows(scores, positions, views, calls):
                   alike=all(tuple(s.shape) == tuple(scores[0].shape) for s in scores) and len({id(v and v.table) for v in views}) == 1):
         return None
     outs = [fp.allocate([1, 1, n, deal.K], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh) for _, n, _ in calls]
-    run([(scores[l], positions[l], views[l], o, l * rows - row0) for o, (row0, _, lanes) in zip(outs, calls) for l in lanes], mesh=mesh)
+    run([(scores[l], positions[l][0], views[l], o, l * rows - row0) for o, (row0, _, lanes) in zip(outs, calls) for l in lanes], mesh=mesh)
     return outs
 
 

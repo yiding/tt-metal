@@ -319,9 +319,9 @@ def test_calls_that_share_an_output(monkeypatch):
             views = [SimpleNamespace(table=table, bs=2048, lane=l) for l in range(lanes)]
             calls = call_plan(lanes, rows)
             monkeypatch.setenv(rust.SWITCH, "0")
-            assert rust.pool_rows(sc, list(range(lanes)), views, calls) is None and not ran
+            assert rust.pool_rows(sc, [None] * lanes, views, calls) is None and not ran  # tools give no positions
             monkeypatch.setenv(rust.SWITCH, "1")
-            outs = rust.pool_rows(sc, list(range(lanes)), views, calls)
+            outs = rust.pool_rows(sc, [[l] * rows for l in range(lanes)], views, calls)
             assert [o[-2] for o in outs] == [n for _, n, _ in calls]
             (got,) = ran
             assert [p for _, p, _, _, _ in got] == list(range(lanes))

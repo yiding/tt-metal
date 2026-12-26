@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //! nc95's router tail in safe Rust, with rows.rs in place of the C++ kernels (NC95_ROUTE_RUST=1; the tensors are the same). On each of these cores: the keys of one tile of experts,
-//! sigmoid(logits) + bias, for all rows, and each row's ten best of them, which go to the core of that row.
+//! sigmoid(logits) + bias, for all rows, and each row's ten best of them, which go to the core of that row. A tile has two such cores, with half of the rows each.
 //!
 //! The SFPU sorts the 32 keys of each row, eight rows at once, so this hardly depends on the number of rows. Its sort leaves equal keys in any order: the data movement cores, which take
 //! the scores of the ten from the tile anyway, put them in the order of their numbers. All 32 are there for that, so also those of more than ten equal ones are right.

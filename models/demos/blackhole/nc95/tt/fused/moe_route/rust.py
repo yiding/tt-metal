@@ -3,8 +3,8 @@
 
 """The router tail's kernels in safe Rust (kernels/tiles.rs and rows.rs), for moe_route.run with NC95_ROUTE_RUST=1.
 
-Same tensors as the C++ kernels, on other cores: 16 that sort one tile of experts each, then one core per row that
-merges the row's lists. The experts are the same, ties included. The weights are not bit-identical: score / sum of the
+Same tensors as the C++ kernels, on other cores: two for each of the 16 tiles of experts, which share the rows and sort
+the tile's experts, then one core per row that merges the row's lists: 32 + rows cores, 16 + rows for one or two rows. The experts are the same, ties included. The weights are not bit-identical: score / sum of the
 ten * scale is rounded in another way, and where more than ten experts tie at the tenth place the C++ kernels divide by
 the sum of all of them, this one by that of the ten, as the reference does. tools/route_rust_check.py compares both with
 float64.
@@ -27,8 +27,6 @@ TOP, TILES, EXPERTS = 10, 16, 512
 # How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
 # switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {"rust": 0, "cpp": 0, "cpp_because": {}}
-# Cores for each tile of experts: 1, or 2 that share the rows. Measurements only.
-SPLIT = 1
 
 
 def enabled() -> bool:
@@ -85,20 +83,19 @@ def select(**form) -> bool:
     return True
 
 
-def shares(rows: int, split: int = 1) -> list:
-    """Who sends which rows to their cores: for each of a tile's cores (the reader's rows, the writer's rows). Row r
-    goes to processor r % (2 * split), so each has at most ceil(rows / (2 * split))."""
-    every = 2 * split
-    of = [list(range(i, rows, every)) for i in range(every)]
-    return [(of[2 * s], of[2 * s + 1]) for s in range(split)]
+def shares(rows: int) -> list:
+    """Who sends which rows to their cores: for each of a tile's two cores (the reader's rows, the writer's rows). Row r
+    is processor r % 4's, so each has at most ceil(rows / 4). One or two rows need no second core."""
+    of = [list(range(i, rows, 4)) for i in range(4)]
+    return [(of[0], of[1]), (of[2], of[3])][: 1 if rows <= 2 else 2]
 
 
-def tile_args(kernel, noc, *, rows: int, split: int) -> list:
+def tile_args(kernel, noc, *, rows: int) -> list:
     """The arguments of the cores with tiles, tile after tile. noc: the cores of the rows on the NoC."""
     bits = lambda which: sum(1 << r for r in which)  # noqa: E731
     return [kernel.Args(tile=tile, by_reader=bits(a), to=[(i, 1, tile, [noc[r]]) for i, r in enumerate(a)],
                         by_writer=bits(b), to2=[(i, 1, tile, [noc[r]]) for i, r in enumerate(b)])
-            for tile in range(TILES) for a, b in shares(rows, split)]
+            for tile in range(TILES) for a, b in shares(rows)]
 
 
 def row_args(kernel, *, rows: int, entry: int) -> list:
@@ -157,10 +154,10 @@ def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, 
     from models.demos.blackhole.nc95.tt.fused import resid
 
     rust = helper()
-    T, split = int(tuple(logits.shape)[-2]), SPLIT
+    T = int(tuple(logits.shape)[-2])
     lat, record, table = (remap.lat, remap.record, remap.table) if remap is not None else (None, None, None)
     width = lambda t: int(tuple(t.shape)[-1])  # noqa: E731
-    tiles = rust.kernel(SOURCES["tiles"], ROWS=T, LINES=-(-T // (2 * split)))
+    tiles = rust.kernel(SOURCES["tiles"], ROWS=T, LINES=-(-T // 4))
     # Without the remap its constants only say how large buffers are that nothing uses.
     rows = rust.kernel(SOURCES["rows"], ROWS=T, LOCAL=e_local, SCALE=struct.unpack("<I", struct.pack("<f", scale))[0],
                        REMAP=int(remap is not None), LAT=width(lat) // 32 if remap is not None else 1,
@@ -168,7 +165,7 @@ def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, 
     entry = remap.row if remap is not None else 0
     tensors = [dict(logits=logits, bias=bias_rep),
                dict(first=card_off if remap is None else None, table=table, lat=lat, ids=ids, weights=ws, record=record)]
-    n = TILES * split
+    n = TILES * len(shares(T))
 
     def build():
         cores = resid.cores_for(mesh, n + T)
@@ -177,13 +174,13 @@ def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, 
         at = [(c.x, c.y) for c in cores]
         compute = lambda: ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)  # noqa: E731
         return rust.fused([
-            tiles.part(tensors[0], list(zip(at[:n], tile_args(tiles, noc, rows=T, split=split))), compute=compute()),
+            tiles.part(tensors[0], list(zip(at[:n], tile_args(tiles, noc, rows=T))), compute=compute()),
             rows.part(tensors[1], list(zip(at[n:], row_args(rows, rows=T, entry=entry))), compute=compute())])
 
     # The library's checks of the tensors, in each call, and all that the program takes from them: the compile-time
-    # arguments (pages, layouts, places) and the addresses. The cores follow from the rows, the split and the mesh.
+    # arguments (pages, layouts, places) and the addresses. The cores follow from the rows and the mesh.
     args = [rust.safe_program.tensor_args(k.KERNEL, t) for k, t in zip((tiles, rows), tensors)]
-    key = (SOURCES["rows"], split, entry, *rows.constants.values(), *(w for compile_time, _ in args for w in compile_time))
+    key = (SOURCES["rows"], entry, *rows.constants.values(), *(w for compile_time, _ in args for w in compile_time))
     return planned(build, key, [addresses for _, addresses in args], mesh)
 
 

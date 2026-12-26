@@ -79,16 +79,15 @@ def test_switch_off_needs_no_toolchain():
     subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
-@pytest.mark.parametrize("split", [1, 2])
 @pytest.mark.parametrize("rows", range(1, 17))
-def test_who_sends_what(rows, split):
+def test_who_sends_what(rows):
     """each row's core gets the list of each tile once, all from readers or all from writers as its argument says, and
     no processor sends more lines than its buffer has"""
     kernel = SimpleNamespace(Args=lambda **k: SimpleNamespace(**k), From=SimpleNamespace(Readers=lambda: "readers", Writers=lambda: "writers"))
     noc = [(100 + r, 7) for r in range(rows)]
-    tiles, to_rows = rust.tile_args(kernel, noc, rows=rows, split=split), rust.row_args(kernel, rows=rows, entry=2)
-    lines, got = -(-rows // (2 * split)), {}
-    assert len(tiles) == 16 * split and [a.tile for a in tiles] == [t for t in range(16) for _ in range(split)]
+    tiles, to_rows = rust.tile_args(kernel, noc, rows=rows), rust.row_args(kernel, rows=rows, entry=2)
+    lines, got, cores = -(-rows // 4), {}, 1 if rows <= 2 else 2
+    assert [a.tile for a in tiles] == [t for t in range(16) for _ in range(cores)] and all(a.by_reader for a in tiles)
     for a in tiles:
         for who, mine, places in (("readers", a.by_reader, a.to), ("writers", a.by_writer, a.to2)):
             of = [r for r in range(rows) if mine >> r & 1]

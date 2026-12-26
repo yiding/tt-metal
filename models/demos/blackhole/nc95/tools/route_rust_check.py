@@ -247,7 +247,8 @@ def form(b, T, name, card, keep):
     w = b.call("cpp", i, card, dense=True)
     tied = (b.ttnn.to_torch(b.ttnn.get_device_tensors(w[0])[0].cpu()).float()[0, 0] != 0).sum(1) > K
     r = {"part": "form", "rows": T, "pattern": name, "card": card, "rows with more than ten": int(tied.sum()), "bad": {}}
-    keep["form"] = (x, lat, card, cpp, rust, tied)
+    if all(rust[f][0]["ids"].any() for f in (None, 0)) and rust[None][0]["ws"].any():  # the controls damage a slot and a weight
+        keep["form"] = (x, lat, card, cpp, rust, tied)
     for n in range(b.tp):
         one = judge(b, x, lat, card, n, {f: o[n] for f, o in cpp.items()}, {f: o[n] for f, o in rust.items()}, tied)
         r["bad"] |= {f"card {n}: {k}" if b.tp == 2 else k: v for k, v in one.pop("bad").items()}
@@ -381,7 +382,6 @@ def main():
     ap.add_argument("--cards", type=int, nargs="*", default=[0, 1], help="whose experts, if there is one card")
     ap.add_argument("--trace-rows", type=int, nargs="*", default=[3, 12])
     ap.add_argument("--tp", type=int, default=1)
-    ap.add_argument("--split", type=int, default=1, help="cores for each tile of experts")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-controls", action="store_true")
     ap.add_argument("--expect-fail", action="store_true", help="a planted error (TT_METAL_RUST_FLAGS=--wrong): good if a case of each --patterns fails")
@@ -391,7 +391,6 @@ def main():
     from models.demos.blackhole.nc95.tt.fused.moe_route import rust
 
     rust.helper()  # a missing toolchain is an error before the device opens
-    rust.SPLIT = a.split
     mesh = R.open_mesh(a.tp, trace_region_size=(8 << 20) if "trace" in a.parts else 0)
     res, keep = {"args": vars(a), "flags": os.environ.get("TT_METAL_RUST_FLAGS", ""), "cases": []}, {}
     try:

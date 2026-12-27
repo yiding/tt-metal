@@ -8,7 +8,7 @@
 //! do, so the bits are the same. The reader reads one column of the weights at a time: with several on the way it wasn't faster on the cards, as all cores read from the same eight banks (note
 //! "2026-12-27 - nc95 moe_grouped in rust").
 //!
-//! Rows without a token are 0 in all that is computed, and so in the sorted rows. C++ leaves what is in L1 there and doesn't write them.
+//! Rows without a token are 0 in all that is computed, and in the sorted rows. C++ leaves what is in L1 there and doesn't write them.
 #![forbid(unsafe_code)]
 use crate::safe::{*, sfpu::*};
 mod relu_square;
@@ -53,6 +53,8 @@ kernel! {
         // Row i has the weight of token i in all columns. The tiles of tile rows that a job doesn't have have no data.
         weights: Weights = 12, Live<Fp32>, Reader  => Compute, push 1, pop JOB, depth 2 * JOB, unpack_to Dst;
         out:     Out     = 13, Fp32,       Compute => Writer,  push 1, pop 1, depth 2 * JOB;
+        // A sorted row of zeros
+        zeros:   Zeros   = 14, Line<Fp32, { LATENT * 32 }>, Writer => Writer, push 1, pop 1, depth 1;
     }
     tensors { latent: Line<Bf16, { LATENT * 32 }>, jobs: Line<U32, { JOBS_PAGE }>, tokens: Line<U32, 32>, routing: Fp32, w1: Bfp4, w2: Bfp4, sorted: Line<Fp32, { LATENT * 32 }> }
     args { core: u32 }
@@ -160,13 +162,17 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
 
     k.writer(|dm| {
         let plan = b.plan2.rx.wait(dm);
+        b.zeros.tx.reserve(dm).numbers(|_| Element::new(0.0)).push();
+        let zeros = b.zeros.rx.wait(dm);
         for job in 0..plan.numbers(dm).get(0).value() {
             let [first, rows] = [1, 2].map(|i| plan.numbers(dm).get(2 * job + i).value());
+            // TT_METAL_RUST_FLAGS=--wrong: the first job's first two rows change places, for the check.
+            let to = |row: u32| first * 32 + if cfg!(wrong) && a.core == 0 && job == 0 && row < 2 { 1 - row } else { row };
+            // The rows without a token, each with one request, while the job's first tiles are computed
+            dm.writes(|w| for row in rows..rows.next_multiple_of(32) { w.page(&zeros, &t.sorted, to(row)); });
             for i in 0..LATENT { for tile in 0..rows.div_ceil(32) {
                 let out = b.out.rx.wait(dm);
-                // TT_METAL_RUST_FLAGS=--wrong: the first job's first two rows change places, for the check.
-                let to = |row: u32| if cfg!(wrong) && a.core == 0 && job == 0 && tile == 0 && row < 2 { 1 - row } else { row };
-                dm.writes(|w| for row in 0..32 { w.segment(&out, (0, row), &t.sorted, (first + tile) * 32 + to(row), column(i) * 32) });
+                dm.writes(|w| for row in 0..Ord::min(rows - tile * 32, 32) { w.segment(&out, (0, row), &t.sorted, to(tile * 32 + row), column(i) * 32) });
             } }
         }
     });

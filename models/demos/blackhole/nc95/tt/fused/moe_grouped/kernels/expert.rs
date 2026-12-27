@@ -22,7 +22,8 @@ kernel! {
         page:  Page  = 1, Line<U32, { RUNS }>, Reader => Reader, push 1, pop 1, depth 2;
     }
     tensors { hist: Line<U32, { LOCAL + 16 }>, runs: Line<U32, { RUNS }> }
-    args { core: u32, cores: u32, chunks: u32 }
+    args { core: u32 }
+    shared { cores: u32, chunks: u32 }
 }
 
 fn moe_expert(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {

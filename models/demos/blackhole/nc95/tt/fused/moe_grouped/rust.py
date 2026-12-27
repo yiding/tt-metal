@@ -4,13 +4,13 @@
 """moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST. So far the dispatch (kernels/count.rs,
 expert.rs and map.rs) and combine.rs, with the C++ kernels' pages, so that each step can be the one or the other.
 
-One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are run-time arguments, as are the page counts of
-the tensors (toolchain 57d67a1 or later; an older one builds a program for each size), and all programs have the same cores.
+One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are
+run-time arguments, as are the page counts of the tensors, and all programs have the same cores.
 
-A program is kept and used again. What it is kept under comes from the toolchain (`tensor_args`), the kernel's constants and
-its cores, never from a size; each use writes all common arguments of its kernels and all numbers of the call.
+A program is kept and used again (the library's `kept`): a call writes its tensors and its numbers, which are arguments that all
+cores share. What it is kept under: the kernel, its constants and its cores, never a size.
 
-It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
+It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH. The toolchain f57164a or later (shared arguments).
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ STEPS = ("dispatch", "combine")
 # the switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in STEPS}
 PLANS, PLANS_MAX = fp.MeshCache(), 256
-STATS = {"built": 0, "used_again": 0, "other_numbers": 0, "checked": 0}
+STATS = {"built": 0, "used_again": 0, "checked": 0}
 # kernels/pages.rs and map.rs
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
 LATENT = 768  # combine.rs
@@ -74,63 +74,40 @@ def helper():
     return ttnn_rust
 
 
-class Plan:
-    """A program that was built once. A later call writes its tensors (the common arguments of all kernels) and its numbers (the
-    last arguments of each core, the same for all cores)."""
-
-    def __init__(self, desc, common, numbers, cores):
-        self.kernels, self.cbs, self.semaphores = list(desc.kernels), desc.cbs, desc.semaphores
-        self.hash, self.numbers = desc.custom_program_hash, list(numbers)
-        views = [k.runtime_args for k in self.kernels]
-        self.words = [view[x][y] for view in views for x, y in cores]
-        if len(self.kernels) != 3 or any(list(k.common_runtime_args) != common for k in self.kernels):
-            raise RuntimeError("the kernels' common arguments aren't those of tensor_args")
-        if any(list(w)[-len(numbers):] != self.numbers for w in self.words):
-            raise RuntimeError("the call's numbers aren't the last arguments")
-
-    def descriptor(self, common, numbers):
-        for k in self.kernels:
-            k.common_runtime_args = common
-        changed = [i for i, x in enumerate(numbers) if x != self.numbers[i]]
-        STATS["other_numbers"] += bool(changed)
-        for i in changed:
-            self.numbers[i] = None  # if a store fails, the words are not known: write them all next time
-            for w in self.words:
-                w[i - len(numbers)] = numbers[i]
-            self.numbers[i] = numbers[i]
-        # A copy: what generic_op keeps doesn't change with the next call.
-        desc = ttnn.ProgramDescriptor(kernels=self.kernels, semaphores=self.semaphores, cbs=self.cbs)
-        desc.custom_program_hash = self.hash
-        return desc
-
-
 def program(name: str, tensors: dict, constants: dict, numbers: dict, cores, mesh, compute=None):
-    """The ProgramDescriptor of kernels/NAME.rs on these cores: each has its place in the list as argument `core`, then the
-    call's numbers. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or check (each call's program is compared
-    with a new one)."""
+    """The ProgramDescriptor of kernels/NAME.rs on these cores: each has its place in the list as argument `core`, and the call's
+    numbers are shared arguments, which are written once for all cores. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off,
+    or check (each call's program is compared with a new one)."""
     rust, source = helper(), os.path.join(KDIR, f"{name}.rs")
     k = rust.kernel(source, **constants)
-    if list(k.KERNEL["args"]) != ["core", *numbers]:
-        raise RuntimeError(f"{name}.rs has the arguments {list(k.KERNEL['args'])}, not core, {', '.join(numbers)}")
-    build = lambda: rust.fused([k.part(tensors, [(c, k.Args(core=i, **numbers)) for i, c in enumerate(cores)], compute=compute)])  # noqa: E731
+    if [list(k.KERNEL[x]) for x in ("args", "shared")] != [["core"], [*numbers]]:
+        raise RuntimeError(f"{name}.rs has the arguments {list(k.KERNEL['args'])}, shared {list(k.KERNEL['shared'])}, not core, shared {', '.join(numbers)}")
+    part = lambda args: [k.part(tensors, args, compute=compute, shared=k.Shared(**numbers))]  # noqa: E731
+    new = lambda make: make(part([(c, k.Args(core=i)) for i, c in enumerate(cores)]))  # noqa: E731
     mode = fp.plans_mode()
     if mode == "off":
-        return build()
-    # The library's checks of the tensors, in each call. All that depends on them: what is compiled, and what isn't.
-    compiled, common = rust.safe_program.tensor_args(k.KERNEL, tensors)
-    key, values = (source, *k.constants.values(), *(x for c in cores for x in c), *compiled), list(numbers.values())
-    plan = PLANS.get(mesh, *key)
-    if plan is None:
+        return new(rust.fused)
+    # The cores' only argument follows from the list of the cores, which is in the key: the library may leave them as they are.
+    key, same = (source, *k.constants.values(), *(x for c in cores for x in c)), dict(cores=len(cores))
+    plans, desc = PLANS.get(mesh, *key), None
+    if plans is None:
         if len(PLANS) >= PLANS_MAX:
             PLANS.clear()
-        plan = PLANS.put(mesh, Plan(build(), common, values, cores), *key)
+        plans = PLANS.put(mesh, [], *key)
+    for plan in plans:  # nearly always one: another only if a tensor has another layout, which `renew` refuses
+        try:
+            desc = plan.renew(part(None), sizes=same)
+            STATS["used_again"] += 1
+            break
+        except ValueError:
+            pass
+    if desc is None:
+        plans.append(new(lambda parts: rust.kept(parts, sizes=same)))
         STATS["built"] += 1
-    else:
-        STATS["used_again"] += 1
-    desc = plan.descriptor(common, values)
+        desc = plans[-1].program
     if mode == "check":
-        new = build()
-        if (new.custom_program_hash, fp.describe(new)) != (desc.custom_program_hash, fp.describe(desc)):
+        other = new(rust.fused)
+        if (other.custom_program_hash, fp.describe(other)) != (desc.custom_program_hash, fp.describe(desc)):
             raise RuntimeError(f"the kept program of {name} is not the one that a new build gives: {numbers}")
         STATS["checked"] += 1
     return desc

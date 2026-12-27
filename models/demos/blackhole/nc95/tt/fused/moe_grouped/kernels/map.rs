@@ -50,7 +50,8 @@ kernel! {
         map: Line<U32, 16>, sorted: Line<U32, 32>, jobs: Line<U32, { JOBS_PAGE }>, rounds: Line<U32, 16>
     }
     // chunk: rows of a chunk. capacity: tile rows of a round.
-    args { core: u32, cores: u32, chunks: u32, chunk: u32, rows: u32, capacity: u32, rounds: u32, columns: u32 }
+    args { core: u32 }
+    shared { cores: u32, chunks: u32, chunk: u32, rows: u32, capacity: u32, rounds: u32, columns: u32 }
 }
 
 /// The chunk after the round that starts with chunk `start`. `last`: no other round comes.

@@ -12,7 +12,8 @@ Per span of n <= PREFILL_SPAN tokens (row-tile aligned start tb0 = c0 / 32), per
              head-major fp32 o [H, 3Np, 64], final state S^T [1, H, 128, 64] fp32.
   post rows  o rows 3t + 2, z, o_norm -> the gated RMS norm out bf16 [1, 1, T, 64H] (wo's input).
 Units are (row tile b of the span, head h), dealt round-robin over the grid. Padding tokens get zero q / k / v and
-beta = g = 0, so the state passes them unchanged. Kernels: kernels/*.cpp (CB indices in kernels/cbs.h).
+beta = g = 0, so the state passes them unchanged. Kernels: kernels/*.cpp (CB indices in kernels/cbs.h), or with
+NC95_GDP_PREFILL_RUST=1 kernels/*.rs (rust.py).
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
+from models.demos.blackhole.nc95.tt.fused.gdp_prefill import rust
 
 NAME = "gdp_prefill"
 PRE_V2 = os.environ.get("NC95_GDP_PRE_V2", "1") != "0"  # N9 #3: the pre rows v2 program (pre2)
@@ -144,9 +146,13 @@ def pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: in
     F.run([P, db, win, *taps, gc, win_out, q, k, v, g, beta], F.program([rd, cp, wr], _cbs(PRE2_CBS, crs)))
 
 
-def post(o, P, o_norm, out, *, heads: int, tb0: int, n: int, C: int):
+def post(o, P, o_norm, out, *, heads: int, tb0: int, n: int, C: int, real: int | None = None, front: int = 0):
+    """real, front: as pre2's. Only the Rust kernels use them, whose rows of all other tokens are 0."""
     mesh = P.device()
     H = heads
+    real = n if real is None else real
+    if rust.select("post", rust.unsupported_post(dv=DV, rows=-(-n // 32), o_rows=int(tuple(o.padded_shape)[-2]) // 32)):
+        return rust.post(o, P, o_norm, out, heads=H, tb0=tb0, rows=-(-n // 32), z=C // 32, real=real, front=front)
     pw = int(tuple(P.padded_shape)[-1]) // 32
     rt3 = int(tuple(o.padded_shape)[-2]) // 32
     nunits = -(-n // 32) * H
@@ -194,9 +200,9 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, rea
     Sk = S
     for c0 in range(0, T, span):
         n = min(T, c0 + span) - c0
+        rs = None if real is None else max(0, min(n, real - c0))
         q, k, v, g, beta = flat_inputs(mesh, H, n)
         if PRE_V2:
-            rs = None if real is None else max(0, min(n, real - c0))
             pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=c0 // 32, n=n, real=rs,
                  front=front if c0 == 0 else 0)
         else:
@@ -211,7 +217,7 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, rea
         if Sk is not S:
             ttnn.deallocate(Sk)
         Sk = Sn
-        post(o, P, o_norm, out, heads=H, tb0=c0 // 32, n=n, C=C)
+        post(o, P, o_norm, out, heads=H, tb0=c0 // 32, n=n, C=C, real=rs, front=front if c0 == 0 else 0)
         ttnn.deallocate(o)
     ttnn.copy(Sk, S)
     ttnn.deallocate(Sk)

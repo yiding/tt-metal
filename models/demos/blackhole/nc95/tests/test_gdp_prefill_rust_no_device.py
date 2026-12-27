@@ -1,0 +1,148 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""No-device checks of gdp_prefill in Rust (tt/fused/gdp_prefill/rust.py): the switch, the forms that take the C++ path,
+errors without the toolchain, how units are dealt, the kept programs, and that tools/gdp_prefill_rust_check.py notices what
+it has to. The kernels themselves: that tool, on the simulator or a card."""
+
+import os
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+ttnn = pytest.importorskip("ttnn")
+
+from models.demos.blackhole.nc95.tools import gdp_prefill_rust_check as check  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import gdp_prefill  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused.gdp_prefill import rust  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def clean(monkeypatch):
+    monkeypatch.setattr(rust, "RAN", {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in rust.SOURCES})
+    monkeypatch.delenv(rust.SWITCH, raising=False)
+
+
+def test_switch(monkeypatch):
+    assert not rust.enabled() and not rust.select("post", None)
+    monkeypatch.setenv(rust.SWITCH, "1")
+    assert rust.select("post", None) and not rust.select("post", "another form")
+    assert rust.RAN["post"] == {"rust": 1, "cpp": 2, "cpp_because": {"another form": 1}}
+    monkeypatch.setenv(rust.SWITCH, "yes")
+    with pytest.raises(ValueError):
+        rust.enabled()
+
+
+def test_forms():
+    assert rust.unsupported_post(dv=64, rows=2, o_rows=6) is None
+    assert rust.unsupported_post(dv=32, rows=2, o_rows=6) and rust.unsupported_post(dv=64, rows=2, o_rows=5)
+
+
+def test_missing_toolchain(monkeypatch, tmp_path):
+    for root in (None, str(tmp_path)):
+        monkeypatch.delenv("TT_METAL_RUST_TOOLCHAIN", raising=False)
+        if root:
+            monkeypatch.setenv("TT_METAL_RUST_TOOLCHAIN", root)
+        with pytest.raises(RuntimeError, match="TT_METAL_RUST_TOOLCHAIN"):
+            rust.helper()
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "tt-rust-kernel").write_text("")
+    monkeypatch.setitem(sys.modules, "ttnn_rust", None)  # as if it can't be imported
+    with pytest.raises(RuntimeError, match="PYTHONPATH"):
+        rust.helper()
+
+
+def test_switch_off_needs_no_toolchain():
+    code = ("import sys; from models.demos.blackhole.nc95.tt.fused.gdp_prefill import rust\n"
+            "assert not rust.select('post', None) and 'ttnn_rust' not in sys.modules")
+    env = {k: v for k, v in os.environ.items() if k not in ("TT_METAL_RUST_TOOLCHAIN", rust.SWITCH)}
+    env["PYTHONPATH"] = ":".join(p for p in env.get("PYTHONPATH", "").split(":") if "rust" not in p and "toolchain" not in p)
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16, 24, 32, 48, 64])
+def test_each_unit_once(rows):
+    for units in (12 * rows, 2 * rows):
+        for cores in (1, 5, 110):
+            r = rust.runs(units, cores)
+            assert [u for a, b in r for u in range(a, b)] == list(range(units)) and len(r) == min(units, cores)
+            sizes = {b - a for a, b in r}
+            assert max(sizes) - min(sizes) <= 1 and min(sizes) > 0
+    assert max(b - a for a, b in rust.runs(12 * 64, 110)) == 7
+
+
+def fake(real, *, bad=False):
+    """A program's descriptor with three cores, whose last arguments are the shared ones"""
+    words = {(0, y): [y, y + 1, 0, real, 0] for y in range(3)}
+    if bad:
+        words[0, 1][-1] = 9
+    kernel = lambda: SimpleNamespace(common_runtime_args=[1, 2], runtime_args={0: {y: list(words[0, y]) for y in range(3)}})  # noqa: E731
+    return SimpleNamespace(kernels=[kernel() for _ in range(3)], cbs=[], semaphores=[], custom_program_hash=5)
+
+
+def test_a_kept_program_gets_the_numbers_of_each_call(monkeypatch):
+    monkeypatch.setattr(rust.ttnn, "ProgramDescriptor", lambda **kw: SimpleNamespace(**kw))
+    cores = [(0, y) for y in range(3)]
+    plan = rust.Plan(fake(64), [1, 2], [0, 64, 0], cores)
+    for addresses, shared in (([1, 2], [0, 64, 0]), ([3, 4], [64, 7, 0]), ([3, 4], [0, 64, 31]), ([5, 6], [0, 0, 0])):
+        d = plan.descriptor(addresses, shared)
+        assert d.custom_program_hash == 5
+        for k in d.kernels:
+            assert k.common_runtime_args == addresses
+            assert all(k.runtime_args[0][y] == [y, y + 1, *shared] for y in range(3))
+    with pytest.raises(AssertionError, match="last arguments"):
+        rust.Plan(fake(64, bad=True), [1, 2], [0, 64, 0], cores)
+    with pytest.raises(AssertionError):
+        rust.Plan(fake(64), [1, 3], [0, 64, 0], cores)
+
+
+def test_run_says_which_tokens_count(monkeypatch):
+    """gdp_prefill.run gives post the tokens that count, as pre2, for each span"""
+    seen, F = [], gdp_prefill.F
+    t = lambda *s: SimpleNamespace(shape=s, device=lambda: None, tensor_topology=lambda: None, update_tensor_topology=lambda x: None)  # noqa: E731
+    monkeypatch.setattr(F, "allocate", lambda shape, *a: t(*shape))
+    monkeypatch.setattr(gdp_prefill, "PRE_V2", True)
+    monkeypatch.setattr(gdp_prefill, "pre2", lambda *a, real, front, tb0, n, **kw: seen.append(("pre", n, tb0, real, front)))
+    monkeypatch.setattr(gdp_prefill, "post", lambda *a, real, front, tb0, n, **kw: seen.append(("post", n, tb0, real, front)))
+    monkeypatch.setattr(gdp_prefill, "ttnn", SimpleNamespace(
+        copy=lambda *a: None, deallocate=lambda *a: None, TILE_LAYOUT=None,
+        transformer=SimpleNamespace(chunk_gated_delta_rule=lambda *a, **kw: (t(1), t(1)))))
+    gdp_prefill.run(t(1, 1, 256, 9), None, None, [], None, None, t(1), heads=2, span=96, real=100, front=3)
+    want = [(96, 0, 96, 3), (96, 3, 4, 0), (64, 6, 0, 0)]
+    assert seen == [(n, *w) for w in want for n in ("pre", "post")]
+    seen.clear()
+    gdp_prefill.run(t(1, 1, 40, 9), None, None, [], None, None, t(1), heads=2, span=96)
+    assert seen == [("pre", 40, 0, None, 0), ("post", 40, 0, None, 0)]
+
+
+@pytest.mark.parametrize("source", list(rust.SOURCES))
+def test_kernels_are_safe(source):
+    text = open(rust.SOURCES[source]).read()
+    assert "unsafe {" not in text and "unsafe fn" not in text and "#![forbid(unsafe_code)]" in text
+
+
+def test_a_full_span_comes_before_each_smaller_one():
+    for n in (32, 64, 2048):
+        cases = check.spans(n, wide=True)
+        assert all(cases[i - 1] == (n, 0, 0) for i, (real, front, _) in enumerate(cases) if real < n - 5 and not front)
+        assert all(front < real or not front for real, front, _ in cases)
+
+
+def test_the_check_notices():
+    want = torch.randn(64, 128).double()
+    x = torch.where(torch.arange(64).view(-1, 1) < 40, want, 0.0).float().bfloat16()
+    case, cpp = (40, 0, 0), ([x], 0)
+    assert not check.judge(cpp, ([x.clone()], 0), want, case, True)[0]
+    for row, by, same_bits, what in ((39, 1, True, "other bits"), (39, 1 << 14, False, "error"), (40, 1, False, "padding")):
+        y = x.clone()
+        check.bits(y)[row, 7] ^= by
+        assert any(what in k for k in check.judge(cpp, ([y], 0), want, case, same_bits)[0]), what
+    y = x.clone()
+    y[50, 9] = -0.0  # is no 0 either
+    assert check.judge(cpp, ([y], 0), want, case, False)[0]
+    assert check.judge(cpp, ([x], 3), want, case, False)[0]
+    y[0, 0] = float("nan")
+    assert any("error" in k for k in check.judge(cpp, ([y], 0), want, case, False)[0])

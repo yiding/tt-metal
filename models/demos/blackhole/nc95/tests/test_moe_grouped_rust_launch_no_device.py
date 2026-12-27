@@ -37,13 +37,28 @@ def test_it_needs_the_toolchain_alone_too(toolchain):  # noqa: F811
     assert p.returncode == 0, p.stderr[-2000:]
 
 
-@pytest.mark.parametrize("value,ok", [("1", True), ("dispatch", True), ("combine", True), ("2", False), ("gemm", False), ("dispatch,", False)])
+def with_column(root):
+    (root / "rust" / "safe").mkdir(parents=True)
+    (root / "rust" / "safe" / "compute.rs").write_text("    pub fn matmul_column<A: Input>() {}\n")
+
+
+def test_the_product_needs_a_toolchain_that_has_its_operation(toolchain):  # noqa: F811
+    for value in ("1", "gemm", "dispatch,gemm,combine"):
+        p, *_ = _launch(TT_METAL_RUST_TOOLCHAIN=toolchain, **{SWITCH: value})
+        assert p.returncode == 2 and "matmul_column" in p.stderr, value
+    with_column(toolchain)
+    p, *_ = _launch(TT_METAL_RUST_TOOLCHAIN=toolchain, **{SWITCH: "1"})
+    assert p.returncode == 0, p.stderr[-2000:]
+
+
+@pytest.mark.parametrize("value,ok", [("1", True), ("dispatch", True), ("combine", True), ("gemm", True), ("dispatch,gemm,combine", True), ("2", False), ("product", False), ("dispatch,", False)])
 def test_the_launcher_and_the_code_take_the_same_values(toolchain, monkeypatch, value, ok):  # noqa: F811
     from models.demos.blackhole.nc95.tt.fused.moe_grouped import rust
 
     monkeypatch.setenv(SWITCH, DEFAULT)
     assert rust.wanted() == ("dispatch", "combine")
     monkeypatch.setenv(SWITCH, value)
+    with_column(toolchain)
     p, summary, env, _ = _launch(TT_METAL_RUST_TOOLCHAIN=toolchain, **{SWITCH: value})
     if ok:
         assert rust.wanted() and p.returncode == 0 and env[SWITCH] == value and f"MoE of prompts in Rust: {value} " in summary, p.stderr[-2000:]

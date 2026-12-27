@@ -80,7 +80,7 @@
 #   reference. Without the paged KV pool (NC95_KV_PAGED=0) the ops run whatever it says.
 #
 # NC95_XIDX_RUST* (1: default, the user's decision of 2026-12-26; 0: the C++ kernels, the way back) runs the kernels of the
-#   MoE layers' experts in safe Rust, with the same toolchain, 87c4877 or later (tt/fused/experts_idx/rust.py). Bit for
+#   MoE layers' experts in safe Rust, with the same toolchain, 5840ad8 or later (tt/fused/experts_idx/rust.py). Bit for
 #   bit the same results. Per decode step 0.2 ms faster at 1 stream, 0.3 at 4, the same at 3, 0.1 ms slower at 2.
 #   NC95_XIDX_RUST_ORDER* (1: default; 0: the way back, the C++ kernels' order) puts its parts on cores in an order of their own,
 #   so that the reads of weights meet on fewer links: 0.1 ms per decode step faster at 1 stream, 0.3 at 2, 0.4 at 3 and 4, the
@@ -219,7 +219,7 @@ esac
 if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
     "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ||
     "$NC95_PAGE_ROWS_RUST" == 1 || "$NC95_SAMPLER_RUST" != 0 || "$NC95_MOE_GROUPED_RUST" != 0 ]]; then
-    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-adbb631}"
+    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-5840ad8}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
             "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \
@@ -228,6 +228,10 @@ if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT
     fi
     if [[ "$NC95_MOE_GROUPED_RUST" == 1 || "$NC95_MOE_GROUPED_RUST" == *gemm* ]] && ! grep -qs "pub fn matmul_column<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/compute.rs"; then
         echo "nc95_vllm_serve.sh: NC95_MOE_GROUPED_RUST=$NC95_MOE_GROUPED_RUST needs a Rust toolchain with matmul_column, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (dispatch,combine: the product in C++)" >&2
+        exit 2
+    fi
+    if [[ "$NC95_XIDX_RUST" == 1 ]] && ! grep -qs "pub fn announced(" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/links.rs"; then
+        echo "nc95_vllm_serve.sh: NC95_XIDX_RUST=1 needs a Rust toolchain with announced, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_XIDX_RUST=0: the C++ kernels)" >&2
         exit 2
     fi
     if [[ "$NC95_PAGE_ROWS_RUST" == 1 ]] && ! grep -rqs "pub fn table(" "$TT_METAL_RUST_TOOLCHAIN/rust/safe"; then

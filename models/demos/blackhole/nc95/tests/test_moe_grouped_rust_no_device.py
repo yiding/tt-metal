@@ -19,6 +19,7 @@ import torch
 ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_check as check  # noqa: E402
+from models.demos.blackhole.nc95.tools import moe_grouped_rust_combine as combine  # noqa: E402
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_routed as routed  # noqa: E402
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_time as timing  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG  # noqa: E402
@@ -59,6 +60,36 @@ def test_forms():
                dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint32))):
         assert why(ok, **kw), kw
     assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=512)) and why(geometry(16384)) and why(geometry(8192, columns=10))
+
+
+def test_combine_forms():
+    row = lambda **kw: SimpleNamespace(**dict(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32) | kw)  # noqa: E731
+    why = lambda *t, k=MG.TOP_K, latent=MG.LATENT: rust.unsupported_combine(t, k, latent)  # noqa: E731
+    assert why(row(), row()) is None
+    assert why(row(), row(), k=8) and why(row(), row(), latent=1024) and why(row(dtype=ttnn.bfloat16), row()) and why(row(), row(layout=ttnn.TILE_LAYOUT))
+
+
+def test_one_step_alone(monkeypatch):
+    monkeypatch.setenv(rust.SWITCH, "combine")
+    assert rust.wanted() == ("combine",) and rust.select("combine", None) and not rust.select("dispatch", None)
+    monkeypatch.setenv(rust.SWITCH, "1")
+    assert rust.wanted() == rust.STEPS
+
+
+def test_combine_gives_the_kernel_the_sizes_of_its_tensors(monkeypatch):
+    """and nothing of the prompt is a constant"""
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    got = []
+    monkeypatch.setattr(rust, "grid", lambda mesh, cores: [(0, i) for i in range(cores or 110)])
+    monkeypatch.setattr(rust, "program", lambda *a, **kw: got.append(a) or "program")
+    monkeypatch.setattr(F, "run", lambda io, d: got.append((io, d)))
+    t = lambda pages: SimpleNamespace(shape=(1, 1, pages, 768), device=lambda: "mesh")  # noqa: E731
+    sorted_, map_, rounds, out = t(1888), t(256), t(3), t(256)
+    rust.combine(sorted_, map_, rounds, out, 2, cores=7)
+    (name, tensors, constants_, numbers, cores, mesh), (io, _) = got
+    assert name == "combine" and constants_ == {} and mesh == "mesh" and len(cores) == 7 and io == [sorted_, map_, rounds, out]
+    assert numbers == dict(cores=7, round=2, rounds=3, rows=256, sorted=1888) and tensors == dict(sorted=sorted_, map=map_, rounds=rounds, out=out)
 
 
 def test_missing_toolchain(monkeypatch, tmp_path):
@@ -172,6 +203,8 @@ def test_the_kernels_constants():
     assert [int(p[n]) for n in ("SLOTS", "EXPERTS", "CHUNKS", "RUNS")] == [rust.SLOTS, rust.EXPERTS, rust.CHUNKS, rust.RUNS]
     assert int(p["CHUNK_TILES"]) * 32 == rust.CHUNK and p["LIST"] == "CHUNK as u32 * SLOTS" and rust.LIST == rust.CHUNK * rust.SLOTS
     assert [int(m[n]) for n in ("JOBS_PAGE", "MOST")] == [rust.JOBS_PAGE, rust.MOST] and rust.JOBS_PAGE == MG.SCHED_WORDS
+    c = constants("combine.rs")
+    assert [int(c[n]) for n in ("K", "LATENT")] == [rust.SLOTS, rust.LATENT] == [MG.TOP_K, MG.LATENT] and c["NONE"] == "u32::MAX" and MG.UNOWNED == 0xFFFFFFFF
     assert f"a.capacity < {rust.CAPACITY}" in open(os.path.join(rust.KDIR, "map.rs")).read()
 
 
@@ -263,6 +296,40 @@ def test_the_check_notices():
     got[1][-1, 3] = 0  # a page that no expert has
     assert check.judge(got, want, True) == {"sorted tokens, unused pages": 1} and not check.judge(got, want, False)
     assert check.judge([want[n][0] for n in check.NAMES], check.model(ids, owned, geo, 2, MG.SCHED_WORDS, wrong=True), False)
+
+
+def test_combine_total():
+    """the host's sum against a slow one: the slots' order, and +0 for a missing slot"""
+    rng = np.random.default_rng(2)
+    x = combine.values(64, np.arange(64) < 60, rng)
+    assert not np.isfinite(x[60:]).all() or (x[60:] == np.float32(3e38)).all()
+    rows = np.full((5, 10), combine.NONE)
+    rows[0] = rng.permutation(60)[:10]
+    rows[1, [2, 5, 9]], rows[2, 3], rows[3, :9] = (7, 1, 30), 4, rng.permutation(60)[:9]
+    got = combine.total(rows, x)
+    for t in range(5):
+        for i in (*range(20), *range(100, 110)):
+            y = np.float32(0) if rows[t, 0] == combine.NONE else x[rows[t, 0], i]
+            for r in rows[t, 1:]:
+                y = y + (np.float32(0) if r == combine.NONE else x[r, i])
+            assert combine.bits(np.array([y]))[0] == combine.bits(got[t, i : i + 1])[0]
+    assert (combine.bits(got[0, 100:110]) == 0x80000000).all() and not combine.bits(got[1:, 100:110]).any() and not combine.bits(got[4]).any()
+
+
+def test_combine_notices():
+    old = np.full((32, 768), combine.OLD, np.uint32).view(np.float32)
+    want = [(0, 16, np.ones((16, 768), np.float32)), (16, 32, np.full((16, 768), 2, np.float32))]
+    got = old.copy()
+    got[:16] = 1
+    assert not combine.judge(got, want, 1) and combine.judge(got, want, 2) == {"round 1": 16 * 768}
+    got[20, 5] = 2
+    assert combine.judge(got, want, 1) == {"others": 1}
+    good = np.concatenate([w[2] for w in want])
+    assert combine.planted(good, good, want) == {"rows": 0}
+    for row, what in ((17, "rows"), (9, "not as planted")):
+        bad = good.copy()
+        bad[row, 0] += 1
+        assert what in combine.planted(bad, good, want)
 
 
 def test_routed_notices():

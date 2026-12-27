@@ -272,6 +272,9 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
 
 
 def combine(out_sorted, d: Dispatch, out, *, pass_index: int):
+    """The rows of round `pass_index` of ``out`` (ROW_MAJOR fp32 [rows, 768]) from ``out_sorted``"""
+    if rust.select("combine", rust.unsupported_combine((out_sorted, out), TOP_K, LATENT) if rust.wanted() else None):
+        return rust.combine(out_sorted, d.row_map, d.passes, out, pass_index)
     mesh = out_sorted.device()
     geo = d.geo
     n = min(len(F.grid_cores(mesh)), geo.rows // 32)

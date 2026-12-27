@@ -9,7 +9,7 @@ to start a program on its cores.
 
   dispatch  count, expert and map: C++, Rust, Rust, C++, so the difference of equal arms is the noise
   gemm      the C++ product: as served, without reads of weights, without arithmetic, as served again (moe_grouped.PROBE)
-  combine   C++, twice
+  combine   as dispatch
 
 The routes are those of the model: --dump has the ids of a prompt for each layer, and card 0 has the experts 0 to 255. The
 weights are random, which takes the same time. Without --dump the routes are random too, for the simulator.
@@ -147,8 +147,11 @@ def main():
                 sorted_ = MG.F.allocate((1, 1, geo.cap_rows, MG.LATENT), t.float32, t.ROW_MAJOR_LAYOUT, mesh)
                 if "combine" in a.programs and rows in a.sizes:
                     out = MG.F.allocate((1, 1, geo.rows, MG.LATENT), t.float32, t.ROW_MAJOR_LAYOUT, mesh)
-                    (one,), _ = rec.record(lambda: MG.combine(sorted_, d, out, pass_index=0))
-                    note(head | {"program": "combine"} | measure(b, {"cpp": one, "cpp2": one}, a.calls, a.reps))
+                    one = {}
+                    for arm, switch in (("cpp", "0"), ("rust", "combine")):
+                        os.environ[b.rust.SWITCH] = switch
+                        (one[arm],), _ = rec.record(lambda: MG.combine(sorted_, d, out, pass_index=0))
+                    note(head | {"program": "combine"} | compared(measure(b, {n: one[n.rstrip("2")] for n in ("cpp", "rust", "rust2", "cpp2")}, a.calls, a.reps)))
                     t.deallocate(out)
                 if rows in a.probe:
                     lat = t.from_torch(torch.randn(1, 1, rows, MG.LATENT).bfloat16(), dtype=t.bfloat16, layout=t.ROW_MAJOR_LAYOUT, device=mesh)

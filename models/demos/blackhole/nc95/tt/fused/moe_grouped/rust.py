@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST. So far the dispatch (kernels/count.rs,
-expert.rs and map.rs), with the C++ kernels' pages, so that each program can be the one or the other.
+expert.rs and map.rs) and combine.rs, with the C++ kernels' pages, so that each step can be the one or the other.
 
 One program serves all sizes of a prompt: rows, chunks, capacity and rounds are run-time arguments, as are the page counts of
 the tensors (toolchain 57d67a1 or later; an older one builds a program for each size), and all programs have the same cores.
@@ -23,7 +23,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 SWITCH = "NC95_MOE_GROUPED_RUST"
-STEPS = ("dispatch",)
+STEPS = ("dispatch", "combine")
 # How many calls of each step each path launched (or recorded into a trace) in this process, and why the C++ path ran with
 # the switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in STEPS}
@@ -31,6 +31,7 @@ PLANS, PLANS_MAX = fp.MeshCache(), 256
 STATS = {"built": 0, "used_again": 0, "other_numbers": 0, "checked": 0}
 # kernels/pages.rs and map.rs
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
+LATENT = 768  # combine.rs
 
 
 def wanted() -> tuple:
@@ -186,3 +187,27 @@ def dispatch(idx, owner, geo, job_tiles: int, cores: int | None = None):
     for t in (hist, lists, runs):
         ttnn.deallocate(t)
     return out
+
+
+# ---------------------------------------------------------------- combine
+
+
+def unsupported_combine(tensors, top_k: int, latent: int) -> str | None:
+    """Why this form takes the C++ path, or None. tensors: sorted rows and out"""
+    if top_k != SLOTS or latent != LATENT:
+        return f"top {top_k}, rows of {latent} numbers"
+    for t in tensors:
+        if t.layout != ttnn.ROW_MAJOR_LAYOUT or t.dtype != ttnn.float32:
+            return f"rows in {t.dtype}, {t.layout}"
+    return None
+
+
+def combine(sorted_, row_map, rounds, out, round_: int, cores: int | None = None):
+    """As moe_grouped.combine: the rows of this round of out. cores: fewer than all, for tests"""
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    mesh, at, rows = out.device(), grid(out.device(), cores), int(out.shape[-2])
+    d = program("combine", dict(sorted=sorted_, map=row_map, rounds=rounds, out=out), {},
+                dict(cores=len(at), round=round_, rounds=int(rounds.shape[-2]), rows=rows, sorted=int(sorted_.shape[-2])), at, mesh,
+                compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True))
+    F.run([sorted_, row_map, rounds, out], d)

@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""gdp_prefill's own programs in safe Rust (NC95_GDP_PREFILL_RUST=1): post (kernels/post.rs).
+"""gdp_prefill's own programs in safe Rust (NC95_GDP_PREFILL_RUST=1): pre (kernels/pre.rs), which takes the place of pre2, and
+post (kernels/post.rs).
 
 Same tensors as the C++ kernels, so both can be mixed. The rows of tokens that don't count are 0 (the C++ post leaves there
 0 times silu(z), which is NaN if z is).
@@ -22,7 +23,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 SWITCH = "NC95_GDP_PREFILL_RUST"
-SOURCES = {n: os.path.join(KDIR, f"{n}.rs") for n in ("post",)}
+SOURCES = {n: os.path.join(KDIR, f"{n}.rs") for n in ("pre", "post")}
 SHARED = ("row0", "real", "front")
 # How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
 # switch on: a job reads it to prove which kernel its numbers belong to.
@@ -132,8 +133,9 @@ def planned(build, key, addresses, shared, cores, mesh):
     return desc
 
 
-def program(name: str, tensors: dict, form: dict, *, units: int, shared: dict, mesh, cores: int | None = None):
-    """The ProgramDescriptor of kernels/NAME.rs with the constants `form`, on at most `cores` cores (default: all)."""
+def program(name: str, tensors: dict, form: dict, *, units: int, shared: dict, mesh, cores: int | None = None, own=None):
+    """The ProgramDescriptor of kernels/NAME.rs with the constants `form`, on at most `cores` cores (default: all). own(n): for
+    each of n cores the arguments that it has besides its run of units."""
     from models.demos.blackhole.nc95.tt import fused as F
 
     rust = helper()
@@ -143,7 +145,8 @@ def program(name: str, tensors: dict, form: dict, *, units: int, shared: dict, m
 
     def build():
         config = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
-        args = [(c, k.Args(first=first, end=end, **shared)) for c, (first, end) in zip(at, runs(units, len(at)))]
+        others = own(len(at)) if own else [{}] * len(at)
+        args = [(c, k.Args(first=first, end=end, **o, **shared)) for c, (first, end), o in zip(at, runs(units, len(at)), others)]
         return rust.fused([k.part(tensors, args, compute=config)])
 
     # The library's checks of the tensors, in each call, and all that the program takes from them: the compile-time
@@ -151,6 +154,37 @@ def program(name: str, tensors: dict, form: dict, *, units: int, shared: dict, m
     compile_time, addresses = rust.safe_program.tensor_args(k.KERNEL, tensors)
     key = (SOURCES[name], len(at), *k.constants.values(), *compile_time)
     return planned(build, key, addresses, numbers, at, mesh)
+
+
+def unsupported_pre(*, heads: int, columns: int, width: int, rows: int, q_rows: int) -> str | None:
+    """Why this form takes the C++ path, or None. columns: of the convolved channels. width: of the logits. rows: tile rows of
+    the span; q_rows: of q"""
+    if columns != heads * 704:
+        return f"{columns} columns for {heads} heads"
+    if heads > 16 or width != 64:
+        return f"{heads} heads in {width} columns"
+    if q_rows != 3 * rows:
+        return f"{q_rows} tile rows of q for {rows}"
+    return None
+
+
+def gate_rows(rows: int, n: int) -> list:
+    """The tile row whose g and beta each of n cores makes, spread over them. rows: none"""
+    if rows > n:
+        raise ValueError(f"{rows} tile rows on {n} cores: each makes g and beta of one")
+    of = [rows] * n
+    for row in range(rows):
+        of[row * n // rows] = row
+    return of
+
+
+def pre(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int, rows: int, real: int, front: int, cores: int | None = None):
+    """As gdp_prefill.pre2. rows: tile rows of the span."""
+    tensors = dict(p=P, window=win, **{f"tap{i}": t for i, t in enumerate(taps)}, logits=db, consts=gc, next=win_out, q=q, k=k, v=v, g=g, beta=beta)
+    form = dict(HEADS=heads, ROWS=rows, WIDTH=int(tuple(P.padded_shape)[-1]) // 32)
+    d = program("pre", tensors, form, units=rows * heads, shared=dict(row0=tb0, real=real, front=front), mesh=P.device(), cores=cores,
+                own=lambda n: [dict(gate=row) for row in gate_rows(rows, n)])
+    fp.run_program([P, db, win, *taps, gc, win_out, q, k, v, g, beta], d)
 
 
 def post(o, P, o_norm, out, *, heads: int, tb0: int, rows: int, z: int, real: int, front: int, cores: int | None = None):

@@ -40,6 +40,20 @@ def test_forms():
     assert rust.unsupported_post(dv=64, rows=2, o_rows=6) is None
     assert rust.unsupported_post(dv=32, rows=2, o_rows=6) and rust.unsupported_post(dv=64, rows=2, o_rows=5)
 
+    ok = dict(heads=12, columns=8448, width=64, rows=2, q_rows=6)
+    assert rust.unsupported_pre(**ok) is None
+    for other in (dict(columns=8447), dict(heads=17, columns=17 * 704), dict(width=96), dict(q_rows=5)):
+        assert rust.unsupported_pre(**ok | other)
+
+
+def test_g_and_beta_are_made_once():
+    for rows in (1, 2, 4, 8, 16, 24, 32, 48, 64):
+        for n in {min(12 * rows, 110), rows}:
+            of = rust.gate_rows(rows, n)
+            assert len(of) == n and sorted(x for x in of if x < rows) == list(range(rows)) and max(of) <= rows
+    with pytest.raises(ValueError):
+        rust.gate_rows(3, 2)
+
 
 def test_missing_toolchain(monkeypatch, tmp_path):
     for root in (None, str(tmp_path)):
@@ -132,17 +146,67 @@ def test_a_full_span_comes_before_each_smaller_one():
 
 
 def test_the_check_notices():
-    want = torch.randn(64, 128).double()
-    x = torch.where(torch.arange(64).view(-1, 1) < 40, want, 0.0).float().bfloat16()
-    case, cpp = (40, 0, 0), ([x], 0)
-    assert not check.judge(cpp, ([x.clone()], 0), want, case, True)[0]
+    y = torch.randn(64, 128).double()
+    live = (torch.arange(64) < 40).view(-1, 1).expand(y.shape)
+    x = torch.where(live, y, 0.0).float().bfloat16()
+    want, cpp = {"out": ("error", y, live)}, ([{"out": x}], 0)
+
+    def bad(z, same_bits=False, elsewhere=0, want=want):
+        return check.judge(cpp, ([{"out": z}], elsewhere), want, same_bits)[0]
+
+    assert not bad(x.clone(), True)
     for row, by, same_bits, what in ((39, 1, True, "other bits"), (39, 1 << 14, False, "error"), (40, 1, False, "padding")):
-        y = x.clone()
-        check.bits(y)[row, 7] ^= by
-        assert any(what in k for k in check.judge(cpp, ([y], 0), want, case, same_bits)[0]), what
-    y = x.clone()
-    y[50, 9] = -0.0  # is no 0 either
-    assert check.judge(cpp, ([y], 0), want, case, False)[0]
-    assert check.judge(cpp, ([x], 3), want, case, False)[0]
-    y[0, 0] = float("nan")
-    assert any("error" in k for k in check.judge(cpp, ([y], 0), want, case, False)[0])
+        z = x.clone()
+        check.bits(z)[row, 7] ^= by
+        assert any(what in k for k in bad(z, same_bits)), what
+    z = x.clone()
+    z[50, 9] = -0.0  # is no 0 either
+    assert bad(z) and bad(x, elsewhere=3)
+    z[0, 0] = float("nan")
+    assert any("error" in k for k in bad(z))
+    z = x.clone()
+    check.bits(z)[3, 3] ^= 1
+    assert bad(z, want={"out": ("exact", x.double(), live)})
+
+
+def pre(n, heads=2):
+    b = SimpleNamespace(g=torch.Generator().manual_seed(1), ttnn=SimpleNamespace(bfloat16="bf16", float32="fp32"), OLD=7.0)
+    return check.Pre(b, n, heads)
+
+
+@pytest.mark.parametrize("case", [(64, 0, 0), (40, 0, 2), (33, 31, 0), (1, 0, 0), (0, 0, 0)])
+def test_what_pre_has_to_give(case):
+    """against a slow form: token by token from the tensors of a call, whose other numbers are rubbish"""
+    k = pre(64)
+    (real, front, row0), H = case, 2
+    P, db, win, *taps, gc = [x[0, 0].double() for x, _ in k.inputs(case, True)]
+    want = k.want(case)
+    history = [*win[:3]]
+    for t in range(64):
+        rows = {n: (y[3 * t : 3 * t + 3], on[3 * t : 3 * t + 3]) for n, (_, y, on) in want.items() if n != "window"}
+        if not front <= t < real:
+            assert not any(on.any() for _, on in rows.values())
+            continue
+        history.append(P[32 * row0 + t, : H * 704])
+        y = sum(taps[i][0] * history[i - 4] for i in range(4))
+        y = (y * torch.sigmoid(y)).float().bfloat16().double()
+        assert torch.equal(rows["q"][0][2], y[: H * 128]) and rows["q"][1].sum(1).tolist() == [0, 0, H * 128]
+        for h in range(H):
+            for i in range(3):
+                at = H * 128 + (3 * h + i) * 128
+                assert torch.equal(rows["k"][0][i, h * 128 : h * 128 + 128], y[at : at + 128])
+                at = H * 512 + (3 * h + i) * 64
+                assert torch.equal(rows["v"][0][i, h * 64 : h * 64 + 64], y[at : at + 64])
+                assert abs(rows["beta"][0][i, h] - torch.sigmoid(db[32 * row0 + t, H + 3 * h + i])) < 1e-12
+            assert abs(rows["g"][0][0, h] - gc[0, 32 + h] * torch.log1p(torch.exp(db[32 * row0 + t, h] + gc[0, h]))) < 1e-9
+        assert rows["g"][1].sum(1).tolist() == [H, 0, 0] and rows["beta"][1].sum(1).tolist() == [H] * 3
+    assert ("window" in want) == (real > 0)
+    if real:
+        assert torch.equal(want["window"][1][:3], torch.stack(history[-3:])) and not want["window"][2][3:].any()
+
+
+def test_what_the_planted_errors_do():
+    k = pre(32)
+    assert k.planted((32, 0, 0)) == {"k: error", "v: error", "q: error"}
+    assert k.planted((1, 0, 0)) == {"q: error", "q: padding not 0", "k: padding not 0", "v: padding not 0"}
+    assert k.planted((32, 30, 0)) == {"k: error", "v: error"} and not k.planted((0, 0, 0))

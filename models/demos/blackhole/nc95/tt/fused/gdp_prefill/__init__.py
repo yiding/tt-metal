@@ -127,6 +127,9 @@ def pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: in
     nq_t, nk_t = H * DK // 32, H * NH * DK // 32
     pw = int(tuple(P.padded_shape)[-1]) // 32
     NB = -(-n // 32)
+    if rust.select("pre", rust.unsupported_pre(heads=H, columns=int(tuple(win.shape)[-1]), width=int(tuple(db.padded_shape)[-1]), rows=NB,
+                                               q_rows=int(tuple(q.padded_shape)[-2]) // 32)):
+        return rust.pre(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=tb0, rows=NB, real=real, front=front)
     grid = mesh.compute_with_storage_grid_size()
     Gh = max(1, min(grid.x * grid.y // H, NB))  # cores per head
     work, crs = _work(mesh, H * Gh)

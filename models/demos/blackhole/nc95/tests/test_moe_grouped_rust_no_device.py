@@ -254,6 +254,18 @@ def test_one_program_for_all_sizes(library):
     assert call(9, 64, 64) == 4 and call(9, 64, 64, layout=3) == 4
 
 
+def test_the_grid_is_made_once():
+    """each launch asks for the cores and has them in its plan's key; a caller can change its list of cores, not the next one's"""
+    mesh = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
+    for n in (None, 1, 9, 10, 64, 110, 200):
+        work, cores = MG.F.grid_cores(mesh, n), rust.grid(mesh, n)
+        assert [(w.core.x, w.core.y, w.index) for w in work] == [(i // 10, i % 10, i) for i in range(min(n or 110, 110))]
+        assert cores == tuple((w.core.x, w.core.y) for w in work) and cores is rust.grid(mesh, n) and hash(cores) == hash(tuple(cores))
+        work.pop()
+        assert len(MG.F.grid_cores(mesh, n)) == min(n or 110, 110)
+    assert rust.Cores([(0, 1), (1, 0)]) != rust.Cores([(1, 0), (0, 1)])
+
+
 def test_a_kernel_with_other_arguments_is_refused(library):
     with pytest.raises(RuntimeError, match="has the arguments"):
         rust.program("count", dict(x=(2, 7, 1)), dict(LOCAL=16), dict(rows=32), [(0, 0)], SimpleNamespace(id=lambda: 0))
@@ -316,18 +328,23 @@ def closed_form(count, first, column, columns, job):
             out.append((e, first[e] + at, min(n - at * 32, job * 32)))
             next_ += columns
         before += full
-    load = [job + 3 if c < before % columns else 0 for c in range(columns)]
     tiles = [check.tiles_of(n) for n in count]
+    groups = [[before % columns, job + 3], [columns, 0]]  # (end, load) of columns with the same work
     for rest in range(job - 1, 0, -1):
-        left, mine, i, level = sum(t % job == rest for t in tiles), [], 0, min(load)
+        left, mine, i = sum(t % job == rest for t in tiles), [], 0
         while i < left:
-            for c in range(columns):
-                if load[c] == level and i < left:
-                    if c == column:
-                        mine.append(i)
-                    load[c] += rest + 3
-                    i += 1
-            level += 1
+            level, start, g = min(load for _, load in groups), 0, 0
+            while g < len(groups) and i < left:
+                end, load = groups[g]
+                if load == level:
+                    if end - start > left - i:
+                        groups.insert(g, [start + left - i, load])
+                        assert len(groups) <= 5  # what the kernel has room for
+                    if start <= column < groups[g][0]:
+                        mine.append(i + column - start)
+                    groups[g][1] += rest + 3
+                    i += min(end - start, left - i)
+                start, g = end, g + 1
         of = [e for e, t in enumerate(tiles) if t % job == rest]
         out += [(e, first[e] + tiles[e] - rest, count[e] - (tiles[e] - rest) * 32) for e in (of[i] for i in mine)]
     return out

@@ -20,14 +20,19 @@ impl Limit {
     fn split(self, tiles: u32) -> (u32, u32) { let full = tiles * self.part >> 16; (full, tiles - full * self.tiles) }
 }
 
+/// Columns with the same work: those before `end`, from the end of the group before on.
+#[derive(Clone, Copy)]
+struct Group { end: u16, load: u16 }
+
 /// (expert, its first tile row in the sorted rows, rows), in the order of C++. `count` and `first`: rows and first tile row of each expert.
 #[inline(always)]
 pub fn jobs(count: &[u16], first: &[u16], limit: Limit, column: u32, columns: u32, mut job: impl FnMut(u32, u32, u32)) {
     assert!(columns <= CHUNKS as u32);
-    // The full ones go round by round.
-    let (mut next, mut before) = (column, 0);
+    // The full ones go round by round. How many rests there are of each size is counted on the way.
+    let (mut next, mut before, mut left) = (column, 0, [0u16; 4]);
     for (e, (&n, &first)) in count.iter().zip(first).enumerate() {
-        let (full, _) = limit.split(tiles_of(n as u32));
+        let (full, rest) = limit.split(tiles_of(n as u32));
+        left[rest as usize & 3] += 1;
         while next < before + full {
             let at = (next - before) * limit.tiles;
             job(e as u32, first as u32 + at, Ord::min(n as u32 - at * 32, limit.tiles * 32));
@@ -35,26 +40,36 @@ pub fn jobs(count: &[u16], first: &[u16], limit: Limit, column: u32, columns: u3
         }
         before += full;
     }
-    // What each column has more than the one with the least
-    let mut load = [0u16; CHUNKS];
-    let load = &mut load[..columns as usize];
-    load[..(before % columns) as usize].fill(limit.tiles as u16 + 3);
-    let mut left = [0u16; 4];
-    for &n in count { left[limit.split(tiles_of(n as u32)).1 as usize & 3] += 1 }
+    // What the columns have more than the one with the least: at first two groups of neighbours. The last level of each size of rests can end inside a group, which makes two of it.
+    let mut groups = [Group { end: columns as u16, load: 0 }; 5];
+    groups[0] = Group { end: (before % columns) as u16, load: limit.tiles as u16 + 3 };
+    let mut used = 2;
     for rest in (1..limit.tiles).rev() {
-        let left = left[rest as usize];
+        let left = left[rest as usize] as u32;
         if left == 0 { continue }
         // Which of the rests of this size are this column's
-        let (mut mine, mut n, mut i, mut level) = ([0u16; MOST], 0, 0, load.iter().fold(u16::MAX, |a, &b| Ord::min(a, b)));
-        'dealt: loop {
-            for (c, load) in load.iter_mut().enumerate() {
-                if *load != level { continue }
-                if c as u32 == column { mine[n] = i; n += 1 }
-                *load += rest as u16 + 3;
-                i += 1;
-                if i == left { break 'dealt }
+        let (mut mine, mut n, mut i) = ([0u16; MOST], 0, 0);
+        while i < left {
+            let level = groups[..used].iter().fold(u16::MAX, |a, g| Ord::min(a, g.load));
+            let (mut start, mut g) = (0, 0);
+            while g < used && i < left {
+                let Group { end, load } = groups[g];
+                let columns = end as u32 - start;
+                if load == level {
+                    if columns > left - i {
+                        // The first ones of the group get the last jobs.
+                        assert!(used < groups.len());
+                        for k in (g..used).rev() { groups[k + 1] = groups[k] }
+                        groups[g].end = (start + left - i) as u16;
+                        used += 1;
+                    }
+                    if column >= start && column < groups[g].end as u32 { mine[n] = (i + column - start) as u16; n += 1 }
+                    groups[g].load += rest as u16 + 3;
+                    i += Ord::min(columns, left - i);
+                }
+                start = end as u32;
+                g += 1;
             }
-            level += 1;
         }
         let (mut mine, mut i) = (mine[..n].iter(), 0);
         let mut next = mine.next();

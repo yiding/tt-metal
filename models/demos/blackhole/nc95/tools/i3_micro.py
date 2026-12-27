@@ -38,7 +38,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--shapes", nargs="*", default=["1x1", "3x1", "6x1", "2x2", "6x2"], help="TxB: rows x lanes")
     ap.add_argument("--kinds", nargs="*", default=["real", "flat"])
-    ap.add_argument("--arms", nargs="*", default=[n for n in ARMS if n != "rust"], help="NAME@N: head_argmax on N cores")
+    ap.add_argument("--arms", nargs="*", default=[n for n in ARMS if n != "rust"], help="NAME@N: head_argmax on N cores instead of the kernel's own number")
     ap.add_argument("--rust", default="1", help="arm rust: the parts of the sampler that run in Rust, as in NC95_SAMPLER_RUST")
     ap.add_argument("--families", nargs="*", default=["argmax", "rows", "draft", "residual", "chain"])
     ap.add_argument("--n", type=int, default=64)
@@ -83,7 +83,7 @@ def main():
 
     def arm(name):
         name, _, cores = name.partition("@")
-        HA.CORES = int(cores or 64)
+        HA.CORES = int(cores or 0) or None
         os.environ["NC95_SAMPLER_RUST"] = a.rust if name == "rust" else "0"
         HS.LIST, HS.LOOP = map(bool, ARMS[name])
         HA.LOOP = HS.LOOP

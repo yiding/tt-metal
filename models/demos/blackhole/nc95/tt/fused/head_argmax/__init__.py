@@ -25,7 +25,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 KDIR = "models/demos/blackhole/nc95/tt/fused/head_argmax/kernels"
 READER, WRITER = (f"{KDIR}/{n}.cpp" for n in ("reader", "writer"))
 FP32 = ttnn.float32
-CORES = int(os.environ.get("NC95_ARGMAX_CORES", "64"))
+CORES = int(os.environ.get("NC95_ARGMAX_CORES", "0")) or None  # None: the kernel's own best number
+CPP_CORES, RUST_CORES = 64, 110  # C++ on 110 cores is slower for 1 to 3 rows, Rust isn't slower for any number of rows
 BATCH = int(os.environ.get("NC95_ARGMAX_BATCH", "8"))
 MAX_ROWS = 16
 # I3 stage A: the block prefilter scan (kernels/samp_scan.h), on by default; NC95_SCAN_LOOP=0 = the pre-I3 scan (and
@@ -41,8 +42,9 @@ def run(lg, vocab_ar, cores: int | None = None, batch: int | None = None):
     assert lg.dtype == FP32 and T <= MAX_ROWS and V % 32 == 0, (lg.dtype, T, V)
     G = V // 32
     grid = mesh.compute_with_storage_grid_size()
-    N = min(cores or CORES, G, grid.x * grid.y)
-    if sampler_rust.select("argmax"):
+    in_rust = sampler_rust.select("argmax")
+    N = min(cores or CORES or (RUST_CORES if in_rust else CPP_CORES), G, grid.x * grid.y)
+    if in_rust:
         from models.demos.blackhole.nc95.tt.fused.head_argmax import rust
 
         out = fp.allocate([1, 1, T, 2], FP32, ttnn.TILE_LAYOUT, mesh)

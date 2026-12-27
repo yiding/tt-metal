@@ -122,7 +122,7 @@ def test_the_program(library):
     lg, tokens = Tensor((1, 1, 3, 131072), 8), Tensor((1, 1, 1, 131072), 16)
     out = head_argmax.run(lg, tokens)
     ((constants, cores),) = library.built
-    n = head_argmax.CORES
+    n = head_argmax.RUST_CORES
     assert constants == dict(ROWS=3, CORES=n) and [c for c, _ in cores] == [(i % 11, i // 11) for i in range(n)]
     assert [a["core"] for _, a in cores] == list(range(n)) and [a["merges"] for _, a in cores] == [True] + [False] * (n - 1)
     assert all(a["to"] == [(0, 1, i, [(1, 2)])] for i, (_, a) in enumerate(cores))  # its line to place i of the first core, by the NoC's coordinates

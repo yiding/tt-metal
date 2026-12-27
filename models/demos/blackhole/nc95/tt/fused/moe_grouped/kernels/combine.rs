@@ -3,7 +3,8 @@
 //! moe_grouped's combine in safe Rust (NC95_MOE_GROUPED_RUST; in place of combine_*.cpp): for each token the sum of its slots' rows of the sorted buffer, in the order of the slots, in fp32.
 //!
 //! The rows of a round are dealt in units of 8 tokens. Only the slots that this card has are read and added, each row in a tile of its own. C++ adds zeros for the others, which makes a sum of nothing but -0 a +0.
-//! So a token with fewer slots than K gets one zero added, before the second slot. Then the bits are the same, unless a sum on the way is so small that it underflows to -0.
+//! So a token with fewer slots than K gets one zero added, before the second slot. Then the bits are the same, but for the sign
+//! of a zero where a sum on the way underflows (below about 1.2e-38), which is accepted.
 //!
 //! Rows are read with one request each, so number i of a row is number i of the tile, quarter after quarter. The packer gives the tile's rows. So the SFPU moves the numbers of the sum to
 //! where the packer takes them in the order of the page, and it is written with one request, too. With 48 requests for 16 numbers each, 1024 rows took 20.6k cycles

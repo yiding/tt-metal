@@ -27,8 +27,11 @@ class Program:
         self.number = {t.buffer_address(): i for i, t in enumerate([*staging, *slots])}
         if len(self.number) != len(staging) + len(slots) or len(self.number) > 1 << 16:
             raise ValueError(f"xcache: {len(staging)} staging tensors and {len(slots)} slot tensors at {len(self.number)} addresses")
-        k = small_rust.helper().kernel(KERNEL, STAGING=len(staging), SLOTS=len(slots), RUN=copier.run // TILE_BYTES, CHUNK=chunk_bytes // TILE_BYTES,
-                                       WORDS=copier.row_words)
+        # Two data movement cores copy, each every second chunk, so a chunk is half of the C++ kernel's: 83 KB of L1 in all
+        run, chunk = copier.run // TILE_BYTES, chunk_bytes // TILE_BYTES // 2
+        if run % (2 * chunk):
+            raise ValueError(f"xcache: {run} tiles of an expert in a bank are not a whole number of pairs of {chunk} tiles")
+        k = small_rust.helper().kernel(KERNEL, STAGING=len(staging), SLOTS=len(slots), RUN=run, CHUNK=chunk, WORDS=copier.row_words)
         tensors = dict(list=copier.list, staging=[b.t for b in staging], slots=[b.t for b in slots])
         self.descriptor = k.program(tensors, [((w.core.x, w.core.y), {"row": w.index}) for w in F.grid_cores(copier.mesh, copier.cores)])
 

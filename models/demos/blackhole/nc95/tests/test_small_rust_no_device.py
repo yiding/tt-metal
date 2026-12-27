@@ -197,15 +197,15 @@ def test_commit_has_two_cores_for_a_state(small):
 
 def test_prefix_jobs_have_numbers_of_caches(small):
     pairs = [kv_rows.Pair(Tensor((1, 1, 8192, 512), 100 + i), Tensor((1, 1, 8192, 128), 200 + i)) for i in range(26)]
-    stage, coords = pairs[-1], [ttnn.CoreCoord(i % 8, i // 8) for i in range(64)]
+    stage = pairs[-1]
     jobs = [kv_rows.Job(p, 4096, stage, 2048 * i, 2048) for i, p in enumerate(pairs[:9])]
-    copies.program(jobs, coords, 32)
+    copies.program(jobs, 64, kv_rows._coords, 32)
     (_, constants, tensors, at, shared), = small.built
     assert constants == dict(WIDTH=512, PAIRS=24) and len(at) == 64 and shared["cores"] == 64 and shared["count"] == 9
     for i, (word, first, to, n) in enumerate(shared["jobs"][:9]):
         assert tensors["packed"][word & 0xFFFF] is pairs[i].kv and tensors["keys"][word >> 16] is stage.ik and (first, to, n) == (128, 64 * i, 64)
     assert len(tensors["packed"]) == len(tensors["keys"]) == 24 and shared["jobs"][9:] == [[0] * 4] * 31
-    copies.program(jobs[:9][::-1], coords, 32)
+    copies.program(jobs[:9][::-1], 64, kv_rows._coords, 32)
     assert len(small.built) == 1  # other jobs of as many caches
     assert copies.unsupported(jobs) is None and copies.unsupported([kv_rows.Job(p, 0, stage, 0, 32) for p in pairs[:24]]) == "25 caches"
 
@@ -216,8 +216,10 @@ def test_the_copier_refuses_a_tensor_that_it_does_not_know(small):
     c = SimpleNamespace(run=576 * 24, row_words=16, list=Tensor((1,), 0), mesh=Tensor((1,), 0).device(), cores=64)
     p = copier.Program(c, staging, slots, 576 * 8)
     assert [p.place(staging[1], 0), p.place(slots[0], 77), p.place(slots[5], 1)] == [1 << 16, 4 << 16 | 77, 9 << 16 | 1]
-    assert small.built[0][1] == dict(STAGING=4, SLOTS=6, RUN=24, CHUNK=8, WORDS=16)
+    assert small.built[0][1] == dict(STAGING=4, SLOTS=6, RUN=24, CHUNK=4, WORDS=16)
     with pytest.raises(ValueError, match="not one that the copy program has"):
         p.place(banked(99), 0)
     with pytest.raises(ValueError, match="addresses"):
         copier.Program(c, staging, [*slots, staging[0]], 576 * 8)
+    with pytest.raises(ValueError, match="pairs"):
+        copier.Program(c, staging, slots, 576 * 10)

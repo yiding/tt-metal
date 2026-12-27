@@ -20,10 +20,14 @@ use pages::*;
 const JOBS_PAGE: u32 = 784;
 /// The most jobs of a column that this kernel can deal; rust.py checks it.
 const MOST: usize = 64;
-/// Pages of which a part is read together: chunks or experts. For 16 experts more than there are the last one is read again.
+/// Pages of which a part is read together: chunks or experts. For chunks that there are not nothing is read: they would all be reads of one page, and its bank would
+/// serve them one after the other. For 16 experts more than there are the last one is read again.
 const READ: u32 = 32;
-/// Pieces of the chunks' lists that are read together, 32 tokens each
-const PIECES: usize = 32;
+/// Pieces of the chunks' lists that are read together, 32 tokens each, in up to `BLOCKS` blocks. Only as many blocks as have a piece are read, and a block's last piece
+/// is read again in place of those it doesn't have: with few tokens each expert has one piece, and all are in the pages of one or a few banks.
+const PIECES: usize = BLOCKS * BLOCK as usize;
+const BLOCKS: usize = 8;
+const BLOCK: u32 = 4;
 
 kernel! {
     moe_map
@@ -34,11 +38,12 @@ kernel! {
         hist:   Hist   = 1, Line<U32, { LOCAL + 16 }>, Reader => Reader, push 1, pop 1, depth 1;
         list:   List   = 8, Line<U16, { LIST }>, Reader => Reader, push 1, pop 1, depth 1;
         runs:   Runs   = 2, Line<U32, { RUNS }>, Reader => Reader, push 1, pop 1, depth 1;
-        pieces: Pieces = 3, Line<U16, 32>, Reader => Reader, push { PIECES as u32 }, pop { PIECES as u32 }, depth { PIECES as u32 };
+        pieces: Pieces = 3, Line<U16, 32>, Reader => Reader, push BLOCK, pop BLOCK, depth { PIECES as u32 };
         map:    Map    = 4, Line<U32, 16>, Reader => Reader, push 32, pop 32, depth 96;
         tokens: Tokens = 5, Line<U32, 32>, Reader => Reader, push 1, pop 1, depth 8;
         jobs:   Jobs   = 6, Line<U32, { JOBS_PAGE }>, Reader => Reader, push 1, pop 1, depth 2;
         rounds: Rounds = 7, Line<U32, 16>, Reader => Reader, push 1, pop 1, depth 2;
+        totals: Totals = 9, Live<U32>, Reader => Reader, push READ, pop READ, depth READ;
     }
     tensors {
         hist: Line<U32, { LOCAL + 16 }>, lists: Line<U16, { LIST }>, runs: Line<U32, { RUNS }>,
@@ -69,10 +74,13 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let mut pairs = [0u16; CHUNKS];
         let pairs = &mut pairs[..a.chunks as usize];
         for (group, pairs) in pairs.chunks_mut(READ as usize).enumerate() {
-            s.reads(|r| r.tiles(b.parts.tx.reserve(r), |x, i| r.segment(x, t.hist.numbers::<16>(Ord::min(group as u32 * READ + i, a.chunks - 1), LOCAL)))).push();
-            let parts = b.parts.rx.wait(s);
-            let parts = parts.lines(s);
-            for (i, x) in pairs.iter_mut().enumerate() { *x = parts.get(i as u32, 0).value() as u16 }
+            // The tiles after those of the group's chunks stay without data; `pairs` ends before them.
+            let n = pairs.len() as u32;
+            s.reads(|r| r.tiles(b.totals.tx.reserve(r), |total, i| {
+                if i < n { r.segment(total, t.hist.numbers::<16>(group as u32 * READ + i, LOCAL)) } else { r.segments(total, 0..0, |_| t.hist.numbers(0, 0)) }
+            })).push();
+            let totals = b.totals.rx.wait(s);
+            for (i, x) in pairs.iter_mut().enumerate() { *x = totals.view(s, i as u32).get(0, 0).value() as u16 }
         }
         let (own, pairs) = (own.map(|x| x.wait()), &*pairs);
 
@@ -166,14 +174,22 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                             n += 1;
                         }
                         if n == 0 { break }
-                        s.reads(|r| r.tiles(b.pieces.tx.reserve(r), |x, i| { let of = of[Ord::min(i as usize, n - 1)]; r.segment(x, t.lists.numbers::<32>(of.0 as u32, of.1 as u32)) })).push();
-                        let pieces = b.pieces.rx.wait(s);
-                        let pieces = pieces.lines(s);
-                        for (piece, of) in of[..n].iter().enumerate() {
-                            for i in of.2..of.3 {
-                                line[have] = of.0 as u32 * a.chunk + (pieces.get(piece as u32, i as u32).value() >> 4);
-                                have += 1;
-                                if have == 32 { write!() }
+                        let mut room = b.pieces.tx.room::<BLOCKS>(s);
+                        let blocks = s.reads(|r| from_fn::<_, BLOCKS, _>(|block| {
+                            let first = block * BLOCK as usize;
+                            (first < n).then(|| r.tiles(room.block(), |x, i| { let of = of[Ord::min(first + i as usize, n - 1)]; r.segment(x, t.lists.numbers::<32>(of.0 as u32, of.1 as u32)) }))
+                        }));
+                        for (block, of) in blocks.into_iter().zip(of[..n].chunks(BLOCK as usize)) {
+                            let Some(block) = block else { break };
+                            block.push();
+                            let pieces = b.pieces.rx.wait(s);
+                            let pieces = pieces.lines(s);
+                            for (piece, of) in of.iter().enumerate() {
+                                for i in of.2..of.3 {
+                                    line[have] = of.0 as u32 * a.chunk + (pieces.get(piece as u32, i as u32).value() >> 4);
+                                    have += 1;
+                                    if have == 32 { write!() }
+                                }
                             }
                         }
                     }

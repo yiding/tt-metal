@@ -3,8 +3,8 @@
 
 """nc95_vllm_serve.sh and the GDP step in Rust (user 2026-12-26: the server's default): on with the toolchain's folder
 last on PYTHONPATH; NC95_GDP_STEP_RUST=0 is the launch as it was; a toolchain that isn't there stops the launch. All with
-the router tail and the experts in C++ (NC95_ROUTE_RUST=0, NC95_XIDX_RUST=0) and the DSA's selection by the ops
-(NC95_DSA_SELECT_RUST=0), which share the toolchain: test_{route,xidx,dsa_select}_rust_launch_no_device.py have those.
+the router tail, the experts and the norms in C++ and the DSA's selection by the ops (OTHERS_0), which share the toolchain:
+test_{route,xidx,norm,dsa_select}_rust_launch_no_device.py have those.
 
     PYTHONPATH=$PWD python -m pytest models/demos/blackhole/nc95/tests/test_gdp_rust_launch_no_device.py
 """
@@ -18,13 +18,14 @@ import pytest
 SERVE = Path(__file__).resolve().parents[1] / "tools" / "nc95_vllm_serve.sh"
 CHECKPOINT = os.environ.get("NC95_CHECKPOINT", "/data/models/NemoChonk-Nano-95B-A7B-Preview")
 VENV = os.environ.get("NC95_VLLM_VENV", "/data/venvs/vllm-q38fn")
-OWNED = ("NC95_GDP_STEP_RUST", "NC95_ROUTE_RUST", "NC95_DSA_SELECT_RUST", "NC95_XIDX_RUST", "TT_METAL_RUST_TOOLCHAIN")
+OTHERS_0 = {f"NC95_{s}_RUST": "0" for s in ("ROUTE", "DSA_SELECT", "XIDX", "LN", "RESID", "RESID_ROWS")}
+OWNED = ("NC95_GDP_STEP_RUST", *OTHERS_0, "TT_METAL_RUST_TOOLCHAIN")
 
 
 def _launch(**extra):
     if not Path(CHECKPOINT).is_dir() or not Path(VENV, "activate-q38fn.sh").is_file():
         pytest.skip("the launcher needs the checkpoint and the vLLM venv")
-    env = {k: v for k, v in os.environ.items() if k not in OWNED} | {"NC95_ROUTE_RUST": "0", "NC95_DSA_SELECT_RUST": "0", "NC95_XIDX_RUST": "0"} | {k: str(v) for k, v in extra.items()}
+    env = {k: v for k, v in os.environ.items() if k not in OWNED} | OTHERS_0 | {k: str(v) for k, v in extra.items()}
     p = subprocess.run(["bash", str(SERVE), "env"], env=env, capture_output=True, text=True, timeout=180)
     lines = p.stdout.splitlines()
     return p, lines[0] if lines else "", dict(x.split("=", 1) for x in lines[2:] if "=" in x and not x.startswith("serve:")), lines[-1:]

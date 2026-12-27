@@ -7,7 +7,7 @@ the row sums of x and x^2 are exchanged as in tt/fused/resid and summed in core 
 against Ops.layer_norm: one-pass variance (E[x^2] - mean^2) and a different summation order (~1e-7 relative), output
 rounded to bf16 (what both consumers do next).
 
-NC95_LN_RUST=1 (default 0): the same in safe Rust (tt/fused/resid/rust.py), the same bits.
+NC95_LN_RUST=1 (default 0, the server's 1): the same in safe Rust (tt/fused/resid/rust.py), the same bits.
 
 w_rep, b_rep: fp32 [1, 1, 32, D] (resid.replicate_rows of the host vectors).
 """

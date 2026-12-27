@@ -82,9 +82,11 @@
 #   MoE layers' experts in safe Rust, with the same toolchain, 87c4877 or later (tt/fused/experts_idx/rust.py). Bit for
 #   bit the same results. Per decode step 0.2 ms faster at 1 stream, 0.3 at 4, the same at 3, 0.1 ms slower at 2.
 #
-# NC95_LN_RUST*, NC95_RESID_RUST*, NC95_RESID_ROWS_RUST* (0: default, the C++ kernels; 1) run the DSA index's LayerNorm, the
-#   residual program of a decode step and that of a prompt's chunk in safe Rust (tt/fused/resid/rust.py), bit for bit the
-#   same results, with the same toolchain. NC95_RESID_RUST=1 needs one with r.segments, which 87c4877 doesn't have.
+# NC95_LN_RUST*, NC95_RESID_RUST*, NC95_RESID_ROWS_RUST* (1: default, the user's decision of 2026-12-27; 0: the C++ kernels,
+#   the way back) run the DSA index's LayerNorm, the residual program of a decode step and that of a prompt's chunk in safe
+#   Rust (tt/fused/resid/rust.py), with the same toolchain. Bit for bit the same results. All three: 0.8 ms per decode step
+#   faster at 1 stream, 1.0 at 4; a prompt of 1000 tokens 12 ms, one of 8000 17 ms. NC95_RESID_RUST=1 needs a toolchain
+#   with r.segments: d7dbc3e or later, 87c4877 has none.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -163,11 +165,11 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
     exit 2
 fi
 
-# The GDP step, the router tail, the DSA's selection and the experts in Rust and their toolchain (see NC95_GDP_STEP_RUST,
-# NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST and NC95_XIDX_RUST above)
+# The kernels in Rust and their toolchain (see NC95_GDP_STEP_RUST, NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST and
+# the three of the norms, NC95_LN_RUST, NC95_RESID_RUST and NC95_RESID_ROWS_RUST, above)
 export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}" NC95_ROUTE_RUST="${NC95_ROUTE_RUST:-1}"
 export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}" NC95_XIDX_RUST="${NC95_XIDX_RUST:-1}"
-export NC95_LN_RUST="${NC95_LN_RUST:-0}" NC95_RESID_RUST="${NC95_RESID_RUST:-0}" NC95_RESID_ROWS_RUST="${NC95_RESID_ROWS_RUST:-0}"
+export NC95_LN_RUST="${NC95_LN_RUST:-1}" NC95_RESID_RUST="${NC95_RESID_RUST:-1}" NC95_RESID_ROWS_RUST="${NC95_RESID_ROWS_RUST:-1}"
 for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RUST NC95_LN_RUST NC95_RESID_RUST NC95_RESID_ROWS_RUST; do
     if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
         echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
@@ -176,15 +178,15 @@ for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RU
 done
 if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
     "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 ]]; then
-    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-87c4877}"
+    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-d7dbc3e}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
-            "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0 and NC95_XIDX_RUST=0 for the C++ kernels" \
-            "(and the norms' switches, if set: NC95_LN_RUST, NC95_RESID_RUST, NC95_RESID_ROWS_RUST)" >&2
+            "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \
+            "NC95_LN_RUST=0, NC95_RESID_RUST=0 and NC95_RESID_ROWS_RUST=0 for the C++ kernels" >&2
         exit 2
     fi
     if [[ "$NC95_RESID_RUST" == 1 ]] && ! grep -qs "pub fn segments<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/data_movement.rs"; then
-        echo "nc95_vllm_serve.sh: NC95_RESID_RUST=1 needs a Rust toolchain with r.segments, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none" >&2
+        echo "nc95_vllm_serve.sh: NC95_RESID_RUST=1 needs a Rust toolchain with r.segments, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_RESID_RUST=0: the C++ kernel)" >&2
         exit 2
     fi
     export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
@@ -192,11 +194,14 @@ fi
 if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)"; fi
 if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
 if [[ "$NC95_XIDX_RUST" == 1 ]]; then xidx_note="experts in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else xidx_note="experts in C++ (NC95_XIDX_RUST=0)"; fi
-norms_note=""  # only with a switch on
-[[ "$NC95_LN_RUST" == 1 ]] && norms_note+=" LayerNorm"
-[[ "$NC95_RESID_RUST" == 1 ]] && norms_note+=" residual-step"
-[[ "$NC95_RESID_ROWS_RUST" == 1 ]] && norms_note+=" residual-prompt"
-[[ -n "$norms_note" ]] && norms_note="; norms in Rust:$norms_note (toolchain $TT_METAL_RUST_TOOLCHAIN)"
+norms_rust="" norms_cpp=""
+for name in NC95_LN_RUST:LayerNorm NC95_RESID_RUST:residual-step NC95_RESID_ROWS_RUST:residual-prompt; do
+    switch="${name%%:*}"
+    if [[ "${!switch}" == 1 ]]; then norms_rust+=" ${name#*:}"; else norms_cpp+=" ${name#*:} ($switch=0)"; fi
+done
+norms_note=""
+[[ -n "$norms_rust" ]] && norms_note+="; norms in Rust:$norms_rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"
+[[ -n "$norms_cpp" ]] && norms_note+="; norms in C++:$norms_cpp"
 
 export TT_METAL_SHARE_KERNEL_CACHE="${TT_METAL_SHARE_KERNEL_CACHE:-1}"
 if [[ "$TT_METAL_SHARE_KERNEL_CACHE" != 0 && "$TT_METAL_SHARE_KERNEL_CACHE" != 1 ]]; then

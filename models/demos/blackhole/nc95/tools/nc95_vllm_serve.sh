@@ -111,7 +111,7 @@
 #
 # NC95_SAMPLER_RUST* (argmax,ctl,sample,unshard: default; 0: the C++ kernels, the way back; 1: all parts; or another list of
 #   the parts argmax, ctl, sample, unshard and mask, see tt/fused/sampler_rust.py) runs the sampler's kernels in safe Rust,
-#   with the same toolchain, 71648d8 or later. Bit for bit the same results. mask, the mask of a grammar, stays in C++: in
+#   with the same toolchain, adbb631 or later. Bit for bit the same results. mask, the mask of a grammar, stays in C++: in
 #   Rust it takes up to 28 us (few tokens not permitted) to 77 us (half of them) longer per call at 12 rows.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
@@ -219,7 +219,7 @@ esac
 if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
     "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ||
     "$NC95_PAGE_ROWS_RUST" == 1 || "$NC95_SAMPLER_RUST" != 0 || "$NC95_MOE_GROUPED_RUST" != 0 ]]; then
-    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-71648d8}"
+    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-adbb631}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
             "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \

@@ -49,7 +49,7 @@ def test_the_launchers_own_toolchain():
     p, _, env, _ = _launch(**{SWITCH: ""})
     assert p.returncode == 0, p.stderr[-2000:]
     version = Path(env["TT_METAL_RUST_TOOLCHAIN"], "VERSION").read_text()
-    assert "tensix-lang 71648d8," in version, version
+    assert "tensix-lang adbb631," in version, version
 
 
 def test_other_values_are_refused():

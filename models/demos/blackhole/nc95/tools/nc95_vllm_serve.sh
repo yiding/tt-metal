@@ -98,12 +98,12 @@
 #   bit-identical, so replies aren't token for token those of the C++ kernels. As many programs as
 #   those have.
 #
-# NC95_MOE_GROUPED_RUST* (dispatch,combine: default; 0: the C++ kernels, the way back; or another list of dispatch, gemm and
-#   combine in this order: these steps; 1: all) runs the sorting of a prompt's rows by expert (dispatch) and the sum of each
-#   row's ten experts (combine) in safe Rust (tt/fused/moe_grouped/rust.py), with the same toolchain. The experts' product
-#   between them (gemm) stays in C++; in Rust it needs a toolchain with matmul_column.
-#   Bit for bit the same results: a prompt of 1000 tokens 10 ms faster, one of 8000 19 ms, one of 32000 81 ms, nothing in a
-#   decode step. With 57d67a1 or later one program serves all sizes; an older toolchain builds one for each.
+# NC95_MOE_GROUPED_RUST* (dispatch,gemm,combine: default; 0: the C++ kernels, the way back; or another list of these steps in
+#   this order; 1: all) runs the sorting of a prompt's rows by expert (dispatch), the experts' product (gemm) and the sum of
+#   each row's ten experts (combine) in safe Rust (tt/fused/moe_grouped/rust.py), with the same toolchain. gemm needs one with
+#   matmul_column; dispatch,combine is the way back for it alone. Bit for bit the same results, nothing in a decode step.
+#   dispatch and combine: a prompt of 1000 tokens 10 ms faster, one of 8000 19 ms, one of 32000 81 ms. One program serves all
+#   sizes.
 #
 # NC95_PAGE_ROWS_RUST* (1: default; 0: the C++ kernel, the way back) turns the rows that a prompt's DSA selected into rows of
 #   the paged KV pool in safe Rust (tt/fused/page_rows/rust.py), with the same toolchain, f57164a or later: a prompt of 1000
@@ -210,7 +210,7 @@ case "$NC95_SAMPLER_RUST" in
     1) ;;
     *) [[ "$NC95_SAMPLER_RUST" =~ ^(argmax|ctl|sample|unshard|mask)(,(argmax|ctl|sample|unshard|mask))*$ ]] || { echo "nc95_vllm_serve.sh: NC95_SAMPLER_RUST must be 0, 1 or a list of argmax,ctl,sample,unshard,mask, got '$NC95_SAMPLER_RUST'" >&2; exit 2; } ;;
 esac
-export NC95_MOE_GROUPED_RUST="${NC95_MOE_GROUPED_RUST:-dispatch,combine}"
+export NC95_MOE_GROUPED_RUST="${NC95_MOE_GROUPED_RUST:-dispatch,gemm,combine}"
 case "$NC95_MOE_GROUPED_RUST" in
     0) moe_note="MoE of prompts in C++ (NC95_MOE_GROUPED_RUST=0)" ;;
     1 | dispatch | gemm | combine | dispatch,gemm | dispatch,combine | gemm,combine | dispatch,gemm,combine) ;;

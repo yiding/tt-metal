@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST (default 0, the server's
-dispatch,combine): the dispatch (kernels/count.rs, expert.rs and map.rs), gemm.rs and combine.rs, with the C++ kernels' pages,
+dispatch,gemm,combine): the dispatch (kernels/count.rs, expert.rs and map.rs), gemm.rs and combine.rs, with the C++ kernels' pages,
 so that each step can be the one or the other. gemm.rs wants the dispatch in Rust too, which knows the best length of a job.
 
 One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are
@@ -38,13 +38,13 @@ IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (tt
 
 
 def wanted() -> tuple:
-    """The steps that the switch names: 0 (default) none, 1 all, or a list, as the server's `dispatch,combine`"""
+    """The steps that the switch names: 0 (default) none, 1 all, or a list, as the server's `dispatch,gemm,combine`"""
     v = os.environ.get(SWITCH, "0")
     if v in ("0", "1"):
         return STEPS if v == "1" else ()
     names = tuple(v.split(","))
     if set(names) - set(STEPS):
-        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(STEPS)} (the server's: dispatch,combine)")
+        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(STEPS)} (the server's: dispatch,gemm,combine)")
     return names
 
 

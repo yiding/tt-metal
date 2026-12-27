@@ -66,7 +66,8 @@
 #   float64, not bit-identical. tt-metal compiles it with its Rust toolchain, TT_METAL_RUST_TOOLCHAIN* (default: the
 #   fixed copy below, one folder per commit of the library that nobody changes afterwards), whose python/ goes last on
 #   PYTHONPATH. A toolchain that isn't there stops the launch here (exit 2), not the open. With 0 here, in
-#   NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST and the three of the norms neither variable is touched.
+#   NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST, the three of the norms and NC95_GDP_PREFILL_RUST neither
+#   variable is touched.
 #
 # NC95_ROUTE_RUST* (1: default; 0: the C++ kernels, the way back) runs the router tail's kernels (the ten best experts
 #   of each row and their weights) in safe Rust, with the same toolchain (tt/fused/moe_route/rust.py): 0.4 ms per decode
@@ -87,6 +88,12 @@
 #   Rust (tt/fused/resid/rust.py), with the same toolchain. Bit for bit the same results. All three: 0.8 ms per decode step
 #   faster at 1 stream, 1.0 at 4; a prompt of 1000 tokens 12 ms, one of 8000 17 ms. NC95_RESID_RUST=1 needs a toolchain
 #   with r.segments: d7dbc3e or later, 87c4877 has none.
+#
+# NC95_GDP_PREFILL_RUST* (1: default; 0: the C++ kernels, the way back) runs our two programs around ttnn's gated delta rule
+#   in a prompt's GDP layers in safe Rust (tt/fused/gdp_prefill/rust.py), with the same toolchain: a prompt of 8000 tokens
+#   36 ms faster, one of 1000 5 ms, nothing in a decode step. As accurate against float64 and the reference, not
+#   bit-identical, so replies aren't token for token those of the C++ kernels. 50 more programs: 2 MB of DRAM per card, and
+#   about 2 minutes at the first start after a tt-metal build or a change of the kernels.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -165,24 +172,25 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
     exit 2
 fi
 
-# The kernels in Rust and their toolchain (see NC95_GDP_STEP_RUST, NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST and
-# the three of the norms, NC95_LN_RUST, NC95_RESID_RUST and NC95_RESID_ROWS_RUST, above)
+# The kernels in Rust and their toolchain (see NC95_GDP_STEP_RUST, NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST,
+# the three of the norms, NC95_LN_RUST, NC95_RESID_RUST and NC95_RESID_ROWS_RUST, and NC95_GDP_PREFILL_RUST above)
 export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}" NC95_ROUTE_RUST="${NC95_ROUTE_RUST:-1}"
 export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}" NC95_XIDX_RUST="${NC95_XIDX_RUST:-1}"
 export NC95_LN_RUST="${NC95_LN_RUST:-1}" NC95_RESID_RUST="${NC95_RESID_RUST:-1}" NC95_RESID_ROWS_RUST="${NC95_RESID_ROWS_RUST:-1}"
-for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RUST NC95_LN_RUST NC95_RESID_RUST NC95_RESID_ROWS_RUST; do
+export NC95_GDP_PREFILL_RUST="${NC95_GDP_PREFILL_RUST:-1}"
+for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RUST NC95_LN_RUST NC95_RESID_RUST NC95_RESID_ROWS_RUST NC95_GDP_PREFILL_RUST; do
     if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
         echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
         exit 2
     fi
 done
 if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
-    "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 ]]; then
+    "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ]]; then
     export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-d7dbc3e}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
             "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \
-            "NC95_LN_RUST=0, NC95_RESID_RUST=0 and NC95_RESID_ROWS_RUST=0 for the C++ kernels" >&2
+            "NC95_LN_RUST=0, NC95_RESID_RUST=0, NC95_RESID_ROWS_RUST=0 and NC95_GDP_PREFILL_RUST=0 for the C++ kernels" >&2
         exit 2
     fi
     if [[ "$NC95_RESID_RUST" == 1 ]] && ! grep -qs "pub fn segments<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/data_movement.rs"; then
@@ -192,6 +200,7 @@ if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT
     export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
 fi
 if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)"; fi
+if [[ "$NC95_GDP_PREFILL_RUST" == 1 ]]; then gdp_note+="; GDP of prompts in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note+="; GDP of prompts in C++ (NC95_GDP_PREFILL_RUST=0)"; fi
 if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
 if [[ "$NC95_XIDX_RUST" == 1 ]]; then xidx_note="experts in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else xidx_note="experts in C++ (NC95_XIDX_RUST=0)"; fi
 norms_rust="" norms_cpp=""

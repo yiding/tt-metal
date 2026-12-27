@@ -232,6 +232,7 @@ def warm_prefill(m, st, seg: int, info: dict, full_widths: bool = False):
     ttnn.synchronize_device(m.mesh)
     info["dsa_dense_cont"] = [F for _, F in dense]
     info["keep_front_warm"] = warm_keep_front(m, st, mtp)
+    info["small_rows_warm"] = warm_small_rows(m, st, mtp)
     info["dsa_s"] = round(time.time() - t0, 2)
 
 
@@ -280,6 +281,31 @@ def warm_keep_front(m, st, mtp: bool) -> list:
         out.append(f"{W}p")
     ttnn.synchronize_device(m.mesh)
     return out
+
+
+def warm_small_rows(m, st, mtp: bool) -> list:
+    """kv_write.tile_rows once per width of the small tile K / V caches (flat also with a paged pool): a pass that starts
+    below their last row and ends past it writes them with it (DSA._write_rows_kvp). The forms warmed at position 0
+    reach it only if one of them has more rows than these caches (2048): the default segment (8192) does, a segment of
+    2048 or less doesn't, and its first continuation across row 2048 was a program-cache miss (n34_card_gate fronts,
+    --seg 2048, 2026-12-27). One program per width, for every position and row count. Writes a zero tile row at row 0
+    (the open resets the states). Returns the widths."""
+    from models.demos.blackhole.nc95.tt.fused import kv_write
+
+    sts = [st["layers"][bi] for bi, L in sorted(m.layers.items()) if L["kind"] == "dsa"] + ([st["mtp"]] if mtp else [])
+    caches = {}
+    for s in sts:
+        if isinstance(s, dict) and "kvp" in s:  # (without the packed rows K / V span the whole context: fill_cache only)
+            for name in ("k", "v"):
+                caches.setdefault(int(tuple(s[name].padded_shape)[-1]), s[name])
+    for W, cache in sorted(caches.items()):
+        x = ttnn.from_torch(torch.zeros(1, 1, 32, W), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
+        kv_write.tile_rows(x, cache, 0, 32)
+        ttnn.deallocate(x)
+    if caches:
+        ttnn.synchronize_device(m.mesh)
+    return sorted(caches)
 
 
 def paged_keep_front(m, st, mtp: bool):

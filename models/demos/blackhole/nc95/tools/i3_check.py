@@ -180,8 +180,8 @@ def main():
             B = a.lanes if T % a.lanes == 0 else (2 if T % 2 == 0 else 1)
             Rr = T // B
             K = max(1, Rr - 1)
-            pn = list(ps) if isinstance(ps, tuple) else [ps] * B
-            pv = [PARAMS[n] for n in pn][:B]
+            pn = [ps[l % len(ps)] for l in range(B)] if isinstance(ps, tuple) else [ps] * B
+            pv = [PARAMS[n] for n in pn]
             words = sum((p.words() for p in pv), [])
             sp = u32(words, 64)
             lg = [logits(x[:, c * Vc : (c + 1) * Vc]) for c in range(2)]

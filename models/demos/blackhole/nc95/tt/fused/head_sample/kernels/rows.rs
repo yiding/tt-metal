@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //! nc95's head_sample in safe Rust, the form `rows` in place of reader.cpp and writer.cpp, with the same tile: for each row of the logits a token of this card, drawn by the weights of its lane's sampling parameters, with the
-//! sum of the row's weights, the token's weight and that of the row's draft.
+//! sum of the row's weights, the token's weight and that of the row's draft. A draft's row can be kept in `laws`, for residual.rs.
 //!
 //! Each core goes through its share of the tiles and draws one of its tokens, then one core draws one of the cores. **The random numbers belong to the shares, so another number of cores draws other tokens.**
 #![forbid(unsafe_code)]
@@ -27,8 +27,8 @@ link! {
 }
 kernel! {
     rows
-    // LANES lanes of ROWS rows. PROBES: 1 if the rows but a lane's last one have a draft, of DRAFTS for each lane. CHAINS: 1 if the rows are drafts themselves. COLUMNS: of this card
-    constants { LANES, ROWS, DRAFTS, CARDS, COLUMNS, CORES, PROBES, CHAINS }
+    // LANES lanes of ROWS rows. PROBES: 1 if the rows but a lane's last one have a draft, of DRAFTS for each lane. CHAINS: 1 if the rows are drafts themselves. KEEPS: 1 if they are kept, too. COLUMNS: of this card
+    constants { LANES, ROWS, DRAFTS, CARDS, COLUMNS, CORES, PROBES, CHAINS, KEEPS }
     buffers {
         // The rows after ALL may hold anything, and are not read
         logits: Logits = 0, Part<Fp32, ALL, 32>, Reader => Writer, push BLOCK, pop BLOCK, depth 2 * BLOCK;
@@ -44,11 +44,13 @@ kernel! {
         out:    Out    = 10, Live<Fp32>, Writer => Writer, push 1, pop 1, depth 1;
     }
     links { to: Everything, scattered by Writer: Own; all: Everything, received by Writer: Shares; }
-    // pairs: the rows' largest logits, of each card. tokens: the number of each column on this card. position: of each lane's first row
-    tensors { logits: Fp32, pairs: Fp32, params: Line<U32, 64>, drafts: Line<U32, 32>, tokens: Fp32, position: [Line<I32, 1>; LANES as usize], out: Fp32 }
+    // pairs: the rows' largest logits, of each card. laws: there with KEEPS. tokens: the number of each column on this card. position: of each lane's first row
+    tensors { logits: Fp32, pairs: Fp32, params: Line<U32, 64>, drafts: Line<U32, 32>, tokens: Fp32, position: [Line<I32, 1>; LANES as usize], out: Fp32, laws: [Fp32; 1] }
     args { core: u32, to: Places<Everything>, merges: Option<Takes<Everything>> }
+    // first_law: which row of `laws` lane 0's first draft has
+    shared { first_law: u32 }
 }
-const _: () = assert!(ALL > 0 && ALL <= 16 && LANES <= 4 && LANES * DRAFTS <= PICKED && !(PROBES == 1 && CHAINS == 1));
+const _: () = assert!(ALL > 0 && ALL <= 16 && LANES <= 4 && LANES * DRAFTS <= PICKED && !(PROBES == 1 && CHAINS == 1) && (KEEPS == 0 || CHAINS == 1 && ROWS == 1));
 
 /// A row of a lane that isn't greedy
 #[derive(Clone, Copy)]
@@ -95,13 +97,22 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         });
         for block in 0..tiles.div_ceil(BLOCK) {
             let x = { zone!("wait"); b.logits.rx.wait(dm) };
-            for i in 0..BLOCK.min(tiles - block * BLOCK) {
-                let (x, tile) = (x.view(dm, i), block * BLOCK + i);
-                for (row, r) in (0..).zip(&mut rows) {
-                    let Some(Row { weights, draft, sum, .. }) = r else { continue };
-                    sum.add(&mut lists, (tile, (from + tile) * 32), *draft, #[inline(always)] |i| x.get(row, i).value().to_bits(), weights.least, #[inline(always)] |_, x| weights.of(x));
+            let here = BLOCK.min(tiles - block * BLOCK);
+            dm.scope(|s| {
+                // The rows are written beside the search. A step has at most DRAFTS drafts; one more isn't kept.
+                let n = drafts.get(PICKED).value();
+                let kept = (KEEPS == 1 && n < DRAFTS).then(|| s.start_writes(|w| for lane in 0..LANES { for i in 0..here {
+                    w.rows(x.rows_at::<1>(i, lane), t.laws.get(0).rows_at::<1>(from + block * BLOCK + i, a.first_law + lane * DRAFTS + n))
+                } }));
+                for i in 0..here {
+                    let (x, tile) = (x.view(s, i), block * BLOCK + i);
+                    for (row, r) in (0..).zip(&mut rows) {
+                        let Some(Row { weights, draft, sum, .. }) = r else { continue };
+                        sum.add(&mut lists, (tile, (from + tile) * 32), *draft, #[inline(always)] |i| x.get(row, i).value().to_bits(), weights.least, #[inline(always)] |_, x| weights.of(x));
+                    }
                 }
-            }
+                if let Some(kept) = kept { kept.wait() }
+            });
         }
         zone!("draw");
         let card = first / COLUMNS;

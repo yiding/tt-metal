@@ -9,12 +9,15 @@ rows >= T of the tile row are left as allocated.
 
     run(ys, starts, lg)   ys: chunk outputs fp32 [1, 1, T, n_c] L1 WIDTH_SHARDED (ROW_MAJOR shard grid, one tile row),
                           starts: each chunk's first global tile column in lg, lg: fp32 [1, 1, T, Vc] DRAM interleaved
+
+With `unshard` in NC95_SAMPLER_RUST the kernel is kernels/unshard.rs (rust.py), with the same rows.
 """
 
 from __future__ import annotations
 
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused import sampler_rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/head_unshard/kernels"
@@ -44,6 +47,11 @@ def split_args(per: int, valid: int, ncores: int, start: int):
 def run(ys, starts, lg):
     T = int(tuple(lg.shape)[-2])
     assert lg.dtype == ttnn.float32 and T <= TILE and len(ys) == len(starts) and ys, (lg.dtype, T)
+    if sampler_rust.select("unshard"):
+        from models.demos.blackhole.nc95.tt.fused.head_unshard import rust
+
+        fp.run_program([*ys, lg], rust.program(ys, starts, lg))
+        return lg
     cores, per, _ = shard_layout(ys[0])
     words = {(c.x, c.y): [[lg.buffer_address()], [lg.buffer_address()]] for c in cores}
     for y, s in zip(ys, starts):

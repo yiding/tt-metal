@@ -4,7 +4,7 @@
 """The switch for the sampler's kernels in safe Rust: NC95_SAMPLER_RUST, 0 (default, the C++ kernels), 1 (all that there are) or a
 list of PARTS. Each part's kernel takes the place of its C++ kernels alone, with the same bits.
 
-It needs tt-metal's Rust toolchain, f57164a or later: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
+It needs tt-metal's Rust toolchain, round 6 of its library or later: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
 """
 
 from __future__ import annotations
@@ -12,9 +12,9 @@ from __future__ import annotations
 import os
 
 SWITCH = "NC95_SAMPLER_RUST"
-# argmax: head_argmax. ctl: spec_ctl and samp_ctl, which work on the same tensors. sample: head_sample, but not the drafts' rows, which
-# it copies into the qcache
-PARTS = ("argmax", "ctl", "sample")
+# argmax: head_argmax. ctl: spec_ctl and samp_ctl, which work on the same tensors. sample: head_sample. unshard: head_unshard.
+# mask: logit_mask, with one tensor for all sets (tt/grammar.py): so it has to stay the same from open_masks on
+PARTS = ("argmax", "ctl", "sample", "unshard", "mask")
 # How many calls of each part each path launched (or recorded into a trace) in this process, and why the C++ path ran with the switch
 # on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in PARTS}

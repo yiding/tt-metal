@@ -338,7 +338,7 @@ def test_routed_notices():
     assert not routed.differences(x, x.clone(), 40)
     for at, value, what in (((1, 3, 5), None, "other bits"), ((0, 50, 1), -0.0, "rows that don't count"), ((0, 0, 0), float("nan"), "not finite")):
         y = x.clone()
-        y[at] = y[at] * 1.0000002 + 1e-7 if value is None else value
+        y[at] = torch.nextafter(y[at], torch.tensor(9.0)) if value is None else value  # the next number: one bit or more
         assert what in routed.differences(x, y, 40)
     zero = torch.zeros(1, 32, 768)
     assert routed.differences(zero, zero, 32) == {"all 0": 1}

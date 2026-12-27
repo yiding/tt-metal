@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST. So far the dispatch (kernels/count.rs,
-expert.rs and map.rs) and combine.rs, with the C++ kernels' pages, so that each step can be the one or the other.
+"""moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST (default 0, the server's
+dispatch,combine). So far the dispatch (kernels/count.rs, expert.rs and map.rs) and combine.rs, with the C++ kernels' pages,
+so that each step can be the one or the other.
 
 One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are run-time arguments, as are the page counts of
 the tensors (toolchain 57d67a1 or later; an older one builds a program for each size), and all programs have the same cores.
@@ -36,13 +37,13 @@ IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (tt
 
 
 def wanted() -> tuple:
-    """The steps that the switch names: 0 (default) none, 1 all, or a list as `dispatch,combine` for tests"""
+    """The steps that the switch names: 0 (default) none, 1 all, or a list, as the server's `dispatch,combine`"""
     v = os.environ.get(SWITCH, "0")
     if v in ("0", "1"):
         return STEPS if v == "1" else ()
     names = tuple(v.split(","))
     if set(names) - set(STEPS):
-        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(STEPS)}")
+        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(STEPS)} (the server's: both)")
     return names
 
 

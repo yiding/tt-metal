@@ -219,7 +219,7 @@ esac
 if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
     "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ||
     "$NC95_PAGE_ROWS_RUST" == 1 || "$NC95_SAMPLER_RUST" != 0 || "$NC95_MOE_GROUPED_RUST" != 0 ]]; then
-    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-5840ad8}"
+    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-7c41e62}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
             "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \

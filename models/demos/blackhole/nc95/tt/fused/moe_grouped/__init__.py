@@ -32,6 +32,7 @@ from dataclasses import dataclass
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
+from models.demos.blackhole.nc95.tt.fused.moe_grouped import rust
 
 NAME = "moe_grouped"
 TOP_K = 10
@@ -154,6 +155,10 @@ def dispatch(idx, owner, geo: Geometry) -> Dispatch:
     index_bytes = 4 if idx.dtype in (ttnn.uint32, ttnn.int32) else 2
     if not tiled and index_bytes != 2:
         raise ValueError(f"ROW_MAJOR routing indices must be uint16, got {idx.dtype}")
+    job_tiles = RMAX if SPLIT else 0
+    why = rust.unsupported_dispatch(idx, geo, job_tiles, SCHED_WORDS, TOP_K, len(F.grid_cores(mesh))) if rust.wanted() else None
+    if rust.select("dispatch", why):
+        return Dispatch(geo, *rust.dispatch(idx, owner, geo, job_tiles))
     work, cores = _dispatch_work(geo, mesh)
     timing = ("timing", 0)
     hist = _u32((1, 1, geo.cores, _hist_page_bytes(geo) // 4), mesh)
@@ -193,7 +198,6 @@ def dispatch(idx, owner, geo: Geometry) -> Dispatch:
         3 * le * 64, geo.cores * 64, _hist_page_bytes(geo), geo.list_page_bytes, *(le * 4,) * 5, (met + 2) * 4,
         _expert_page_bytes(geo), geo.chunk * MAP_WORDS * 4, SCHED_PAGE_BYTES, 64, met * 128,
         geo.rows * 4 + geo.cores * 128 + 64))
-    job_tiles = RMAX if SPLIT else 0
     max_pieces = geo.cap_tiles + le if job_tiles else 1
     scratch += 4 * pad(max_pieces * 4) + pad((geo.columns + 1) * 4)
     named = {"cb_scratch": 0, "local_experts": le, "chunk": geo.chunk, "cores": geo.cores, "rows": geo.rows,

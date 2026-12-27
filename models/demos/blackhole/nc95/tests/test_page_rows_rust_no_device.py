@@ -179,9 +179,7 @@ def test_kept_program_modes(library, monkeypatch):
     monkeypatch.setattr(rust.fp, "describe", lambda d: str([(k.common_runtime_args, k.runtime_args) for k in d.kernels]))
     call(3), call(4)
     assert rust.STATS == {"built": 1, "used_again": 1, "checked": 2}
-    from models.demos.blackhole.nc95.tt.fused.moe_grouped.rust import Plan
-
-    monkeypatch.setattr(Plan, "descriptor", lambda self, common, numbers: SimpleNamespace(kernels=self.kernels, custom_program_hash=5))  # forgets to write
+    monkeypatch.setattr(rust.Plan, "descriptor", lambda self, common, numbers: SimpleNamespace(kernels=self.kernels, custom_program_hash=5))  # forgets to write
     with pytest.raises(RuntimeError, match="is not the one that a new build gives"):
         call(8)
 

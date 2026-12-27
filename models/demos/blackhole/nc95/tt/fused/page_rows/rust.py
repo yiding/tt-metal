@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import os
 
+import ttnn
+
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 SWITCH = "NC95_PAGE_ROWS_RUST"
@@ -70,12 +72,40 @@ def select(**form) -> bool:
     return True
 
 
+class Plan:
+    """A program that was built once. A later call writes its tensors (the common arguments of all kernels) and its numbers (the
+    last arguments of each core, the same for all cores)."""
+
+    def __init__(self, desc, common, numbers, cores):
+        self.kernels, self.cbs, self.semaphores = list(desc.kernels), desc.cbs, desc.semaphores
+        self.hash, self.numbers = desc.custom_program_hash, list(numbers)
+        views = [k.runtime_args for k in self.kernels]
+        self.words = [view[x][y] for view in views for x, y in cores]
+        if len(self.kernels) != 3 or any(list(k.common_runtime_args) != common for k in self.kernels):
+            raise RuntimeError("the kernels' common arguments aren't those of tensor_args")
+        if any(list(w)[-len(numbers):] != self.numbers for w in self.words):
+            raise RuntimeError("the call's numbers aren't the last arguments")
+
+    def descriptor(self, common, numbers):
+        for k in self.kernels:
+            k.common_runtime_args = common
+        changed = [i for i, x in enumerate(numbers) if x != self.numbers[i]]
+        for i in changed:
+            self.numbers[i] = None  # if a store fails, the words are not known: write them all next time
+            for w in self.words:
+                w[i - len(numbers)] = numbers[i]
+            self.numbers[i] = numbers[i]
+        # A copy: what generic_op keeps doesn't change with the next call.
+        desc = ttnn.ProgramDescriptor(kernels=self.kernels, semaphores=self.semaphores, cbs=self.cbs)
+        desc.custom_program_hash = self.hash
+        return desc
+
+
 def program(idx, pv, out, out_row0: int, cores: int | None = None):
     """The ProgramDescriptor. cores: fewer than all, for tests. The program is kept, and each call writes all tensors and numbers
     anew, so none of them is part of what it is kept under. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or
     check (each call's program is compared with a new one)."""
     from models.demos.blackhole.nc95.tt import fused as F
-    from models.demos.blackhole.nc95.tt.fused.moe_grouped.rust import Plan
 
     rust, mesh, source = helper(), idx.device(), KERNEL
     grid = mesh.compute_with_storage_grid_size()

@@ -39,7 +39,8 @@ kernel! {
     }
     tensors { sorted: Line<Fp32, LATENT>, map: Line<U32, 16>, rounds: Line<U32, 16>, out: Line<Fp32, LATENT> }
     // sorted: rows of the sorted buffer
-    args { core: u32, cores: u32, round: u32, rounds: u32, rows: u32, sorted: u32 }
+    args { core: u32 }
+    shared { cores: u32, round: u32, rounds: u32, rows: u32, sorted: u32 }
 }
 
 /// What the reader tells the others about a unit: how many units come, with this one; its first row; and 4 bits for each token, how many slots it has here

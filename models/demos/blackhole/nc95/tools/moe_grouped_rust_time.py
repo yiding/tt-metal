@@ -157,7 +157,7 @@ def main():
                 ids[:real] = ids_of[:real, layer] if a.dump else routes("mixed", rows, b.owned, b.rng)
                 geo, x = b.geometry(rows, real), b.ids(ids, real, False)
                 got = {arm: rec.record(lambda: b.dispatch(arm, x, geo)) for arm in ("cpp", "rust")}
-                want = model(ids, b.owned, geo, b.job, MG.SCHED_WORDS)
+                want = model(ids, b.owned, geo, b.limit, MG.SCHED_WORDS)
                 bad = {arm: judge([b.read(y) for y in out], want, False) for arm, (_, out) in got.items()}
                 head = {"rows": rows, "tokens": real, "layer": layer, "bytes of an id": b.bytes, "bad": {k: v for k, v in bad.items() if v}}
                 if "dispatch" in a.programs and rows in a.sizes:

@@ -31,8 +31,7 @@ const BLOCK: u32 = 4;
 
 kernel! {
     moe_map
-    // JOB: tile rows of a job
-    constants { LOCAL, JOB }
+    constants { LOCAL }
     buffers {
         parts:  Parts  = 0, Line<U32, 16>, Reader => Reader, push READ, pop READ, depth { 3 * READ };
         hist:   Hist   = 1, Line<U32, { LOCAL + 16 }>, Reader => Reader, push 1, pop 1, depth 1;
@@ -50,7 +49,9 @@ kernel! {
         map: Line<U32, 16>, sorted: Line<U32, 32>, jobs: Line<U32, { JOBS_PAGE }>, rounds: Line<U32, 16>
     }
     // chunk: rows of a chunk. capacity: tile rows of a round.
-    args { core: u32, cores: u32, chunks: u32, chunk: u32, rows: u32, capacity: u32, rounds: u32, columns: u32 }
+    // limit: the most tile rows of a job, or 0: as few as give each tile row of the round a core, or each two, 3 at most (gemm.rs; the C++ gemm always wants 2)
+    args { core: u32 }
+    shared { cores: u32, chunks: u32, chunk: u32, rows: u32, capacity: u32, rounds: u32, columns: u32, limit: u32 }
 }
 
 /// The chunk after the round that starts with chunk `start`. `last`: no other round comes.
@@ -97,6 +98,7 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let mine = start <= a.core && a.core < end;
 
             // Rows and first tile row of each expert, and the sorted row of its next token in this chunk
+            let mut all = 0;
             let (mut count, mut first, mut row) = ([0u16; LOCAL as usize], [0u16; LOCAL as usize], [0u16; LOCAL as usize]);
             if start < end {
                 // Of each expert's page the numbers of chunks 'end', 'start' and this one: the tokens before them
@@ -117,7 +119,6 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     }
                     e0 += READ;
                 }
-                let mut all = 0;
                 for e in 0..LOCAL as usize {
                     first[e] = all as u16;
                     row[e] = row[e].wrapping_add((all * 32) as u16);
@@ -151,7 +152,6 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     let runs = s.reads(|r| r.page(b.runs.tx.reserve(r), &t.runs, e));
                     let runs = runs.numbers(s);
                     let (mut line, mut have) = ([NONE; 32], 0);
-                    #[allow(unused_assignments)]
                     macro_rules! write { () => { {
                         tokens.next(s).numbers(|i| Element::new(line[i as usize])).push();
                         let block = tokens_out.next(s);
@@ -193,17 +193,19 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                             }
                         }
                     }
-                    if have > 0 { write!() }
+                    #[allow(unused_assignments)]
+                    { if have > 0 { write!() } }
                 }
                 e += a.cores;
             }
 
+            let limit = Limit::new(if a.limit > 0 { a.limit } else { 1 + (all > a.columns) as u32 + (all > 2 * a.columns) as u32 });
             let mut column = a.core;
             while column < a.columns {
                 let (mut n, mut tiles, mut of) = (0, 0, [(0u16, 0u16, 0u16); MOST]);
                 // TT_METAL_RUST_FLAGS=--wrong gives the first two columns each other's jobs, for the check.
                 let which = if cfg!(wrong) && column < 2 { 1 - column } else { column };
-                deal::jobs(&count, &first, which, a.columns, |e, at, rows| { of[n] = (e as u16, at as u16, rows as u16); n += 1; tiles += tiles_of(rows) });
+                deal::jobs(&count, &first, limit, which, a.columns, |e, at, rows| { of[n] = (e as u16, at as u16, rows as u16); n += 1; tiles += tiles_of(rows) });
                 jobs.next(s).numbers(|i| Element::new(match i {
                     0 => n as u32,
                     1 => tiles,

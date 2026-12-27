@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST (default 0, the server's
-dispatch,combine). So far the dispatch (kernels/count.rs, expert.rs and map.rs) and combine.rs, with the C++ kernels' pages,
-so that each step can be the one or the other.
+dispatch,combine): the dispatch (kernels/count.rs, expert.rs and map.rs), gemm.rs and combine.rs, with the C++ kernels' pages,
+so that each step can be the one or the other. gemm.rs wants the dispatch in Rust too, which knows the best length of a job.
 
-One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are run-time arguments, as are the page counts of
-the tensors (toolchain 57d67a1 or later; an older one builds a program for each size), and all programs have the same cores.
+One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are
+run-time arguments, as are the page counts of the tensors, and all programs have the same cores.
 
-A program is kept and used again. What it is kept under comes from the toolchain (`tensor_args`), the kernel's constants and
-its cores, never from a size; each use writes all common arguments of its kernels and all numbers of the call.
+A program is kept and used again (the library's `kept`): a call writes its tensors and its numbers, which are arguments that all
+cores share. What it is kept under: the kernel, its constants and its cores, never a size.
 
-It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
+It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH. The toolchain f57164a or later (shared arguments).
 """
 
 from __future__ import annotations
@@ -24,15 +24,16 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 SWITCH = "NC95_MOE_GROUPED_RUST"
-STEPS = ("dispatch", "combine")
+STEPS = ("dispatch", "gemm", "combine")
 # How many calls of each step each path launched (or recorded into a trace) in this process, and why the C++ path ran with
 # the switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in STEPS}
 PLANS, PLANS_MAX = fp.MeshCache(), 256
-STATS = {"built": 0, "used_again": 0, "other_numbers": 0, "checked": 0}
+STATS = {"built": 0, "used_again": 0, "checked": 0}
 # kernels/pages.rs and map.rs
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
-LATENT = 768  # combine.rs
+LATENT = 768  # combine.rs, gemm.rs
+JOB, LIMIT = 3, 16.0  # gemm.rs: tile rows of a job at most, and relu_square.rs
 IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (ttnn.topk) gives uint32
 
 
@@ -43,7 +44,7 @@ def wanted() -> tuple:
         return STEPS if v == "1" else ()
     names = tuple(v.split(","))
     if set(names) - set(STEPS):
-        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(STEPS)} (the server's: both)")
+        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(STEPS)} (the server's: dispatch,combine)")
     return names
 
 
@@ -75,63 +76,40 @@ def helper():
     return ttnn_rust
 
 
-class Plan:
-    """A program that was built once. A later call writes its tensors (the common arguments of all kernels) and its numbers (the
-    last arguments of each core, the same for all cores)."""
-
-    def __init__(self, desc, common, numbers, cores):
-        self.kernels, self.cbs, self.semaphores = list(desc.kernels), desc.cbs, desc.semaphores
-        self.hash, self.numbers = desc.custom_program_hash, list(numbers)
-        views = [k.runtime_args for k in self.kernels]
-        self.words = [view[x][y] for view in views for x, y in cores]
-        if len(self.kernels) != 3 or any(list(k.common_runtime_args) != common for k in self.kernels):
-            raise RuntimeError("the kernels' common arguments aren't those of tensor_args")
-        if any(list(w)[-len(numbers):] != self.numbers for w in self.words):
-            raise RuntimeError("the call's numbers aren't the last arguments")
-
-    def descriptor(self, common, numbers):
-        for k in self.kernels:
-            k.common_runtime_args = common
-        changed = [i for i, x in enumerate(numbers) if x != self.numbers[i]]
-        STATS["other_numbers"] += bool(changed)
-        for i in changed:
-            self.numbers[i] = None  # if a store fails, the words are not known: write them all next time
-            for w in self.words:
-                w[i - len(numbers)] = numbers[i]
-            self.numbers[i] = numbers[i]
-        # A copy: what generic_op keeps doesn't change with the next call.
-        desc = ttnn.ProgramDescriptor(kernels=self.kernels, semaphores=self.semaphores, cbs=self.cbs)
-        desc.custom_program_hash = self.hash
-        return desc
-
-
 def program(name: str, tensors: dict, constants: dict, numbers: dict, cores, mesh, compute=None):
-    """The ProgramDescriptor of kernels/NAME.rs on these cores: each has its place in the list as argument `core`, then the
-    call's numbers. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or check (each call's program is compared
-    with a new one)."""
+    """The ProgramDescriptor of kernels/NAME.rs on these cores: each has its place in the list as argument `core`, and the call's
+    numbers are shared arguments, which are written once for all cores. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off,
+    or check (each call's program is compared with a new one)."""
     rust, source = helper(), os.path.join(KDIR, f"{name}.rs")
     k = rust.kernel(source, **constants)
-    if list(k.KERNEL["args"]) != ["core", *numbers]:
-        raise RuntimeError(f"{name}.rs has the arguments {list(k.KERNEL['args'])}, not core, {', '.join(numbers)}")
-    build = lambda: rust.fused([k.part(tensors, [(c, k.Args(core=i, **numbers)) for i, c in enumerate(cores)], compute=compute)])  # noqa: E731
+    if [list(k.KERNEL[x]) for x in ("args", "shared")] != [["core"], [*numbers]]:
+        raise RuntimeError(f"{name}.rs has the arguments {list(k.KERNEL['args'])}, shared {list(k.KERNEL['shared'])}, not core, shared {', '.join(numbers)}")
+    part = lambda args: [k.part(tensors, args, compute=compute, shared=k.Shared(**numbers))]  # noqa: E731
+    new = lambda make: make(part([(c, k.Args(core=i)) for i, c in enumerate(cores)]))  # noqa: E731
     mode = fp.plans_mode()
     if mode == "off":
-        return build()
-    # The library's checks of the tensors, in each call. All that depends on them: what is compiled, and what isn't.
-    compiled, common = rust.safe_program.tensor_args(k.KERNEL, tensors)
-    key, values = (source, *k.constants.values(), *(x for c in cores for x in c), *compiled), list(numbers.values())
-    plan = PLANS.get(mesh, *key)
-    if plan is None:
+        return new(rust.fused)
+    # The cores' only argument follows from the list of the cores, which is in the key: the library may leave them as they are.
+    key, same = (source, *k.constants.values(), *(x for c in cores for x in c)), dict(cores=len(cores))
+    plans, desc = PLANS.get(mesh, *key), None
+    if plans is None:
         if len(PLANS) >= PLANS_MAX:
             PLANS.clear()
-        plan = PLANS.put(mesh, Plan(build(), common, values, cores), *key)
+        plans = PLANS.put(mesh, [], *key)
+    for plan in plans:  # nearly always one: another only if a tensor has another layout, which `renew` refuses
+        try:
+            desc = plan.renew(part(None), sizes=same)
+            STATS["used_again"] += 1
+            break
+        except ValueError:
+            pass
+    if desc is None:
+        plans.append(new(lambda parts: rust.kept(parts, sizes=same)))
         STATS["built"] += 1
-    else:
-        STATS["used_again"] += 1
-    desc = plan.descriptor(common, values)
+        desc = plans[-1].program
     if mode == "check":
-        new = build()
-        if (new.custom_program_hash, fp.describe(new)) != (desc.custom_program_hash, fp.describe(desc)):
+        other = new(rust.fused)
+        if (other.custom_program_hash, fp.describe(other)) != (desc.custom_program_hash, fp.describe(desc)):
             raise RuntimeError(f"the kept program of {name} is not the one that a new build gives: {numbers}")
         STATS["checked"] += 1
     return desc
@@ -147,25 +125,37 @@ def grid(mesh, cores: int | None = None) -> list:
 # ---------------------------------------------------------------- dispatch
 
 
-def unsupported_dispatch(idx, geo, job_tiles: int, sched_words: int, top_k: int, cores: int) -> str | None:
+def chosen(tiles: int, columns: int) -> int:
+    """As map.rs with limit 0: the most tile rows of a job in a round with this many tile rows. Up to `columns` each can have a core of its own,
+    up to twice as many each two; measured from 32 to 8192 rows (note 2026-12-27 - nc95 moe_grouped in rust)"""
+    return 1 + (tiles > columns) + (tiles > 2 * columns)
+
+
+def most_jobs(geo, limit: int) -> int:
+    """No column has more jobs than this, whatever the tokens are. limit: as for `dispatch`"""
+    ends = {limit: geo.cap_tiles} if limit else {1: min(geo.columns, geo.cap_tiles), 2: min(2 * geo.columns, geo.cap_tiles), JOB: geo.cap_tiles}
+    return max(tiles // job for job, tiles in ends.items()) // geo.columns + geo.local_experts // geo.columns + 3
+
+
+def unsupported_dispatch(idx, geo, limit: int, sched_words: int, top_k: int, cores: int) -> str | None:
     """Why this form takes the C++ path, or None. cores: of the grid"""
     if idx.layout != ttnn.TILE_LAYOUT or idx.dtype not in IDS:
         return f"ids in {idx.dtype}, {idx.layout}"
     if top_k != SLOTS or sched_words != JOBS_PAGE:
         return f"top {top_k}, {sched_words} numbers for a column"
-    if job_tiles not in (1, 2):
-        return f"jobs of {job_tiles} tile rows"  # deal.rs: the rest of an expert has to be one tile row
+    if not 0 <= limit <= 4 or geo.columns > CHUNKS:
+        return f"jobs of {limit} tile rows for {geo.columns} columns"
     if geo.local_experts % 16 or not 0 < geo.local_experts <= 256:
         return f"{geo.local_experts} experts"
     if geo.chunk > CHUNK or geo.cores > min(CHUNKS, cores) or geo.rows >= 1 << 16 or geo.cap_tiles >= CAPACITY:
         return f"{geo.rows} rows in chunks of {geo.chunk}, capacity {geo.cap_tiles}"
-    if geo.cap_tiles // job_tiles // geo.columns + geo.local_experts // geo.columns + 3 > MOST:
+    if most_jobs(geo, limit) > MOST:
         return f"{geo.columns} columns for {geo.cap_tiles} tile rows"
     return None
 
 
-def dispatch(idx, owner, geo, job_tiles: int, cores: int | None = None):
-    """As moe_grouped.dispatch: (row map, sorted tokens, jobs, rounds), the same pages.
+def dispatch(idx, owner, geo, limit: int, cores: int | None = None):
+    """As moe_grouped.dispatch: (row map, sorted tokens, jobs, rounds), the same pages if the limit is the same. limit: of a job's tile rows, 0: map.rs chooses.
     cores: fewer than all, for tests, at least one for each chunk"""
     from models.demos.blackhole.nc95.tt import fused as F
 
@@ -183,12 +173,45 @@ def dispatch(idx, owner, geo, job_tiles: int, cores: int | None = None):
     out = (make(geo.rows, 16), make(geo.max_passes * geo.cap_tiles, 32),
            make(geo.max_passes * geo.columns, JOBS_PAGE), make(geo.max_passes, 16))
     d = program("map", dict(hist=hist, lists=lists, runs=runs, map=out[0], sorted=out[1], jobs=out[2], rounds=out[3]),
-                dict(LOCAL=E, JOB=job_tiles),
-                dict(cores=len(at), chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, capacity=geo.cap_tiles, rounds=geo.max_passes, columns=geo.columns), at, mesh)
+                dict(LOCAL=E),
+                dict(cores=len(at), chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, capacity=geo.cap_tiles, rounds=geo.max_passes, columns=geo.columns, limit=limit), at, mesh)
     F.run([hist, lists, runs, *out], d)
     for t in (hist, lists, runs):
         ttnn.deallocate(t)
     return out
+
+
+# ---------------------------------------------------------------- the experts' product
+
+
+def unsupported_gemm(lat_rm, routing, w1, w2, geo, sched_words: int, clamp: float, hifi3: bool) -> str | None:
+    """Why this form takes the C++ path, or None. w1, w2: as moe_grouped.gemm has them, in banks or not"""
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+    if not (isinstance(w1, XL.Banked) and isinstance(w2, XL.Banked)):
+        return "weights that aren't in banks"
+    a, b = w1.layout, w2.layout
+    if (a.BW, a.KS, a.order) != (1, 1, 0) or (b.BW, b.KS, b.order) != (1, 4, 0):
+        return f"weights in the banks as {a}, {b}"
+    if (lat_rm.dtype, lat_rm.layout) != (ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT) or (routing.dtype, routing.layout) != (ttnn.float32, ttnn.TILE_LAYOUT):
+        return f"latent rows in {lat_rm.dtype}, routing weights in {routing.dtype}"
+    if clamp != LIMIT or not hifi3 or sched_words != JOBS_PAGE:
+        return f"limit {clamp}, {'' if hifi3 else 'not '}HiFi3, {sched_words} numbers for a column"
+    if geo.local_experts % 32 or geo.columns > CHUNKS:
+        return f"{geo.local_experts} experts, {geo.columns} columns"
+    return None
+
+
+def gemm(lat_rm, d, routing, w1, w2, out_sorted, round_: int):
+    """As moe_grouped.gemm: the sorted rows of this round. A core for each column of jobs"""
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    mesh, geo = lat_rm.device(), d.geo
+    tensors = dict(latent=lat_rm, jobs=d.schedule, tokens=d.sorted_tokens, routing=routing, w1=w1.t, w2=w2.t, sorted=out_sorted)
+    p = program("gemm", tensors, dict(LOCAL=geo.local_experts),
+                dict(columns=geo.columns, round=round_, rounds=geo.max_passes, rows=geo.rows, capacity=geo.cap_tiles), grid(mesh, geo.columns), mesh,
+                compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True))
+    F.run([*tensors.values()], p)
 
 
 # ---------------------------------------------------------------- combine

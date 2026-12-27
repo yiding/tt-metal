@@ -81,7 +81,7 @@ class Combine:
     def inputs(self, rows, real, kind, rng, host=False):
         """(geometry, what is on the host, the tensors)"""
         b, geo = self.b, self.b.geometry(rows, real)
-        m = model(tokens(kind, rows, b.owned, rng), b.owned, geo, b.job, b.MG.SCHED_WORDS)
+        m = model(tokens(kind, rows, b.owned, rng), b.owned, geo, b.limit, b.MG.SCHED_WORDS)
         map_, rounds = m["row map"][0], m["rounds"][0]
         used = m["sorted tokens"][0].reshape(geo.max_passes, geo.cap_rows) != NONE
         sorted_ = [values(geo.cap_rows, used[k], rng) for k in range(geo.max_passes)]

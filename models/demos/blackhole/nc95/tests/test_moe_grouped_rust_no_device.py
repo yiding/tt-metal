@@ -20,6 +20,7 @@ ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_check as check  # noqa: E402
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_combine as combine  # noqa: E402
+from models.demos.blackhole.nc95.tools import moe_grouped_rust_gemm as product  # noqa: E402
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_routed as routed  # noqa: E402
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_time as timing  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG  # noqa: E402
@@ -53,14 +54,15 @@ def geometry(tokens, **kw):
 
 
 def test_forms():
-    why = lambda geo, x=IDS, job=2, words=MG.SCHED_WORDS, k=MG.TOP_K, cores=110: rust.unsupported_dispatch(x, geo, job, words, k, cores)  # noqa: E731
-    assert len(check.FORMS) == 21 and not any(why(geometry(n)) for n in check.FORMS)
+    why = lambda geo, x=IDS, limit=2, words=MG.SCHED_WORDS, k=MG.TOP_K, cores=110: rust.unsupported_dispatch(x, geo, limit, words, k, cores)  # noqa: E731
+    assert len(check.FORMS) == 21 and not any(why(geometry(n)) or why(geometry(n), limit=0) for n in check.FORMS)
     assert why(geometry(1024), SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint16)) is None
     ok = geometry(1024)
-    for kw in (dict(job=0), dict(job=3), dict(words=1024), dict(k=8), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
+    for kw in (dict(limit=-1), dict(limit=5), dict(words=1024), dict(k=8), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
                dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.int32)), dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16))):
         assert why(ok, **kw), kw
     assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=512)) and why(geometry(16384)) and why(geometry(8192, columns=10))
+    assert why(geometry(8192), limit=1) is None and why(geometry(8192, columns=30), limit=1) and why(geometry(8192, columns=30), limit=0) is None
 
 
 def test_combine_forms():
@@ -68,6 +70,77 @@ def test_combine_forms():
     why = lambda *t, k=MG.TOP_K, latent=MG.LATENT: rust.unsupported_combine(t, k, latent)  # noqa: E731
     assert why(row(), row()) is None
     assert why(row(), row(), k=8) and why(row(), row(), latent=1024) and why(row(dtype=ttnn.bfloat16), row()) and why(row(), row(layout=ttnn.TILE_LAYOUT))
+
+
+def test_gemm_forms(monkeypatch):
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+    lat = SimpleNamespace(dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    rl = SimpleNamespace(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+    w = lambda KT, NT, KS, **kw: XL.Banked(None, XL.Layout(**dict(E=256, KT=KT, NT=NT, BW=1, KS=KS, order=0) | kw))  # noqa: E731
+    w1, w2 = w(24, 128, 1), w(128, 24, 4)
+    ok = dict(lat_rm=lat, routing=rl, w1=w1, w2=w2, geo=geometry(1024), sched_words=MG.SCHED_WORDS, clamp=16.0, hifi3=True)
+    assert rust.unsupported_gemm(**ok) is None and all(rust.unsupported_gemm(**ok | dict(geo=geometry(n))) is None for n in check.FORMS)
+    for kw in (dict(w1=w1.t), dict(w2=w(128, 24, 1)), dict(w1=w(24, 128, 1, BW=2)), dict(w2=w(128, 24, 4, order=1)), dict(lat_rm=rl), dict(routing=lat), dict(clamp=8.0), dict(hifi3=False),
+               dict(sched_words=1024), dict(geo=geometry(1024, local_experts=16)), dict(geo=geometry(1024, columns=120))):
+        assert rust.unsupported_gemm(**ok | kw), kw
+
+
+def test_jobs_are_as_long_as_the_gemm_takes_them(monkeypatch):
+    """For the Rust gemm map.rs chooses, for the C++ one the limit is RMAX, as before, whatever the size. The C++ dispatch gets one limit for all."""
+    got = []
+    monkeypatch.setattr(MG.F, "grid_cores", lambda mesh, n=None: [None] * (n or 110))
+    monkeypatch.setattr(rust, "dispatch", lambda idx, owner, geo, limit: got.append(limit) or (1, 2, 3, 4))
+    idx = SimpleNamespace(**vars(IDS), device=lambda: "mesh")
+    for v in ("1", "dispatch,gemm", "dispatch", "dispatch,combine"):
+        monkeypatch.setenv(rust.SWITCH, v)
+        MG.dispatch(idx, None, geometry(1024))
+    assert got == [0, 0, 2, 2] and MG.RMAX == 2 and rust.JOB == 3
+
+
+def test_the_limit_that_map_chooses():
+    assert [rust.chosen(n, 110) for n in (0, 1, 110, 111, 220, 221, 2047)] == [1, 1, 1, 2, 2, 3, 3] and rust.chosen(21, 10) == rust.JOB
+    text = open(os.path.join(rust.KDIR, "map.rs")).read()
+    assert "if a.limit > 0 { a.limit } else { 1 + (all > a.columns) as u32 + (all > 2 * a.columns) as u32 }" in text
+    ids, owned, _ = case()
+    for real, columns in ((64, 110), (64, 30), (64, 9)):  # the model of the check tool has it from another form of the rule
+        geo = geometry(real, columns=columns)
+        page = check.model(ids, owned, geo, 0, MG.SCHED_WORDS)["jobs"][0]
+        n = int(page[:, 1].sum())
+        assert (page == check.model(ids, owned, geo, rust.chosen(n, columns), MG.SCHED_WORDS)["jobs"][0]).all()
+
+
+def test_no_column_has_more_jobs_than_most_jobs():
+    """rust.py refuses a form by this number, so that the kernel never has more than it can deal: against deals, many of them with just as many tile rows as a limit goes up to"""
+    rng = np.random.default_rng(3)
+    for i in range(200):
+        columns, experts, limit = int(rng.integers(1, 111)), int(rng.integers(1, 17)) * 16, int(rng.integers(0, 4))
+        geo = SimpleNamespace(cap_tiles=int(rng.integers(1, 600)), columns=columns, local_experts=experts)
+        n = min(int(rng.choice([columns, 2 * columns, geo.cap_tiles])), geo.cap_tiles)
+        tiles = np.bincount(rng.integers(0, experts, n), minlength=experts)
+        jobs = check.deal((tiles * 32).tolist(), [0] * experts, columns, limit or rust.chosen(n, columns))
+        assert max(map(len, jobs)) <= rust.most_jobs(geo, limit), i
+
+
+def test_the_rule_for_the_product_is_the_sum_of_the_layers():
+    run = lambda rows, cpp, rs: {"rows": rows, "us": {a: {"median": x} for a, x in (("cpp", cpp), ("rust", rs), ("rust2", rs), ("cpp2", cpp + 1.0))}}  # noqa: E731
+    runs = [run(256, 100.0, 104.0), run(256, 100.0, 97.0), run(32, 100.0, 102.0)]
+    assert product.over(runs, [256]) == [] and product.over(runs, [256, 32]) == [[32, 100.5, 102.0]]
+
+
+def test_gemm_notices():
+    tokens = np.array([5, 9, check.NONE, check.NONE])  # the last row is of no expert
+    cpp = np.arange(1, 4 * 768 + 1).reshape(4, 768)
+    ok = cpp.copy()
+    ok[2], ok[3] = 0, check.OLD
+    assert not product.differences(cpp, ok, tokens, 3)
+    for at, what in (((1, 767), "other bits"), ((2, 3), "rows without a token"), ((3, 0), "rows of no expert")):
+        other = ok.copy()
+        other[at] ^= 1
+        assert product.differences(cpp, other, tokens, 3) == {what: 1}
+    assert "nothing to compare" in product.differences(cpp * 0, cpp * 0, tokens, 3)
+    x = product.latent(64, 1).float()
+    assert torch.isfinite(x).all() and x[3::8].abs().max() > 1e30 and 100 < x[7::8].abs().max() <= 128 and x[7::8].abs().min() < 1e-36
 
 
 def test_one_step_alone(monkeypatch):
@@ -119,27 +192,40 @@ def test_switch_off_needs_no_toolchain():
 
 
 class Library:
-    """ttnn_rust with toolchain 57d67a1's tensor_args: tensors are (layout, address, pages)"""
+    """The parts of ttnn_rust that `program` uses. A tensor here is (layout, address, pages)."""
 
     def __init__(self):
-        self.builds, self.safe_program = 0, SimpleNamespace(tensor_args=lambda _, t: ([x[0] for x in t.values()], [w for x in t.values() for w in x[1:]]))
+        self.builds, self.forgets = 0, False
 
     def kernel(self, source, **constants):
-        names = ["core", "rows", "real"]
-        return SimpleNamespace(KERNEL={"args": names}, constants=constants, Args=lambda **kw: [kw[n] for n in names], part=lambda *a, **kw: a)
+        names = ["rows", "real"]
+        part = lambda tensors, cores, compute, shared: SimpleNamespace(tensors=tensors, cores=cores, shared=shared)  # noqa: E731
+        return SimpleNamespace(KERNEL={"args": ["core"], "shared": names}, constants=constants, Args=lambda core: [core], Shared=lambda **kw: [kw[n] for n in names], part=part)
 
     def fused(self, parts):
-        (tensors, cores), = parts
+        (p,), words = parts, {}
         self.builds += 1
-        common = self.safe_program.tensor_args(None, tensors)[1]
+        for (x, y), w in p.cores:
+            words.setdefault(x, {})[y] = list(w)
+        common = [w for t in p.tensors.values() for w in t[1:]] + p.shared
+        return SimpleNamespace(kernels=[SimpleNamespace(common_runtime_args=list(common), runtime_args=words) for _ in range(3)], custom_program_hash=5)
 
-        def kernel():
-            words = {}
-            for (x, y), w in cores:
-                words.setdefault(x, {})[y] = list(w)
-            return SimpleNamespace(common_runtime_args=list(common), runtime_args=words)
+    def kept(self, parts, sizes):
+        lib, layouts = self, [t[0] for t in parts[0].tensors.values()]
 
-        return SimpleNamespace(kernels=[kernel() for _ in range(3)], cbs=[], semaphores=[], custom_program_hash=5)
+        class Kept:
+            program = lib.fused(parts)
+
+            def renew(self, parts, sizes):
+                (p,) = parts
+                assert p.cores is None and sizes == {"cores": sum(map(len, self.program.kernels[0].runtime_args.values()))}
+                if [t[0] for t in p.tensors.values()] != layouts:
+                    raise ValueError("another layout than the kept program has")
+                for k in self.program.kernels:
+                    k.common_runtime_args = k.common_runtime_args if lib.forgets else [w for t in p.tensors.values() for w in t[1:]] + p.shared
+                return self.program
+
+        return Kept()
 
 
 @pytest.fixture
@@ -148,7 +234,6 @@ def library(monkeypatch):
     monkeypatch.setattr(rust, "helper", lambda: lib)
     monkeypatch.setattr(rust, "PLANS", rust.fp.MeshCache())
     monkeypatch.setattr(rust.fp, "plans_mode", lambda: "on")
-    monkeypatch.setattr(rust.ttnn, "ProgramDescriptor", lambda **kw: SimpleNamespace(**kw))
     return lib
 
 
@@ -160,13 +245,18 @@ def test_one_program_for_all_sizes(library):
         d = rust.program("count", dict(x=(layout, address, rows // 32)), dict(LOCAL=local), dict(rows=rows, real=real), cores, mesh)
         assert len(d.kernels) == 3 and d.custom_program_hash == 5
         for k in d.kernels:
-            assert k.common_runtime_args == [address, rows // 32]
-            assert [k.runtime_args[x][y] for x, y in cores] == [[i, rows, real] for i in range(len(cores))]
+            assert k.common_runtime_args == [address, rows // 32, rows, real]
+            assert [k.runtime_args[x][y] for x, y in cores] == [[i] for i in range(len(cores))]
         return library.builds
 
     assert [call(7, 8192, 8000), call(8, 32, 1), call(7, 8192, 8000), call(7, 8192, 31)] == [1] * 4
     assert call(7, 8192, 31, layout=3) == 2 and call(7, 8192, 31, local=128) == 3 and call(7, 8192, 31, cores=cores[:2]) == 4
-    assert call(9, 64, 64) == 4
+    assert call(9, 64, 64) == 4 and call(9, 64, 64, layout=3) == 4
+
+
+def test_a_kernel_with_other_arguments_is_refused(library):
+    with pytest.raises(RuntimeError, match="has the arguments"):
+        rust.program("count", dict(x=(2, 7, 1)), dict(LOCAL=16), dict(rows=32), [(0, 0)], SimpleNamespace(id=lambda: 0))
 
 
 def test_check_mode_notices_a_wrong_kept_program(library, monkeypatch):
@@ -176,19 +266,9 @@ def test_check_mode_notices_a_wrong_kept_program(library, monkeypatch):
     call = lambda rows: rust.program("count", dict(x=(2, 7, rows)), dict(LOCAL=16), dict(rows=rows, real=1), [(0, 0)], mesh)  # noqa: E731
     call(32)
     call(64)
-    monkeypatch.setattr(rust.Plan, "descriptor", lambda self, common, numbers: SimpleNamespace(kernels=self.kernels, custom_program_hash=5))  # forgets to write
+    library.forgets = True
     with pytest.raises(RuntimeError, match="is not the one that a new build gives"):
         call(96)
-
-
-def test_a_plan_refuses_a_program_with_other_words(library):
-    d = lambda: library.fused([(dict(x=(2, 7, 1)), [((0, y), [y, 32, 5]) for y in range(3)])])  # noqa: E731
-    cores = [(0, y) for y in range(3)]
-    rust.Plan(d(), [7, 1], [32, 5], cores)
-    with pytest.raises(RuntimeError, match="tensor_args"):
-        rust.Plan(d(), [8, 1], [32, 5], cores)
-    with pytest.raises(RuntimeError, match="last arguments"):
-        rust.Plan(d(), [7, 1], [32, 6], cores)
 
 
 # ---------------------------------------------------------------- the kernels' sources
@@ -199,6 +279,14 @@ def constants(name):
     return {n: v for n, v in re.findall(r"^(?:pub )?const (\w+): \w+ = ([^;]+);", text, re.M)}
 
 
+def test_the_division_by_the_limit():
+    """deal.rs has a product in its place: exact for all tile rows that a round can have"""
+    text = open(os.path.join(rust.KDIR, "deal.rs")).read()
+    assert "part: (1 << 16) / tiles + 1 }" in text and "tiles * self.part >> 16" in text
+    for job in (1, 2, 3, 4):
+        assert all(n * ((1 << 16) // job + 1) >> 16 == n // job for n in range(rust.CAPACITY))
+
+
 def test_the_kernels_constants():
     p, m = constants("pages.rs"), constants("map.rs")
     assert [int(p[n]) for n in ("SLOTS", "EXPERTS", "CHUNKS", "RUNS")] == [rust.SLOTS, rust.EXPERTS, rust.CHUNKS, rust.RUNS]
@@ -206,6 +294,8 @@ def test_the_kernels_constants():
     assert [int(m[n]) for n in ("JOBS_PAGE", "MOST")] == [rust.JOBS_PAGE, rust.MOST] and rust.JOBS_PAGE == MG.SCHED_WORDS
     c = constants("combine.rs")
     assert [int(c[n]) for n in ("K", "LATENT")] == [rust.SLOTS, rust.LATENT] == [MG.TOP_K, MG.LATENT] and c["NONE"] == "u32::MAX" and MG.UNOWNED == 0xFFFFFFFF
+    g, r = constants("gemm.rs"), constants("relu_square.rs")
+    assert [int(g[n]) for n in ("LATENT", "HIDDEN", "JOB", "JOBS_PAGE", "MOST")] == [MG.LATENT_TILES, MG.HIDDEN_TILES, rust.JOB, rust.JOBS_PAGE, rust.MOST] and float(r["LIMIT"]) == rust.LIMIT
     assert f"a.capacity < {rust.CAPACITY}" in open(os.path.join(rust.KDIR, "map.rs")).read()
 
 
@@ -213,7 +303,7 @@ def test_the_kernels_constants():
 def test_kernels_are_safe(name):
     text = open(os.path.join(rust.KDIR, name)).read()
     assert "unsafe {" not in text and "unsafe fn" not in text
-    assert name in ("deal.rs", "pages.rs") or "#![forbid(unsafe_code)]" in text  # those two are modules of the others
+    assert name in ("deal.rs", "pages.rs", "relu_square.rs") or "#![forbid(unsafe_code)]" in text  # those are modules of the others
 
 
 def closed_form(count, first, column, columns, job):
@@ -226,20 +316,20 @@ def closed_form(count, first, column, columns, job):
             out.append((e, first[e] + at, min(n - at * 32, job * 32)))
             next_ += columns
         before += full
-    high = before % columns
-    low = columns - high
-    again = high > 0 and column >= high
-    next_ = column if high == 0 else column - high if again else 2 * low + column
-    i = 0
-    for e, n in enumerate(count):
-        tiles = check.tiles_of(n)
-        if tiles % job == 0:
-            continue
-        if i == next_:
-            out.append((e, first[e] + tiles - 1, n - (tiles - 1) * 32))
-            next_ += low if again else columns
-            again = False
-        i += 1
+    load = [job + 3 if c < before % columns else 0 for c in range(columns)]
+    tiles = [check.tiles_of(n) for n in count]
+    for rest in range(job - 1, 0, -1):
+        left, mine, i, level = sum(t % job == rest for t in tiles), [], 0, min(load)
+        while i < left:
+            for c in range(columns):
+                if load[c] == level and i < left:
+                    if c == column:
+                        mine.append(i)
+                    load[c] += rest + 3
+                    i += 1
+            level += 1
+        of = [e for e, t in enumerate(tiles) if t % job == rest]
+        out += [(e, first[e] + tiles[e] - rest, count[e] - (tiles[e] - rest) * 32) for e in (of[i] for i in mine)]
     return out
 
 
@@ -247,7 +337,7 @@ def test_the_deal_said_for_each_column_alone():
     """is the deal that gives each job to the column with the least work"""
     rng = np.random.default_rng(0)
     for i in range(300):
-        columns, job, experts = int(rng.integers(1, 111)), int(rng.integers(1, 3)), int(rng.integers(1, 17)) * 16
+        columns, job, experts = int(rng.integers(1, 111)), int(rng.integers(1, 5)), int(rng.integers(1, 17)) * 16
         count = (rng.exponential(rng.choice([5, 40, 300]), experts) * (rng.random(experts) < rng.choice([0.1, 0.6, 1.0]))).astype(int).tolist()
         first = (np.cumsum(check.tiles_of(np.array(count))) - check.tiles_of(np.array(count))).tolist()
         assert [closed_form(count, first, c, columns, job) for c in range(columns)] == check.deal(count, first, columns, job), i

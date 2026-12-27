@@ -25,7 +25,8 @@ kernel! {
     // owner: not 0 for the card's experts, which are numbered in this order. hist: (start in the list, pairs) for each expert, then all pairs of the chunk.
     tensors { ids: <Width<BYTES> as Id>::Format, owner: Line<U16, { EXPERTS }>, hist: Line<U32, { LOCAL + 16 }>, lists: Line<U16, { LIST }> }
     // chunk: rows of a chunk. real: rows that count, of all.
-    args { core: u32, chunks: u32, chunk: u32, rows: u32, real: u32 }
+    args { core: u32 }
+    shared { chunks: u32, chunk: u32, rows: u32, real: u32 }
 }
 
 /// The model's router gives ids of 32 bits. Those of 16 are for a caller that has them so.

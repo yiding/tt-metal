@@ -98,11 +98,12 @@
 #   bit-identical, so replies aren't token for token those of the C++ kernels. As many programs as
 #   those have.
 #
-# NC95_MOE_GROUPED_RUST* (dispatch,combine: default; 0: the C++ kernels, the way back; dispatch or combine: that step alone;
-#   1: every step there is) runs the sorting of a prompt's rows by expert (dispatch) and the sum of each row's ten experts
-#   (combine) in safe Rust (tt/fused/moe_grouped/rust.py), with the same toolchain; the experts' product between them stays
-#   in C++. Bit for bit the same results: a prompt of 1000 tokens 10 ms faster, one of 8000 19 ms, one of 32000 81 ms,
-#   nothing in a decode step. With 57d67a1 or later one program serves all sizes; an older toolchain builds one for each.
+# NC95_MOE_GROUPED_RUST* (dispatch,combine: default; 0: the C++ kernels, the way back; or another list of dispatch, gemm and
+#   combine in this order: these steps; 1: all) runs the sorting of a prompt's rows by expert (dispatch) and the sum of each
+#   row's ten experts (combine) in safe Rust (tt/fused/moe_grouped/rust.py), with the same toolchain. The experts' product
+#   between them (gemm) stays in C++: in Rust it needs a toolchain with matmul_column, which the default one doesn't have.
+#   Bit for bit the same results: a prompt of 1000 tokens 10 ms faster, one of 8000 19 ms, one of 32000 81 ms, nothing in a
+#   decode step. With 57d67a1 or later one program serves all sizes; an older toolchain builds one for each.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -197,8 +198,8 @@ done
 export NC95_MOE_GROUPED_RUST="${NC95_MOE_GROUPED_RUST:-dispatch,combine}"
 case "$NC95_MOE_GROUPED_RUST" in
     0) moe_note="MoE of prompts in C++ (NC95_MOE_GROUPED_RUST=0)" ;;
-    1 | dispatch | combine | dispatch,combine) ;;
-    *) echo "nc95_vllm_serve.sh: NC95_MOE_GROUPED_RUST must be 0, 1, dispatch, combine or dispatch,combine, got '$NC95_MOE_GROUPED_RUST'" >&2; exit 2 ;;
+    1 | dispatch | gemm | combine | dispatch,gemm | dispatch,combine | gemm,combine | dispatch,gemm,combine) ;;
+    *) echo "nc95_vllm_serve.sh: NC95_MOE_GROUPED_RUST must be 0, 1 or a list of dispatch,gemm,combine in this order, got '$NC95_MOE_GROUPED_RUST'" >&2; exit 2 ;;
 esac
 if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
     "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ||
@@ -208,6 +209,10 @@ if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
             "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \
             "NC95_LN_RUST=0, NC95_RESID_RUST=0, NC95_RESID_ROWS_RUST=0, NC95_GDP_PREFILL_RUST=0 and NC95_MOE_GROUPED_RUST=0 for the C++ kernels" >&2
+        exit 2
+    fi
+    if [[ "$NC95_MOE_GROUPED_RUST" == 1 || "$NC95_MOE_GROUPED_RUST" == *gemm* ]] && ! grep -qs "pub fn matmul_column<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/compute.rs"; then
+        echo "nc95_vllm_serve.sh: NC95_MOE_GROUPED_RUST=$NC95_MOE_GROUPED_RUST needs a Rust toolchain with matmul_column, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (dispatch,combine: the product in C++)" >&2
         exit 2
     fi
     if [[ "$NC95_RESID_RUST" == 1 ]] && ! grep -qs "pub fn segments<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/data_movement.rs"; then

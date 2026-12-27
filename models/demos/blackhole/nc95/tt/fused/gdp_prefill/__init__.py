@@ -13,7 +13,7 @@ Per span of n <= PREFILL_SPAN tokens (row-tile aligned start tb0 = c0 / 32), per
   post rows  o rows 3t + 2, z, o_norm -> the gated RMS norm out bf16 [1, 1, T, 64H] (wo's input).
 Units are (row tile b of the span, head h), dealt round-robin over the grid. Padding tokens get zero q / k / v and
 beta = g = 0, so the state passes them unchanged. Kernels: kernels/*.cpp (CB indices in kernels/cbs.h), or with
-NC95_GDP_PREFILL_RUST=1 kernels/*.rs (rust.py).
+NC95_GDP_PREFILL_RUST=1 (default 0, the server's 1) kernels/*.rs (rust.py).
 """
 
 from __future__ import annotations

@@ -35,7 +35,7 @@ STATS = {"built": 0, "used_again": 0, "checked": 0}
 def enabled() -> bool:
     v = os.environ.get(SWITCH, "0")
     if v not in ("0", "1"):
-        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels) or 1")
+        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels) or 1 (the server's)")
     return v == "1"
 
 

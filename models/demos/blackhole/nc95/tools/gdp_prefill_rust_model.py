@@ -15,6 +15,7 @@ the calls). Parts:
   cuts    (only if asked for) the same with many short prompts: 32 cuts with one token before the cut in its tile, 64 with 2 to
           31. The last hidden row, more rows at the prompt's end and behind the cut, the states, and in each GDP layer the output
           in the first 4 rows behind the cut. And C++ once more with a random change of the states at the cut, as in kl.
+          With --cut-texts a second set, from the texts in that file: 96 cuts, all with one token before them.
 
     run_model.py x.ran.json gdp_prefill_rust_model --dir <oracle> --out x.json
     ... gdp_prefill_rust_model.py --judge x.json --out verdict.json     # --workers processes on the host
@@ -164,6 +165,16 @@ def cuts():
     return r
 
 
+def more_cuts(texts):
+    """the same for a second set: 4 places in each of 24 texts that don't overlap, all with cut % 32 == 1"""
+    g, r = torch.Generator().manual_seed(270), []
+    pick = lambda a, b: int(torch.randint(a, b, (1,), generator=g))  # noqa: E731
+    for i in range(96):
+        quarter, tokens = len(texts[i % 24]["tokens"]) // 4, pick(300, 1501)
+        r.append((i % 24, i // 24 * quarter + pick(0, quarter - tokens + 1), 32 * pick(1, (tokens - 33) // 32 + 1) + 1, tokens))
+    return r
+
+
 class Seen:
     """keeps the hidden rows of a prefill's last pass, and each GDP layer's output there"""
 
@@ -275,16 +286,19 @@ def measure(a):
             if part == "cuts":
                 from models.demos.blackhole.nc95.tt.fused import gdp_prefill
 
-                texts = ("ctx8k_s", "ifb93", "ifb204", "ifb195", "long")
+                texts, places = [corpus[t] for t in ("ctx8k_s", "ifb93", "ifb204", "ifb195", "long")], cuts()
+                if a.cut_texts:
+                    texts = json.load(open(a.cut_texts))[:24]
+                    places = more_cuts(texts)
                 with Seen(m, gdp_prefill) as seen:
-                    for i, (text, at, cut, P) in enumerate(cuts()):
-                        toks = corpus[texts[text]]["tokens"][at : at + P]
-                        r = {"text": texts[text], "at": at, "cut": cut, "front": cut % 32, "tokens": P}
+                    for i, (text, at, cut, P) in enumerate(places):
+                        toks = texts[text]["tokens"][at : at + P]
+                        r = {"text": texts[text]["id"], "at": at, "cut": cut, "front": cut % 32, "tokens": P}
                         r["cpp"], whole = one_cut(m, st, seen, toks, cut, "cpp")
-                        r["noise"], _ = one_cut(m, st, seen, toks, cut, "cpp", a.noise, 1000 + i, whole)
+                        r["noise"], _ = one_cut(m, st, seen, toks, cut, "cpp", a.noise, (2000 if a.cut_texts else 1000) + i, whole)
                         r["rust"], _ = one_cut(m, st, seen, toks, cut, "rust")
                         out["cuts"].append(r)
-                        print(texts[text], cut, P, *(f"{x} {r[x]['last']:.4f}" for x in ("cpp", "noise", "rust")), flush=True)
+                        print(texts[text]["id"], cut, P, *(f"{x} {r[x]['last']:.4f}" for x in ("cpp", "noise", "rust")), flush=True)
             out["seconds"][part] = round(time.time() - t0, 1)
             save()
         out["ran"], out["plans"], out["done"] = rust.RAN, rust.STATS, True
@@ -419,6 +433,7 @@ def main():
     ap.add_argument("--layers", nargs="+", default=["ifb93", "ctx8k_s"], help="texts: one of prose, one with code")
     ap.add_argument("--kl", nargs="+", default=["long", "ifb195", "ifb93", "ifb204", "ctx8k_g", "ctx8k_s", "ctx32k_g", "ctx32k_s"])
     ap.add_argument("--front-text", default="ctx8k_s")
+    ap.add_argument("--cut-texts", help="cuts: the second set, from the first 24 texts of this file ([{id, tokens}])")
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--noise", type=float, default=4e-5)
     ap.add_argument("--threads", type=int, default=16)

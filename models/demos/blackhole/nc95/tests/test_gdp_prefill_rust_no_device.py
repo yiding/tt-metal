@@ -274,6 +274,16 @@ def test_cuts():
     assert all(300 <= P <= 1500 and 32 < cut <= P - 32 and at + P <= 3500 for _, at, cut, P in c)
 
 
+def test_more_cuts():
+    sizes = [6665 + 60 * i for i in range(24)]
+    c = model.more_cuts([{"tokens": [0] * n} for n in sizes])
+    assert len(c) == 96 and c == model.more_cuts([{"tokens": [0] * n} for n in sizes])
+    assert all(cut % 32 == 1 and 33 <= cut <= tokens - 32 and 300 <= tokens <= 1500 for _, _, cut, tokens in c)
+    for text, n in enumerate(sizes):  # four places in the text, none on another
+        at = sorted((a, a + tokens) for t, a, _, tokens in c if t == text)
+        assert len(at) == 4 and at[-1][1] <= n and all(x[1] <= y[0] for x, y in zip(at, at[1:]))
+
+
 @pytest.mark.parametrize("one, others, spread, verdicts", [
     (1.0, 1.0, 0.6, ("passes", "passes")), (2.0, 1.0, 0.1, ("fault", "fault")), (1.3, 0.8, 0.3, ("passes", "fault")),
     (1.2, 1.0, 1.0, ("passes", "undecided")), (1.05, 1.05, 0.02, ("fault", "fault"))])

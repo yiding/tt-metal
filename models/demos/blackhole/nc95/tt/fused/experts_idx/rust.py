@@ -32,14 +32,15 @@ TILE, LINES, GATHER = 0, 1, 2  # the kernel's FORM
 # seeds, 94 taken), the busiest link in us: w1 3.20 against 3.84 per expert, w2 2.56 with both, the exchange 17.2 against 18.8 per call.
 # On the cards 4 / 9 / 12 / 11 us shorter per call at 1 / 2 / 3 / 4 streams (note "2026-12-27 - nc95 experts_idx hold").
 # Whoever changes core_args has to search again; tests/test_xidx_order_no_device.py says so.
-# 0: default, the order as served, __init__.py's; 1: this table. C++ calls keep theirs.
+# 1: default since 12-27, this table: 0.10 / 0.29 / 0.39 / 0.36 ms per step shorter at 1 / 2 / 3 / 4 streams, the same tokens, hits and
+# misses; 0: the way back, __init__.py's order, as before. C++ calls keep theirs.
 # One order per process: ttnn's program cache looks at which cores have arguments, not at how many each has or what they say, so
 # a second order would get the first one's program and stop ("Runtime args size mismatch"). So it is read once, at
 # import; don't set it while programs exist, and compare orders in two processes.
 ORDER_SWITCH = "NC95_XIDX_RUST_ORDER"
-if os.environ.get(ORDER_SWITCH, "0") not in ("0", "1"):
-    raise ValueError(f"{ORDER_SWITCH}={os.environ[ORDER_SWITCH]!r}: 0 (default, the order of the C++ kernels' parts) or 1")
-ORDER = int(os.environ.get(ORDER_SWITCH, "0"))
+if os.environ.get(ORDER_SWITCH, "1") not in ("0", "1"):
+    raise ValueError(f"{ORDER_SWITCH}={os.environ[ORDER_SWITCH]!r}: 0 (the order of the C++ kernels' parts) or 1 (default)")
+ORDER = int(os.environ.get(ORDER_SWITCH, "1"))
 CORE_ORDER = (36, 74, 24, 75, 23, 65, 66, 83, 16, 41, 58, 9, 0, 43, 3, 61, 70, 31, 49, 29, 27, 10, 46, 54,
               81, 59, 18, 38, 22, 13, 20, 17, 11, 91, 28, 51, 34, 71, 64, 72, 2, 32, 69, 26, 57, 52, 15, 30,
               33, 35, 21, 95, 68, 78, 7, 4, 79, 89, 42, 94, 12, 77, 87, 85, 25, 82, 5, 86, 14, 19, 67, 6,

@@ -58,7 +58,7 @@ def rust(monkeypatch):
     return rust
 
 
-def test_the_rust_order_is_the_same_cores_and_off_by_default(rust, monkeypatch):
+def test_the_rust_order_is_the_same_cores_and_0_is_the_way_back(rust, monkeypatch):
     from models.demos.blackhole.nc95.tt.fused import experts_idx as XI
     from models.demos.blackhole.nc95.tt.fused import line_gather as LG
 
@@ -74,7 +74,7 @@ def test_the_rust_order_is_the_same_cores_and_off_by_default(rust, monkeypatch):
     assert rust.ordered(cs, served) is served
 
 
-@pytest.mark.parametrize("value,ok", [(None, "0"), ("0", "0"), ("1", "1"), ("2", None), ("", None)])
+@pytest.mark.parametrize("value,ok", [(None, "1"), ("0", "0"), ("1", "1"), ("2", None), ("", None)])
 def test_the_rust_order_is_read_once_at_import(value, ok):
     env = {k: v for k, v in os.environ.items() if k != "NC95_XIDX_RUST_ORDER"} | ({} if value is None else {"NC95_XIDX_RUST_ORDER": value})
     p = subprocess.run([sys.executable, "-c", "from models.demos.blackhole.nc95.tt.fused.experts_idx import rust; print('ORDER', rust.ORDER)"],

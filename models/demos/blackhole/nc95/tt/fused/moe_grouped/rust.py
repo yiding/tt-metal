@@ -4,9 +4,8 @@
 """moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST. So far the dispatch (kernels/count.rs,
 expert.rs and map.rs), with the C++ kernels' pages, so that each program can be the one or the other.
 
-One program serves all sizes of a prompt: rows, chunks, capacity and rounds are run-time arguments, and all programs have the
-same cores. Only toolchains that take the page counts of tensors as constants need another program for a tensor with
-another number of pages; the buffers made here always have as many as the largest form needs (`library_pages`).
+One program serves all sizes of a prompt: rows, chunks, capacity and rounds are run-time arguments, as are the page counts of
+the tensors (toolchain 57d67a1 or later; an older one builds a program for each size), and all programs have the same cores.
 
 A program is kept and used again. What it is kept under comes from the toolchain (`tensor_args`), the kernel's constants and
 its cores, never from a size; each use writes all common arguments of its kernels and all numbers of the call.
@@ -32,7 +31,6 @@ PLANS, PLANS_MAX = fp.MeshCache(), 256
 STATS = {"built": 0, "used_again": 0, "other_numbers": 0, "checked": 0}
 # kernels/pages.rs and map.rs
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
-ROWS, SORTED_TILES, ROUNDS, COLUMNS = 8192, 2 * 1792, 2, 110  # of the largest form
 
 
 def wanted() -> tuple:
@@ -72,12 +70,6 @@ def helper():
         raise RuntimeError(f"{SWITCH} needs the toolchain's Python module ttnn_rust: put {root}/python into "
                            f"PYTHONPATH ({e})") from e
     return ttnn_rust
-
-
-def library_pages(needed: int, largest: int) -> int:
-    """The pages of a buffer that is made here. Toolchain d7dbc3e compiles a tensor's page count into the kernel, so the
-    buffer always has those of the largest form. With page counts at run time this is `needed`."""
-    return max(needed, largest)
 
 
 class Plan:
@@ -170,23 +162,23 @@ def unsupported_dispatch(idx, geo, job_tiles: int, sched_words: int, top_k: int,
 
 
 def dispatch(idx, owner, geo, job_tiles: int, cores: int | None = None):
-    """As moe_grouped.dispatch: (row map, sorted tokens, jobs, rounds), the same pages. The buffers can have more pages than the
-    call uses. cores: fewer than all, for tests, at least one for each chunk"""
+    """As moe_grouped.dispatch: (row map, sorted tokens, jobs, rounds), the same pages.
+    cores: fewer than all, for tests, at least one for each chunk"""
     from models.demos.blackhole.nc95.tt import fused as F
 
     mesh, at, E = idx.device(), grid(idx.device(), cores), geo.local_experts
     if len(at) < geo.cores:
         raise ValueError(f"{geo.cores} chunks on {len(at)} cores")
     make = lambda pages, numbers, dtype=ttnn.uint32: F.allocate((1, 1, pages, numbers), dtype, ttnn.ROW_MAJOR_LAYOUT, mesh)  # noqa: E731
-    hist = make(library_pages(geo.cores, CHUNKS), E + 16)
-    lists = make(library_pages(geo.cores, CHUNKS), LIST, ttnn.uint16)
+    hist = make(geo.cores, E + 16)
+    lists = make(geo.cores, LIST, ttnn.uint16)
     d = program("count", dict(ids=idx, owner=owner, hist=hist, lists=lists), dict(LOCAL=E),
                 dict(chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, real=geo.tokens), at, mesh)
     F.run([idx, owner, hist, lists], d)
     runs = make(E, RUNS)
     F.run([hist, runs], program("expert", dict(hist=hist, runs=runs), dict(LOCAL=E), dict(cores=len(at), chunks=geo.cores), at, mesh))
-    out = (make(library_pages(geo.rows, ROWS), 16), make(library_pages(geo.max_passes * geo.cap_tiles, SORTED_TILES), 32),
-           make(library_pages(geo.max_passes * geo.columns, ROUNDS * COLUMNS), JOBS_PAGE), make(library_pages(geo.max_passes, ROUNDS), 16))
+    out = (make(geo.rows, 16), make(geo.max_passes * geo.cap_tiles, 32),
+           make(geo.max_passes * geo.columns, JOBS_PAGE), make(geo.max_passes, 16))
     d = program("map", dict(hist=hist, lists=lists, runs=runs, map=out[0], sorted=out[1], jobs=out[2], rounds=out[3]),
                 dict(LOCAL=E, JOB=job_tiles),
                 dict(cores=len(at), chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, capacity=geo.cap_tiles, rounds=geo.max_passes, columns=geo.columns), at, mesh)

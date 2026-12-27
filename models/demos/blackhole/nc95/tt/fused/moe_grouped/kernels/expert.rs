@@ -23,7 +23,7 @@ kernel! {
 
 fn moe_expert(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| dm.scope(|s| {
-        assert!(a.chunks <= CHUNKS as u32 && a.cores > 0 && t.hist.pages() >= a.chunks && t.runs.pages() == LOCAL);
+        assert!(a.chunks <= CHUNKS as u32 && a.cores > 0 && t.hist.pages() == a.chunks && t.runs.pages() == LOCAL);
         let (mut pages, mut out, mut sent) = (b.page.tx.blocks(s), b.page.rx.take(s), OnTheWay::<_, 1>::new());
         let mut e = a.core;
         while e < LOCAL {

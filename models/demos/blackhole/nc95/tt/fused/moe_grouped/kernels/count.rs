@@ -3,7 +3,7 @@
 //! moe_grouped's dispatch in safe Rust, step 1 of 3 (NC95_MOE_GROUPED_RUST; in place of dispatch_count.cpp). Core i has chunk i of the rows. It counts the pairs (token, slot) of each of the card's
 //! experts and sorts them by expert, in the order of the tokens. Rows from `real` on count nothing. Cores without a chunk do nothing.
 //!
-//! The number of rows and what follows from it are arguments. What depends on the size when this is compiled is only how many pages the ids have, as the library wants it.
+//! The number of rows and what follows from it are arguments: nothing that is compiled depends on the size.
 //!
 //! Each id is looked up once: this takes most of the time. All tables are on the core's stack, which has less than 5 KB.
 #![forbid(unsafe_code)]
@@ -31,7 +31,7 @@ kernel! {
 fn moe_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| dm.scope(|s| {
         // A tensor of another call's size would be a wrong program of the host, and not noticed otherwise.
-        assert!(t.ids.pages() == a.rows / 32 && t.hist.pages() >= a.chunks && t.lists.pages() >= a.chunks);
+        assert!(t.ids.pages() == a.rows / 32 && t.hist.pages() == a.chunks && t.lists.pages() == a.chunks);
         if a.core >= a.chunks { return }
         let first = a.core * a.chunk;
         assert!(a.chunk % 32 == 0 && a.rows % 32 == 0 && first < a.rows);

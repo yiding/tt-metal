@@ -61,7 +61,7 @@ fn end_of_round(pairs: &[u16], start: u32, last: bool, capacity: u32) -> u32 {
 fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| dm.scope(|s| {
         assert!(a.chunks <= CHUNKS as u32 && a.cores > 0 && a.chunk % 32 == 0 && a.rows % 32 == 0 && a.capacity < 2048);
-        assert!(t.map.pages() >= a.rows && t.sorted.pages() >= a.rounds * a.capacity && t.jobs.pages() >= a.rounds * a.columns && t.rounds.pages() >= a.rounds);
+        assert!(t.map.pages() == a.rows && t.sorted.pages() == a.rounds * a.capacity && t.jobs.pages() == a.rounds * a.columns && t.rounds.pages() == a.rounds && t.hist.pages() == a.chunks && t.lists.pages() == a.chunks && t.runs.pages() == LOCAL);
         let first_row = a.core * a.chunk;
         let tiles = if a.core < a.chunks { assert!(first_row < a.rows); Ord::min(a.chunk, a.rows - first_row) / 32 } else { 0 };
         assert!(tiles <= CHUNK_TILES as u32);

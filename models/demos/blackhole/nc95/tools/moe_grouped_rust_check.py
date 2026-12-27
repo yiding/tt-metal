@@ -22,7 +22,7 @@ For each case, all words of all pages:
   few       the same with only as many cores as there are chunks
   trace     (--trace) calls of all sizes recorded, then replayed with other ids
 
-At the end: programs that the Rust calls added, exactly 1 for each size and 2 for all. --capacity: rows of the sorted buffer for
+At the end: programs that the Rust calls added, exactly 3 for all sizes (with toolchain 57d67a1 or later). --capacity: rows of the sorted buffer for
 each token, a small one needs a second round. --expect-diff: with TT_METAL_RUST_FLAGS=--wrong, exactly the planted errors.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so TT_METAL_RUST_TOOLCHAIN=DIR PYTHONPATH=$PWD:DIR/python QWEN38_TP=1 \\
@@ -258,15 +258,12 @@ def main():
                     res["cases"].append(case)
                     print("CASE", json.dumps(case), f"{time.time() - t0:.0f} s", flush=True)
         res["programs"] = added
-        # count: one for each number of pages that the ids have; expert: one; map: one for all forms that fit in the buffers of the largest one
-        pages, forms = b.rust.library_pages, [b.geometry(r, 1) for r in set(a.sizes)]
-        maps = {(pages(g.max_passes * g.cap_tiles, b.rust.SORTED_TILES), pages(g.max_passes * g.columns, b.rust.ROUNDS * b.rust.COLUMNS), pages(g.max_passes, b.rust.ROUNDS)) for g in forms}
-        need = {"rust": len(forms) + 1 + len(maps) if {"rust", "poison"} & set(a.arms) else 0}
+        need = {"rust": 3 if {"rust", "poison"} & set(a.arms) else 0}  # count, expert and map, for all sizes
         if a.trace:
-            res["trace"] = traced(b, a.sizes, a.routes[0])
+            res["trace"] = {name: traced(b, a.sizes, a.routes[0], reuse) for name, reuse in (("own memory", False), ("memory used again", True))}
             print("TRACE", json.dumps(res["trace"]), flush=True)
         res["ran"], res["plans"] = b.rust.RAN, b.rust.STATS
-        res["ok"] = bool(res["cases"]) and not any(c["bad"] for c in res["cases"]) and added["rust"] == need["rust"] and (not a.trace or res["trace"]["ok"])
+        res["ok"] = bool(res["cases"]) and not any(c["bad"] for c in res["cases"]) and added["rust"] == need["rust"] and (not a.trace or all(x["ok"] for x in res["trace"].values()))
         res["need"] = need
     finally:
         R.close_mesh(mesh)
@@ -275,15 +272,23 @@ def main():
     return 0 if res["ok"] else 1
 
 
-def traced(b, sizes, kind):
-    """One trace with a call for each size; the replay gets other ids and rubbish in the outputs. No program is built for it."""
+def traced(b, sizes, kind, reuse):
+    """One trace with a call for each size; the replay gets other ids and rubbish in the outputs. No program is built for it. reuse: as in
+    the model, a call's outputs can be where the buffers between the programs of an earlier call were, which the replay writes again: then
+    the pages that a call doesn't use hold those and aren't looked at. Without, all of them stay allocated, and unused pages have to be untouched."""
     t, calls, n = b.ttnn, [], b.mesh.num_program_cache_entries()
     for rows in sizes:
         geo = b.geometry(rows, rows - 5)
         calls.append([geo, b.ids(routes(kind, rows, b.owned, b.rng), rows - 5, True), None])
     tid = t.begin_trace_capture(b.mesh, cq_id=0)
-    for c in calls:
-        c[2] = b.dispatch("rust", c[1], c[0])
+    deallocate, kept = t.deallocate, []
+    if not reuse:
+        t.deallocate = lambda x, *a: kept.append(x)
+    try:
+        for c in calls:
+            c[2] = b.dispatch("rust", c[1], c[0])
+    finally:
+        t.deallocate = deallocate
     t.end_trace_capture(b.mesh, tid, cq_id=0)
     bad = {}
     for turn in range(2):
@@ -296,10 +301,11 @@ def traced(b, sizes, kind):
                 t.copy_host_to_device_tensor(t.from_torch(torch.full(tuple(y.shape), OLD, dtype=torch.int32), dtype=t.uint32, layout=t.ROW_MAJOR_LAYOUT), y)
         t.execute_trace(b.mesh, tid, cq_id=0, blocking=True)
         for i, ((geo, _, out), want) in enumerate(zip(calls, wants)):
-            if x := judge([b.read(y) for y in out], want, True):
+            if x := judge([b.read(y) for y in out], want, not reuse):
                 bad[f"turn {turn}, call {i}, {geo.rows} rows"] = x
     new = b.mesh.num_program_cache_entries() - n
     t.release_trace(b.mesh, tid)
+    b.free([*kept, *(y for _, x, out in calls for y in (x, *out))])
     return {"calls": len(calls), "bad": bad, "new programs": new, "ok": not bad and new == 0}
 
 

@@ -3,15 +3,14 @@
 
 """moe_grouped's gemm.rs against the C++ kernels, on one card: every bit of the sorted rows, and with --time the us of a launch.
 
-C++ is as served: jobs of up to RMAX tile rows. Rust gets jobs of up to rust.JOB tile rows. The dispatch is
-the C++ one in both arms, so that only the product differs. The sorted rows are the
-same ones in both, so they can be compared one by one. Rows that no token has have to be 0 in Rust; C++ doesn't write them, nor does either write the pages behind the last expert's.
+C++ is as served: jobs of up to RMAX tile rows. Rust gets those that rust.dispatch deals, with the limit that map.rs chooses. The sorted rows are the
+same ones in both, so they can be compared one by one. --limits: also with each of these limits, whatever the size, as the arms "limit 1" ... Rows that no token has have to be 0 in Rust; C++ doesn't write them, nor does either write the pages behind the last expert's.
 The latent comes as in the model, tiles that to_layout makes rows. In each fourth row its numbers have any finite bf16
 pattern, in half of these below 128, as a huge number hides the small ones of its row.
 
 The routes are those of the model: --dump has the ids of a prompt for each layer; without it they are random. The weights are random.
---time: each arm gets a trace of --calls launches, and the traces are replayed in turns: C++, Rust, Rust, C++. The job fails if a bit
-differs, or if Rust is longer than C++ by more than the noise in one of the sizes --judge.
+--time: each arm gets a trace of --calls launches, and the traces are replayed in turns: C++, Rust, the limits, Rust, C++. The job fails if a bit
+differs, or if in one of the sizes --judge the layers together are longer in Rust than in C++ by more than the noise of the sums.
 """
 
 import argparse
@@ -47,6 +46,17 @@ def differences(cpp, rust, tokens, used):
     return {k: v for k, v in bad.items() if v}
 
 
+def over(runs, sizes):
+    """[rows, C++, Rust] of the sizes whose layers together are longer in Rust than in C++"""
+    bad = []
+    for rows in dict.fromkeys(r["rows"] for r in runs if r["rows"] in sizes):
+        of = [r for r in runs if r["rows"] == rows]
+        x = compared({"us": {a: {"median": sum(r["us"][a]["median"] for r in of)} for a in ("cpp", "rust", "rust2", "cpp2")}})
+        if longer(x):
+            bad.append([rows, x["cpp"], x["rust"]])
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dump", default="", help="prompt_ids [tokens, layers, 10] of a prompt")
@@ -55,6 +65,7 @@ def main():
     ap.add_argument("--routes", default="mixed", help="without --dump")
     ap.add_argument("--experts", type=int, default=256)
     ap.add_argument("--time", action="store_true")
+    ap.add_argument("--limits", type=int, nargs="*", default=[], choices=[1, 2, 3])
     ap.add_argument("--judge", type=int, nargs="*", default=[8192, 1024])
     ap.add_argument("--calls", type=int, default=10)
     ap.add_argument("--reps", type=int, default=10)
@@ -77,10 +88,10 @@ def main():
                 ids = np.zeros((rows, 10), np.int64)
                 ids[:real] = ids_of[:real, layer] if a.dump else routes(a.routes, rows, b.owned, b.rng)
                 geo, x, arms, got, jobs = b.geometry(rows, real), b.ids(ids, real, False), {}, {}, {}
-                used = []
-                for arm, switch in (("cpp", "0"), ("rust", "gemm")):
-                    os.environ[rust.SWITCH] = switch
-                    d = MG.dispatch(x, b.owner, geo)
+                used, limits = [], {f"limit {n}": n for n in a.limits}
+                for arm in ("cpp", "rust", *limits):
+                    os.environ[rust.SWITCH] = "0" if arm == "cpp" else "dispatch,gemm"
+                    d = MG.Dispatch(geo, *rust.dispatch(x, b.owner, geo, limits[arm])) if arm in limits else MG.dispatch(x, b.owner, geo)
                     s = t.from_torch(torch.full((1, 1, geo.cap_rows, 768), OLD, dtype=torch.int32).view(torch.float32), dtype=t.float32, layout=t.ROW_MAJOR_LAYOUT, device=mesh)
                     (arms[arm],), _ = rec.record(lambda: MG.gemm(lat, d, rl, *w, s, pass_index=0, clamp=16.0))
                     got[arm] = t.to_torch(s).contiguous().view(torch.int32).numpy().reshape(-1, 768).astype(np.int64) & NONE
@@ -91,9 +102,10 @@ def main():
                 # Pages of tile rows that no expert has are never written.
                 tiles = int(page[:, 1].sum())
                 tokens[tiles * 32 :] = NONE
-                r = {"rows": rows, "layer": layer, "tile rows": tiles, "jobs": jobs, "bad": differences(got["cpp"], got["rust"], tokens, tiles * 32), "numbers": int((tokens != NONE).sum()) * 768}
+                r = {"rows": rows, "layer": layer, "tile rows": tiles, "jobs": jobs, "limit": rust.chosen(tiles, geo.columns),
+                     "bad": {arm: z for arm in ("rust", *limits) if (z := differences(got["cpp"], got[arm], tokens, tiles * 32))}, "numbers": int((tokens != NONE).sum()) * 768}
                 if a.time:
-                    r = compared(r | measure(b, {n: arms[n.rstrip("2")] for n in ("cpp", "rust", "rust2", "cpp2")}, a.calls, a.reps))
+                    r = compared(r | measure(b, {n: arms[n.rstrip("2")] for n in ("cpp", "rust", *limits, "rust2", "cpp2")}, a.calls, a.reps))
                 res["runs"].append(r)
                 print("GEMM", json.dumps(r), flush=True)
                 rec.free()
@@ -102,10 +114,10 @@ def main():
             t.deallocate(lat)
             t.deallocate(rl)
         res["ran"], res["plans"] = rust.RAN, rust.STATS
-        res["longer"] = [[r["rows"], r["layer"], r["cpp"], r["rust"]] for r in res["runs"] if a.time and r["rows"] in a.judge and longer(r)]
+        res["longer"] = over(res["runs"], a.judge) if a.time else []
         same = [not r["bad"] for r in res["runs"]]
         bits = bool(same) and (not any(same) if a.expect_diff else all(same))
-        res["ok"] = bits and not res["longer"] and rust.RAN["gemm"]["rust"] == len(same) and not rust.RAN["gemm"]["cpp_because"] and all(r.get("new_programs", 0) == 0 for r in res["runs"])
+        res["ok"] = bits and not res["longer"] and rust.RAN["gemm"]["rust"] == len(same) * (1 + len(a.limits)) and not rust.RAN["gemm"]["cpp_because"] and all(r.get("new_programs", 0) == 0 for r in res["runs"])
     finally:
         R.close_mesh(mesh)
         json.dump(res, open(a.out, "w"), indent=1)

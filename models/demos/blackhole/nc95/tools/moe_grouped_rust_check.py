@@ -22,6 +22,9 @@ For each case, all words of all pages:
   few       the same with only as many cores as there are chunks
   trace     (--trace) calls of all sizes recorded, then replayed with other ids
 
+--limit: of a job's tile rows, 1 to 4 (default 2, that of the C++ gemm), or 0: map.rs chooses it by the tile rows of a round, as for gemm.rs. C++ has one
+limit for all sizes, so the arm cpp isn't for 0.
+
 --bytes: of an id, 4 (default, what the model's router gives) or 2.
 
 At the end: programs that the Rust calls added, exactly 3 for all sizes (with toolchain 57d67a1 or later). --capacity: rows of the sorted buffer for
@@ -100,8 +103,9 @@ def job_pages(count, first, columns, job, numbers):
     return page
 
 
-def model(ids, owned, geo, job, numbers, wrong=False):
-    """{name: (pages, which of them are written)}, as dispatch_*.cpp has them. wrong: with the errors of --wrong: the first pair of all has
+def model(ids, owned, geo, limit, numbers, wrong=False):
+    """{name: (pages, which of them are written)}, as dispatch_*.cpp has them. limit: of a job's tile rows, or 0: 1 if the round
+    has no more tile rows than there are columns, 2 up to twice as many, else 3 (map.rs). wrong: with the errors of --wrong: the first pair of all has
     the next expert if it is in the first chunk (count.rs), and the first two columns have each other's jobs (map.rs)"""
     E, number = geo.local_experts, np.full(1 << 16, -1)
     number[owned] = np.arange(len(owned))
@@ -135,7 +139,7 @@ def model(ids, owned, geo, job, numbers, wrong=False):
         rows[token[order], slot[order]] = at
         tokens[p * geo.cap_tiles + at // 32, at % 32] = token[order]
         used[p * geo.cap_tiles : p * geo.cap_tiles + tiles.sum()] = True
-        jobs[p * geo.columns : (p + 1) * geo.columns] = job_pages(count, first, geo.columns, job, numbers)
+        jobs[p * geo.columns : (p + 1) * geo.columns] = job_pages(count, first, geo.columns, limit or (1 if tiles.sum() <= geo.columns else 2 if tiles.sum() <= 2 * geo.columns else 3), numbers)
         if wrong:
             jobs[[p * geo.columns, p * geo.columns + 1]] = jobs[[p * geo.columns + 1, p * geo.columns]]
         rounds[p, :2] = a * geo.chunk, min(b * geo.chunk, geo.rows)
@@ -152,7 +156,7 @@ class Bench:
         self.ttnn, self.mesh, self.MG, self.rust, self.l1_fill = ttnn, mesh, MG, MG.rust, l1_fill
         self.rng, self.fills, self.E, self.bytes = np.random.default_rng(seed), 0, experts, bytes_
         self.own(np.sort(self.rng.choice(512, experts, replace=False)))
-        self.job = MG.RMAX if MG.SPLIT else 0
+        self.limit = MG.RMAX  # as served, with the C++ gemm
 
     def own(self, experts):
         """The card has these experts."""
@@ -188,8 +192,8 @@ class Bench:
 
     def dispatch(self, arm, ids, geo, cores=None):
         """the four tensors. arm: cpp or rust"""
-        if cores:
-            return self.rust.dispatch(ids, self.owner, geo, self.job, cores=cores)
+        if cores or arm == "rust" and self.limit != self.MG.RMAX:
+            return self.rust.dispatch(ids, self.owner, geo, self.limit, cores=cores)
         os.environ[self.rust.SWITCH] = "dispatch" if arm == "rust" else "0"
         d = self.MG.dispatch(ids, self.owner, geo)
         return d.row_map, d.sorted_tokens, d.schedule, d.passes
@@ -224,17 +228,23 @@ def main():
     ap.add_argument("--bytes", type=int, default=4, choices=[2, 4], help="of an id; the model's have 4")
     ap.add_argument("--capacity", type=float, default=0, help="rows of the sorted buffer for each token (default: the module's, 6)")
     ap.add_argument("--arms", nargs="*", default=["cpp", "rust", "poison", "few"], choices=["cpp", "rust", "poison", "few"])
+    ap.add_argument("--limit", type=int, default=2, choices=range(5), help="of a job's tile rows, 0: map.rs chooses")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    if a.limit == 0 and "cpp" in a.arms:
+        ap.error("C++ has one limit for all")
     mesh = R.open_mesh(1, trace_region_size=32 << 20) if a.trace else R.open_mesh(1)
     res, t0 = {"args": vars(a), "cases": [], "ok": False}, time.time()
     try:
         b = Bench(mesh, a.seed, a.experts, a.bytes)
         if a.capacity:
             b.MG.CAPACITY_FACTOR = a.capacity
+        b.limit = a.limit
+        if a.limit:
+            b.MG.RMAX = a.limit
         entries, added = mesh.num_program_cache_entries, {"rust": 0, "few": 0}
         for rows in a.sizes:
             reals = a.real or sorted({1, 31, 32, 33, rows - 1, rows})
@@ -244,7 +254,7 @@ def main():
                     if kind == "once" and real > b.E:
                         continue
                     geo = b.geometry(rows, real)
-                    want = model(ids, b.owned, geo, b.job, b.MG.SCHED_WORDS)
+                    want = model(ids, b.owned, geo, b.limit, b.MG.SCHED_WORDS)
                     case = {"rows": rows, "real": real, "routes": kind, "rounds used": want["rounds used"], "of": geo.max_passes, "bad": {}}
                     for arm in a.arms:
                         t = b.ids(ids, real, arm == "poison")
@@ -257,7 +267,7 @@ def main():
                         b.free([t, *out])
                         if a.expect_diff and arm != "cpp":
                             # exactly the pages with these errors, and they are noticed if there is a pair
-                            bad, seen = judge(got, model(ids, b.owned, geo, b.job, b.MG.SCHED_WORDS, wrong=True), True), judge(got, want, True)
+                            bad, seen = judge(got, model(ids, b.owned, geo, b.limit, b.MG.SCHED_WORDS, wrong=True), True), judge(got, want, True)
                             if bad or bool(seen) != bool((want["row map"][0] != NONE).any()):
                                 case["bad"][arm] = {"not as planted": bad, "noticed": seen}
                         elif bad := judge(got, want, True):
@@ -302,7 +312,7 @@ def traced(b, sizes, kind, reuse):
         wants = []
         for geo, x, out in calls:
             ids = routes(kind, geo.rows, b.owned, b.rng)
-            wants.append(model(ids, b.owned, geo, b.job, b.MG.SCHED_WORDS))
+            wants.append(model(ids, b.owned, geo, b.limit, b.MG.SCHED_WORDS))
             t.copy_host_to_device_tensor(b.ids(ids, geo.tokens, True, host=True), x)
             for y in out:
                 t.copy_host_to_device_tensor(t.from_torch(torch.full(tuple(y.shape), OLD, dtype=torch.int32), dtype=t.uint32, layout=t.ROW_MAJOR_LAYOUT), y)

@@ -3,7 +3,7 @@
 
 """moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST (default 0, the server's
 dispatch,combine): the dispatch (kernels/count.rs, expert.rs and map.rs), gemm.rs and combine.rs, with the C++ kernels' pages,
-so that each step can be the one or the other.
+so that each step can be the one or the other. gemm.rs wants the dispatch in Rust too, which knows the best length of a job.
 
 One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are
 run-time arguments, as are the page counts of the tensors, and all programs have the same cores.
@@ -33,7 +33,7 @@ STATS = {"built": 0, "used_again": 0, "checked": 0}
 # kernels/pages.rs and map.rs
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
 LATENT = 768  # combine.rs, gemm.rs
-JOB, LIMIT = 4, 16.0  # gemm.rs: tile rows of a job at most, and relu_square.rs
+JOB, LIMIT = 3, 16.0  # gemm.rs: tile rows of a job at most, and relu_square.rs
 IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (ttnn.topk) gives uint32
 
 
@@ -44,7 +44,7 @@ def wanted() -> tuple:
         return STEPS if v == "1" else ()
     names = tuple(v.split(","))
     if set(names) - set(STEPS):
-        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(STEPS)} (the server's: both)")
+        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(STEPS)} (the server's: dispatch,combine)")
     return names
 
 
@@ -125,25 +125,37 @@ def grid(mesh, cores: int | None = None) -> list:
 # ---------------------------------------------------------------- dispatch
 
 
-def unsupported_dispatch(idx, geo, job_tiles: int, sched_words: int, top_k: int, cores: int) -> str | None:
+def chosen(tiles: int, columns: int) -> int:
+    """As map.rs with limit 0: the most tile rows of a job in a round with this many tile rows. Up to `columns` each can have a core of its own,
+    up to twice as many each two; measured from 32 to 8192 rows (note 2026-12-27 - nc95 moe_grouped in rust)"""
+    return 1 + (tiles > columns) + (tiles > 2 * columns)
+
+
+def most_jobs(geo, limit: int) -> int:
+    """No column has more jobs than this, whatever the tokens are. limit: as for `dispatch`"""
+    ends = {limit: geo.cap_tiles} if limit else {1: min(geo.columns, geo.cap_tiles), 2: min(2 * geo.columns, geo.cap_tiles), JOB: geo.cap_tiles}
+    return max(tiles // job for job, tiles in ends.items()) // geo.columns + geo.local_experts // geo.columns + 3
+
+
+def unsupported_dispatch(idx, geo, limit: int, sched_words: int, top_k: int, cores: int) -> str | None:
     """Why this form takes the C++ path, or None. cores: of the grid"""
     if idx.layout != ttnn.TILE_LAYOUT or idx.dtype not in IDS:
         return f"ids in {idx.dtype}, {idx.layout}"
     if top_k != SLOTS or sched_words != JOBS_PAGE:
         return f"top {top_k}, {sched_words} numbers for a column"
-    if not 1 <= job_tiles <= 4 or geo.columns > CHUNKS:
-        return f"jobs of {job_tiles} tile rows for {geo.columns} columns"
+    if not 0 <= limit <= 4 or geo.columns > CHUNKS:
+        return f"jobs of {limit} tile rows for {geo.columns} columns"
     if geo.local_experts % 16 or not 0 < geo.local_experts <= 256:
         return f"{geo.local_experts} experts"
     if geo.chunk > CHUNK or geo.cores > min(CHUNKS, cores) or geo.rows >= 1 << 16 or geo.cap_tiles >= CAPACITY:
         return f"{geo.rows} rows in chunks of {geo.chunk}, capacity {geo.cap_tiles}"
-    if geo.cap_tiles // job_tiles // geo.columns + geo.local_experts // geo.columns + 3 > MOST:
+    if most_jobs(geo, limit) > MOST:
         return f"{geo.columns} columns for {geo.cap_tiles} tile rows"
     return None
 
 
-def dispatch(idx, owner, geo, job_tiles: int, cores: int | None = None):
-    """As moe_grouped.dispatch: (row map, sorted tokens, jobs, rounds), the same pages.
+def dispatch(idx, owner, geo, limit: int, cores: int | None = None):
+    """As moe_grouped.dispatch: (row map, sorted tokens, jobs, rounds), the same pages if the limit is the same. limit: of a job's tile rows, 0: map.rs chooses.
     cores: fewer than all, for tests, at least one for each chunk"""
     from models.demos.blackhole.nc95.tt import fused as F
 
@@ -161,8 +173,8 @@ def dispatch(idx, owner, geo, job_tiles: int, cores: int | None = None):
     out = (make(geo.rows, 16), make(geo.max_passes * geo.cap_tiles, 32),
            make(geo.max_passes * geo.columns, JOBS_PAGE), make(geo.max_passes, 16))
     d = program("map", dict(hist=hist, lists=lists, runs=runs, map=out[0], sorted=out[1], jobs=out[2], rounds=out[3]),
-                dict(LOCAL=E, JOB=job_tiles),
-                dict(cores=len(at), chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, capacity=geo.cap_tiles, rounds=geo.max_passes, columns=geo.columns), at, mesh)
+                dict(LOCAL=E),
+                dict(cores=len(at), chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, capacity=geo.cap_tiles, rounds=geo.max_passes, columns=geo.columns, limit=limit), at, mesh)
     F.run([hist, lists, runs, *out], d)
     for t in (hist, lists, runs):
         ttnn.deallocate(t)
@@ -196,7 +208,7 @@ def gemm(lat_rm, d, routing, w1, w2, out_sorted, round_: int):
 
     mesh, geo = lat_rm.device(), d.geo
     tensors = dict(latent=lat_rm, jobs=d.schedule, tokens=d.sorted_tokens, routing=routing, w1=w1.t, w2=w2.t, sorted=out_sorted)
-    p = program("gemm", tensors, dict(LOCAL=geo.local_experts, JOB=JOB),
+    p = program("gemm", tensors, dict(LOCAL=geo.local_experts),
                 dict(columns=geo.columns, round=round_, rounds=geo.max_passes, rows=geo.rows, capacity=geo.cap_tiles), grid(mesh, geo.columns), mesh,
                 compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True))
     F.run([*tensors.values()], p)

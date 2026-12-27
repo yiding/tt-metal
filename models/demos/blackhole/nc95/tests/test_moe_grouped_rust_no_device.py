@@ -54,14 +54,15 @@ def geometry(tokens, **kw):
 
 
 def test_forms():
-    why = lambda geo, x=IDS, job=2, words=MG.SCHED_WORDS, k=MG.TOP_K, cores=110: rust.unsupported_dispatch(x, geo, job, words, k, cores)  # noqa: E731
-    assert len(check.FORMS) == 21 and not any(why(geometry(n)) for n in check.FORMS)
+    why = lambda geo, x=IDS, limit=2, words=MG.SCHED_WORDS, k=MG.TOP_K, cores=110: rust.unsupported_dispatch(x, geo, limit, words, k, cores)  # noqa: E731
+    assert len(check.FORMS) == 21 and not any(why(geometry(n)) or why(geometry(n), limit=0) for n in check.FORMS)
     assert why(geometry(1024), SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint16)) is None
     ok = geometry(1024)
-    for kw in (dict(job=0), dict(job=5), dict(words=1024), dict(k=8), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
+    for kw in (dict(limit=-1), dict(limit=5), dict(words=1024), dict(k=8), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
                dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.int32)), dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16))):
         assert why(ok, **kw), kw
     assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=512)) and why(geometry(16384)) and why(geometry(8192, columns=10))
+    assert why(geometry(8192), limit=1) is None and why(geometry(8192, columns=30), limit=1) and why(geometry(8192, columns=30), limit=0) is None
 
 
 def test_combine_forms():
@@ -86,15 +87,45 @@ def test_gemm_forms(monkeypatch):
 
 
 def test_jobs_are_as_long_as_the_gemm_takes_them(monkeypatch):
-    """The Rust gemm gets jobs of up to 4 tile rows, the C++ one those of up to RMAX as before."""
+    """For the Rust gemm map.rs chooses, for the C++ one the limit is RMAX, as before, whatever the size. The C++ dispatch gets one limit for all."""
     got = []
     monkeypatch.setattr(MG.F, "grid_cores", lambda mesh, n=None: [None] * (n or 110))
-    monkeypatch.setattr(rust, "dispatch", lambda idx, owner, geo, job_tiles: got.append(job_tiles) or (1, 2, 3, 4))
+    monkeypatch.setattr(rust, "dispatch", lambda idx, owner, geo, limit: got.append(limit) or (1, 2, 3, 4))
     idx = SimpleNamespace(**vars(IDS), device=lambda: "mesh")
     for v in ("1", "dispatch,gemm", "dispatch", "dispatch,combine"):
         monkeypatch.setenv(rust.SWITCH, v)
         MG.dispatch(idx, None, geometry(1024))
-    assert got == [rust.JOB, rust.JOB, MG.RMAX, MG.RMAX] and rust.JOB == 4
+    assert got == [0, 0, 2, 2] and MG.RMAX == 2 and rust.JOB == 3
+
+
+def test_the_limit_that_map_chooses():
+    assert [rust.chosen(n, 110) for n in (0, 1, 110, 111, 220, 221, 2047)] == [1, 1, 1, 2, 2, 3, 3] and rust.chosen(21, 10) == rust.JOB
+    text = open(os.path.join(rust.KDIR, "map.rs")).read()
+    assert "if a.limit > 0 { a.limit } else { 1 + (all > a.columns) as u32 + (all > 2 * a.columns) as u32 }" in text
+    ids, owned, _ = case()
+    for real, columns in ((64, 110), (64, 30), (64, 9)):  # the model of the check tool has it from another form of the rule
+        geo = geometry(real, columns=columns)
+        page = check.model(ids, owned, geo, 0, MG.SCHED_WORDS)["jobs"][0]
+        n = int(page[:, 1].sum())
+        assert (page == check.model(ids, owned, geo, rust.chosen(n, columns), MG.SCHED_WORDS)["jobs"][0]).all()
+
+
+def test_no_column_has_more_jobs_than_most_jobs():
+    """rust.py refuses a form by this number, so that the kernel never has more than it can deal: against deals, many of them with just as many tile rows as a limit goes up to"""
+    rng = np.random.default_rng(3)
+    for i in range(200):
+        columns, experts, limit = int(rng.integers(1, 111)), int(rng.integers(1, 17)) * 16, int(rng.integers(0, 4))
+        geo = SimpleNamespace(cap_tiles=int(rng.integers(1, 600)), columns=columns, local_experts=experts)
+        n = min(int(rng.choice([columns, 2 * columns, geo.cap_tiles])), geo.cap_tiles)
+        tiles = np.bincount(rng.integers(0, experts, n), minlength=experts)
+        jobs = check.deal((tiles * 32).tolist(), [0] * experts, columns, limit or rust.chosen(n, columns))
+        assert max(map(len, jobs)) <= rust.most_jobs(geo, limit), i
+
+
+def test_the_rule_for_the_product_is_the_sum_of_the_layers():
+    run = lambda rows, cpp, rs: {"rows": rows, "us": {a: {"median": x} for a, x in (("cpp", cpp), ("rust", rs), ("rust2", rs), ("cpp2", cpp + 1.0))}}  # noqa: E731
+    runs = [run(256, 100.0, 104.0), run(256, 100.0, 97.0), run(32, 100.0, 102.0)]
+    assert product.over(runs, [256]) == [] and product.over(runs, [256, 32]) == [[32, 100.5, 102.0]]
 
 
 def test_gemm_notices():
@@ -248,6 +279,14 @@ def constants(name):
     return {n: v for n, v in re.findall(r"^(?:pub )?const (\w+): \w+ = ([^;]+);", text, re.M)}
 
 
+def test_the_division_by_the_limit():
+    """deal.rs has a product in its place: exact for all tile rows that a round can have"""
+    text = open(os.path.join(rust.KDIR, "deal.rs")).read()
+    assert "part: (1 << 16) / tiles + 1 }" in text and "tiles * self.part >> 16" in text
+    for job in (1, 2, 3, 4):
+        assert all(n * ((1 << 16) // job + 1) >> 16 == n // job for n in range(rust.CAPACITY))
+
+
 def test_the_kernels_constants():
     p, m = constants("pages.rs"), constants("map.rs")
     assert [int(p[n]) for n in ("SLOTS", "EXPERTS", "CHUNKS", "RUNS")] == [rust.SLOTS, rust.EXPERTS, rust.CHUNKS, rust.RUNS]
@@ -256,7 +295,7 @@ def test_the_kernels_constants():
     c = constants("combine.rs")
     assert [int(c[n]) for n in ("K", "LATENT")] == [rust.SLOTS, rust.LATENT] == [MG.TOP_K, MG.LATENT] and c["NONE"] == "u32::MAX" and MG.UNOWNED == 0xFFFFFFFF
     g, r = constants("gemm.rs"), constants("relu_square.rs")
-    assert [int(g[n]) for n in ("LATENT", "HIDDEN", "QUARTERS", "JOBS_PAGE", "MOST")] == [MG.LATENT_TILES, 32, MG.HIDDEN_TILES // 32, rust.JOBS_PAGE, rust.MOST] and float(r["LIMIT"]) == rust.LIMIT
+    assert [int(g[n]) for n in ("LATENT", "HIDDEN", "JOB", "JOBS_PAGE", "MOST")] == [MG.LATENT_TILES, MG.HIDDEN_TILES, rust.JOB, rust.JOBS_PAGE, rust.MOST] and float(r["LIMIT"]) == rust.LIMIT
     assert f"a.capacity < {rust.CAPACITY}" in open(os.path.join(rust.KDIR, "map.rs")).read()
 
 

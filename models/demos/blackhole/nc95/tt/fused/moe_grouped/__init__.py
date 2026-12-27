@@ -155,11 +155,15 @@ def dispatch(idx, owner, geo: Geometry) -> Dispatch:
     index_bytes = 4 if idx.dtype in (ttnn.uint32, ttnn.int32) else 2
     if not tiled and index_bytes != 2:
         raise ValueError(f"ROW_MAJOR routing indices must be uint16, got {idx.dtype}")
-    # Rust's gemm takes jobs of up to 4 tile rows at once; the C++ one splits what is longer than RMAX itself.
-    job_tiles = (rust.JOB if "gemm" in rust.wanted() else RMAX) if SPLIT else 0
-    why = rust.unsupported_dispatch(idx, geo, job_tiles, SCHED_WORDS, TOP_K, len(F.grid_cores(mesh))) if rust.wanted() else None
+    # Rust's gemm takes jobs of up to 3 tile rows at once, and Rust's dispatch chooses the limit by the tile rows that there are (0). The C++ dispatch
+    # has one limit for all, and the C++ gemm splits what is longer than RMAX itself.
+    gemm_rs = "gemm" in rust.wanted()
+    job_tiles, limit = (rust.JOB if gemm_rs else RMAX) if SPLIT else 0, 0 if gemm_rs else RMAX
+    why = None
+    if rust.wanted():
+        why = rust.unsupported_dispatch(idx, geo, limit, SCHED_WORDS, TOP_K, len(F.grid_cores(mesh))) if SPLIT else "one job for each expert"
     if rust.select("dispatch", why):
-        return Dispatch(geo, *rust.dispatch(idx, owner, geo, job_tiles))
+        return Dispatch(geo, *rust.dispatch(idx, owner, geo, limit))
     work, cores = _dispatch_work(geo, mesh)
     timing = ("timing", 0)
     hist = _u32((1, 1, geo.cores, _hist_page_bytes(geo) // 4), mesh)

@@ -16,6 +16,7 @@ import torch
 ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tools import gdp_prefill_rust_check as check  # noqa: E402
+from models.demos.blackhole.nc95.tools import gdp_prefill_rust_model as model  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import gdp_prefill  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.gdp_prefill import rust  # noqa: E402
 
@@ -210,3 +211,58 @@ def test_what_the_planted_errors_do():
     assert k.planted((32, 0, 0)) == {"k: error", "v: error", "q: error"}
     assert k.planted((1, 0, 0)) == {"q: error", "q: padding not 0", "k: padding not 0", "v: padding not 0"}
     assert k.planted((32, 30, 0)) == {"k: error", "v: error"} and not k.planted((0, 0, 0))
+
+
+def layer(noise=0.0, H=2, N=40):
+    """a record as tools/gdp_prefill_rust_model.py keeps it; noise: the relative error put into the Rust results, on top of 1e-5"""
+    g = torch.Generator().manual_seed(1)
+    rnd = lambda *s: torch.randn(2, *s, generator=g)  # noqa: E731
+    C = H * 704
+    r = {"P": rnd(N, C + 64 * H), "db": rnd(N, 64), "gc": rnd(32, 64), "onw": rnd(64 * H), "taps": rnd(4, C),
+         "before": {"win": rnd(3, C), "S": rnd(H, 128, 64)}, "the model's bits": True}
+    r["gc"][:, :, 32:] = -r["gc"][:, :, 32:].abs()
+    want = [model.reference(r["P"][c], r["db"][c], r["before"]["win"][c], r["taps"][c], r["gc"][c], r["onw"][c], r["before"]["S"][c]) for c in range(2)]
+    for arm, e in (("cpp", 1e-5), ("rust", 1e-5 * (1 + noise))):
+        r[arm] = {n: torch.stack([(w[i] * (1 + e)).float() for w in want]) for i, n in enumerate(("out", "S"))} | {"win": r["before"]["win"]}
+    return r
+
+
+def test_reference_is_the_steps_one():
+    from models.demos.blackhole.nc95.tools.n5a_step_check import reference
+
+    r = layer()
+    a = [r[n][0] for n in ("P", "db")]
+    H, gc = 2, r["gc"][0]
+    out, S = model.reference(*a, r["before"]["win"][0], r["taps"][0], gc, r["onw"][0], r["before"]["S"][0])
+    ref = reference(*a, r["before"]["win"][0], r["taps"][0], gc[0, :H], gc[0, 32 : 32 + H], r["onw"][0], r["before"]["S"][0], H, 40)
+    assert torch.allclose(out.float(), ref[0], rtol=1e-6) and torch.allclose(S.float(), ref[1], rtol=1e-6)
+
+
+def record(tmp_path, noises=(0.0, 0.0), kl=1.0, cut=1.0):
+    file = str(tmp_path / "x.pt")
+    torch.save([layer(n) for n in noises], file)
+    runs = {"first of the oracle": [1, 2]} | {f"{arm} {s}": {"kl": [0.1 * f, 0.2 * f], "first": [1, 3]} for arm, f in (("cpp", 1.0), ("rust", kl)) for s in (0, 1)}
+    d = {"done": True, "layers": {"x": {"file": file, "layers": len(noises), "not the model's bits": []}}, "kl": {"x": runs},
+         "fronts": [{"cpp": {"S": 0.01, "win": 0.0}, "rust": {"S": 0.01 * cut, "win": 0.0}}]}
+    return d, {"x": [model.layer_errors((file, n, c)) for n in range(len(noises)) for c in range(2)]}
+
+
+def test_model_rules(tmp_path):
+    d, e = record(tmp_path)
+    v = model.judge(d, e)
+    assert v["ok"] and v["kl pooled"]["ratio"] == 1 and v["kl"]["x"]["as the oracle"] == [1, 1], v
+    assert not model.judge(d | {"done": False}, e)["ok"]
+    d["layers"]["x"]["not the model's bits"] = [1]
+    assert model.judge(d, e)["bad"] == ["x: the replay with C++ isn't the model"]
+
+
+@pytest.mark.parametrize("change", [dict(noises=(0.03, 0.03)), dict(noises=(0.12, -0.12)), dict(kl=1.03), dict(cut=1.2)])
+def test_model_rules_notice(tmp_path, change):
+    assert not model.judge(*record(tmp_path, **change))["ok"]
+
+
+def test_model_rules_notice_a_window(tmp_path):
+    d, e = record(tmp_path)
+    d["fronts"][0]["rust"]["win"] = 1e-9
+    e["x"][3]["window"] = False
+    assert model.judge(d, e)["bad"] == ["x: another window", "cut prompts: win"]

@@ -1,0 +1,283 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""No-device checks of moe_grouped's programs in Rust (tt/fused/moe_grouped/rust.py): the switch, the forms that take the C++
+path, errors without the toolchain, the kept programs and what they are kept under, the constants that Python and the kernels
+share, the rule of deal.rs, and that the check tools notice what they have to. The kernels themselves: those tools, on the
+simulator or a card."""
+
+import os
+import re
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+ttnn = pytest.importorskip("ttnn")
+
+from models.demos.blackhole.nc95.tools import moe_grouped_rust_check as check  # noqa: E402
+from models.demos.blackhole.nc95.tools import moe_grouped_rust_routed as routed  # noqa: E402
+from models.demos.blackhole.nc95.tools import moe_grouped_rust_time as timing  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused.moe_grouped import rust  # noqa: E402
+
+KERNELS = sorted(f for f in os.listdir(rust.KDIR) if f.endswith(".rs"))
+IDS = SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint16)
+
+
+@pytest.fixture(autouse=True)
+def clean(monkeypatch):
+    monkeypatch.setattr(rust, "RAN", {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in rust.STEPS})
+    monkeypatch.delenv(rust.SWITCH, raising=False)
+
+
+def test_switch(monkeypatch):
+    assert rust.wanted() == () and not rust.select("dispatch", None)
+    for v in ("1", "dispatch"):
+        monkeypatch.setenv(rust.SWITCH, v)
+        assert "dispatch" in rust.wanted() and rust.select("dispatch", None)
+    assert not rust.select("dispatch", "another form")
+    assert rust.RAN["dispatch"] == {"rust": 2, "cpp": 2, "cpp_because": {"another form": 1}}
+    for v in ("yes", "dispatch,x", ""):
+        monkeypatch.setenv(rust.SWITCH, v)
+        with pytest.raises(ValueError):
+            rust.wanted()
+
+
+def geometry(tokens, **kw):
+    return MG.geometry(tokens, **dict(local_experts=256, columns=110) | kw)
+
+
+def test_forms():
+    why = lambda geo, x=IDS, job=2, words=MG.SCHED_WORDS, k=MG.TOP_K, cores=110: rust.unsupported_dispatch(x, geo, job, words, k, cores)  # noqa: E731
+    assert len(check.FORMS) == 21 and not any(why(geometry(n)) for n in check.FORMS)
+    ok = geometry(1024)
+    for kw in (dict(job=0), dict(job=3), dict(words=1024), dict(k=8), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
+               dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint32))):
+        assert why(ok, **kw), kw
+    assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=512)) and why(geometry(16384)) and why(geometry(8192, columns=10))
+
+
+def test_missing_toolchain(monkeypatch, tmp_path):
+    for root in (None, str(tmp_path)):
+        monkeypatch.delenv("TT_METAL_RUST_TOOLCHAIN", raising=False)
+        if root:
+            monkeypatch.setenv("TT_METAL_RUST_TOOLCHAIN", root)
+        with pytest.raises(RuntimeError, match="TT_METAL_RUST_TOOLCHAIN"):
+            rust.helper()
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "tt-rust-kernel").write_text("")
+    monkeypatch.setitem(sys.modules, "ttnn_rust", None)  # as if it can't be imported
+    with pytest.raises(RuntimeError, match="PYTHONPATH"):
+        rust.helper()
+
+
+def test_switch_off_needs_no_toolchain():
+    code = ("import sys; from models.demos.blackhole.nc95.tt.fused.moe_grouped import rust\n"
+            "assert not rust.select('dispatch', None) and 'ttnn_rust' not in sys.modules")
+    env = {k: v for k, v in os.environ.items() if k not in ("TT_METAL_RUST_TOOLCHAIN", rust.SWITCH)}
+    env["PYTHONPATH"] = ":".join(p for p in env.get("PYTHONPATH", "").split(":") if "toolchain" not in p)
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+
+
+# ---------------------------------------------------------------- kept programs
+
+
+class Library:
+    """ttnn_rust with toolchain 57d67a1's tensor_args: tensors are (layout, address, pages)"""
+
+    def __init__(self):
+        self.builds, self.safe_program = 0, SimpleNamespace(tensor_args=lambda _, t: ([x[0] for x in t.values()], [w for x in t.values() for w in x[1:]]))
+
+    def kernel(self, source, **constants):
+        names = ["core", "rows", "real"]
+        return SimpleNamespace(KERNEL={"args": names}, constants=constants, Args=lambda **kw: [kw[n] for n in names], part=lambda *a, **kw: a)
+
+    def fused(self, parts):
+        (tensors, cores), = parts
+        self.builds += 1
+        common = self.safe_program.tensor_args(None, tensors)[1]
+
+        def kernel():
+            words = {}
+            for (x, y), w in cores:
+                words.setdefault(x, {})[y] = list(w)
+            return SimpleNamespace(common_runtime_args=list(common), runtime_args=words)
+
+        return SimpleNamespace(kernels=[kernel() for _ in range(3)], cbs=[], semaphores=[], custom_program_hash=5)
+
+
+@pytest.fixture
+def library(monkeypatch):
+    lib = Library()
+    monkeypatch.setattr(rust, "helper", lambda: lib)
+    monkeypatch.setattr(rust, "PLANS", rust.fp.MeshCache())
+    monkeypatch.setattr(rust.fp, "plans_mode", lambda: "on")
+    monkeypatch.setattr(rust.ttnn, "ProgramDescriptor", lambda **kw: SimpleNamespace(**kw))
+    return lib
+
+
+def test_one_program_for_all_sizes(library):
+    """another size, address or number of tokens is no other program, and each call writes all of them; another layout, constant or core is one"""
+    mesh, cores = SimpleNamespace(id=lambda: 0), [(0, 0), (0, 1), (1, 0)]
+
+    def call(address, rows, real, layout=2, local=256, cores=cores):
+        d = rust.program("count", dict(x=(layout, address, rows // 32)), dict(LOCAL=local), dict(rows=rows, real=real), cores, mesh)
+        assert len(d.kernels) == 3 and d.custom_program_hash == 5
+        for k in d.kernels:
+            assert k.common_runtime_args == [address, rows // 32]
+            assert [k.runtime_args[x][y] for x, y in cores] == [[i, rows, real] for i in range(len(cores))]
+        return library.builds
+
+    assert [call(7, 8192, 8000), call(8, 32, 1), call(7, 8192, 8000), call(7, 8192, 31)] == [1] * 4
+    assert call(7, 8192, 31, layout=3) == 2 and call(7, 8192, 31, local=128) == 3 and call(7, 8192, 31, cores=cores[:2]) == 4
+    assert call(9, 64, 64) == 4
+
+
+def test_check_mode_notices_a_wrong_kept_program(library, monkeypatch):
+    mesh = SimpleNamespace(id=lambda: 0)
+    monkeypatch.setattr(rust.fp, "plans_mode", lambda: "check")
+    monkeypatch.setattr(rust.fp, "describe", lambda d: str([(k.common_runtime_args, k.runtime_args) for k in d.kernels]))
+    call = lambda rows: rust.program("count", dict(x=(2, 7, rows)), dict(LOCAL=16), dict(rows=rows, real=1), [(0, 0)], mesh)  # noqa: E731
+    call(32)
+    call(64)
+    monkeypatch.setattr(rust.Plan, "descriptor", lambda self, common, numbers: SimpleNamespace(kernels=self.kernels, custom_program_hash=5))  # forgets to write
+    with pytest.raises(RuntimeError, match="is not the one that a new build gives"):
+        call(96)
+
+
+def test_a_plan_refuses_a_program_with_other_words(library):
+    d = lambda: library.fused([(dict(x=(2, 7, 1)), [((0, y), [y, 32, 5]) for y in range(3)])])  # noqa: E731
+    cores = [(0, y) for y in range(3)]
+    rust.Plan(d(), [7, 1], [32, 5], cores)
+    with pytest.raises(RuntimeError, match="tensor_args"):
+        rust.Plan(d(), [8, 1], [32, 5], cores)
+    with pytest.raises(RuntimeError, match="last arguments"):
+        rust.Plan(d(), [7, 1], [32, 6], cores)
+
+
+# ---------------------------------------------------------------- the kernels' sources
+
+
+def constants(name):
+    text = open(os.path.join(rust.KDIR, name)).read()
+    return {n: v for n, v in re.findall(r"^(?:pub )?const (\w+): \w+ = ([^;]+);", text, re.M)}
+
+
+def test_the_kernels_constants():
+    p, m = constants("pages.rs"), constants("map.rs")
+    assert [int(p[n]) for n in ("SLOTS", "EXPERTS", "CHUNKS", "RUNS")] == [rust.SLOTS, rust.EXPERTS, rust.CHUNKS, rust.RUNS]
+    assert int(p["CHUNK_TILES"]) * 32 == rust.CHUNK and p["LIST"] == "CHUNK as u32 * SLOTS" and rust.LIST == rust.CHUNK * rust.SLOTS
+    assert [int(m[n]) for n in ("JOBS_PAGE", "MOST")] == [rust.JOBS_PAGE, rust.MOST] and rust.JOBS_PAGE == MG.SCHED_WORDS
+    assert f"a.capacity < {rust.CAPACITY}" in open(os.path.join(rust.KDIR, "map.rs")).read()
+
+
+@pytest.mark.parametrize("name", KERNELS)
+def test_kernels_are_safe(name):
+    text = open(os.path.join(rust.KDIR, name)).read()
+    assert "unsafe {" not in text and "unsafe fn" not in text
+    assert name in ("deal.rs", "pages.rs") or "#![forbid(unsafe_code)]" in text  # those two are modules of the others
+
+
+def closed_form(count, first, column, columns, job):
+    """deal.rs, line by line"""
+    out, next_, before = [], column, 0
+    for e, n in enumerate(count):
+        full = check.tiles_of(n) // job
+        while next_ < before + full:
+            at = (next_ - before) * job
+            out.append((e, first[e] + at, min(n - at * 32, job * 32)))
+            next_ += columns
+        before += full
+    high = before % columns
+    low = columns - high
+    again = high > 0 and column >= high
+    next_ = column if high == 0 else column - high if again else 2 * low + column
+    i = 0
+    for e, n in enumerate(count):
+        tiles = check.tiles_of(n)
+        if tiles % job == 0:
+            continue
+        if i == next_:
+            out.append((e, first[e] + tiles - 1, n - (tiles - 1) * 32))
+            next_ += low if again else columns
+            again = False
+        i += 1
+    return out
+
+
+def test_the_deal_said_for_each_column_alone():
+    """is the deal that gives each job to the column with the least work"""
+    rng = np.random.default_rng(0)
+    for i in range(300):
+        columns, job, experts = int(rng.integers(1, 111)), int(rng.integers(1, 3)), int(rng.integers(1, 17)) * 16
+        count = (rng.exponential(rng.choice([5, 40, 300]), experts) * (rng.random(experts) < rng.choice([0.1, 0.6, 1.0]))).astype(int).tolist()
+        first = (np.cumsum(check.tiles_of(np.array(count))) - check.tiles_of(np.array(count))).tolist()
+        assert [closed_form(count, first, c, columns, job) for c in range(columns)] == check.deal(count, first, columns, job), i
+
+
+# ---------------------------------------------------------------- the tools
+
+
+def case(rows=64, real=40, kind="mixed", capacity=None):
+    rng = np.random.default_rng(1)
+    owned = np.sort(rng.choice(512, 256, replace=False))
+    geo = geometry(real, rows=rows)
+    ids = check.routes(kind, rows, owned, rng)
+    return ids, owned, geo
+
+
+@pytest.mark.parametrize("kind", check.ROUTES)
+def test_routes_and_model(kind):
+    """the model's pages against a slow form"""
+    ids, owned, geo = case(kind=kind)
+    assert all(len(set(r)) == 10 for r in ids.tolist())
+    m = check.model(ids, owned, geo, 2, MG.SCHED_WORDS)
+    rows, tokens = m["row map"][0], m["sorted tokens"][0]
+    lists = {e: [t for t in range(geo.tokens) if e in ids[t]] for e in owned}
+    at = 0
+    for e in owned:
+        for i, t in enumerate(lists[e]):
+            slot = ids[t].tolist().index(e)
+            assert rows[t, slot] == at * 32 + i and tokens[at + i // 32, i % 32] == t
+        at += check.tiles_of(len(lists[e]))
+    pairs = sum(map(len, lists.values()))
+    assert (rows != check.NONE).sum() == pairs == (tokens != check.NONE).sum() and m["sorted tokens"][1].sum() == at
+    page = m["jobs"][0]
+    assert page[:, 1].sum() == at and sum(page[c, 4 + 3 * j] for c in range(110) for j in range(page[c, 0])) == pairs
+
+
+def test_the_check_notices():
+    ids, owned, geo = case()
+    want = check.model(ids, owned, geo, 2, MG.SCHED_WORDS)
+    pages = lambda: [np.where(want[n][1][:, None], want[n][0], check.OLD) for n in check.NAMES]  # noqa: E731
+    assert not check.judge(pages(), want, True)
+    for i, name in enumerate(check.NAMES):
+        got = pages()
+        got[i][0, -1] ^= 1
+        assert check.judge(got, want, True) == {name: 1}
+    got = pages()
+    got[1][-1, 3] = 0  # a page that no expert has
+    assert check.judge(got, want, True) == {"sorted tokens, unused pages": 1} and not check.judge(got, want, False)
+    assert check.judge([want[n][0] for n in check.NAMES], check.model(ids, owned, geo, 2, MG.SCHED_WORDS, wrong=True), False)
+
+
+def test_routed_notices():
+    x = torch.randn(2, 64, 768)
+    x[:, 40:] = 0
+    assert not routed.differences(x, x.clone(), 40)
+    for at, value, what in (((1, 3, 5), None, "other bits"), ((0, 50, 1), -0.0, "rows that don't count"), ((0, 0, 0), float("nan"), "not finite")):
+        y = x.clone()
+        y[at] = y[at] * 1.0000002 + 1e-7 if value is None else value
+        assert what in routed.differences(x, y, 40)
+    zero = torch.zeros(1, 32, 768)
+    assert routed.differences(zero, zero, 32) == {"all 0": 1}
+
+
+def test_times_are_compared():
+    us = lambda **kw: {"us": {a: {"median": x} for a, x in kw.items()}}  # noqa: E731
+    r = timing.compared(us(cpp=10.0, rust=12.0, rust2=12.5, cpp2=10.2))
+    assert (r["cpp"], r["rust"], r["noise"]) == (10.1, 12.25, 0.5)

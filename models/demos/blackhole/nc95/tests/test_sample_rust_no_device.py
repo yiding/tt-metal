@@ -41,12 +41,13 @@ class Library:
     """ttnn_rust: a program with its words, the tensors' addresses and then the shared numbers"""
 
     def __init__(self):
-        flat = lambda t: [x for v in t.values() for x in (v if isinstance(v, list) else [v])]  # noqa: E731
+        flat = lambda t: [x for v in t.values() for x in (v if isinstance(v, list) else [v]) if x is not None]  # noqa: E731
         self.built = []
-        self.safe_program = SimpleNamespace(tensor_args=lambda _, t, shared=None: ([2] * len(flat(t)), [*(x.address for x in flat(t)), *(shared or {}).values()]))
+        self.safe_program = SimpleNamespace(tensor_args=lambda _, t, shared=None: ([2] * len(flat(t)), [*(x.address for x in flat(t)), *flat(shared or {})]))
 
     def kernel(self, source, **constants):
-        return SimpleNamespace(KERNEL={}, constants=constants, Args=lambda **kw: kw, part=lambda tensors, cores, shared=None: (source, constants, tensors, cores, shared))
+        part = lambda tensors, cores, shared=None: (source, constants, tensors, cores, shared)  # noqa: E731
+        return SimpleNamespace(KERNEL={}, constants=constants, Args=lambda **kw: kw, part=part, program=lambda *a, **kw: self.fused([part(*a, **kw)]))
 
     def fused(self, parts):
         ((source, constants, tensors, cores, shared),) = parts
@@ -80,12 +81,12 @@ def test_rows(library):
     x = given(4, 3)
     out = head_sample.rows(*x, B=4, R=3, K=2, probe=True, qbase=0)
     ((source, constants, tensors, cores, shared),) = library.built
-    assert source == rust.ROWS and shared is None and constants == dict(LANES=4, ROWS=3, DRAFTS=2, CARDS=2, COLUMNS=131072, CORES=64, PROBES=1, CHAINS=0)
-    assert list(tensors) == ["logits", "pairs", "params", "drafts", "tokens", "position", "out"] and [*tensors.values()] == [*x, out]
+    assert source == rust.ROWS and shared == dict(first_law=0) and constants == dict(LANES=4, ROWS=3, DRAFTS=2, CARDS=2, COLUMNS=131072, CORES=64, PROBES=1, CHAINS=0, KEEPS=0)
+    assert list(tensors) == ["logits", "pairs", "params", "drafts", "tokens", "position", "out", "laws"] and [*tensors.values()] == [*x, out, [None]]
     assert [a["core"] for _, a in cores] == list(range(64)) and [a["merges"] for _, a in cores] == [True] + [False] * 63
     assert all(a["to"] == [(0, 1, i, [(1, 2)])] for i, (_, a) in enumerate(cores))
     ((io, words),) = library.ran
-    assert io == [*x[:5], *x[5], out] and words[0] == [t.address for t in io] and out.shape == (1, 1, 12, 16) and out.topology == x[0].topology
+    assert io == [*x[:5], *x[5], out] and words[0] == [*(t.address for t in io), 0] and out.shape == (1, 1, 12, 16) and out.topology == x[0].topology
     # Other tensors: the kept program with their addresses. Another form: another program
     y = given(4, 3, 1000)
     head_sample.rows(*y, B=4, R=3, K=2, probe=True)
@@ -109,6 +110,24 @@ def test_residual(library):
         head_sample.residual(*x, **more, qbase=5)  # behind the last of the 8 laws
 
 
+def test_drafts_are_kept(library):
+    """the second form of rows, each row a draft: its row goes to the qcache, which is written and so among the tensors"""
+    x, law = given(4, 1), Tensor((1, 1, 32, 131072), 300)
+    more = dict(B=4, R=1, K=2, draft=True, qc=law)
+    out = head_sample.rows(*x, **more)
+    ((_, constants, tensors, _, shared),) = library.built
+    assert (constants["CHAINS"], constants["KEEPS"], constants["PROBES"], constants["DRAFTS"]) == (1, 1, 0, 2)
+    assert tensors["laws"] == [law] and shared == dict(first_law=0) and library.ran[0][0] == [*x[:5], *x[5], out, law]
+    # A lane alone, whose laws lie elsewhere; drafts that aren't kept (greedy lanes only) are another program
+    one = given(1, 1)
+    for qbase in (2, 6):
+        head_sample.rows(*one, B=1, R=1, K=2, draft=True, qc=law, qbase=qbase)
+    assert len(library.built) == 2 and [w[0][-1] for _, w in library.ran] == [0, 2, 6]
+    head_sample.rows(*x, B=4, R=1, K=2, draft=True)
+    assert library.built[-1][1]["KEEPS"] == 0 and library.built[-1][2]["laws"] == [None]
+    assert sampler_rust.RAN["sample"] == {"rust": 4, "cpp": 0, "cpp_because": {}}
+
+
 def test_what_stays_with_cpp(library, monkeypatch):
     class Cpp(Exception):
         pass
@@ -121,13 +140,13 @@ def test_what_stays_with_cpp(library, monkeypatch):
     monkeypatch.setattr(ttnn, "CoreRange", lambda *a: a)
     monkeypatch.setattr(ttnn, "CoreRangeSet", list)
     monkeypatch.setattr(head_sample.fp, "reader_kernel", cpp)
-    x, law = given(4, 1), Tensor((1, 1, 32, 131072), 300)
-    with pytest.raises(Cpp):
-        head_sample.rows(*x, B=4, R=1, K=2, draft=True, qc=law)
+    x, one = given(4, 1), Tensor((1, 1, 32, 64), 300)
+    with pytest.raises(Cpp):  # the program has a draft for each row but a lane's last one
+        head_sample.residual(*given(2, 3), B=2, R=3, K=1, qc=one, abuf=one, qbuf=one, stats=one)
     monkeypatch.setenv(sampler_rust.SWITCH, "argmax,ctl")
     with pytest.raises(Cpp):
         head_sample.rows(*x, B=4, R=1, K=2)
-    assert not library.built and sampler_rust.RAN["sample"] == {"rust": 0, "cpp": 2, "cpp_because": {"rows copied into the qcache": 1}}
+    assert not library.built and sampler_rust.RAN["sample"] == {"rust": 0, "cpp": 2, "cpp_because": {"not one draft for each row but the last": 1}}
 
 
 def test_the_law_is_that_of_samp_rs():

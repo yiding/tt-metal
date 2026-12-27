@@ -7,7 +7,8 @@ row that names the row's set (tt/fused/logit_mask applies them to the logits).
 The host owns the grammar: it knows, for the next step, the set of tokens the grammar allows at each verify row (vLLM's
 bitmask rows, int32, LSB first, 1 = allowed), uploads a set only when the table does not hold it, and writes the index.
 A set is keyed by its content, so requests and grammar states with equal sets share a slot. The index word is the slot's
-DRAM address (every slot is one buffer), so a device program could write it as well.
+DRAM address (every slot is one buffer), so a device program could write it as well. For the Rust kernel (`mask` in
+NC95_SAMPLER_RUST when the table is made) all slots are one tensor and the index word is the slot's number.
 
 Row values given to a step (`step(..., masks=)`):
   None     the row is not constrained: its logits are not touched (also used for a set that allows every token);
@@ -140,7 +141,7 @@ class MaskTable:
     def __init__(self, mesh, vocab: int, tp: int, slots: int = SLOTS):
         import ttnn
 
-        from models.demos.blackhole.nc95.tt.fused import logit_mask
+        from models.demos.blackhole.nc95.tt.fused import logit_mask, sampler_rust
 
         self.mesh, self.vocab, self.tp = mesh, vocab, tp
         self.words = vocab // tp // 32  # per card
@@ -149,19 +150,31 @@ class MaskTable:
         self._map = ttnn.ShardTensorToMesh(mesh, dim=3) if tp > 1 else ttnn.ReplicateTensorToMesh(mesh)
         self._rep = ttnn.ReplicateTensorToMesh(mesh)
         z = np.zeros(vocab // 32, dtype=np.int32)
-        self.slot = [ttnn.to_device(self._host(z), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG) for _ in range(slots)]
-        self.idx = ttnn.to_device(self._host_index([0] * INDEX_WORDS), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        self.now = [0] * INDEX_WORDS
+        self.numbered, self.none = "mask" in sampler_rust.wanted(), 0  # none: the index word of a row that is not masked
+        if self.numbered:
+            from models.demos.blackhole.nc95.tt.fused.logit_mask import rust
+
+            self.none = rust.NONE
+            all_sets = self._host(np.zeros(slots * vocab // 32, dtype=np.int32), slots * self.pages)
+            self.slot = [ttnn.to_device(all_sets, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)]
+            self.new = ttnn.to_device(self._host(z), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            self.slot = [ttnn.to_device(self._host(z), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG) for _ in range(slots)]
+        self.now = [self.none] * INDEX_WORDS
+        self.idx = ttnn.to_device(self._host_index(self.now), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.cache = SlotCache(slots, self._upload)
         self.warmed = set()  # row counts T whose program has run
+        if self.numbered:
+            self._upload(0, z)  # the program that puts a set to its place exists from now on: an upload between recorded steps allocates nothing
         self.sealed = False  # a serving open warmed every row count it serves (serving.warm_masks): another is an error
 
-    def _host(self, words: np.ndarray):
+    def _host(self, words: np.ndarray, pages: int | None = None):
         import torch
         import ttnn
 
-        t = torch.from_numpy(np.array(words, dtype=np.int32)).view(self.tp, self.pages, -1).permute(1, 0, 2)
-        return ttnn.from_torch(t.reshape(1, 1, self.pages, -1).contiguous(), dtype=ttnn.uint32,
+        pages = pages or self.pages
+        t = torch.from_numpy(np.array(words, dtype=np.int32)).view(self.tp, pages, -1).permute(1, 0, 2)
+        return ttnn.from_torch(t.reshape(1, 1, pages, -1).contiguous(), dtype=ttnn.uint32,
                                layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._map)
 
     def _host_index(self, v):
@@ -175,7 +188,15 @@ class MaskTable:
     def _upload(self, slot: int, words: np.ndarray):
         import ttnn
 
-        ttnn.copy_host_to_device_tensor(self._host(words), self.slot[slot])
+        if not self.numbered:
+            ttnn.copy_host_to_device_tensor(self._host(words), self.slot[slot])
+            return
+        from models.demos.blackhole.nc95.tt import fused as F
+        from models.demos.blackhole.nc95.tt.fused.logit_mask import rust
+
+        # One command queue: the steps before have read their sets when this writes, and the next one starts after it.
+        ttnn.copy_host_to_device_tensor(self._host(words), self.new)
+        F.run([self.new, self.slot[0]], rust.store(self.new, self.slot[0], slot, self.pages))
 
     def set_rows(self, rows):
         """the sets of the next masked step's rows (None / mask words), lane-major; rows past them are not masked"""
@@ -183,8 +204,8 @@ class MaskTable:
 
         rows = [None if r is None else as_words(r, self.vocab) for r in rows]
         assert len(rows) <= INDEX_WORDS, len(rows)
-        v = [0 if s is None else self.slot[s].buffer_address() for s in self.cache.assign(rows)]
-        v += [0] * (INDEX_WORDS - len(v))
+        v = [self.none if s is None else s if self.numbered else self.slot[s].buffer_address() for s in self.cache.assign(rows)]
+        v += [self.none] * (INDEX_WORDS - len(v))
         if v != self.now:
             ttnn.copy_host_to_device_tensor(self._host_index(v), self.idx)
             self.now = v
@@ -194,7 +215,7 @@ class MaskTable:
         from models.demos.blackhole.nc95.tt.fused import logit_mask
 
         self.warmed.add(int(tuple(lg.shape)[-2]))
-        return logit_mask.run(lg, self.idx, self.slot[0])
+        return logit_mask.run(lg, self.idx, self.slot[0], numbered=self.numbered)
 
     def warm(self, T: int):
         """run the T-row program once on scratch logits (serving open), with row 0 masked"""

@@ -147,7 +147,7 @@ def main():
                 ttnn.deallocate(c)
     finally:
         R.close_mesh(mesh)
-        res["bad"] = bad
+        res["bad"], res["ok"] = bad, not bad and len(res["results"]) == len(a.specs) * len(a.rows)
         res["load_end"] = os.getloadavg()
         open(a.out, "w").write(json.dumps(res, indent=1) + "\n")
     raise SystemExit(1 if bad else 0)

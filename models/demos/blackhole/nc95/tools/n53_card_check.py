@@ -99,7 +99,7 @@ def main():
                 m.release_traces(force=True)  # an eager run happens with no trace alive
             d.use_trace = not eager
             m.mask_table = None if closed else table
-            seen = len(recs)
+            seen, before, asked = len(recs), dict(table.cache.stats), set()
             gens, drafts, rec = [], [], {"legal": True, "host": True, "bits": True, "binding": 0, "masked": 0, "accepted": 0}
             for l in lanes:
                 with RS.section(m, "prefill"):
@@ -129,6 +129,7 @@ def main():
                         rec["legal"] &= rw[j] is not GR.UNKNOWN and GR.allows(rw[j], t)
                     real = [r for r in rw if r is not None and r is not GR.UNKNOWN]
                     rec["masked"] += bool(real)
+                    asked |= {l} if real else set()
                     if eager:
                         want, clean = host_step(got, k, m.tp, ps[x], params[x], rw, lane=x)
                         rec["host"] &= want == toks_ and clean
@@ -145,6 +146,8 @@ def main():
                     gens[x] += toks_
                 drafts = [[int(t) for t in n] for n in nxt]
             rec.update(gen=gens, recorded=recs[seen:])
+            # sets put into the table (this check's grammar gives nearly every history a set of its own), replies with a set, steps
+            rec["sets"] = {**{q: n - before[q] for q, n in table.cache.stats.items()}, "replies": len(asked), "steps": a.steps}
             m.mask_table = table
             print(name, "eager" if eager else "traced", json.dumps({q: v for q, v in rec.items() if q != "gen"}),
                   round(time.time() - t_all, 1), "s", flush=True)

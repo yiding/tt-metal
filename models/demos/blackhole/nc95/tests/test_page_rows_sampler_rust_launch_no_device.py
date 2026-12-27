@@ -14,6 +14,8 @@ from models.demos.blackhole.nc95.tests.test_gdp_rust_launch_no_device import _la
 PAGE, SAMPLER = SWITCHES = ("NC95_PAGE_ROWS_RUST", "NC95_SAMPLER_RUST")
 OTHERS_OFF = {"NC95_GDP_STEP_RUST": 0}  # _launch has the rest at 0
 NAMES = {PAGE: "page rows", SAMPLER: "sampler"}
+PARTS = "argmax,ctl,sample,unshard"  # the grammar's mask stays in C++
+DEFAULT, NOTES = {PAGE: "1", SAMPLER: PARTS}, {PAGE: "page rows in Rust", SAMPLER: f"sampler in Rust: {PARTS}"}
 TABLE, HALF_ROWS = "    pub fn table(self) -> Table<'a, B, S> {\n", "    pub fn change_half_rows<const T: usize>(&mut self) {}\n"
 NEEDS = {PAGE: (HALF_ROWS, "tables in L1"), SAMPLER: (TABLE, "change_half_rows")}  # a library without what the switch needs, and what the launcher says
 
@@ -34,11 +36,11 @@ def test_on_by_default_and_0_changes_only_the_switch(with_tables, switch):
     default = {s: "" for s in SWITCHES}  # empty counts as not set
     p, summary, env, serve = _launch(TT_METAL_RUST_TOOLCHAIN=with_tables, **default)
     assert p.returncode == 0, p.stderr[-2000:]
-    assert all(env[s] == "1" and f"; {NAMES[s]} in Rust (toolchain {with_tables});" in summary for s in SWITCHES)
+    assert all(env[s] == DEFAULT[s] and f"; {NOTES[s]} (toolchain {with_tables});" in summary for s in SWITCHES)
 
     p, line, back, serve0 = _launch(TT_METAL_RUST_TOOLCHAIN=with_tables, **default | {switch: 0})
     assert p.returncode == 0, p.stderr[-2000:]
-    rust, cpp = f"{NAMES[switch]} in Rust (toolchain {with_tables})", f"{NAMES[switch]} in C++ ({switch}=0)"
+    rust, cpp = f"{NOTES[switch]} (toolchain {with_tables})", f"{NAMES[switch]} in C++ ({switch}=0)"
     assert back[switch] == "0" and serve0 == serve and line == summary.replace(rust, cpp)
     assert {k: v for k, v in env.items() if k != switch} == {k: v for k, v in back.items() if k != switch}
 
@@ -64,10 +66,10 @@ def test_a_toolchain_without_its_operation_is_refused(toolchain, switch):  # noq
 def test_the_launchers_own_toolchain_has_them():
     p, summary, env, _ = _launch(**{s: "" for s in SWITCHES})
     assert p.returncode == 0, p.stderr[-2000:]
-    assert all(env[s] == "1" for s in SWITCHES)
+    assert all(env[s] == DEFAULT[s] for s in SWITCHES)
 
 
-@pytest.mark.parametrize("value", ["1", "0", "argmax", "ctl,sample", "mask", "unshard,mask", "all parts", "2", "argmax,", "nothing", "argmax,nothing"])
+@pytest.mark.parametrize("value", ["1", "0", PARTS, "argmax", "ctl,sample", "mask", "unshard,mask", "all parts", "2", "argmax,", "nothing", "argmax,nothing"])
 def test_the_launcher_and_the_sampler_take_the_same_values(with_tables, monkeypatch, value):
     from models.demos.blackhole.nc95.tt.fused import sampler_rust
 
@@ -80,7 +82,7 @@ def test_the_launcher_and_the_sampler_take_the_same_values(with_tables, monkeypa
         assert p.returncode == 2 and f"{SAMPLER} must be 0, 1 or a list of {','.join(sampler_rust.PARTS)}, got" in p.stderr
         return
     assert p.returncode == 0 and env[SAMPLER] == value, p.stderr[-2000:]
-    note = f"sampler in C++ ({SAMPLER}=0)" if not parts else "sampler in Rust (" if value == "1" else f"sampler in Rust: only {value} ("
+    note = f"sampler in C++ ({SAMPLER}=0)" if not parts else "sampler in Rust: all parts (" if value == "1" else f"sampler in Rust: {value} ("
     assert f"; {note}" in summary
 
 

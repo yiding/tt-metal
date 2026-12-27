@@ -109,9 +109,10 @@
 #   the paged KV pool in safe Rust (tt/fused/page_rows/rust.py), with the same toolchain, f57164a or later: a prompt of 1000
 #   tokens 5 ms faster, one of 8000 37 ms, one of 32000 149 ms. Bit for bit the same results; one program for all sizes.
 #
-# NC95_SAMPLER_RUST* (1: default, all parts; 0: the C++ kernels, the way back; or a list of parts, see PARTS in
-#   tt/fused/sampler_rust.py: argmax, ctl, sample, unshard, mask) runs the sampler's kernels and the mask of a grammar in safe
-#   Rust, with the same toolchain, 71648d8 or later. Bit for bit the same results.
+# NC95_SAMPLER_RUST* (argmax,ctl,sample,unshard: default; 0: the C++ kernels, the way back; 1: all parts; or another list of
+#   the parts argmax, ctl, sample, unshard and mask, see tt/fused/sampler_rust.py) runs the sampler's kernels in safe Rust,
+#   with the same toolchain, 71648d8 or later. Bit for bit the same results. mask, the mask of a grammar, stays in C++: in
+#   Rust it takes up to 28 us (few tokens not permitted) to 77 us (half of them) longer per call at 12 rows.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -203,7 +204,7 @@ for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RU
         exit 2
     fi
 done
-export NC95_SAMPLER_RUST="${NC95_SAMPLER_RUST:-1}"
+export NC95_SAMPLER_RUST="${NC95_SAMPLER_RUST:-argmax,ctl,sample,unshard}"
 case "$NC95_SAMPLER_RUST" in
     0) sampler_note="sampler in C++ (NC95_SAMPLER_RUST=0)" ;;
     1) ;;
@@ -247,8 +248,8 @@ if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain 
 if [[ "$NC95_GDP_PREFILL_RUST" == 1 ]]; then gdp_note+="; GDP of prompts in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note+="; GDP of prompts in C++ (NC95_GDP_PREFILL_RUST=0)"; fi
 if [[ "$NC95_MOE_GROUPED_RUST" != 0 ]]; then moe_note="MoE of prompts in Rust: $NC95_MOE_GROUPED_RUST (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
 if [[ "$NC95_PAGE_ROWS_RUST" == 1 ]]; then page_note="page rows in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else page_note="page rows in C++ (NC95_PAGE_ROWS_RUST=0)"; fi
-if [[ "$NC95_SAMPLER_RUST" == 1 ]]; then sampler_note="sampler in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"
-elif [[ "$NC95_SAMPLER_RUST" != 0 ]]; then sampler_note="sampler in Rust: only $NC95_SAMPLER_RUST (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
+if [[ "$NC95_SAMPLER_RUST" == 1 ]]; then sampler_note="sampler in Rust: all parts (toolchain $TT_METAL_RUST_TOOLCHAIN)"
+elif [[ "$NC95_SAMPLER_RUST" != 0 ]]; then sampler_note="sampler in Rust: $NC95_SAMPLER_RUST (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
 if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
 export NC95_XIDX_RUST_ORDER="${NC95_XIDX_RUST_ORDER:-1}"
 case "$NC95_XIDX_RUST_ORDER" in

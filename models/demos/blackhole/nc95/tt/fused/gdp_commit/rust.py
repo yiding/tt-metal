@@ -19,5 +19,5 @@ def program(states, rows, abuf):
     n, mesh = len(states), states[0]["S"].device()
     tensors = dict(snapshots=[s["snap"] for s in states], states=[s["S"] for s in states], histories=[s["hist"] for s in states],
                    windows=[s["win"] for s in states], accepted=abuf)
-    args = [((c.x, c.y), {"state": i // CORES, "half": i % CORES}) for i, c in enumerate(resid.cores_for(mesh, CORES * n))]
-    return small_rust.program(KERNEL, dict(STATES=n), tensors, dict(told=abuf is not None, row=[int(a) for a in rows]), args, mesh)
+    args = lambda: [((c.x, c.y), {"state": i // CORES, "half": i % CORES}) for i, c in enumerate(resid.cores_for(mesh, CORES * n))]  # noqa: E731
+    return small_rust.program(KERNEL, dict(STATES=n), tensors, dict(told=abuf is not None, row=[int(a) for a in rows]), n, args, mesh)

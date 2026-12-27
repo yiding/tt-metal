@@ -106,17 +106,22 @@ def _cores(count: int) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet(ranges)
 
 
-def _in_rust(batch, coords):
+def _coords(cores: int) -> list:
+    return [ttnn.CoreCoord(j % GRID_X, j // GRID_X) for j in range(cores)]
+
+
+def _in_rust(batch, cores: int):
     """The launch's program in Rust, or None if it stays with C++"""
     if "prefix" not in small_rust.wanted():
         small_rust.select("prefix")
         return None
     from models.demos.blackhole.nc95.tt.fused.kv_rows import rust
 
-    return rust.program(batch, coords, GROUP) if small_rust.select("prefix", rust.unsupported(batch)) else None
+    return rust.program(batch, cores, _coords, GROUP) if small_rust.select("prefix", rust.unsupported(batch)) else None
 
 
-def _in_cpp(batch, core_set, coords, rb: int):
+def _in_cpp(batch, cores: int, rb: int):
+    core_set, coords = _cores(cores), _coords(cores)
     flat = []
     for j in batch:
         flat += [j.src.kv.buffer_address(), j.src.ik.buffer_address(), int(j.src_row),
@@ -137,11 +142,9 @@ def run(jobs: Sequence[Job], *, cores: int = CORES) -> None:
     if not jobs:
         return
     rb = check_jobs(jobs)
-    core_set = _cores(cores)
-    coords = [ttnn.CoreCoord(j % GRID_X, j // GRID_X) for j in range(cores)]
     for first in range(0, len(jobs), MAX_JOBS):
         batch = jobs[first : first + MAX_JOBS]
-        desc = _in_rust(batch, coords) or _in_cpp(batch, core_set, coords, rb)
+        desc = _in_rust(batch, cores) or _in_cpp(batch, cores, rb)
         io = [batch[0].src.kv, batch[-1].dst.kv]
         topo = [(t, t.tensor_topology()) for t in io]
         fp.run_program(io, desc, meta=None)

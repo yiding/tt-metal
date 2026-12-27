@@ -24,16 +24,16 @@ def _calls(tensors, rows):
 
 
 def _args(hq: int):
-    return [((h, 0), {"head": h}) for h in range(hq)]
+    return lambda: [((h, 0), {"head": h}) for h in range(hq)]
 
 
 def q_rows(q, outs, rows, hq: int):
     """The ProgramDescriptor. outs: one query of sparse_sdpa for each call, rows: how many each has, one after the other in q."""
     outs, rows = _calls(outs, rows)
-    return small_rust.program(Q_ROWS, {}, dict(q=q, outs=outs), dict(heads=hq, rows=rows), _args(hq), q.device())
+    return small_rust.program(Q_ROWS, {}, dict(q=q, outs=outs), dict(heads=hq, rows=rows), hq, _args(hq), q.device())
 
 
 def o_rows(os_, out, rows, hq: int):
     """The ProgramDescriptor. os_: the output of each call, rows: how many each has, one after the other in out."""
     os_, rows = _calls(os_, rows)
-    return small_rust.program(O_ROWS, {}, dict(os=os_, out=out), dict(rows=rows), _args(hq), out.device())
+    return small_rust.program(O_ROWS, {}, dict(os=os_, out=out), dict(rows=rows), hq, _args(hq), out.device())

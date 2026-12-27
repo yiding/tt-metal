@@ -29,13 +29,15 @@ def unsupported(jobs) -> str | None:
     return f"{n} caches" if n > PAIRS else None
 
 
-def program(jobs, coords, group: int):
+def program(jobs, cores: int, coords, group: int):
+    """coords(cores): where the cores are"""
     pairs = pairs_of(jobs)
     number = {(p.kv.buffer_address(), p.ik.buffer_address()): i for i, p in enumerate(pairs)}
     at = lambda p: number[p.kv.buffer_address(), p.ik.buffer_address()]  # noqa: E731
     words = [[at(j.src) | at(j.dst) << 16, int(j.src_row) // group, int(j.dst_row) // group, int(j.rows) // group] for j in jobs]
     rest = [None] * (PAIRS - len(pairs))
     tensors = dict(packed=[p.kv for p in pairs] + rest, keys=[p.ik for p in pairs] + rest)
-    shared = dict(cores=len(coords), count=len(jobs), jobs=words + [[0] * 4] * (JOBS - len(jobs)))
+    shared = dict(cores=cores, count=len(jobs), jobs=words + [[0] * 4] * (JOBS - len(jobs)))
     constants = dict(WIDTH=int(tuple(pairs[0].kv.shape)[-1]), PAIRS=PAIRS)
-    return small_rust.program(KERNEL, constants, tensors, shared, [((c.x, c.y), {"core": i}) for i, c in enumerate(coords)], pairs[0].kv.device())
+    args = lambda: [((c.x, c.y), {"core": i}) for i, c in enumerate(coords(cores))]  # noqa: E731
+    return small_rust.program(KERNEL, constants, tensors, shared, cores, args, pairs[0].kv.device())

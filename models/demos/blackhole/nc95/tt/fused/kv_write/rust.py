@@ -77,9 +77,10 @@ def program(form):
     tensors, shared = form
     mesh, table = tensors["inputs"][0].device(), tensors["table"]
     tiles = sum(int(tuple(x.shape)[-1]) // 32 for x in tensors["inputs"] if x is not None) * shared["lanes"]
-    args = [((c.x, c.y), {"core": i}) for i, c in enumerate(resid.cores_for(mesh, -(-tiles // 2)))]
+    cores = -(-tiles // 2)
+    args = lambda: [((c.x, c.y), {"core": i}) for i, c in enumerate(resid.cores_for(mesh, cores))]  # noqa: E731
     constants = dict(TABLE=16 if table is None else int(tuple(table.shape)[-1]))
-    made = small_rust.program(KERNEL, constants, tensors, shared, args, mesh)
+    made = small_rust.program(KERNEL, constants, tensors, shared, cores, args, mesh)
     # As in C++ the last one is the last cache of the last lane: generic_op gives it the topology of the first one
     order = [*tensors["inputs"], *tensors["position"], table, *tensors["caches"], *tensors["packed"]]
     return [t for i, t in enumerate(order) if t is not None and all(t is not x for x in order[:i])], made
@@ -97,8 +98,8 @@ def _run(source, name: str, cores: int, tensors: dict, shared: dict, pv, target)
 
     constants, table, places = _through(pv)
     mesh = target.device()
-    args = [((w.core.x, w.core.y), {name: w.index}) for w in F.grid_cores(mesh, cores)]
-    made = small_rust.program(source, constants, {**tensors, "table": table}, {**shared, **places}, args, mesh)
+    args = lambda: [((w.core.x, w.core.y), {name: w.index}) for w in F.grid_cores(mesh, cores)]  # noqa: E731
+    made = small_rust.program(source, constants, {**tensors, "table": table}, {**shared, **places}, cores, args, mesh)
     return F.run([t for t in (*tensors.values(), table) if t is not None and t is not target] + [target], made)
 
 

@@ -57,13 +57,14 @@ def helper():
     return ttnn_rust
 
 
-def program(source, constants: dict, tensors: dict, shared: dict, args: list, mesh):
-    """The ProgramDescriptor of one kernel on several cores. args: [((x, y), the core's arguments)]. The tensors' addresses and numbers of
-    pages and `shared` change from call to call; one program is kept for all else."""
+def program(source, constants: dict, tensors: dict, shared: dict | None, cores, args, mesh):
+    """The ProgramDescriptor of one kernel on several cores. args(): [((x, y), the core's arguments)], called only when the program is built;
+    cores: all numbers that they follow from, besides the constants. One program is kept for each. The tensors' addresses and numbers of
+    pages and `shared` (None if the kernel has none) change from call to call."""
     from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
 
     rust = helper()
     k = rust.kernel(source, **constants)
     compiled, common = rust.safe_program.tensor_args(k.KERNEL, tensors, shared)  # the library's checks, in each call
-    build = lambda: k.program(tensors, args, shared=shared)  # noqa: E731
-    return planned(build, (source, *k.constants.values(), repr(args), *compiled), [common], mesh)
+    build = lambda: k.program(tensors, args(), shared=shared)  # noqa: E731
+    return planned(build, (source, *k.constants.values(), cores, *compiled), [common], mesh)

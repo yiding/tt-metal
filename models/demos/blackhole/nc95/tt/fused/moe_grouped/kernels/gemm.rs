@@ -127,7 +127,8 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                         c.dst.section(|[y]| {
                             let y = c.unpack.copy().tile(y, &product, 0);
                             c.sfpu.columns(Set::from_bits(!0), [y], |l| {
-                                macro_rules! rows { ($($row:literal)*) => { $(let x = l.load::<vFloat, 0, $row>(); l.store::<0, $row>(relu_square(x));)* } }
+                                let k = constants();
+                                macro_rules! rows { ($($row:literal)*) => { $(let x = l.load::<vFloat, 0, $row>(); l.store::<0, $row>(relu_square(x, k));)* } }
                                 rows!(0 4 8 12 16 20 24 28);
                             }).into()
                         }, |[y]| for _ in 0..if tile + 1 == tiles { 1 + JOB - tiles } else { 1 } { c.pack.tile(y, b.h.tx.reserve(&c.on)).push() });

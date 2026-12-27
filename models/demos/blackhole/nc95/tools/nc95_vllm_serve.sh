@@ -92,8 +92,8 @@
 # NC95_GDP_PREFILL_RUST* (1: default; 0: the C++ kernels, the way back) runs our two programs around ttnn's gated delta rule
 #   in a prompt's GDP layers in safe Rust (tt/fused/gdp_prefill/rust.py), with the same toolchain: a prompt of 8000 tokens
 #   36 ms faster, one of 1000 5 ms, nothing in a decode step. As accurate against float64 and the reference, not
-#   bit-identical, so replies aren't token for token those of the C++ kernels. 50 more programs: 2 MB of DRAM per card, and
-#   about 2 minutes at the first start after a tt-metal build or a change of the kernels.
+#   bit-identical, so replies aren't token for token those of the C++ kernels. 8 more programs with library 57d67a1 (50 with
+#   an earlier one, which are 2 MB of DRAM per card and 2 minutes at the first start after a tt-metal build).
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -186,7 +186,7 @@ for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RU
 done
 if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
     "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ]]; then
-    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-d7dbc3e}"
+    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-57d67a1}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
             "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \

@@ -20,7 +20,7 @@ import os
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused import resid, small_rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/gdp_commit/kernels"
@@ -38,7 +38,6 @@ def _tiles(t, elem):
 
 def run(states, a, abuf=None):
     mesh = states[0]["S"].device()
-    work = []
     aa = list(a) if isinstance(a, (list, tuple)) else [a] * len(states)
     assert len(aa) == len(states)
     for st, a in zip(states, aa):
@@ -51,14 +50,25 @@ def run(states, a, abuf=None):
             assert t.memory_config().buffer_type == ttnn.BufferType.DRAM and not t.is_sharded(), t.memory_config()
         nS = _tiles(S, 4)
         assert _tiles(snap, 4) == R * nS
-        work.append((0, snap.buffer_address(), S.buffer_address(), 0, nS, nS, a))
-        Ct = int(tuple(win.padded_shape)[-1]) // 32
         assert int(tuple(win.padded_shape)[-2]) == 32 and int(tuple(hist.padded_shape)[-2]) == 32
-        per, extra = divmod(Ct, WIN_SPLIT)
+    io = [] if abuf is None else [abuf]
+    for st in states:
+        io += [st["snap"], st["hist"]]
+    for st in states:
+        io += [st["S"], st["win"]]
+    if small_rust.select("commit", f"{len(states)} states" if len(states) > 36 else None):
+        from models.demos.blackhole.nc95.tt.fused.gdp_commit import rust
+
+        return fp.run_program(io, rust.program(states, aa, abuf))
+    work = []
+    for st, a in zip(states, aa):
+        S, win, nS = st["S"], st["win"], _tiles(st["S"], 4)
+        work.append((0, st["snap"].buffer_address(), S.buffer_address(), 0, nS, nS, a))
+        per, extra = divmod(int(tuple(win.padded_shape)[-1]) // 32, WIN_SPLIT)
         f = 0
         for i in range(WIN_SPLIT):
             n = per + (1 if i < extra else 0)
-            work.append((1, hist.buffer_address(), win.buffer_address(), f, n, nS, a))
+            work.append((1, st["hist"].buffer_address(), win.buffer_address(), f, n, nS, a))
             f += n
     grid = mesh.compute_with_storage_grid_size()
     assert len(work) <= grid.x * grid.y, (len(work), grid)
@@ -68,9 +78,4 @@ def run(states, a, abuf=None):
     rt = [(c, [kind, src, dst, first, count, a, nS, ab, R]) for c, (kind, src, dst, first, count, nS, a) in zip(cs, work)]
     k = fp.reader_kernel(COPY, crs, [], rt)
     cbs = [fp.cb_descriptor(0, ttnn.float32, 4096, 4, crs)]
-    io = [] if abuf is None else [abuf]
-    for st in states:
-        io += [st["snap"], st["hist"]]
-    for st in states:
-        io += [st["S"], st["win"]]
     return fp.run_program(io, fp.program_descriptor([k], cbs))

@@ -23,6 +23,7 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
+from models.demos.blackhole.nc95.tt.fused import small_rust
 
 NAME = "sparse_attend"
 HD = 256
@@ -59,6 +60,11 @@ def q_rows(q, hq: int):
     assert q.dtype == ttnn.bfloat16 and q.layout == ttnn.TILE_LAYOUT and sh[:3] == (1, 1, 32) and sh[3] == hq * HD, sh
     assert 1 <= R <= 16 and HEADS % hq == 0
     out = F.allocate((1, HEADS, R, 2 * HD), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    if small_rust.select("attend"):
+        from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
+
+        F.run([q, out], rust.q_rows(q, [out], [R], hq))
+        return out
     cores = _cores(hq)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
     named = {"rows": R, "heads": HEADS, "hq": hq, "nt": hq * 8, "cb": 0}
@@ -76,6 +82,11 @@ def o_rows(o, hq: int):
     assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.ROW_MAJOR_LAYOUT and sh[1] >= hq and sh[3] == HD, sh
     assert 1 <= R <= 16
     out = F.allocate((1, 1, R, hq * HD), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    if small_rust.select("attend"):
+        from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
+
+        F.run([o, out], rust.o_rows([o], out, [R], hq))
+        return out
     cores = _cores(hq)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
     wr = F.writer(F.kernel_source(NAME, "o_rows.cpp"), crs, F.accessor_args(o) + F.accessor_args(out),
@@ -150,6 +161,11 @@ def q_rows_lanes(q, hq: int, calls):
     assert HEADS % hq == 0
     _check_calls(calls, T)
     outs = [F.allocate((1, HEADS, rows, 2 * HD), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh) for _, rows in calls]
+    if small_rust.select("attend"):
+        from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
+
+        F.run([q] + outs, rust.q_rows(q, outs, [rows for _, rows in calls], hq))
+        return outs
     cores = _cores(hq)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
     mr = max(rows for _, rows in calls)
@@ -173,6 +189,11 @@ def o_rows_lanes(os_, hq: int, calls):
         assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.ROW_MAJOR_LAYOUT and sh[1] >= hq and sh[2] == rows and sh[3] == HD, sh
         assert o.memory_config().buffer_type == ttnn.BufferType.DRAM and not o.is_sharded(), o.memory_config()
     out = F.allocate((1, 1, T, hq * HD), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    if small_rust.select("attend"):
+        from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
+
+        F.run(list(os_) + [out], rust.o_rows(os_, out, [rows for _, rows in calls], hq))
+        return out
     cores = _cores(hq)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
     per_call = _call_args(os_, calls)

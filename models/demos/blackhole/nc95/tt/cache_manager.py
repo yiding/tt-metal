@@ -387,6 +387,7 @@ class CacheManager:
 
         if not self.layers:
             return
+        self.stager.copier.know([pos[k].banked for pos in self.stager.positions for k in KINDS], [self.slots[o][k] for o in self.layers for k in KINDS])
         o = self.layers[0]
         per_card = [[(self.slots[o][k], 0, self.stager.positions[0][k].banked, 0) for k in KINDS] for _ in range(self.tp)]
         self.stager.copier.copy(per_card)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
+from models.demos.blackhole.nc95.tt.fused import small_rust
 
 NAME = "row_pick"
 MAX_CORES = 32
@@ -23,6 +24,12 @@ def run(x, r: int):
     out = F.allocate([1, 1, 1, W], x.dtype, ttnn.TILE_LAYOUT, mesh)
     wt = W // 32
     work = F.grid_cores(mesh, min(MAX_CORES, wt))
+    if small_rust.select("pick"):
+        from models.demos.blackhole.nc95.tt.fused.row_pick import rust
+
+        F.run([x, out], rust.program(x, out, r, work))
+        out.update_tensor_topology(x.tensor_topology())
+        return out
     crs = F.core_ranges(work, mesh)
     rd = F.reader(F.kernel_source(NAME, "pick.cpp"), crs, F.accessor_args(x) + F.accessor_args(out),
                   [(w.core, [x.buffer_address(), out.buffer_address(), r, wt, w.index, len(work)]) for w in work],

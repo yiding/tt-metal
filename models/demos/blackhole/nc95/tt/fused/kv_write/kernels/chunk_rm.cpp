@@ -8,7 +8,7 @@
 // data-movement RISCs run this kernel on different units.
 // Compile-time args: TensorAccessorArgs v, k, kvp. Named: cb_g.
 // Runtime args: v, k, kvp addresses, first unit, unit stride, unit count, pos, T, lo (N34: chunk rows < lo are a
-// continuation's front rows, history already in the cache: not written).
+// continuation's front rows, history already in the cache: not written). Rows T .. Tp - 1 are not written either.
 
 #include <cstdint>
 
@@ -56,6 +56,9 @@ void kernel_main() {
     for (uint32_t u = first; u < total; u += stride) {
         if (32 * u + 32 <= lo) {
             continue;
+        }
+        if (32 * u >= T) {
+            break;  // only padding from here on; T - r0 below would wrap
         }
         for (uint32_t ct = 0; ct < 8; ++ct) {
             noc_async_read(V.get_noc_addr(u * 8 + ct), tiles + ct * tile_bytes, tile_bytes);

@@ -66,8 +66,8 @@
 #   float64, not bit-identical. tt-metal compiles it with its Rust toolchain, TT_METAL_RUST_TOOLCHAIN* (default: the
 #   fixed copy below, one folder per commit of the library that nobody changes afterwards), whose python/ goes last on
 #   PYTHONPATH. A toolchain that isn't there stops the launch here (exit 2), not the open. With 0 here, in
-#   NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST, the three of the norms, NC95_GDP_PREFILL_RUST and
-#   NC95_MOE_GROUPED_RUST neither variable is touched.
+#   NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST, the three of the norms, NC95_GDP_PREFILL_RUST,
+#   NC95_PAGE_ROWS_RUST, NC95_SAMPLER_RUST and NC95_MOE_GROUPED_RUST neither variable is touched.
 #
 # NC95_ROUTE_RUST* (1: default; 0: the C++ kernels, the way back) runs the router tail's kernels (the ten best experts
 #   of each row and their weights) in safe Rust, with the same toolchain (tt/fused/moe_route/rust.py): 0.4 ms per decode
@@ -104,6 +104,14 @@
 #   between them (gemm) stays in C++: in Rust it needs a toolchain with matmul_column, which the default one doesn't have.
 #   Bit for bit the same results: a prompt of 1000 tokens 10 ms faster, one of 8000 19 ms, one of 32000 81 ms, nothing in a
 #   decode step. With 57d67a1 or later one program serves all sizes; an older toolchain builds one for each.
+#
+# NC95_PAGE_ROWS_RUST* (1: default; 0: the C++ kernel, the way back) turns the rows that a prompt's DSA selected into rows of
+#   the paged KV pool in safe Rust (tt/fused/page_rows/rust.py), with the same toolchain, f57164a or later: a prompt of 1000
+#   tokens 5 ms faster, one of 8000 37 ms, one of 32000 149 ms. Bit for bit the same results; one program for all sizes.
+#
+# NC95_SAMPLER_RUST* (1: default, all parts; 0: the C++ kernels, the way back; or a list of parts, see PARTS in
+#   tt/fused/sampler_rust.py: argmax, ctl, sample) runs the sampler's kernels in safe Rust, with the same toolchain, f57164a
+#   or later. Bit for bit the same results.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -183,18 +191,24 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
 fi
 
 # The kernels in Rust and their toolchain (see NC95_GDP_STEP_RUST, NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST,
-# the three of the norms, NC95_LN_RUST, NC95_RESID_RUST and NC95_RESID_ROWS_RUST, NC95_GDP_PREFILL_RUST and
-# NC95_MOE_GROUPED_RUST above)
+# the three of the norms, NC95_LN_RUST, NC95_RESID_RUST and NC95_RESID_ROWS_RUST, NC95_GDP_PREFILL_RUST, NC95_PAGE_ROWS_RUST,
+# NC95_SAMPLER_RUST and NC95_MOE_GROUPED_RUST above)
 export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}" NC95_ROUTE_RUST="${NC95_ROUTE_RUST:-1}"
 export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}" NC95_XIDX_RUST="${NC95_XIDX_RUST:-1}"
 export NC95_LN_RUST="${NC95_LN_RUST:-1}" NC95_RESID_RUST="${NC95_RESID_RUST:-1}" NC95_RESID_ROWS_RUST="${NC95_RESID_ROWS_RUST:-1}"
-export NC95_GDP_PREFILL_RUST="${NC95_GDP_PREFILL_RUST:-1}"
-for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RUST NC95_LN_RUST NC95_RESID_RUST NC95_RESID_ROWS_RUST NC95_GDP_PREFILL_RUST; do
+export NC95_GDP_PREFILL_RUST="${NC95_GDP_PREFILL_RUST:-1}" NC95_PAGE_ROWS_RUST="${NC95_PAGE_ROWS_RUST:-1}"
+for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RUST NC95_LN_RUST NC95_RESID_RUST NC95_RESID_ROWS_RUST NC95_GDP_PREFILL_RUST NC95_PAGE_ROWS_RUST; do
     if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
         echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
         exit 2
     fi
 done
+export NC95_SAMPLER_RUST="${NC95_SAMPLER_RUST:-1}"
+case "$NC95_SAMPLER_RUST" in
+    0) sampler_note="sampler in C++ (NC95_SAMPLER_RUST=0)" ;;
+    1) ;;
+    *) [[ "$NC95_SAMPLER_RUST" =~ ^(argmax|ctl|sample)(,(argmax|ctl|sample))*$ ]] || { echo "nc95_vllm_serve.sh: NC95_SAMPLER_RUST must be 0, 1 or a list of argmax,ctl,sample, got '$NC95_SAMPLER_RUST'" >&2; exit 2; } ;;
+esac
 export NC95_MOE_GROUPED_RUST="${NC95_MOE_GROUPED_RUST:-dispatch,combine}"
 case "$NC95_MOE_GROUPED_RUST" in
     0) moe_note="MoE of prompts in C++ (NC95_MOE_GROUPED_RUST=0)" ;;
@@ -203,16 +217,20 @@ case "$NC95_MOE_GROUPED_RUST" in
 esac
 if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
     "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ||
-    "$NC95_MOE_GROUPED_RUST" != 0 ]]; then
-    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-57d67a1}"
+    "$NC95_PAGE_ROWS_RUST" == 1 || "$NC95_SAMPLER_RUST" != 0 || "$NC95_MOE_GROUPED_RUST" != 0 ]]; then
+    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-f57164a}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
             "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \
-            "NC95_LN_RUST=0, NC95_RESID_RUST=0, NC95_RESID_ROWS_RUST=0, NC95_GDP_PREFILL_RUST=0 and NC95_MOE_GROUPED_RUST=0 for the C++ kernels" >&2
+            "NC95_LN_RUST=0, NC95_RESID_RUST=0, NC95_RESID_ROWS_RUST=0, NC95_GDP_PREFILL_RUST=0, NC95_PAGE_ROWS_RUST=0, NC95_SAMPLER_RUST=0 and NC95_MOE_GROUPED_RUST=0 for the C++ kernels" >&2
         exit 2
     fi
     if [[ "$NC95_MOE_GROUPED_RUST" == 1 || "$NC95_MOE_GROUPED_RUST" == *gemm* ]] && ! grep -qs "pub fn matmul_column<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/compute.rs"; then
         echo "nc95_vllm_serve.sh: NC95_MOE_GROUPED_RUST=$NC95_MOE_GROUPED_RUST needs a Rust toolchain with matmul_column, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (dispatch,combine: the product in C++)" >&2
+        exit 2
+    fi
+    if [[ "$NC95_PAGE_ROWS_RUST" == 1 || "$NC95_SAMPLER_RUST" != 0 ]] && ! grep -rqs "pub fn table(" "$TT_METAL_RUST_TOOLCHAIN/rust/safe"; then
+        echo "nc95_vllm_serve.sh: NC95_PAGE_ROWS_RUST=$NC95_PAGE_ROWS_RUST and NC95_SAMPLER_RUST=$NC95_SAMPLER_RUST need a Rust toolchain with tables in L1, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_PAGE_ROWS_RUST=0 and NC95_SAMPLER_RUST=0: the C++ kernels)" >&2
         exit 2
     fi
     if [[ "$NC95_RESID_RUST" == 1 ]] && ! grep -qs "pub fn segments<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/data_movement.rs"; then
@@ -224,6 +242,9 @@ fi
 if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)"; fi
 if [[ "$NC95_GDP_PREFILL_RUST" == 1 ]]; then gdp_note+="; GDP of prompts in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note+="; GDP of prompts in C++ (NC95_GDP_PREFILL_RUST=0)"; fi
 if [[ "$NC95_MOE_GROUPED_RUST" != 0 ]]; then moe_note="MoE of prompts in Rust: $NC95_MOE_GROUPED_RUST (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
+if [[ "$NC95_PAGE_ROWS_RUST" == 1 ]]; then page_note="page rows in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else page_note="page rows in C++ (NC95_PAGE_ROWS_RUST=0)"; fi
+if [[ "$NC95_SAMPLER_RUST" == 1 ]]; then sampler_note="sampler in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"
+elif [[ "$NC95_SAMPLER_RUST" != 0 ]]; then sampler_note="sampler in Rust: only $NC95_SAMPLER_RUST (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
 if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
 export NC95_XIDX_RUST_ORDER="${NC95_XIDX_RUST_ORDER:-1}"
 case "$NC95_XIDX_RUST_ORDER" in
@@ -492,7 +513,7 @@ else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
 if [[ "$NC95_DSA_SELECT_RUST" == 0 ]]; then select_note="DSA selection by the ops (NC95_DSA_SELECT_RUST=0)"
 elif [[ "$NC95_KV_PAGED" == 0 ]]; then select_note="DSA selection by the ops (NC95_KV_PAGED=0: the Rust kernel needs the paged pool)"
 else select_note="DSA selection in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $xidx_note$norms_note; $moe_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $xidx_note$norms_note; $moe_note; $page_note; $sampler_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

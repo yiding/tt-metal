@@ -105,7 +105,7 @@ def main():
                 r = {"rows": rows, "layer": layer, "tile rows": tiles, "jobs": jobs, "limit": rust.chosen(tiles, geo.columns),
                      "bad": {arm: z for arm in ("rust", *limits) if (z := differences(got["cpp"], got[arm], tokens, tiles * 32))}, "numbers": int((tokens != NONE).sum()) * 768}
                 if a.time:
-                    r = compared(r | measure(b, {n: arms[n.rstrip("2")] for n in ("cpp", "rust", *limits, "rust2", "cpp2")}, a.calls, a.reps))
+                    r = compared(r | measure(b, {**arms, "rust2": arms["rust"], "cpp2": arms["cpp"]}, a.calls, a.reps))
                 res["runs"].append(r)
                 print("GEMM", json.dumps(r), flush=True)
                 rec.free()

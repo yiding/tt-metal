@@ -7,7 +7,7 @@
 //! PICK: the draft that was drawn, and with what probability, which the next accept needs.
 //! FINAL: the token after the accepted drafts, from what is left of the row's weights, or from the row after the last draft.
 //!
-//! One program for all three, which reads all that one of them needs at once, and writes all that changed at once.
+//! One program for all three. Each reads all that it needs at once, and writes all that changed at once. A buffer that a step has no use for isn't touched: each one costs about as much as a lane's arithmetic.
 #![forbid(unsafe_code)]
 use crate::safe::*;
 #[path = "../../kernels/samp.rs"]
@@ -88,24 +88,24 @@ fn draw(cards: &Cards, row: u32, key: Key, tag: u32) -> (u32, u32) {
 
 fn ctl(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| {
-        let mut made = b.made.tx.reserve(dm).by_rows();
+        let mut made = (a.step == ACCEPT).then(|| b.made.tx.reserve(dm).by_rows());
         let (mut positions, ((drawn, more), (params, laws), (drafts, accepted, record), starts, ids)) = dm.scope(|s| {
             let reads = s.start_reads(|r| (
                 (r.tiles(b.drawn.tx.reserve(r), |x, card| r.part(x, &t.drawn, card)), (a.step != ACCEPT).then(|| r.tiles(b.more.tx.reserve(r), |x, card| r.part(x, &t.more.get(0), card)))),
-                (r.page(b.params.tx.reserve(r), &t.params, 0), r.page(b.laws.tx.reserve(r), &t.laws, 0)),
-                (r.page(b.drafts.tx.reserve(r), &t.drafts, 0), r.page(b.accepted.tx.reserve(r), &t.accepted, 0), r.page(b.record.tx.reserve(r), &t.record, 0)),
+                (r.page(b.params.tx.reserve(r), &t.params, 0), (a.step != FINAL).then(|| r.page(b.laws.tx.reserve(r), &t.laws, 0))),
+                ((a.step != FINAL).then(|| r.page(b.drafts.tx.reserve(r), &t.drafts, 0)), (a.step != PICK).then(|| r.page(b.accepted.tx.reserve(r), &t.accepted, 0)), r.page(b.record.tx.reserve(r), &t.record, 0)),
                 r.tiles(b.starts.tx.reserve(r), |x, lane| if a.step == PICK { r.tile(x, &t.chain.get(lane), 0) } else { r.tile(x, &t.position.get(lane), 0) }),
-                (EMBEDS == 1).then(|| (r.page(b.draft_ids.tx.reserve(r), &t.draft_ids.get(0), 0), r.page(b.chain_ids.tx.reserve(r), &t.chain_ids.get(0), 0),
-                    r.page(b.verify_ids.tx.reserve(r), &t.verify_ids.get(0), 0))),
+                ((EMBEDS == 1 && a.step != PICK).then(|| r.page(b.draft_ids.tx.reserve(r), &t.draft_ids.get(0), 0)), (EMBEDS == 1 && a.step == PICK).then(|| r.page(b.chain_ids.tx.reserve(r), &t.chain_ids.get(0), 0)),
+                    (EMBEDS == 1 && a.step != ACCEPT).then(|| r.page(b.verify_ids.tx.reserve(r), &t.verify_ids.get(0), 0))),
             ));
-            if a.step == ACCEPT {
+            if let Some(made) = &mut made {
                 for row in 0..ALL { made.fill_row(0, row, Element::new(0.0)) }
                 for lane in 0..LANES { made.fill_row(1 + lane, 0, Element::new(0.0)) }
             }
-            (b.positions.tx.reserve(s).table(0), reads.wait())
+            ((a.step == ACCEPT).then(|| b.positions.tx.reserve(s).table(0)), reads.wait())
         });
-        let (mut laws, mut drafts, mut accepted, mut record) = (laws.table(), drafts.table(), accepted.table(), record.table());
-        let mut ids = ids.map(|(x, y, z)| (x.table(), y.table(), z.table()));
+        let (mut laws, mut drafts, mut accepted, mut record) = (laws.map(|x| x.table()), drafts.map(|x| x.table()), accepted.map(|x| x.table()), record.table());
+        let (mut draft_ids, mut chain_ids, mut verify_ids) = (ids.0.map(|x| x.table()), ids.1.map(|x| x.table()), ids.2.map(|x| x.table()));
         drawn.push();
         params.push();
         starts.push();
@@ -125,6 +125,7 @@ fn ctl(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let key = |after| Key { seed, position: start + after + 1 };
             match a.step {
                 ACCEPT => {
+                    let (Some(laws), Some(drafts), Some(accepted), Some(made), Some(positions)) = (&laws, &drafts, &mut accepted, &mut made, &mut positions) else { return };
                     let keeps = |i: &u32| {
                         let (weight, all, q) = (sum(&cards, first + i, OF_DRAFT) as u32, sum(&cards, first + i, SUM), law(*i));
                         let q = (laws[q] != 0).then(|| (laws[q + 3], laws[q + 1] as u64 | (laws[q + 2] as u64) << 32)).filter(|q| q.1 != 0);
@@ -135,7 +136,7 @@ fn ctl(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                         // The token after them comes with FINAL.
                         let token = if row < n { drafts[own + row] } else { 0 };
                         record[first + row] = token;
-                        if let Some((x, _, _)) = &mut ids { x[first + row] = token }
+                        if let Some(x) = &mut draft_ids { x[first + row] = token }
                     }
                     (accepted[lane], record[ACCEPTED + lane]) = (n, n);
                     made.set(0, first + n, 0, Element::new(1.0));
@@ -143,16 +144,18 @@ fn ctl(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     positions[PAGE * lane] = (start + n + 1) as i32;
                 }
                 PICK => {
+                    let (Some(laws), Some(drafts)) = (&mut laws, &mut drafts) else { return };
                     let (n, all, (token, weight)) = (drafts[PICKED].wrapping_sub(1), sum(&cards, lane, SUM), draw(&cards, lane, key(0), tag(For::Draft, 0, 0, 0)));
                     let largest = others.as_ref().map_or([0; CARDS as usize], |x| core::array::from_fn(|i| x[i].get(lane, 0).value().to_bits()));
                     if n < DRAFTS {
                         (drafts[own + n], record[PICKS + own + n]) = (token, token);
                         for (i, x) in (law(n)..).zip([1, all as u32, (all >> 32) as u32, weight, largest[samp::largest(largest) as usize]]) { laws[i] = x }
-                        if let Some((_, _, x)) = &mut ids { x[first + 1 + n] = token }
+                        if let Some(x) = &mut verify_ids { x[first + 1 + n] = token }
                     }
-                    if let Some((_, x, _)) = &mut ids { x[lane] = token }
+                    if let Some(x) = &mut chain_ids { x[lane] = token }
                 }
                 _ => {
+                    let Some(accepted) = &accepted else { return };
                     let n = accepted[lane];
                     let rest = others.as_ref().filter(|x| n < DRAFTS && sum(x, lane, SUM) != 0);
                     let (token, _) = match rest {
@@ -161,43 +164,36 @@ fn ctl(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                         None => draw(&cards, first + n.min(DRAFTS), key(n.min(DRAFTS)), tag(For::Target, n.min(DRAFTS), 0, 0)),
                     };
                     record[first + n] = token;
-                    if let Some((x, _, y)) = &mut ids { (x[first + n], y[first]) = (token, token) }
+                    if let (Some(x), Some(y)) = (&mut draft_ids, &mut verify_ids) { (x[first + n], y[first]) = (token, token) }
                 }
             }
         }
-        made.done().push();
-        positions.done().push();
-        laws.done().push();
-        drafts.done().push();
-        accepted.done().push();
         record.done().push();
-        let (made, positions, laws) = (b.made.rx.wait(dm), b.positions.rx.wait(dm), b.laws.rx.wait(dm));
-        let (drafts, accepted, record) = (b.drafts.rx.wait(dm), b.accepted.rx.wait(dm), b.record.rx.wait(dm));
-        let ids = ids.map(|(x, y, z)| {
-            x.done().push();
-            y.done().push();
-            z.done().push();
-            (b.draft_ids.rx.wait(dm), b.chain_ids.rx.wait(dm), b.verify_ids.rx.wait(dm))
-        });
+        let record = b.record.rx.wait(dm);
+        let made = made.map(|x| { x.done().push(); b.made.rx.wait(dm) });
+        let positions = positions.map(|x| { x.done().push(); b.positions.rx.wait(dm) });
+        let accepted = accepted.filter(|_| a.step == ACCEPT).map(|x| { x.done().push(); b.accepted.rx.wait(dm) });
+        let laws = laws.filter(|_| a.step == PICK).map(|x| { x.done().push(); b.laws.rx.wait(dm) });
+        let drafts = drafts.filter(|_| a.step == PICK).map(|x| { x.done().push(); b.drafts.rx.wait(dm) });
+        let draft_ids = draft_ids.map(|x| { x.done().push(); b.draft_ids.rx.wait(dm) });
+        let chain_ids = chain_ids.map(|x| { x.done().push(); b.chain_ids.rx.wait(dm) });
+        let verify_ids = verify_ids.map(|x| { x.done().push(); b.verify_ids.rx.wait(dm) });
         dm.writes(|w| {
-            if a.step == ACCEPT {
+            if let (Some(made), Some(positions)) = (&made, &positions) {
                 for lane in sampled.iter() {
                     // The lanes have rows of their own, so one tile is enough for all. In a lane's tensor those of the others are always 0.
-                    w.same_rows(&made, 0, lane * ROWS..(lane + 1) * ROWS, &t.chosen.get(lane), 0);
-                    w.same_rows(&made, 1 + lane, 0..1, &t.chain_tile.get(lane), 0);
-                    w.numbers_to_end(&positions, PAGE * lane, &t.chain.get(lane), 0, 0);
+                    w.same_rows(made, 0, lane * ROWS..(lane + 1) * ROWS, &t.chosen.get(lane), 0);
+                    w.same_rows(made, 1 + lane, 0..1, &t.chain_tile.get(lane), 0);
+                    w.numbers_to_end(positions, PAGE * lane, &t.chain.get(lane), 0, 0);
                 }
-                w.page(&accepted, &t.accepted, 0);
             }
-            if a.step == PICK {
-                w.page(&drafts, &t.drafts, 0);
-                w.page(&laws, &t.laws, 0);
-            }
+            if let Some(x) = &accepted { w.page(x, &t.accepted, 0) }
+            if let Some(x) = &drafts { w.page(x, &t.drafts, 0) }
+            if let Some(x) = &laws { w.page(x, &t.laws, 0) }
             w.page(&record, &t.record, 0);
-            if let Some((x, y, z)) = &ids {
-                if a.step == PICK { w.page(y, &t.chain_ids.get(0), 0) } else { w.page(x, &t.draft_ids.get(0), 0) }
-                if a.step != ACCEPT { w.page(z, &t.verify_ids.get(0), 0) }
-            }
+            if let Some(x) = &draft_ids { w.page(x, &t.draft_ids.get(0), 0) }
+            if let Some(x) = &chain_ids { w.page(x, &t.chain_ids.get(0), 0) }
+            if let Some(x) = &verify_ids { w.page(x, &t.verify_ids.get(0), 0) }
         });
     });
     k.compute(|_| {});

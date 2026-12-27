@@ -34,7 +34,7 @@ fn answer(x: &[u64]) -> u64 {
         2 => fixed(w(1)) as u64,
         3 => order(w(1)) as u32 as u64,
         4 => fixed_to_bits(x[1] as i64) as u64,
-        5 => weights().of(w(6)) as u64,
+        5 => { let x = weights().of(w(6)); assert_eq!(weights().of_any(w(6)), x); x as u64 }
         6 => weights().least as u32 as u64,
         7 => accept(w(1), (w(2), x[3]), if x[5] == 0 { None } else { Some((w(4), x[5])) }) as u64,
         8 => Left::new(x[1], x[2]).of(w(3), w(4)) as u64,

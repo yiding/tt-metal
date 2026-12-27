@@ -125,8 +125,11 @@ impl Weights {
     }
     /// That of a logit, 0 if min_p cuts it off
     #[inline(always)]
-    pub fn of(&self, logit: u32) -> u32 {
-        if order(logit) < self.least || logit >> 23 & 255 == 255 { return 0 }
+    pub fn of(&self, logit: u32) -> u32 { if order(logit) < self.least { 0 } else { self.of_any(logit) } }
+    /// The same number without the comparison with `least`: shorter where most logits have a weight
+    #[inline(always)]
+    pub fn of_any(&self, logit: u32) -> u32 {
+        if logit >> 23 & 255 == 255 { return 0 }
         let d = self.max - fixed(logit);
         if d < 0 || d as u64 > self.sampling.farthest { return 0 }
         let y = (d as u64).wrapping_mul(self.sampling.c as u64) >> 23;

@@ -13,7 +13,8 @@ Families, per (rows T, lanes B) of --shapes:
 --n calls run back to back in one captured trace, cycling --inputs logits sets with a new position (new draws) per call;
 time = wall of execute_trace / n (profiler off), --reps repetitions with the arms interleaved. Every call's output tile
 must be bit identical to the off arm's, and the off arm's maxima must be the host's.
-Kinds: real (LG1 assistant-row logits, every fourth set the N23 rows), flat (a constant row: every column is kept).
+Kinds: real (LG1 assistant-row logits, every fourth set the N23 rows), flat (a constant row: every column is kept; as drafts have the
+same row, no weight is left for the residual), t1.5m0 (the rows of real with temperature 1.5 and min_p 0: many columns are kept).
 
     python models/demos/blackhole/nc95/tools/i3_micro.py --out micro.json
 """
@@ -63,7 +64,8 @@ def main():
     g = torch.Generator().manual_seed(a.seed)
     cc = R.collectives()
     rep, shard = ttnn.ReplicateTensorToMesh(mesh), ttnn.ShardTensorToMesh(mesh, dim=0)
-    P = S.RECOMMENDED
+    recommended = S.RECOMMENDED
+    P = recommended
 
     def dev(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mapper=rep):
         return ttnn.from_torch(x.contiguous(), dtype=dtype, layout=layout, device=mesh, memory_config=D, mesh_mapper=mapper)
@@ -97,12 +99,13 @@ def main():
             K = Rr - 1 if Rr > 1 else 2
             fams = [f for f in a.families if f != ("residual" if Rr == 1 else "draft")]
             for kind in a.kinds:
+                P = recommended if kind in ("real", "flat") else S.SamplingParams(temperature=float(kind.split("m")[0][1:]), min_p=float(kind.split("m")[1]))
                 n = a.n if kind == "real" else a.n_flat
                 arm("off")
                 sets = []
-                for s in range(a.inputs if kind == "real" else 1):
+                for s in range(1 if kind == "flat" else a.inputs):
                     src = n23 if s % 4 == 3 else real
-                    x = src[torch.randint(0, src.shape[0], (T,), generator=g)].float() if kind == "real" else torch.full((T, V), 1.25)
+                    x = src[torch.randint(0, src.shape[0], (T,), generator=g)].float() if kind != "flat" else torch.full((T, V), 1.25)
                     lg = cards(x, T)
                     p = HA.run(lg, ar)
                     pair = cc.all_gather(p, dim=0, memory_config=D)
@@ -118,7 +121,7 @@ def main():
                     if Rr > 1:
                         acc = [int(torch.randint(0, K, (1,), generator=g)) for _ in range(B)]
                         q = x[[l * Rr + j for l in range(B) for j in range(K)]]
-                        q = q + torch.randn(q.shape, generator=g) * 0.7 * (kind == "real")
+                        q = q + torch.randn(q.shape, generator=g) * 0.7 * (kind != "flat")
                         qw = [0] * 64
                         for i in range(q.shape[0]):
                             qb = S.f32_bits(q[i].numpy())

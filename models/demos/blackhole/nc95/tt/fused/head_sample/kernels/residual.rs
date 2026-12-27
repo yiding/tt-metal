@@ -84,7 +84,7 @@ impl Remaining {
     fn of(&self, column: u32, bits: u32, of_law: impl FnOnce() -> u32) -> u32 {
         let p = self.p.of(bits);
         if p == 0 { return 0 }
-        match &self.law { Some((q, left)) => left.of(p, q.of(of_law())), None => if column == self.draft { 0 } else { p } }
+        match &self.law { Some((q, left)) => left.of(p, q.of_any(of_law())), None => if column == self.draft { 0 } else { p } }
     }
 }
 
@@ -155,8 +155,12 @@ fn residual(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 for i in 0..BLOCK.min(tiles - block * BLOCK) {
                     let tile = block * BLOCK + i;
                     let (start, x, y) = ((from + tile) * 32, x.view(dm, i), y.as_ref().map(|y| y.view(dm, i)));
-                    let of_law = |i| if let (Some(y), Some(row)) = (&y, law) { y.get(row, i).value().to_bits() } else { 0 };
-                    sum.add(&mut lists, (tile, start), NONE, #[inline(always)] |i| x.get(row, i).value().to_bits(), p.least, #[inline(always)] |i, bits| left.of(start + i, bits, || of_law(i)));
+                    // Whether there is a law is asked once for each tile, not for each column.
+                    if let (Some((q, left)), Some(y), Some(law)) = (&left.law, &y, law) {
+                        sum.add(&mut lists, (tile, start), NONE, #[inline(always)] |i| x.get(row, i).value().to_bits(), p.least, #[inline(always)] |i, bits| { let p = p.of(bits); if p == 0 { 0 } else { left.of(p, q.of_any(y.get(law, i).value().to_bits())) } });
+                    } else {
+                        sum.add(&mut lists, (tile, start), NONE, #[inline(always)] |i| x.get(row, i).value().to_bits(), p.least, #[inline(always)] |i, bits| if start + i == draft { 0 } else { p.of(bits) });
+                    }
                 }
             }
             if sum.all == 0 { continue }

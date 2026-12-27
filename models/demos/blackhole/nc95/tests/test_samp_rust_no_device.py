@@ -43,6 +43,7 @@ fn answer(x: &[u64]) -> u64 {
         11 => { let (first, n) = share(w(1), w(2), w(3)); first as u64 | (n as u64) << 32 }
         12 => { assert_eq!(order(bits_of(w(1) as i32)), w(1) as i32); 0 }
         13 => { let (i, w) = pick(x[2..8].iter().copied(), x[1]).unwrap(); i as u64 | w << 32 }
+        14 => largest((1..1 + w(9) as usize).map(w)) as u64,
         _ => panic!(),
     }
 }
@@ -243,6 +244,17 @@ def test_shares_and_picks(rust):
         for at in range(sum(w)):
             i = S.inv_cdf(np.array(w), at)
             assert rust([(13, at, *w)]) == [i | w[i] << 32] if at in (0, sum(w) - 1) else True
+
+
+def test_the_largest(rust):
+    """as spec_ctl's kernel merges the cards: the first one of the largest, by the order of the numbers"""
+    rng = np.random.default_rng(8)
+    x = [*EDGES, 0x3F800000, 0x3F800000, 0xFFFFFFFF, 0xFFFFFFFF]
+    q = [([int(v) for v in rng.choice(x, 8)], int(rng.integers(1, 9))) for _ in range(3000)]
+    key = {b: k - (k >> 31 << 32) for b, k in zip(x, rust([(3, b) for b in x]))}
+    want = [max(range(n), key=lambda i: (key[w[i]], -i)) for w, n in q]
+    assert rust([(14, *w, n) for w, n in q]) == want
+    assert sum(len({key[b] for b in w[:n]}) < n for w, n in q) > 300  # some are equal
 
 
 def test_the_tags():

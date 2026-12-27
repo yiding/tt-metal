@@ -272,7 +272,7 @@ def main():
                 ttnn.deallocate(t)
     finally:
         R.close_mesh(mesh)
-        res.update(ran=sampler_rust.RAN, bad=bad, draws_per_arm=draws, wall_s=time.time() - t0, load_end=os.getloadavg())
+        res.update(ran=sampler_rust.RAN, ok=not bad and len(res["results"]) == len(todo) * a.draws, bad=bad, draws_per_arm=draws, wall_s=time.time() - t0, load_end=os.getloadavg())
         open(a.out, "w").write(json.dumps(res, indent=1) + "\n")
     print("RESULT", "ALL OK" if not bad and len(res["results"]) else "BAD", len(res["results"]), "cases", bad, "bad", draws, "draws per arm", flush=True)
     raise SystemExit(1 if bad or not res["results"] else 0)

@@ -21,6 +21,8 @@ base `qbase` = L * K, passed to head_sample / samp_ctl as a runtime arg). The ho
 drafts the slots hold laws for (`note`: the drafts, their params and the verify position they are for); a decoder
 taking over a lane (`fresh`) keeps the laws when they match exactly (`keep`), else clears that lane's slots only
 (`invalidate(lanes)`: point-mass accept, as before). Without `laws` a SampCtl owns its buffers at qbase 0 (unchanged).
+
+With `ctl` in NC95_SAMPLER_RUST the kernel is kernels/ctl.rs (rust.py), with the same numbers in all tensors.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from __future__ import annotations
 import torch
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused import resid, sampler_rust
 from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
@@ -157,6 +159,11 @@ class SampCtl:
     # ------------------------------------------------------------------------------------------- programs
     def _run(self, mode, stats, pair=None, res=None):
         c = self.ctl
+        if sampler_rust.select("ctl"):
+            from models.demos.blackhole.nc95.tt.fused.samp_ctl import rust
+
+            fp.run_program(*rust.program(self, mode, stats, pair if pair is not None else res))
+            return
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(self.core, self.core)])
         rt = [mode, stats.buffer_address(), (pair if pair is not None else stats).buffer_address(),
               (res if res is not None else stats).buffer_address(), self.sp.buffer_address(),

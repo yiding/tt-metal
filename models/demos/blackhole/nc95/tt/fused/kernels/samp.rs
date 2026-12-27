@@ -50,6 +50,14 @@ pub const fn order(bits: u32) -> i32 { let bits = if bits == 1 << 31 { 0 } else 
 #[inline(always)]
 pub const fn bits_of(order: i32) -> u32 { order as u32 ^ (order >> 31) as u32 >> 1 }
 
+/// Which of these logits is the largest, the first one of equal ones
+#[inline(always)]
+pub fn largest(logits: impl IntoIterator<Item = u32>) -> u32 {
+    let (mut most, mut at) = (i32::MIN, 0);
+    for (i, x) in (0..).zip(logits) { let x = order(x); if x > most { (most, at) = (x, i) } }
+    at
+}
+
 /// Whether one of `some` has an order of at least `least`. One comparison each.
 #[inline(always)]
 pub fn any_from<const N: usize>(some: &[u32; N], least: i32) -> bool {

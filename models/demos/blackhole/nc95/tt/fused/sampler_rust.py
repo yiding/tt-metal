@@ -12,7 +12,8 @@ from __future__ import annotations
 import os
 
 SWITCH = "NC95_SAMPLER_RUST"
-PARTS = ("argmax",)
+# argmax: head_argmax. ctl: spec_ctl and samp_ctl, which work on the same tensors
+PARTS = ("argmax", "ctl")
 # How many calls of each part each path launched (or recorded into a trace) in this process, and why the C++ path ran with the switch
 # on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in PARTS}
@@ -51,3 +52,20 @@ def helper():
     except ImportError as e:
         raise RuntimeError(f"{SWITCH} needs the toolchain's Python module ttnn_rust: put {root}/python into PYTHONPATH ({e})") from e
     return ttnn_rust
+
+
+def one_core(source, constants: dict, tensors: dict, shared: dict, core, mesh):
+    """The ProgramDescriptor of a kernel on one core without arguments of its own. The tensors' addresses and `shared` change from call
+    to call; one program is kept for all else."""
+    from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
+
+    rust = helper()
+    k = rust.kernel(source, **constants)
+    compiled, common = rust.safe_program.tensor_args(k.KERNEL, tensors, shared)  # the library's checks, in each call
+    build = lambda: k.program(tensors, [((core.x, core.y), {})], shared=shared)  # noqa: E731
+    return planned(build, (source, *k.constants.values(), core.x, core.y, *compiled), [common], mesh)
+
+
+def flat(tensors: dict) -> list:
+    """The tensors of a kernel for generic_op, those of lists too, without the absent ones"""
+    return [t for x in tensors.values() for t in (x if isinstance(x, list) else [x]) if t is not None]

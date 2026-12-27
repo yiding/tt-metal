@@ -18,6 +18,8 @@ Stage 2 (emb: the device embedding, `DevEmbedding`): the programs also write the
 lookups (idx_d: the draft rows = tgt; idx_c: the next chain row; idx_v: the next verify rows [tgt[a], d1..dk]) and
 advance() writes the next verify positions, so a whole speculative step is one trace and the next step's inputs are
 already on the device.
+
+With `ctl` in NC95_SAMPLER_RUST the kernel is kernels/ctl.rs (rust.py), with the same numbers in all tensors.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from __future__ import annotations
 import torch
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused import resid, sampler_rust
 from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
@@ -103,6 +105,11 @@ class Ctl:
 
     def _run(self, mode, pair, bump=0):
         tp = int(tuple(pair.shape)[0])
+        if sampler_rust.select("ctl"):
+            from models.demos.blackhole.nc95.tt.fused.spec_ctl import rust
+
+            fp.run_program(*rust.program(self, mode, pair, bump))
+            return
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(self.core, self.core)])
         rt = [mode, pair.buffer_address(), self.drafts.buffer_address(), self.abuf.buffer_address(),
               self.rec.buffer_address(), bump]

@@ -25,6 +25,25 @@ PAIRS = HT // QUARTERS // COLUMNS  # the cores of a quarter that have hidden col
 MAX_ROWS = 12
 AHEAD = (4, 2)  # units of w1 and w2 that the buffers hold
 TILE, LINES, GATHER = 0, 1, 2  # the kernel's FORM
+# Which core has which part, in place of CORE_ORDER in __init__.py, which was searched for the C++ kernels' parts: there hidden
+# pair p is on part p, here on part p // 16 * 24 + p % 16 (core_args). With the C++ table this kernel's w1 reads load the busiest NoC 0
+# link as much as cores in plain rows would. Part i is on worker CORE_ORDER[i], row by row, 11 a row; the same 96 cores, so the
+# link cores and all else stay, and any order gives the same bits. By the link model (tools/xidx_order_search.py --parts rust, 100
+# seeds, 94 taken), the busiest link in us: w1 3.20 against 3.84 per expert, w2 2.56 with both, the exchange 17.2 against 18.8 per call.
+# On the cards 4 / 9 / 12 / 11 us shorter per call at 1 / 2 / 3 / 4 streams (note "2026-12-27 - nc95 experts_idx hold").
+# Whoever changes core_args has to search again; tests/test_xidx_order_no_device.py says so.
+# 0: default, the order as served, __init__.py's; 1: this table. C++ calls keep theirs.
+# One order per process: ttnn's program cache looks at which cores have arguments, not at how many each has or what they say, so
+# a second order would get the first one's program and stop ("Runtime args size mismatch"). So it is read once, at
+# import; don't set it while programs exist, and compare orders in two processes.
+ORDER_SWITCH = "NC95_XIDX_RUST_ORDER"
+if os.environ.get(ORDER_SWITCH, "0") not in ("0", "1"):
+    raise ValueError(f"{ORDER_SWITCH}={os.environ[ORDER_SWITCH]!r}: 0 (default, the order of the C++ kernels' parts) or 1")
+ORDER = int(os.environ.get(ORDER_SWITCH, "0"))
+CORE_ORDER = (36, 74, 24, 75, 23, 65, 66, 83, 16, 41, 58, 9, 0, 43, 3, 61, 70, 31, 49, 29, 27, 10, 46, 54,
+              81, 59, 18, 38, 22, 13, 20, 17, 11, 91, 28, 51, 34, 71, 64, 72, 2, 32, 69, 26, 57, 52, 15, 30,
+              33, 35, 21, 95, 68, 78, 7, 4, 79, 89, 42, 94, 12, 77, 87, 85, 25, 82, 5, 86, 14, 19, 67, 6,
+              55, 48, 8, 53, 56, 47, 39, 93, 44, 45, 40, 50, 1, 88, 76, 84, 92, 73, 37, 60, 90, 63, 80, 62)
 # How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
 # switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {"rust": 0, "cpp": 0, "cpp_because": {}}
@@ -88,6 +107,13 @@ def select(rust: bool | None = None, **form) -> bool:
         return False
     RAN["rust"] += 1
     return True
+
+
+def ordered(by_row, served) -> list:
+    """The cores of parts 0 to 95. by_row: the cores row by row; served: in the order that the C++ kernels would have."""
+    if not ORDER or len(by_row) != len(CORE_ORDER) or max(int(c.x) for c in by_row) != 10:
+        return served
+    return [by_row[w] for w in CORE_ORDER]
 
 
 def core_args(kernel, noc, *, rows: int, rank: int = 0, links=()) -> list:

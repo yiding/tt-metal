@@ -122,7 +122,7 @@ fn route_rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             if last { w.numbers_to_end(&ids, at, &t.ids, 0, slot) } else { w.numbers(&ids, at..at + TOP, &t.ids, 0, slot) }
             let middle = Ord::min(end, (page + 1) * 32);
             w.same_rows(&slots, 0, slot % 32..slot % 32 + (middle - slot), &t.weights, page);
-            if end > middle { w.same_rows(&slots, 1, 0..end - middle, &t.weights, page + 1) }
+            if SLOTS > 32 && end > middle { w.same_rows(&slots, 1, 0..end - middle, &t.weights, page + 1) } // SLOTS > 32: known when compiling, so 1 and 3 rows have no code for a second page
             if let Some(shares) = &shares {
                 w.numbers(&best, start..start + TOP, &t.record, 0, slot);
                 let start = (SLOTS + slot) % 4;

@@ -97,9 +97,10 @@ def core_args(kernel, at, *, lanes: int, heads: int, rows: int, words, lane: int
 
 
 class Plan:
-    """A program that was built once. Only its tensors' addresses change from call to call, and they are only in the
-    common run-time arguments: the same list for a lane's three kernels, which are next to each other. What the library
-    checks when it builds a program (links, arguments) depends on nothing else, so it doesn't have to be done again."""
+    """A program that was built once. Only its tensors' addresses and numbers of pages change from call to call, and they
+    are only in the common run-time arguments, a pair for each tensor: the same list for a lane's three kernels, which are
+    next to each other. What the library checks when it builds a program (links, arguments) depends on nothing else, so
+    it doesn't have to be done again."""
 
     def __init__(self, desc, addresses):
         self.kernels, self.cbs, self.semaphores = list(desc.kernels), desc.cbs, desc.semaphores
@@ -167,7 +168,8 @@ def program(P, db, wins, taps, gc, o_norm, Ss, *, heads: int, rows: int, snaps, 
             defines=[("INP_FLOAT32", "1")]) for lane in range(B)])
 
     # The library's checks of the tensors, in each call, and all that the program takes from them: the compile-time
-    # arguments (pages, layouts, places) and the addresses. The cores follow from the lanes, the heads and the mesh.
+    # arguments (page sizes, layouts, places) and the addresses with the numbers of pages. The cores follow from
+    # the lanes, the heads and the mesh.
     args = [rust.safe_program.tensor_args(kernel.KERNEL, t) for t in tensors]
     key = (SOURCE, *kernel.constants.values(), *words, *(w for compile_time, _ in args for w in compile_time))
     return planned(build, key, [addresses for _, addresses in args], mesh)

@@ -239,9 +239,8 @@ def rows_program(S, y, new, reads, outs, *, ret, wr, work, mesh):
     """run_rows' ProgramDescriptor. reads: [(factors, bf16 norm weight)], work: the cores."""
     rust = helper("rows")
     NS, Tp, D = (int(v) for v in tuple(S.padded_shape)[1:])
-    parts, none = int(tuple(y.shape)[0]) if y is not None else 1, [None] * (2 - len(reads))
-    k = rust.kernel(SOURCES["rows"], NS=NS, WRITE=int(y is not None), YP=parts, READS=len(reads), DT=D // 32, RT=Tp // 32,
-                    LAST=int(tuple(S.shape)[2]) - (Tp - 32))
+    parts, none, RT = int(tuple(y.shape)[0]) if y is not None else 1, [None] * (2 - len(reads)), Tp // 32
+    k = rust.kernel(SOURCES["rows"], NS=NS, WRITE=int(y is not None), YP=parts, READS=len(reads), DT=D // 32, LAST=int(tuple(S.shape)[2]) - (Tp - 32))
     tensors = dict(s=S, y=y, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none)
     factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < len(reads) else ()) for i in range(2)})
 
@@ -251,7 +250,8 @@ def rows_program(S, y, new, reads, outs, *, ret, wr, work, mesh):
         return rust.fused([k.part(tensors, args, compute=config)])
 
     compile_time, addresses = rust.safe_program.tensor_args(k.KERNEL, tensors)
-    key = (SOURCES["rows"], len(work), *k.constants.values(), *compile_time, *(v for f in factors.values() for v in f))
+    # The kernel takes its rows from S's number of pages. RT by name: which rows a core has is made from it.
+    key = (SOURCES["rows"], len(work), RT, *k.constants.values(), *compile_time, *(v for f in factors.values() for v in f))
     return planned(build, key, [addresses], mesh)
 
 

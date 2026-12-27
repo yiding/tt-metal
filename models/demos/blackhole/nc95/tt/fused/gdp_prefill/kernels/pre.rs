@@ -23,8 +23,8 @@ const ROWS_CHECK: bool = cfg!(TT_LANG_ROWS);
 
 kernel! {
     pre
-    // ROWS: tile rows of the span. WIDTH: tiles of a row of p
-    constants { HEADS, ROWS, WIDTH }
+    // WIDTH: tiles of a row of p. The span's length is an argument, so that one program does all lengths on the same cores
+    constants { HEADS, WIDTH }
     buffers {
         // A unit's channels
         x:       X       = 0,  Live<Bf16>, Reader => Compute, push 22, pop 22, depth 44;
@@ -52,9 +52,9 @@ kernel! {
         p: Bf16, window: Bf16, tap0: Bf16, tap1: Bf16, tap2: Bf16, tap3: Bf16, logits: Bf16, consts: Fp32, next: Bf16,
         q: Bf16, k: Bf16, v: Bf16, g: Fp32, beta: Fp32
     }
-    // Units first to end - 1, and the gates of tile row `gate` (ROWS: none). The other three are the same for all cores, and rust.py changes them in a program that it keeps: the span's first tile row
-    // in p, and the tokens of the span that count: front to real - 1. Those before front were there before, and the window has the last three of them.
-    args { first: u32, end: u32, gate: u32, row0: u32, real: u32, front: u32 }
+    // Units first to end - 1, and the gates of tile row `gate` (`rows`: none). rows: tile rows of the span. The last three are the same for all cores, and rust.py changes them in a program that it keeps:
+    // the span's first tile row in p, and the tokens of the span that count: front to real - 1. Those before front were there before, and the window has the last three of them.
+    args { first: u32, end: u32, gate: u32, rows: u32, row0: u32, real: u32, front: u32 }
 }
 
 /// Where channel i of a head is in a row of p, the window and the taps
@@ -69,11 +69,13 @@ fn column(channel: u32) -> (u32, u32) { if channel < 4 { (channel, 2) } else if 
 
 fn pre(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     // (head, its tile rows from .. to) for each head of this core
-    let heads = || (a.first / ROWS..HEADS).map(|h| (h, a.first.max(h * ROWS) - h * ROWS, a.end.min((h + 1) * ROWS).saturating_sub(h * ROWS))).take_while(|x| x.1 < x.2);
+    let heads = || (a.first / a.rows..HEADS).map(|h| (h, a.first.max(h * a.rows) - h * a.rows, a.end.min((h + 1) * a.rows).saturating_sub(h * a.rows))).take_while(|x| x.1 < x.2);
     // Only these tile rows have tokens that count
     let rows = a.real.div_ceil(32);
     let live = || heads().map(|(h, from, to)| (h, from, to.min(rows))).filter(|x| x.1 < x.2);
     k.reader(|dm| {
+        // These arguments and tensors are of one span: a program that rust.py keeps gets new tensors in each call.
+        assert!(t.q.pages() == a.rows * 3 * HEADS * 4 && t.p.pages() >= (a.row0 + a.rows) * WIDTH);
         // Rows of zeros for the next window, on the cores that make a part of it
         let no_rows = live().any(|x| x.2 == rows).then(|| { let [x] = b.no_rows.tx.reserve(dm).tiles(); x.fill(Element::new(0.0)) });
         dm.scope(|s| {
@@ -178,7 +180,7 @@ fn pre(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         }
     });
     k.writer(|dm| dm.scope(|s| {
-        if a.gate < ROWS {
+        if a.gate < a.rows {
             zone!("gates");
             // Tile n of the 6 is for tile row n % 3 of g, then of beta
             let mut to = b.flat.tx.reserve(s).by_rows();

@@ -19,8 +19,8 @@ const EPS: f32 = 1e-5;
 
 kernel! {
     post
-    // ROWS: tile rows of the span. WIDTH: tiles of a row of p, whose z starts at tile Z
-    constants { HEADS, ROWS, WIDTH, Z }
+    // WIDTH: tiles of a row of p, whose z starts at tile Z. The span's length is an argument, so that one program does all lengths on the same cores
+    constants { HEADS, WIDTH, Z }
     buffers {
         // Rows 3 b to 3 b + 2 of a head, 2 tiles each
         o:      O      = 0, Fp32, Reader => Compute, push 6, pop 6, depth 18, unpack_to Dst;
@@ -32,20 +32,22 @@ kernel! {
         out:    Out    = 4, Bf16, Compute => Writer, push 2, pop 2, depth 6;
     }
     tensors { o: Fp32, p: Bf16, weight: Fp32, out: Bf16 }
-    // Units first to end - 1. The other three are the same for all cores, and rust.py changes them in a program that it keeps: the span's first tile row in p and out, and the tokens of the span that count: front to real - 1
-    args { first: u32, end: u32, row0: u32, real: u32, front: u32 }
+    // Units first to end - 1. rows: tile rows of the span. The last three are the same for all cores, and rust.py changes them in a program that it keeps: the span's first tile row in p and out, and the tokens of the span that count: front to real - 1
+    args { first: u32, end: u32, rows: u32, row0: u32, real: u32, front: u32 }
 }
 
 fn post(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     // (head, its units first to end - 1) for each head of this core
-    let heads = || (a.first / ROWS..HEADS).map(|h| (h, a.first.max(h * ROWS), a.end.min((h + 1) * ROWS))).take_while(|x| x.1 < x.2);
+    let heads = || (a.first / a.rows..HEADS).map(|h| (h, a.first.max(h * a.rows), a.end.min((h + 1) * a.rows))).take_while(|x| x.1 < x.2);
     k.reader(|dm| dm.scope(|s| {
+        // These arguments and tensors are of one span: a program that rust.py keeps gets new tensors in each call.
+        assert!(t.o.pages() == a.rows * 3 * HEADS * 2 && t.p.pages() >= (a.row0 + a.rows) * WIDTH);
         let (mut o, mut z, mut weight) = (b.o.tx.blocks(s), b.z.tx.blocks(s), b.weight.tx.blocks(s));
         // Two units are under way at any time.
         let mut before = None;
         for (h, first, end) in heads() {
             for u in first..end {
-                let row = u - h * ROWS;
+                let row = u - h * a.rows;
                 let next = s.start_reads(|r| (
                     (u == first).then(|| r.pages(weight.next(r), &t.weight, |i| 2 * h + i)),
                     r.pages(o.next(r), &t.o, |i| (u * 3) * 2 + i),
@@ -60,7 +62,7 @@ fn post(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let weight = b.weight.rx.wait(c);
         for u in first..end {
             // Which of the 32 tokens count
-            let row = u - h * ROWS;
+            let row = u - h * a.rows;
             let (from, to) = (a.front.saturating_sub(32 * row), a.real.saturating_sub(32 * row));
             { zone!("gate"); gate(c, &b.o.rx.wait(&c.on), &b.z.rx.wait(&c.on), &mut b.mid.tx) }
             zone!("normalize");
@@ -86,7 +88,7 @@ fn post(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             for u in first..end {
                 let block = out.next(s);
                 zone!("writes");
-                let next = s.start_writes(|w| w.pages(block, &t.out, |i| (a.row0 + u - h * ROWS) * HEADS * 2 + 2 * h + i));
+                let next = s.start_writes(|w| w.pages(block, &t.out, |i| (a.row0 + u - h * a.rows) * HEADS * 2 + 2 * h + i));
                 if let Some(x) = before.replace(next) { drop(x.wait()) }
             }
         }

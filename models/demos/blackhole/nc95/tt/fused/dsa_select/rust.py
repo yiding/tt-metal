@@ -106,7 +106,7 @@ def program(lanes, *, mesh, cores=None, defines=()):
 
     d = rust.kernel(os.path.join(KDIR, "dealer.rs"), LANES=len(lanes), ROWS=rows, CORES=len(cores) - 1, CHUNKS=width // deal.K)
     args = [rust.safe_program.tensor_args(x.KERNEL, t) for x, t in ((k, tensors), (d, told))]
-    key = (os.path.join(KDIR, "select.rs"), len(cores), *form.values(), *pages, *first, *defines, *(w for compile_time, _ in args for w in compile_time))
+    key = (os.path.join(KDIR, "select.rs"), len(cores), *k.constants.values(), *pages, *first, *defines, *(w for compile_time, _ in args for w in compile_time))
     return planned(build, key, [addresses for _, addresses in args], mesh)
 
 

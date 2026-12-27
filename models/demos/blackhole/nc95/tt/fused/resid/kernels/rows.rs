@@ -29,8 +29,8 @@ const _: () = assert!(DT % COLUMNS == 0 && DT % SQUARES == 0 && DT % (OUT * COLU
 
 kernel! {
     rows
-    // NS: streams. YP: gathered parts of y. DT, RT: tiles of a row, and rows of tiles. LAST: rows of the last row tile that this step has; the others are 0 in all outputs, whatever the inputs have there
-    constants { NS, WRITE, YP, READS, DT, RT, LAST }
+    // NS: streams. YP: gathered parts of y. DT: tiles of a row. LAST: rows of the last row tile that this step has; the others are 0 in all outputs, whatever the inputs have there
+    constants { NS, WRITE, YP, READS, DT, LAST }
     buffers {
         // Stream after stream
         s:      S      = 0, Fp32, Reader => Compute, push NS * COLUMNS, pop NS * COLUMNS, depth 3 * NS * COLUMNS, unpack_to Dst;
@@ -50,7 +50,10 @@ kernel! {
 const WEIGHTS: u32 = if READS > 0 { READS * DT } else { 1 };
 
 fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
-    let mine = || (a.row..RT).step_by(a.step as usize);
+    // Rows of tiles, on all cores: one compiled kernel does prompts of all lengths. span: tiles of a stream
+    let span = t.s.pages() / NS;
+    let rt = span / DT;
+    let mine = || (a.row..rt).step_by(a.step as usize);
     k.reader(|dm| dm.scope(|s| {
         if READS > 0 {
             s.start_reads(|r| r.tiles(b.weight.tx.reserve(r), |tile, i| r.tile(tile, &t.weight.get(i / DT), i % DT))).wait().push();
@@ -60,7 +63,8 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let mut before = None;
         for row in mine() {
             for c in (0..DT).step_by(COLUMNS as usize) {
-                let page = |i: u32| (i / COLUMNS * RT + row) * DT + c + i % COLUMNS;
+                let first = row * DT + c;
+                let page = |i: u32| i / COLUMNS * span + first + i % COLUMNS;
                 let next = s.start_reads(|r| (r.pages(to.next(r), &t.s, page), (WRITE == 1).then(|| r.pages(to_y.next(r), &t.y, page))));
                 if let Some(x) = before.replace(next) { zone!("reads"); let (x, y) = x.wait(); x.push(); if let Some(y) = y { y.push() } }
             }
@@ -70,7 +74,7 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.compute(|c| {
         let weight = (READS > 0).then(|| b.weight.rx.wait(c));
         for row in mine() {
-            let partial = LAST < 32 && row == RT - 1;
+            let partial = LAST < 32 && row == rt - 1;
             for _ in 0..DT / COLUMNS {
                 let s = { zone!("wait for reads"); b.s.rx.wait(c) };
                 let y = (WRITE == 1).then(|| b.y.rx.wait(c));
@@ -137,9 +141,9 @@ fn rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             if WRITE == 1 {
                 let mut before = None;
                 for c in (0..DT).step_by(COLUMNS as usize) {
-                    let block = new.next(s);
+                    let (block, first) = (new.next(s), row * DT + c);
                     zone!("write streams");
-                    let next = s.start_writes(|w| w.pages(block, &t.new, |i| (i % 3 * RT + row) * DT + c + i / 3));
+                    let next = s.start_writes(|w| w.pages(block, &t.new, |i| i % 3 * span + first + i / 3));
                     if let Some(x) = before.replace(next) { drop(x.wait()) }
                 }
                 if let Some(x) = before { drop(x.wait()) }

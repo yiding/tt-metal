@@ -14,7 +14,7 @@ from models.demos.blackhole.nc95.tests.test_gdp_rust_launch_no_device import _la
 PAGE, SAMPLER = SWITCHES = ("NC95_PAGE_ROWS_RUST", "NC95_SAMPLER_RUST")
 OTHERS_OFF = {"NC95_GDP_STEP_RUST": 0}  # _launch has the rest at 0
 NAMES = {PAGE: "page rows", SAMPLER: "sampler"}
-PARTS = "argmax,ctl,sample,unshard"  # the grammar's mask stays in C++
+PARTS = "argmax,ctl,sample,unshard,mask"
 DEFAULT, NOTES = {PAGE: "1", SAMPLER: PARTS}, {PAGE: "page rows in Rust", SAMPLER: f"sampler in Rust: {PARTS}"}
 TABLE, HALF_ROWS = "    pub fn table(self) -> Table<'a, B, S> {\n", "    pub fn change_half_rows<const T: usize>(&mut self) {}\n"
 NEEDS = {PAGE: (HALF_ROWS, "tables in L1"), SAMPLER: (TABLE, "change_half_rows")}  # a library without what the switch needs, and what the launcher says
@@ -69,7 +69,7 @@ def test_the_launchers_own_toolchain_has_them():
     assert all(env[s] == DEFAULT[s] for s in SWITCHES)
 
 
-@pytest.mark.parametrize("value", ["1", "0", PARTS, "argmax", "ctl,sample", "mask", "unshard,mask", "all parts", "2", "argmax,", "nothing", "argmax,nothing"])
+@pytest.mark.parametrize("value", ["1", "0", PARTS, "argmax,ctl,sample,unshard", "argmax", "ctl,sample", "mask", "unshard,mask", "all parts", "2", "argmax,", "nothing", "argmax,nothing"])
 def test_the_launcher_and_the_sampler_take_the_same_values(with_tables, monkeypatch, value):
     from models.demos.blackhole.nc95.tt.fused import sampler_rust
 

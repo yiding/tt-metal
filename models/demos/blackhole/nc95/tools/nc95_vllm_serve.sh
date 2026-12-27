@@ -109,10 +109,10 @@
 #   the paged KV pool in safe Rust (tt/fused/page_rows/rust.py), with the same toolchain, f57164a or later: a prompt of 1000
 #   tokens 5 ms faster, one of 8000 37 ms, one of 32000 149 ms. Bit for bit the same results; one program for all sizes.
 #
-# NC95_SAMPLER_RUST* (argmax,ctl,sample,unshard: default; 0: the C++ kernels, the way back; 1: all parts; or another list of
+# NC95_SAMPLER_RUST* (argmax,ctl,sample,unshard,mask: default; 0: the C++ kernels, the way back; 1: all parts; or another list of
 #   the parts argmax, ctl, sample, unshard and mask, see tt/fused/sampler_rust.py) runs the sampler's kernels in safe Rust,
-#   with the same toolchain, adbb631 or later. Bit for bit the same results. mask, the mask of a grammar, stays in C++: in
-#   Rust it takes up to 28 us (few tokens not permitted) to 77 us (half of them) longer per call at 12 rows.
+#   with the same toolchain, adbb631 or later. Bit for bit the same results. argmax,ctl,sample,unshard: only
+#   the mask of a grammar in C++.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -204,7 +204,7 @@ for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RU
         exit 2
     fi
 done
-export NC95_SAMPLER_RUST="${NC95_SAMPLER_RUST:-argmax,ctl,sample,unshard}"
+export NC95_SAMPLER_RUST="${NC95_SAMPLER_RUST:-argmax,ctl,sample,unshard,mask}"
 case "$NC95_SAMPLER_RUST" in
     0) sampler_note="sampler in C++ (NC95_SAMPLER_RUST=0)" ;;
     1) ;;

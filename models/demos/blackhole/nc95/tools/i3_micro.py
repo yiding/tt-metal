@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """I3 stage A micro (TP2, cards or the two-chip simulator): wall time per call of the token selection programs, arms
-off / list / loop / both (tt/fused/head_sample LIST, LOOP; head_argmax LOOP), on real logits rows and on flat rows.
+off / list / loop / both (tt/fused/head_sample LIST, LOOP; head_argmax LOOP) / rust (NC95_SAMPLER_RUST), on real logits rows and on flat rows.
 
 Families, per (rows T, lanes B) of --shapes:
     argmax    head_argmax.run
@@ -20,6 +20,7 @@ Kinds: real (LG1 assistant-row logits, every fourth set the N23 rows), flat (a c
 
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -37,7 +38,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--shapes", nargs="*", default=["1x1", "3x1", "6x1", "2x2", "6x2"], help="TxB: rows x lanes")
     ap.add_argument("--kinds", nargs="*", default=["real", "flat"])
-    ap.add_argument("--arms", nargs="*", default=list(ARMS))
+    ap.add_argument("--arms", nargs="*", default=[n for n in ARMS if n != "rust"], help="NAME@N: head_argmax on N cores")
+    ap.add_argument("--rust", default="1", help="arm rust: the parts of the sampler that run in Rust, as in NC95_SAMPLER_RUST")
     ap.add_argument("--families", nargs="*", default=["argmax", "rows", "draft", "residual", "chain"])
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--n-flat", type=int, default=16)
@@ -55,6 +57,7 @@ def main():
 
     from models.demos.blackhole.nc95.tt.fused import head_argmax as HA
     from models.demos.blackhole.nc95.tt.fused import head_sample as HS
+    from models.demos.blackhole.nc95.tt.fused import sampler_rust
 
     D = ttnn.DRAM_MEMORY_CONFIG
     g = torch.Generator().manual_seed(a.seed)
@@ -79,6 +82,9 @@ def main():
         return [ttnn.to_torch(d).float().contiguous().view(torch.int32) for d in ttnn.get_device_tensors(t)]
 
     def arm(name):
+        name, _, cores = name.partition("@")
+        HA.CORES = int(cores or 64)
+        os.environ["NC95_SAMPLER_RUST"] = a.rust if name == "rust" else "0"
         HS.LIST, HS.LOOP = map(bool, ARMS[name])
         HA.LOOP = HS.LOOP
 
@@ -203,6 +209,7 @@ def main():
     finally:
         arm("off")
         R.close_mesh(mesh)
+    res["ran"] = sampler_rust.RAN
     res["ok"], res["load_end"] = bool(ok_all), load_avg()
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)

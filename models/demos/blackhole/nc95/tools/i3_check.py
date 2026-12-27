@@ -28,7 +28,8 @@ P = S.SamplingParams
 PARAMS = {"rec": P(1.0, 1.0, 0.005, 0, 20261222), "t07": P(0.7, 1.0, 0.05, 0, 12345678901234),
           "t13_mp0": P(1.3, 1.0, 0.0, 0, (1 << 63) + 77), "mp0": P(1.0, 1.0, 0.0, 0, 5), "mp1": P(1.0, 1.0, 1.0, 0, 9),
           "t2": P(2.0, 1.0, 0.005, 0, 77), "greedy": S.GREEDY}
-ARMS = {"off": (0, 0), "list": (1, 0), "loop": (0, 1), "both": (1, 1), "zones": (1, 1)}  # zones: both + SAMP_ZONES (NX1)
+ARMS = {"off": (0, 0), "list": (1, 0), "loop": (0, 1), "both": (1, 1), "zones": (1, 1),
+        "rust": (1, 1)}  # zones: both + SAMP_ZONES (NX1); rust: both, with NC95_SAMPLER_RUST=--rust
 
 
 def shaped(T, V, g):
@@ -117,6 +118,7 @@ def main():
     ap.add_argument("--real", type=int, default=0, help="real-row tiles of 6 rows (lg1 decode rows, then n23 rows)")
     ap.add_argument("--real-rows", type=int, default=6)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--rust", default="1", help="arm rust: the parts of the sampler that run in Rust, as in NC95_SAMPLER_RUST")
     ap.add_argument("--lanes", type=int, default=2, help="NX1: lanes for row counts it divides (else 2 or 1, as before)")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -124,6 +126,7 @@ def main():
 
     from models.demos.blackhole.nc95.tt.fused import head_argmax as HA
     from models.demos.blackhole.nc95.tt.fused import head_sample as HS
+    from models.demos.blackhole.nc95.tt.fused import sampler_rust
 
     D, Vc, V = ttnn.DRAM_MEMORY_CONFIG, a.vc, 2 * a.vc
     g = torch.Generator().manual_seed(a.seed)
@@ -141,6 +144,10 @@ def main():
     def bits(t):
         return ttnn.to_torch(t).float().contiguous().view(torch.int32)
 
+    def tile(t):
+        """all of a tile, with what lies behind the tensor's rows and columns"""
+        return bits(ttnn.reshape(t, ttnn.Shape([1, 1, 32, 32]), ttnn.Shape([1, 1, 32, 32])))
+
     def logits(x):
         T = x.shape[0]
         full = torch.full((1, 1, 32, Vc), float("nan"))
@@ -152,6 +159,7 @@ def main():
         HS.ZONES = name == "zones"  # NX1: the zoned writer (needs TT_METAL_DEVICE_PROFILER=1 to compile the zones)
         assert not fast or hasattr(HS, "LOOP"), "no scan loop in this tree"
         HS.LOOP = HA.LOOP = fast
+        os.environ["NC95_SAMPLER_RUST"] = a.rust if name == "rust" else "0"
 
     ar = [dev(torch.arange(c * Vc, (c + 1) * Vc, dtype=torch.float32).view(1, 1, 1, Vc)) for c in range(2)]
     todo = [(n, f, ps, T) for n, f, pss, Ts in cases(Vc, a.cores, HS.LIST_CAP, g) if not a.only or n in a.only
@@ -215,7 +223,7 @@ def main():
                     st = [HS.rows(lg[c], pair, sp, dr, ar[c], pos, B=B, R=Rr, K=K, probe=True, cores=a.cores)
                           for c in range(2)]
                     stats = dev(torch.cat([ttnn.to_torch(s) for s in st], 0))
-                    o = {"pair": [bits(p) for p in pr], "rows": [bits(s) for s in st]}
+                    o = {"pair": [bits(p) for p in pr], "pair tile": [tile(p) for p in pr], "rows": [bits(s) for s in st]}
                     if Rr > 1:
                         rs = [HS.residual(lg[c], pair, sp, dr, ar[c], pos, B=B, R=Rr, K=K, qc=qcd[c], abuf=ab, qbuf=qb,
                                           stats=stats, cores=a.cores) for c in range(2)]
@@ -264,7 +272,7 @@ def main():
                 ttnn.deallocate(t)
     finally:
         R.close_mesh(mesh)
-        res.update(bad=bad, draws_per_arm=draws, wall_s=time.time() - t0, load_end=os.getloadavg())
+        res.update(ran=sampler_rust.RAN, bad=bad, draws_per_arm=draws, wall_s=time.time() - t0, load_end=os.getloadavg())
         open(a.out, "w").write(json.dumps(res, indent=1) + "\n")
     print("RESULT", "ALL OK" if not bad and len(res["results"]) else "BAD", len(res["results"]), "cases", bad, "bad", draws, "draws per arm", flush=True)
     raise SystemExit(1 if bad or not res["results"] else 0)

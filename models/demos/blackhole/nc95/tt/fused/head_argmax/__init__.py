@@ -9,6 +9,8 @@ core order and writes the pair tile. Exact: the maximum is one of the inputs and
 
 lg fp32 [1, 1, T, Vc] TILE (T <= 16), vocab_ar fp32 [1, 1, 1, Vc] (global index; only element 0 is read).
 Returns fp32 [1, 1, T, 2]: column 0 the maximum, column 1 the global index.
+
+With `argmax` in NC95_SAMPLER_RUST the kernel is kernels/argmax.rs (rust.py), with the same tile.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import os
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused import resid, sampler_rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/head_argmax/kernels"
@@ -40,6 +42,13 @@ def run(lg, vocab_ar, cores: int | None = None, batch: int | None = None):
     G = V // 32
     grid = mesh.compute_with_storage_grid_size()
     N = min(cores or CORES, G, grid.x * grid.y)
+    if sampler_rust.select("argmax"):
+        from models.demos.blackhole.nc95.tt.fused.head_argmax import rust
+
+        out = fp.allocate([1, 1, T, 2], FP32, ttnn.TILE_LAYOUT, mesh)
+        fp.run_program([lg, vocab_ar, out], rust.program(lg, vocab_ar, out, N))
+        out.update_tensor_topology(lg.tensor_topology())
+        return out
     B = batch or BATCH
     cs = resid.cores_for(mesh, N)
     noc = resid.noc_coords(mesh)

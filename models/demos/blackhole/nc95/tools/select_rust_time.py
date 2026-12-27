@@ -62,7 +62,6 @@ def main(argv=None) -> int:
     import ttnn
 
     from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
-    from models.demos.blackhole.nc95.tt.fused import page_rows
     from models.demos.blackhole.nc95.tt.fused.dsa_select import rust as SR
 
     SR.helper()
@@ -70,6 +69,7 @@ def main(argv=None) -> int:
     arms = [*kinds, *(k + "2" for k in kinds)]
     res = {"args": vars(a), "load": load_avg(), "runs": [], "error": None}
     mesh = R.open_mesh(1, trace_region_size=64 << 20)
+    from models.demos.blackhole.nc95.tt.fused import page_rows  # after the opening: it loads the contracts, which read the number of cards
     host = lambda x, t: ttnn.from_torch(x, dtype=t, layout=ttnn.ROW_MAJOR_LAYOUT)  # noqa: E731
     rm = lambda x, t: ttnn.from_torch(x, dtype=t, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh)  # noqa: E731
     at = lambda x, p: round(sorted(x)[min(len(x) - 1, int(p * len(x)))], 2)  # noqa: E731

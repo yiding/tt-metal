@@ -101,7 +101,7 @@
 # NC95_MOE_GROUPED_RUST* (dispatch,combine: default; 0: the C++ kernels, the way back; or another list of dispatch, gemm and
 #   combine in this order: these steps; 1: all) runs the sorting of a prompt's rows by expert (dispatch) and the sum of each
 #   row's ten experts (combine) in safe Rust (tt/fused/moe_grouped/rust.py), with the same toolchain. The experts' product
-#   between them (gemm) stays in C++: in Rust it needs a toolchain with matmul_column, which the default one doesn't have.
+#   between them (gemm) stays in C++; in Rust it needs a toolchain with matmul_column.
 #   Bit for bit the same results: a prompt of 1000 tokens 10 ms faster, one of 8000 19 ms, one of 32000 81 ms, nothing in a
 #   decode step. With 57d67a1 or later one program serves all sizes; an older toolchain builds one for each.
 #
@@ -110,8 +110,8 @@
 #   tokens 5 ms faster, one of 8000 37 ms, one of 32000 149 ms. Bit for bit the same results; one program for all sizes.
 #
 # NC95_SAMPLER_RUST* (1: default, all parts; 0: the C++ kernels, the way back; or a list of parts, see PARTS in
-#   tt/fused/sampler_rust.py: argmax, ctl, sample) runs the sampler's kernels in safe Rust, with the same toolchain, f57164a
-#   or later. Bit for bit the same results.
+#   tt/fused/sampler_rust.py: argmax, ctl, sample, unshard, mask) runs the sampler's kernels and the mask of a grammar in safe
+#   Rust, with the same toolchain, 71648d8 or later. Bit for bit the same results.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -207,7 +207,7 @@ export NC95_SAMPLER_RUST="${NC95_SAMPLER_RUST:-1}"
 case "$NC95_SAMPLER_RUST" in
     0) sampler_note="sampler in C++ (NC95_SAMPLER_RUST=0)" ;;
     1) ;;
-    *) [[ "$NC95_SAMPLER_RUST" =~ ^(argmax|ctl|sample)(,(argmax|ctl|sample))*$ ]] || { echo "nc95_vllm_serve.sh: NC95_SAMPLER_RUST must be 0, 1 or a list of argmax,ctl,sample, got '$NC95_SAMPLER_RUST'" >&2; exit 2; } ;;
+    *) [[ "$NC95_SAMPLER_RUST" =~ ^(argmax|ctl|sample|unshard|mask)(,(argmax|ctl|sample|unshard|mask))*$ ]] || { echo "nc95_vllm_serve.sh: NC95_SAMPLER_RUST must be 0, 1 or a list of argmax,ctl,sample,unshard,mask, got '$NC95_SAMPLER_RUST'" >&2; exit 2; } ;;
 esac
 export NC95_MOE_GROUPED_RUST="${NC95_MOE_GROUPED_RUST:-dispatch,combine}"
 case "$NC95_MOE_GROUPED_RUST" in
@@ -218,7 +218,7 @@ esac
 if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
     "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ||
     "$NC95_PAGE_ROWS_RUST" == 1 || "$NC95_SAMPLER_RUST" != 0 || "$NC95_MOE_GROUPED_RUST" != 0 ]]; then
-    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-f57164a}"
+    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-71648d8}"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
             "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \
@@ -229,8 +229,12 @@ if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT
         echo "nc95_vllm_serve.sh: NC95_MOE_GROUPED_RUST=$NC95_MOE_GROUPED_RUST needs a Rust toolchain with matmul_column, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (dispatch,combine: the product in C++)" >&2
         exit 2
     fi
-    if [[ "$NC95_PAGE_ROWS_RUST" == 1 || "$NC95_SAMPLER_RUST" != 0 ]] && ! grep -rqs "pub fn table(" "$TT_METAL_RUST_TOOLCHAIN/rust/safe"; then
-        echo "nc95_vllm_serve.sh: NC95_PAGE_ROWS_RUST=$NC95_PAGE_ROWS_RUST and NC95_SAMPLER_RUST=$NC95_SAMPLER_RUST need a Rust toolchain with tables in L1, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_PAGE_ROWS_RUST=0 and NC95_SAMPLER_RUST=0: the C++ kernels)" >&2
+    if [[ "$NC95_PAGE_ROWS_RUST" == 1 ]] && ! grep -rqs "pub fn table(" "$TT_METAL_RUST_TOOLCHAIN/rust/safe"; then
+        echo "nc95_vllm_serve.sh: NC95_PAGE_ROWS_RUST=1 needs a Rust toolchain with tables in L1, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_PAGE_ROWS_RUST=0: the C++ kernel)" >&2
+        exit 2
+    fi
+    if [[ "$NC95_SAMPLER_RUST" != 0 ]] && ! grep -qs "pub fn change_half_rows<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/tiles.rs"; then
+        echo "nc95_vllm_serve.sh: NC95_SAMPLER_RUST=$NC95_SAMPLER_RUST needs a Rust toolchain with change_half_rows, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_SAMPLER_RUST=0: the C++ kernels)" >&2
         exit 2
     fi
     if [[ "$NC95_RESID_RUST" == 1 ]] && ! grep -qs "pub fn segments<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/data_movement.rs"; then

@@ -14,13 +14,19 @@ from models.demos.blackhole.nc95.tests.test_gdp_rust_launch_no_device import _la
 PAGE, SAMPLER = SWITCHES = ("NC95_PAGE_ROWS_RUST", "NC95_SAMPLER_RUST")
 OTHERS_OFF = {"NC95_GDP_STEP_RUST": 0}  # _launch has the rest at 0
 NAMES = {PAGE: "page rows", SAMPLER: "sampler"}
+TABLE, HALF_ROWS = "    pub fn table(self) -> Table<'a, B, S> {\n", "    pub fn change_half_rows<const T: usize>(&mut self) {}\n"
+NEEDS = {PAGE: (HALF_ROWS, "tables in L1"), SAMPLER: (TABLE, "change_half_rows")}  # a library without what the switch needs, and what the launcher says
 
 
 @pytest.fixture
 def with_tables(toolchain):  # noqa: F811
-    (toolchain / "rust" / "safe").mkdir(parents=True)
-    (toolchain / "rust" / "safe" / "tiles.rs").write_text("    pub fn table(self) -> Table<'a, B, S> {\n")
-    return toolchain
+    return library(toolchain, TABLE + HALF_ROWS)
+
+
+def library(root, text):
+    (root / "rust" / "safe").mkdir(parents=True)
+    (root / "rust" / "safe" / "tiles.rs").write_text(text)
+    return root
 
 
 @pytest.mark.parametrize("switch", SWITCHES)
@@ -48,10 +54,11 @@ def test_each_needs_the_toolchain_alone_too(with_tables, switch):
     assert p.returncode == 0, p.stderr[-2000:]
 
 
-def test_a_toolchain_without_their_operations_is_refused(toolchain):  # noqa: F811
-    for switch in SWITCHES:
-        p, *_ = _launch(TT_METAL_RUST_TOOLCHAIN=toolchain, **{switch: 1})
-        assert p.returncode == 2 and "tables in L1" in p.stderr and f"{switch}=0" in p.stderr, p.stderr[-2000:]
+@pytest.mark.parametrize("switch", SWITCHES)
+def test_a_toolchain_without_its_operation_is_refused(toolchain, switch):  # noqa: F811
+    text, name = NEEDS[switch]
+    p, *_ = _launch(TT_METAL_RUST_TOOLCHAIN=library(toolchain, text), **{s: int(s == switch) for s in SWITCHES})
+    assert p.returncode == 2 and name in p.stderr and f"{switch}=0" in p.stderr, p.stderr[-2000:]
 
 
 def test_the_launchers_own_toolchain_has_them():
@@ -60,7 +67,7 @@ def test_the_launchers_own_toolchain_has_them():
     assert all(env[s] == "1" for s in SWITCHES)
 
 
-@pytest.mark.parametrize("value", ["1", "0", "argmax", "ctl,sample", "all parts", "2", "argmax,", "nothing", "argmax,nothing"])
+@pytest.mark.parametrize("value", ["1", "0", "argmax", "ctl,sample", "mask", "unshard,mask", "all parts", "2", "argmax,", "nothing", "argmax,nothing"])
 def test_the_launcher_and_the_sampler_take_the_same_values(with_tables, monkeypatch, value):
     from models.demos.blackhole.nc95.tt.fused import sampler_rust
 

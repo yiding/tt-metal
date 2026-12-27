@@ -92,8 +92,8 @@
 # NC95_GDP_PREFILL_RUST* (1: default; 0: the C++ kernels, the way back) runs our two programs around ttnn's gated delta rule
 #   in a prompt's GDP layers in safe Rust (tt/fused/gdp_prefill/rust.py), with the same toolchain: a prompt of 8000 tokens
 #   36 ms faster, one of 1000 5 ms, nothing in a decode step. As accurate against float64 and the reference, not
-#   bit-identical, so replies aren't token for token those of the C++ kernels. 8 more programs with library 57d67a1 (50 with
-#   an earlier one, which are 2 MB of DRAM per card and 2 minutes at the first start after a tt-metal build).
+#   bit-identical, so replies aren't token for token those of the C++ kernels. As many programs as
+#   those have.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).

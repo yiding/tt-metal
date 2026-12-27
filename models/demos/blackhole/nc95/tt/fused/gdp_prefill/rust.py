@@ -7,7 +7,8 @@ post (kernels/post.rs).
 Same tensors as the C++ kernels, so both can be mixed. The rows of tokens that don't count are 0 (the C++ post leaves there
 0 times silu(z), which is NaN if z is).
 
-A program is kept and used again for each span of the same size: only its tensors' addresses and lengths change, and the
+The span's length is an argument, not a constant, so ttnn has one program for all lengths on the same cores. Here one is kept
+for each length, as the cores' runs follow from it, and used again: only its tensors' addresses and lengths change, and the
 numbers in SHARED, which are the same for all cores and the last arguments of each.
 
 It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
@@ -133,26 +134,28 @@ def planned(build, key, addresses, shared, cores, mesh):
     return desc
 
 
-def program(name: str, tensors: dict, form: dict, *, units: int, shared: dict, mesh, cores: int | None = None, own=None):
-    """The ProgramDescriptor of kernels/NAME.rs with the constants `form`, on at most `cores` cores (default: all). own(n): for
-    each of n cores the arguments that it has besides its run of units."""
+def program(name: str, tensors: dict, form: dict, *, rows: int, heads: int, shared: dict, mesh, cores: int | None = None, own=None):
+    """The ProgramDescriptor of kernels/NAME.rs with the constants `form`, on at most `cores` cores (default: all), for a span
+    of `rows` tile rows. own(n): for each of n cores the arguments that it has besides its run of units."""
     from models.demos.blackhole.nc95.tt import fused as F
 
     rust = helper()
     k = rust.kernel(SOURCES[name], **form)
+    units = rows * heads
     at = [(int(w.core.x), int(w.core.y)) for w in F.grid_cores(mesh, min(units, cores or units))]
     numbers = [int(shared[n]) for n in SHARED]
 
     def build():
         config = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
         others = own(len(at)) if own else [{}] * len(at)
-        args = [(c, k.Args(first=first, end=end, **o, **shared)) for c, (first, end), o in zip(at, runs(units, len(at)), others)]
+        args = [(c, k.Args(first=first, end=end, rows=rows, **o, **shared)) for c, (first, end), o in zip(at, runs(units, len(at)), others)]
         return rust.fused([k.part(tensors, args, compute=config)])
 
     # The library's checks of the tensors, in each call, and all that the program takes from them: the compile-time
     # arguments (page sizes, layouts, places) and the addresses with the numbers of pages.
     compile_time, addresses = rust.safe_program.tensor_args(k.KERNEL, tensors)
-    key = (SOURCES[name], len(at), *k.constants.values(), *compile_time)
+    # rows by name: all arguments of the cores but SHARED follow from it, and no constant has it.
+    key = (SOURCES[name], len(at), rows, *k.constants.values(), *compile_time)
     return planned(build, key, addresses, numbers, at, mesh)
 
 
@@ -181,8 +184,8 @@ def gate_rows(rows: int, n: int) -> list:
 def pre(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int, rows: int, real: int, front: int, cores: int | None = None):
     """As gdp_prefill.pre2. rows: tile rows of the span."""
     tensors = dict(p=P, window=win, **{f"tap{i}": t for i, t in enumerate(taps)}, logits=db, consts=gc, next=win_out, q=q, k=k, v=v, g=g, beta=beta)
-    form = dict(HEADS=heads, ROWS=rows, WIDTH=int(tuple(P.padded_shape)[-1]) // 32)
-    d = program("pre", tensors, form, units=rows * heads, shared=dict(row0=tb0, real=real, front=front), mesh=P.device(), cores=cores,
+    form = dict(HEADS=heads, WIDTH=int(tuple(P.padded_shape)[-1]) // 32)
+    d = program("pre", tensors, form, rows=rows, heads=heads, shared=dict(row0=tb0, real=real, front=front), mesh=P.device(), cores=cores,
                 own=lambda n: [dict(gate=row) for row in gate_rows(rows, n)])
     fp.run_program([P, db, win, *taps, gc, win_out, q, k, v, g, beta], d)
 
@@ -190,7 +193,7 @@ def pre(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int
 def post(o, P, o_norm, out, *, heads: int, tb0: int, rows: int, z: int, real: int, front: int, cores: int | None = None):
     """As gdp_prefill.post. rows: tile rows of the span. z: the first tile of z in a row of P. The span's tokens front to
     real - 1 count, and the others' rows of out are 0."""
-    form = dict(HEADS=heads, ROWS=rows, WIDTH=int(tuple(P.padded_shape)[-1]) // 32, Z=z)
-    d = program("post", dict(o=o, p=P, weight=o_norm, out=out), form, units=rows * heads, shared=dict(row0=tb0, real=real, front=front),
+    form = dict(HEADS=heads, WIDTH=int(tuple(P.padded_shape)[-1]) // 32, Z=z)
+    d = program("post", dict(o=o, p=P, weight=o_norm, out=out), form, rows=rows, heads=heads, shared=dict(row0=tb0, real=real, front=front),
                 mesh=P.device(), cores=cores)
     fp.run_program([o, P, o_norm, out], d)

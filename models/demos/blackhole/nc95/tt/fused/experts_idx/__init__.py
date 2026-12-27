@@ -40,7 +40,8 @@ MAX_ROWS = 12
 # CORE_ORDER[i], row by row, 11 a row. The same 96 cores as without it. Row by row, part i's weight reads of all cores meet on
 # a few NoC 0 links; this order loads the busiest link least (w1 3.52 against 3.84 us per expert, w2 2.56 against 4.05), and the
 # h exchange's (NoC 1) not more than before. Searched with tools/xfwd_links.py (q38fn/nc95-prof) for the p150's DRAM places and Tensix
-# columns 7 and 10 fused off, which both cards have. Any order gives the same bits. Default 1 since 12-26, together with W2_SLOTS 2 and
+# columns 7 and 10 fused off, which both cards have; now tools/xidx_order_search.py --parts cpp. The Rust kernel's parts are others and
+# have a table of their own (rust.py). Any order gives the same bits. Default 1 since 12-26, together with W2_SLOTS 2 and
 # RECTS: 1.46 / 0.18 ms per step shorter at 4 streams / 1 stream, the same tokens, hits and misses. With W2_SLOTS 6 the order alone is
 # 1.17 shorter at 4 streams and 0.14 longer at 1: change the two together. The way back to the form before, all three by the environment:
 # NC95_XIDX_ORDER=0 NC95_XIDX_W2_SLOTS=6 NC95_XIDX_RECTS=0.
@@ -120,7 +121,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     S = T * k
     CT = (S + 31) // 32
     WST = (S + 31) // 32
-    cs = resid.cores_for(mesh, N)
+    cs = by_row = resid.cores_for(mesh, N)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     if ORDER:
         cs = ordered(cs)
@@ -143,6 +144,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     if XR.select(rust, banked=banked, rows=T, k=k, L=L, H=H, quarters=Qs, columns=nA, fidelity=fid_name,
                  dedup=DEDUP if dedup is None else dedup, sweep=SWEEP if sweep is None else sweep,
                  lat_early=LAT_EARLY if lat_early is None else lat_early, ahead=(W1_SLOTS, W2_SLOTS), zones=ZONES):
+        cs = XR.ordered(by_row, cs)
         io = dict(latent=lat, w1=w1.t, w2=w2.t, ids=ids, weights=ws, staging=staging if gather else out, out=out)
         if not gather:
             fp.run_program([lat, w1.t, w2.t, ids, ws, out], XR.program(io, cs, XR.LINES if rows_out else XR.TILE, clamp))

@@ -57,7 +57,7 @@ def test_forms():
     assert len(check.FORMS) == 21 and not any(why(geometry(n)) for n in check.FORMS)
     assert why(geometry(1024), SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint16)) is None
     ok = geometry(1024)
-    for kw in (dict(job=0), dict(job=3), dict(words=1024), dict(k=8), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
+    for kw in (dict(job=0), dict(job=5), dict(words=1024), dict(k=8), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
                dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.int32)), dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16))):
         assert why(ok, **kw), kw
     assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=512)) and why(geometry(16384)) and why(geometry(8192, columns=10))
@@ -226,20 +226,20 @@ def closed_form(count, first, column, columns, job):
             out.append((e, first[e] + at, min(n - at * 32, job * 32)))
             next_ += columns
         before += full
-    high = before % columns
-    low = columns - high
-    again = high > 0 and column >= high
-    next_ = column if high == 0 else column - high if again else 2 * low + column
-    i = 0
-    for e, n in enumerate(count):
-        tiles = check.tiles_of(n)
-        if tiles % job == 0:
-            continue
-        if i == next_:
-            out.append((e, first[e] + tiles - 1, n - (tiles - 1) * 32))
-            next_ += low if again else columns
-            again = False
-        i += 1
+    load = [job + 3 if c < before % columns else 0 for c in range(columns)]
+    tiles = [check.tiles_of(n) for n in count]
+    for rest in range(job - 1, 0, -1):
+        left, mine, i, level = sum(t % job == rest for t in tiles), [], 0, min(load)
+        while i < left:
+            for c in range(columns):
+                if load[c] == level and i < left:
+                    if c == column:
+                        mine.append(i)
+                    load[c] += rest + 3
+                    i += 1
+            level += 1
+        of = [e for e, t in enumerate(tiles) if t % job == rest]
+        out += [(e, first[e] + tiles[e] - rest, count[e] - (tiles[e] - rest) * 32) for e in (of[i] for i in mine)]
     return out
 
 
@@ -247,7 +247,7 @@ def test_the_deal_said_for_each_column_alone():
     """is the deal that gives each job to the column with the least work"""
     rng = np.random.default_rng(0)
     for i in range(300):
-        columns, job, experts = int(rng.integers(1, 111)), int(rng.integers(1, 3)), int(rng.integers(1, 17)) * 16
+        columns, job, experts = int(rng.integers(1, 111)), int(rng.integers(1, 5)), int(rng.integers(1, 17)) * 16
         count = (rng.exponential(rng.choice([5, 40, 300]), experts) * (rng.random(experts) < rng.choice([0.1, 0.6, 1.0]))).astype(int).tolist()
         first = (np.cumsum(check.tiles_of(np.array(count))) - check.tiles_of(np.array(count))).tolist()
         assert [closed_form(count, first, c, columns, job) for c in range(columns)] == check.deal(count, first, columns, job), i

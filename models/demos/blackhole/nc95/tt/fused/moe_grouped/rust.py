@@ -152,8 +152,8 @@ def unsupported_dispatch(idx, geo, job_tiles: int, sched_words: int, top_k: int,
         return f"ids in {idx.dtype}, {idx.layout}"
     if top_k != SLOTS or sched_words != JOBS_PAGE:
         return f"top {top_k}, {sched_words} numbers for a column"
-    if job_tiles not in (1, 2):
-        return f"jobs of {job_tiles} tile rows"  # deal.rs: the rest of an expert has to be one tile row
+    if not 1 <= job_tiles <= 4 or geo.columns > CHUNKS:
+        return f"jobs of {job_tiles} tile rows for {geo.columns} columns"
     if geo.local_experts % 16 or not 0 < geo.local_experts <= 256:
         return f"{geo.local_experts} experts"
     if geo.chunk > CHUNK or geo.cores > min(CHUNKS, cores) or geo.rows >= 1 << 16 or geo.cap_tiles >= CAPACITY:

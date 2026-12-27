@@ -65,7 +65,7 @@ def main():
         for case in a.cases:
             n, T = (int(x) for x in case.split(":"))
             ids = torch.from_numpy(routes(a.routes, T, experts[0], rng)).int()
-            ins = (dev((torch.randn(1, 1, T, MG.LATENT, generator=g) * 2.0).bfloat16(), ttnn.bfloat16), dev(ids.view(1, 1, T, -1), ttnn.uint16),
+            ins = (dev((torch.randn(1, 1, T, MG.LATENT, generator=g) * 2.0).bfloat16(), ttnn.bfloat16), dev(ids.view(1, 1, T, -1), ttnn.uint32),
                    dev(torch.rand(a.tp, 1, T, E, generator=g) * 0.5 + 0.05, ttnn.float32, to=own))
             out = {}
             for arm, switch in (("cpp", "0"), ("rust", a.steps), ("again", a.steps)):

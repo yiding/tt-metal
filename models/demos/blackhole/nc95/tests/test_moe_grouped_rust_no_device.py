@@ -26,7 +26,7 @@ from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.moe_grouped import rust  # noqa: E402
 
 KERNELS = sorted(f for f in os.listdir(rust.KDIR) if f.endswith(".rs"))
-IDS = SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint16)
+IDS = SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint32)  # what the model's router gives
 
 
 @pytest.fixture(autouse=True)
@@ -55,9 +55,10 @@ def geometry(tokens, **kw):
 def test_forms():
     why = lambda geo, x=IDS, job=2, words=MG.SCHED_WORDS, k=MG.TOP_K, cores=110: rust.unsupported_dispatch(x, geo, job, words, k, cores)  # noqa: E731
     assert len(check.FORMS) == 21 and not any(why(geometry(n)) for n in check.FORMS)
+    assert why(geometry(1024), SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint16)) is None
     ok = geometry(1024)
     for kw in (dict(job=0), dict(job=3), dict(words=1024), dict(k=8), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
-               dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint32))):
+               dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.int32)), dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16))):
         assert why(ok, **kw), kw
     assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=512)) and why(geometry(16384)) and why(geometry(8192, columns=10))
 

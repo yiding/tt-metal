@@ -9,11 +9,10 @@ pub const SLOTS: u32 = 10;
 pub const EXPERTS: u32 = 512;
 /// Tile rows of the largest chunk
 pub const CHUNK_TILES: usize = 3;
-/// `slots`: one page for 32 rows, with a number for each slot: which of the card's experts it has, or NOT_HERE
-pub const SLOTS_PAGE: u32 = 32 * SLOTS;
-pub const NOT_HERE: u32 = 0xffff;
-/// `lists`: one page for a chunk, the tokens of its pairs on this card, expert after expert
-pub const LIST: u32 = 96 * SLOTS;
+/// Rows of the largest chunk
+pub const CHUNK: usize = 32 * CHUNK_TILES;
+/// `lists`: one page for a chunk, its pairs on this card, expert after expert: row in the chunk * 16 + slot.
+pub const LIST: u32 = CHUNK as u32 * SLOTS;
 pub const CHUNKS: usize = 110;
 /// `runs`: one page for an expert, a number for each chunk: where the expert's tokens start in the chunk's list (the upper half), and how many it has in the chunks before (the lower half). After the
 /// last chunk: how many in all.

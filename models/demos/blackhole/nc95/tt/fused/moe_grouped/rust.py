@@ -31,7 +31,7 @@ RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in STEPS}
 PLANS, PLANS_MAX = fp.MeshCache(), 256
 STATS = {"built": 0, "used_again": 0, "other_numbers": 0, "checked": 0}
 # kernels/pages.rs and map.rs
-SLOTS, EXPERTS, SLOTS_PAGE, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST = 10, 512, 320, 960, 110, 96, 112, 784, 64
+SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
 ROWS, SORTED_TILES, ROUNDS, COLUMNS = 8192, 2 * 1792, 2, 110  # of the largest form
 
 
@@ -160,9 +160,9 @@ def unsupported_dispatch(idx, geo, job_tiles: int, sched_words: int, top_k: int,
         return f"top {top_k}, {sched_words} numbers for a column"
     if job_tiles not in (1, 2):
         return f"jobs of {job_tiles} tile rows"  # deal.rs: the rest of an expert has to be one tile row
-    if geo.local_experts % 16 or not 0 < geo.local_experts <= EXPERTS:
+    if geo.local_experts % 16 or not 0 < geo.local_experts <= 256:
         return f"{geo.local_experts} experts"
-    if geo.chunk > CHUNK or geo.cores > min(CHUNKS, cores) or geo.rows >= 1 << 16 or geo.cap_tiles >= 1 << 16:
+    if geo.chunk > CHUNK or geo.cores > min(CHUNKS, cores) or geo.rows >= 1 << 16 or geo.cap_tiles >= CAPACITY:
         return f"{geo.rows} rows in chunks of {geo.chunk}, capacity {geo.cap_tiles}"
     if geo.cap_tiles // job_tiles // geo.columns + geo.local_experts // geo.columns + 3 > MOST:
         return f"{geo.columns} columns for {geo.cap_tiles} tile rows"
@@ -178,20 +178,19 @@ def dispatch(idx, owner, geo, job_tiles: int, cores: int | None = None):
     if len(at) < geo.cores:
         raise ValueError(f"{geo.cores} chunks on {len(at)} cores")
     make = lambda pages, numbers, dtype=ttnn.uint32: F.allocate((1, 1, pages, numbers), dtype, ttnn.ROW_MAJOR_LAYOUT, mesh)  # noqa: E731
-    slots = make(library_pages(geo.rows // 32, ROWS // 32), SLOTS_PAGE, ttnn.uint16)
     hist = make(library_pages(geo.cores, CHUNKS), E + 16)
     lists = make(library_pages(geo.cores, CHUNKS), LIST, ttnn.uint16)
-    d = program("count", dict(ids=idx, owner=owner, slots=slots, hist=hist, lists=lists), dict(LOCAL=E),
+    d = program("count", dict(ids=idx, owner=owner, hist=hist, lists=lists), dict(LOCAL=E),
                 dict(chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, real=geo.tokens), at, mesh)
-    F.run([idx, owner, slots, hist, lists], d)
+    F.run([idx, owner, hist, lists], d)
     runs = make(E, RUNS)
     F.run([hist, runs], program("expert", dict(hist=hist, runs=runs), dict(LOCAL=E), dict(cores=len(at), chunks=geo.cores), at, mesh))
     out = (make(library_pages(geo.rows, ROWS), 16), make(library_pages(geo.max_passes * geo.cap_tiles, SORTED_TILES), 32),
            make(library_pages(geo.max_passes * geo.columns, ROUNDS * COLUMNS), JOBS_PAGE), make(library_pages(geo.max_passes, ROUNDS), 16))
-    d = program("map", dict(slots=slots, hist=hist, lists=lists, runs=runs, map=out[0], sorted=out[1], jobs=out[2], rounds=out[3]),
+    d = program("map", dict(hist=hist, lists=lists, runs=runs, map=out[0], sorted=out[1], jobs=out[2], rounds=out[3]),
                 dict(LOCAL=E, JOB=job_tiles),
                 dict(cores=len(at), chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, capacity=geo.cap_tiles, rounds=geo.max_passes, columns=geo.columns), at, mesh)
-    F.run([slots, hist, lists, runs, *out], d)
-    for t in (slots, hist, lists, runs):
+    F.run([hist, lists, runs, *out], d)
+    for t in (hist, lists, runs):
         ttnn.deallocate(t)
     return out

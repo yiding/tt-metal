@@ -31,7 +31,8 @@ kernel! {
     constants { LOCAL, JOB }
     buffers {
         parts:  Parts  = 0, Line<U32, 16>, Reader => Reader, push READ, pop READ, depth { 3 * READ };
-        slots:  Slots  = 1, Line<U16, { SLOTS_PAGE }>, Reader => Reader, push 1, pop 1, depth 3;
+        hist:   Hist   = 1, Line<U32, { LOCAL + 16 }>, Reader => Reader, push 1, pop 1, depth 1;
+        list:   List   = 8, Line<U16, { LIST }>, Reader => Reader, push 1, pop 1, depth 1;
         runs:   Runs   = 2, Line<U32, { RUNS }>, Reader => Reader, push 1, pop 1, depth 1;
         pieces: Pieces = 3, Line<U16, 32>, Reader => Reader, push { PIECES as u32 }, pop { PIECES as u32 }, depth { PIECES as u32 };
         map:    Map    = 4, Line<U32, 16>, Reader => Reader, push 32, pop 32, depth 96;
@@ -40,7 +41,7 @@ kernel! {
         rounds: Rounds = 7, Line<U32, 16>, Reader => Reader, push 1, pop 1, depth 2;
     }
     tensors {
-        slots: Line<U16, { SLOTS_PAGE }>, hist: Line<U32, { LOCAL + 16 }>, lists: Line<U16, { LIST }>, runs: Line<U32, { RUNS }>,
+        hist: Line<U32, { LOCAL + 16 }>, lists: Line<U16, { LIST }>, runs: Line<U32, { RUNS }>,
         map: Line<U32, 16>, sorted: Line<U32, 32>, jobs: Line<U32, { JOBS_PAGE }>, rounds: Line<U32, 16>
     }
     // chunk: rows of a chunk. capacity: tile rows of a round.
@@ -59,13 +60,12 @@ fn end_of_round(pairs: &[u16], start: u32, last: bool, capacity: u32) -> u32 {
 
 fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| dm.scope(|s| {
-        assert!(a.chunks <= CHUNKS as u32 && a.cores > 0 && a.chunk % 32 == 0 && a.rows % 32 == 0);
+        assert!(a.chunks <= CHUNKS as u32 && a.cores > 0 && a.chunk % 32 == 0 && a.rows % 32 == 0 && a.capacity < 2048);
         assert!(t.map.pages() >= a.rows && t.sorted.pages() >= a.rounds * a.capacity && t.jobs.pages() >= a.rounds * a.columns && t.rounds.pages() >= a.rounds);
         let first_row = a.core * a.chunk;
         let tiles = if a.core < a.chunks { assert!(first_row < a.rows); Ord::min(a.chunk, a.rows - first_row) / 32 } else { 0 };
         assert!(tiles <= CHUNK_TILES as u32);
-        let mut room = b.slots.tx.room::<CHUNK_TILES>(s);
-        let slots = s.start_reads(|r| from_fn::<_, CHUNK_TILES, _>(|i| ((i as u32) < tiles).then(|| r.page(room.block(), &t.slots, first_row / 32 + i as u32))));
+        let own = (tiles > 0).then(|| s.start_reads(|r| (r.page(b.hist.tx.reserve(r), &t.hist, a.core), r.page(b.list.tx.reserve(r), &t.lists, a.core))));
         let mut pairs = [0u16; CHUNKS];
         let pairs = &mut pairs[..a.chunks as usize];
         for (group, pairs) in pairs.chunks_mut(READ as usize).enumerate() {
@@ -74,7 +74,7 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let parts = parts.lines(s);
             for (i, x) in pairs.iter_mut().enumerate() { *x = parts.get(i as u32, 0).value() as u16 }
         }
-        let (slots, pairs) = (slots.wait(), &*pairs);
+        let (own, pairs) = (own.map(|x| x.wait()), &*pairs);
 
         let (mut maps, mut map_out, mut sent_maps) = (b.map.tx.blocks(s), b.map.rx.take(s), OnTheWay::<_, 2>::new());
         let (mut tokens, mut tokens_out, mut sent_tokens) = (b.tokens.tx.blocks(s), b.tokens.rx.take(s), OnTheWay::<_, 6>::new());
@@ -89,7 +89,7 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let mine = start <= a.core && a.core < end;
 
             // Rows and first tile row of each expert, and the sorted row of its next token in this chunk
-            let (mut count, mut first, mut row) = ([0u16; LOCAL as usize], [0u16; LOCAL as usize], [0u32; LOCAL as usize]);
+            let (mut count, mut first, mut row) = ([0u16; LOCAL as usize], [0u16; LOCAL as usize], [0u16; LOCAL as usize]);
             if start < end {
                 // Of each expert's page the numbers of chunks 'end', 'start' and this one: the tokens before them
                 let of = [Some(end), (start > 0).then_some(start), mine.then_some(a.core)];
@@ -103,8 +103,8 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                         let part = b.parts.rx.wait(s);
                         let part = part.lines(s);
                         for i in 0..Ord::min(READ, LOCAL - e0) {
-                            let (e, before) = ((e0 + i) as usize, lower(part.get(i, chunk & 15)));
-                            match which { 0 => count[e] = before as u16, 1 => { count[e] -= before as u16; row[e] = before } _ => row[e] = before.wrapping_sub(row[e]) }
+                            let (e, before) = ((e0 + i) as usize, lower(part.get(i, chunk & 15)) as u16);
+                            match which { 0 => count[e] = before, 1 => { count[e] -= before; row[e] = before } _ => row[e] = before.wrapping_sub(row[e]) }
                         }
                     }
                     e0 += READ;
@@ -112,25 +112,26 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 let mut all = 0;
                 for e in 0..LOCAL as usize {
                     first[e] = all as u16;
-                    row[e] = row[e].wrapping_add(all * 32);
+                    row[e] = row[e].wrapping_add((all * 32) as u16);
                     all += tiles_of(count[e] as u32);
                 }
                 assert!(all <= a.capacity);
             }
 
-            if mine {
-                for (i, x) in slots.iter().enumerate() {
-                    let Some(x) = x else { break };
-                    let x = x.numbers(s);
-                    maps.next(s).lines(|token| {
-                        let mut line = [Element::new(NONE); 16];
-                        for slot in 0..SLOTS {
-                            let e = x.get(token * SLOTS + slot).value();
-                            if e != NOT_HERE { let row = &mut row[e as usize]; line[slot as usize] = Element::new(*row); *row += 1 }
-                        }
-                        line
-                    }).push();
-                    let (block, page) = (map_out.next(s), first_row + i as u32 * 32);
+            if mine && let Some((hist, list)) = &own {
+                let (hist, list) = (hist.numbers(s), list.numbers(s));
+                // The row of each slot + 1, or 0
+                let (mut rows, mut at) = ([[0u16; SLOTS as usize]; CHUNK], 0);
+                for (e, row) in row.iter().enumerate() {
+                    for i in 0..lower(hist.get(e as u32)) {
+                        let pair = list.get(at).value();
+                        rows[pair as usize >> 4][pair as usize & 15] = row + i as u16 + 1;
+                        at += 1;
+                    }
+                }
+                for (tile, rows) in rows[..tiles as usize * 32].chunks(32).enumerate() {
+                    maps.next(s).lines(|row| { let of = &rows[row as usize]; from_fn::<_, { SLOTS as usize + 6 }, _>(|slot| Element::new(if slot < SLOTS as usize && of[slot] != 0 { of[slot] as u32 - 1 } else { NONE })) }).push();
+                    let (block, page) = (map_out.next(s), first_row + tile as u32 * 32);
                     sent_maps.add(s.start_writes(|w| w.pages(block, &t.map, |i| page + i)));
                 }
             }
@@ -170,7 +171,7 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                         let pieces = pieces.lines(s);
                         for (piece, of) in of[..n].iter().enumerate() {
                             for i in of.2..of.3 {
-                                line[have] = pieces.get(piece as u32, i as u32).value();
+                                line[have] = of.0 as u32 * a.chunk + (pieces.get(piece as u32, i as u32).value() >> 4);
                                 have += 1;
                                 if have == 32 { write!() }
                             }

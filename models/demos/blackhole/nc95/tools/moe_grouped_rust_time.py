@@ -13,8 +13,9 @@ to start a program on its cores.
 
 The routes are those of the model: --dump has the ids of a prompt for each layer, and card 0 has the experts 0 to 255. The
 weights are random, which takes the same time. Without --dump the routes are random too, for the simulator.
-The job fails if Rust is longer than C++ by more than the noise in a program and size, if map takes more than --stop us at 8192
-rows, or if a page differs.
+The job fails if Rust is longer than C++ by more than the noise in a size: count, expert and map together, as they run one after the
+other and only their sum reaches a prompt, combine alone. It also fails if map takes more than --stop us at 8192 rows, or if a page
+differs. A single program of the three that is longer is only named ("longer alone").
 
     tt-hw -n rs-moeg-time python models/demos/blackhole/nc95/tools/rs_run.py models/demos/blackhole/nc95/tools/moe_grouped_rust_time.py \\
         --dump docqa_8k.pt --out t.json
@@ -86,6 +87,26 @@ def compared(r):
     m = {a: x["median"] for a, x in r["us"].items()}
     return r | {"cpp": round((m["cpp"] + m["cpp2"]) / 2, 2), "rust": round((m["rust"] + m["rust2"]) / 2, 2),
                 "noise": round(max(abs(m["cpp"] - m["cpp2"]), abs(m["rust"] - m["rust2"])), 2)}
+
+
+def longer(r):
+    return r["rust"] > r["cpp"] + r["noise"]
+
+
+def over(runs, stop):
+    """rule T1: what is longer than it may be, [program, rows, layer, C++, Rust]"""
+    timed, bad = [r for r in runs if "rust" in r], []
+    for rows, layer in dict.fromkeys((r["rows"], r["layer"]) for r in timed):
+        of = {r["program"]: r for r in timed if (r["rows"], r["layer"]) == (rows, layer)}
+        parts = [of[p] for p in PROGRAMS if p in of]
+        if parts:
+            # The sum of each arm, so that its noise is the sum's own
+            sums = {a: {"median": sum(r["us"][a]["median"] for r in parts)} for a in ("cpp", "rust", "rust2", "cpp2")}
+            of["dispatch"] = {"program": "dispatch"} | compared({"us": sums})
+        bad += [[p, rows, layer, of[p]["cpp"], of[p]["rust"]] for p in ("dispatch", "combine") if p in of and longer(of[p])]
+        if rows == 8192 and "map" in of and of["map"]["rust"] > stop:
+            bad.append(["map", rows, layer, of["map"]["cpp"], of["map"]["rust"]])
+    return bad
 
 
 def weights(b):
@@ -175,11 +196,11 @@ def main():
     finally:
         R.close_mesh(mesh)
         json.dump(res, open(a.out, "w"), indent=1)
-    res["over"] = [[r["program"], r["rows"], r["layer"], r["cpp"], r["rust"]] for r in res["runs"] if "rust" in r and
-                   (r["rust"] > r["cpp"] + r["noise"] or r["program"] == "map" and r["rows"] == 8192 and r["rust"] > a.stop)]
+    res["over"] = over(res["runs"], a.stop)
+    res["longer alone"] = [[r["program"], r["rows"], r["layer"], r["cpp"], r["rust"]] for r in res["runs"] if r["program"] in PROGRAMS and longer(r)]
     res["ok"] = bool(res["runs"]) and not res["over"] and all(r["new_programs"] == 0 and not r["bad"] for r in res["runs"])
     json.dump(res, open(a.out, "w"), indent=1)
-    print("OK" if res["ok"] else "FAIL", "over the limit:", res["over"], flush=True)
+    print("OK" if res["ok"] else "FAIL", "over the limit:", res["over"], "longer alone:", res["longer alone"], flush=True)
     return 0 if res["ok"] else 1
 
 

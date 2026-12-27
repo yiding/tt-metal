@@ -348,3 +348,15 @@ def test_times_are_compared():
     us = lambda **kw: {"us": {a: {"median": x} for a, x in kw.items()}}  # noqa: E731
     r = timing.compared(us(cpp=10.0, rust=12.0, rust2=12.5, cpp2=10.2))
     assert (r["cpp"], r["rust"], r["noise"]) == (10.1, 12.25, 0.5)
+
+
+def test_the_rule_is_for_the_sum_of_dispatch():
+    def run(program, cpp, rust, rows=256):
+        return {"rows": rows, "layer": 2, "program": program} | timing.compared({"us": {a: {"median": x} for a, x in (("cpp", cpp), ("rust", rust), ("rust2", rust), ("cpp2", cpp + 0.1))}})
+
+    runs = lambda map_, rows=256: [run("count", 30.0, 26.0, rows), run("expert", 32.0, 78.0, rows), run("map", 460.0, map_, rows)]  # noqa: E731
+    assert timing.longer(runs(167.0)[1]) and timing.over(runs(167.0), 450.0) == []
+    assert timing.over(runs(419.0), 450.0) == [["dispatch", 256, 2, 522.15, 523.0]] and timing.over(runs(418.2), 450.0) == []  # the noise of the sum is 0.3
+    assert [x[0] for x in timing.over(runs(410.0, 8192), 400.0)] == ["map"]
+    assert timing.over([run("combine", 60.0, 61.0)], 450.0) == [["combine", 256, 2, 60.05, 61.0]]
+    assert timing.over([{"rows": 256, "layer": 2, "program": "gemm", "us": {}}], 450.0) == []

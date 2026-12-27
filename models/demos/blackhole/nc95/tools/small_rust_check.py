@@ -55,6 +55,7 @@ def main():
     ap.add_argument("--slots", type=int, default=3, help="slots: of a layer")
     ap.add_argument("--staged", type=int, default=2, help="slots: staging places")
     ap.add_argument("--divide", type=int, default=1, help="slots, layout: the experts' hidden size by this")
+    ap.add_argument("--switch", help="NC95_SMALL_RUST of the second arm in all cases, a list of parts: the others have to run in C++ there too")
     ap.add_argument("--wrong-item", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", required=True)
@@ -73,7 +74,7 @@ def main():
     res, t0 = {"args": vars(a), "ok": False, "results": []}, time.time()
     g = np.random.default_rng(a.seed)
     bits = lambda *shape: g.integers(0, 1 << 16, shape, np.uint16)  # noqa: E731
-    calls = dict.fromkeys(PARTS, 0)  # of each part, by each kernel
+    calls = dict.fromkeys(small_rust.PARTS, 0)  # of each part, by each kernel
     TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 
     def up(x, layout=TILE):
@@ -92,7 +93,7 @@ def main():
     def arms(part, run):
         """run(old bits of the memory) for both kernels: what it returns, by name"""
         got = {}
-        for who, switch, old in (("cpp", "0", 0x1234), ("rust", part, 0xABCD)):
+        for who, switch, old in (("cpp", "0", 0x1234), ("rust", a.switch or part, 0xABCD)):
             os.environ[small_rust.SWITCH] = switch
             got[who] = run(old)
         return got
@@ -290,7 +291,7 @@ def main():
                     kv_write.chunk_rows(x[1], x[0], x[2], pos, T, lo=lo, **more)  # noqa: B023
                     return all_same(list(zip(x, (v, k, want))))  # noqa: B023
 
-                done({"part": "prompt", "form": "chunk_rows", "block": bs, "T": T, "lo": lo, "pos": pos}, **arms("prompt", chunk))
+                done({"part": "chunk_rows", "block": bs, "T": T, "lo": lo, "pos": pos}, **arms("chunk_rows", chunk))
             for W in (HD, 128):
                 x, before = bits(1, 1, Tp, W), bits(1, 1, total, W)
                 for rows, pos in ((Tp, 0), (Tp, S - Tp), (32, 64), (64, 32)):
@@ -302,7 +303,7 @@ def main():
                         kv_write.tile_rows(*ts, pos, rows, **more)  # noqa: B023
                         return all_same(list(zip(ts, (x, want))))  # noqa: B023
 
-                    done({"part": "prompt", "form": "tile_rows", "block": bs, "W": W, "rows": rows, "pos": pos}, **arms("prompt", tiles))
+                    done({"part": "tile_rows", "block": bs, "W": W, "rows": rows, "pos": pos}, **arms("tile_rows", tiles))
                 for front, pos in ((1, 0), (16, 64), (17, S - 32), (31, 96)):
                     want = x.copy()
                     want[0, 0, :front] = before[0, 0, at(range(pos, pos + front))]
@@ -312,7 +313,7 @@ def main():
                         kv_write.keep_front(*ts, pos, front, **more)  # noqa: B023
                         return all_same(list(zip(ts, (want, before))))  # noqa: B023
 
-                    done({"part": "prompt", "form": "keep_front", "block": bs, "W": W, "front": front, "pos": pos}, **arms("prompt", front_rows))
+                    done({"part": "keep_front", "block": bs, "W": W, "front": front, "pos": pos}, **arms("keep_front", front_rows))
             if pv is not None:
                 ttnn.deallocate(pv.table)
 
@@ -419,7 +420,7 @@ def main():
                     for rows in a.rows:
                         kv(name, lanes, rows)
         ran = small_rust.RAN
-        res["ok"] = len(res["results"]) > 0 and all(r["cpp"] and r["rust"] for r in res["results"]) and all((ran[p]["rust"], ran[p]["cpp"]) == (calls[p], calls[p]) for p in PARTS)
+        res["ok"] = len(res["results"]) > 0 and all(r["cpp"] and r["rust"] for r in res["results"]) and all((ran[p]["rust"], ran[p]["cpp"]) == ((n, n) if not a.switch or p in a.switch.split(",") else (0, 2 * n)) for p, n in calls.items())
     finally:
         R.close_mesh(mesh)
         res["ran"] = small_rust.RAN

@@ -38,6 +38,7 @@ def _tiles(t, elem):
 
 def run(states, a, abuf=None):
     mesh = states[0]["S"].device()
+    tiles = []
     aa = list(a) if isinstance(a, (list, tuple)) else [a] * len(states)
     assert len(aa) == len(states)
     for st, a in zip(states, aa):
@@ -50,6 +51,7 @@ def run(states, a, abuf=None):
             assert t.memory_config().buffer_type == ttnn.BufferType.DRAM and not t.is_sharded(), t.memory_config()
         nS = _tiles(S, 4)
         assert _tiles(snap, 4) == R * nS
+        tiles.append(nS)
         assert int(tuple(win.padded_shape)[-2]) == 32 and int(tuple(hist.padded_shape)[-2]) == 32
     io = [] if abuf is None else [abuf]
     for st in states:
@@ -61,8 +63,8 @@ def run(states, a, abuf=None):
 
         return fp.run_program(io, rust.program(states, aa, abuf))
     work = []
-    for st, a in zip(states, aa):
-        S, win, nS = st["S"], st["win"], _tiles(st["S"], 4)
+    for st, a, nS in zip(states, aa, tiles):
+        S, win = st["S"], st["win"]
         work.append((0, st["snap"].buffer_address(), S.buffer_address(), 0, nS, nS, a))
         per, extra = divmod(int(tuple(win.padded_shape)[-1]) // 32, WIN_SPLIT)
         f = 0

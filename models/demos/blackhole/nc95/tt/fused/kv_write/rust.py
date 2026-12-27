@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""kv_write in safe Rust, with `kv` (the rows of a step, kernels/rows.rs) and `prompt` (chunk_rows, tile_rows, keep_front) in
-NC95_SMALL_RUST (small_rust.py): the same bytes in the caches.
+"""kv_write in safe Rust, with `kv` (the rows of a step, kernels/rows.rs) and `chunk_rows`, `tile_rows`, `keep_front` (the rows of
+a prompt) in NC95_SMALL_RUST (small_rust.py): the same bytes in the caches.
 
 A step's rows: one program for each number of lanes, for any number of rows, with all lanes in it. C++ needs a program for each number of
 rows, and two of them for four lanes. A prompt's: one program for each tensor width and each number of cores, as in C++.

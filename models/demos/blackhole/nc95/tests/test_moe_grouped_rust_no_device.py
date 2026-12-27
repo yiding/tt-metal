@@ -254,6 +254,18 @@ def test_one_program_for_all_sizes(library):
     assert call(9, 64, 64) == 4 and call(9, 64, 64, layout=3) == 4
 
 
+def test_the_grid_is_made_once():
+    """each launch asks for the cores and has them in its plan's key; a caller can change its list of cores, not the next one's"""
+    mesh = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
+    for n in (None, 1, 9, 10, 64, 110, 200):
+        work, cores = MG.F.grid_cores(mesh, n), rust.grid(mesh, n)
+        assert [(w.core.x, w.core.y, w.index) for w in work] == [(i // 10, i % 10, i) for i in range(min(n or 110, 110))]
+        assert cores == tuple((w.core.x, w.core.y) for w in work) and cores is rust.grid(mesh, n) and hash(cores) == hash(tuple(cores))
+        work.pop()
+        assert len(MG.F.grid_cores(mesh, n)) == min(n or 110, 110)
+    assert rust.Cores([(0, 1), (1, 0)]) != rust.Cores([(1, 0), (0, 1)])
+
+
 def test_a_kernel_with_other_arguments_is_refused(library):
     with pytest.raises(RuntimeError, match="has the arguments"):
         rust.program("count", dict(x=(2, 7, 1)), dict(LOCAL=16), dict(rows=32), [(0, 0)], SimpleNamespace(id=lambda: 0))

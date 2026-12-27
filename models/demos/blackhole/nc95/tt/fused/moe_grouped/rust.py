@@ -16,6 +16,7 @@ It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python i
 
 from __future__ import annotations
 
+import functools
 import os
 
 import ttnn
@@ -81,7 +82,7 @@ def program(name: str, tensors: dict, constants: dict, numbers: dict, cores, mes
     numbers are shared arguments, which are written once for all cores. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off,
     or check (each call's program is compared with a new one)."""
     rust, source = helper(), os.path.join(KDIR, f"{name}.rs")
-    k = rust.kernel(source, **constants)
+    k, cores = rust.kernel(source, **constants), cores if isinstance(cores, Cores) else Cores(cores)
     if [list(k.KERNEL[x]) for x in ("args", "shared")] != [["core"], [*numbers]]:
         raise RuntimeError(f"{name}.rs has the arguments {list(k.KERNEL['args'])}, shared {list(k.KERNEL['shared'])}, not core, shared {', '.join(numbers)}")
     part = lambda args: [k.part(tensors, args, compute=compute, shared=k.Shared(**numbers))]  # noqa: E731
@@ -90,7 +91,7 @@ def program(name: str, tensors: dict, constants: dict, numbers: dict, cores, mes
     if mode == "off":
         return new(rust.fused)
     # The cores' only argument follows from the list of the cores, which is in the key: the library may leave them as they are.
-    key, same = (source, *k.constants.values(), *(x for c in cores for x in c)), dict(cores=len(cores))
+    key, same = (source, *k.constants.values(), cores), dict(cores=len(cores))
     plans, desc = PLANS.get(mesh, *key), None
     if plans is None:
         if len(PLANS) >= PLANS_MAX:
@@ -115,11 +116,27 @@ def program(name: str, tensors: dict, constants: dict, numbers: dict, cores, mes
     return desc
 
 
-def grid(mesh, cores: int | None = None) -> list:
-    """The cores of each program: 110, whatever the size of the prompt. cores: fewer, for tests"""
-    from models.demos.blackhole.nc95.tt import fused as F
+class Cores(tuple):
+    """A list of cores as a part of a key: its hash is computed once, not in each launch"""
 
-    return [(int(w.core.x), int(w.core.y)) for w in F.grid_cores(mesh, cores or CHUNKS)]
+    def __new__(cls, cores):
+        self = super().__new__(cls, ((int(x), int(y)) for x, y in cores))
+        self.hash = tuple.__hash__(self)
+        return self
+
+    def __hash__(self):
+        return self.hash
+
+
+@functools.lru_cache(maxsize=None)
+def _grid(rows: int, n: int) -> Cores:
+    return Cores((i // rows, i % rows) for i in range(n))
+
+
+def grid(mesh, cores: int | None = None) -> Cores:
+    """The cores of each program, as F.grid_cores has them: 110, whatever the size of the prompt. cores: fewer, for tests"""
+    g = mesh.compute_with_storage_grid_size()
+    return _grid(int(g.y), min(cores or CHUNKS, int(g.x) * int(g.y)))
 
 
 # ---------------------------------------------------------------- dispatch

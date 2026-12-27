@@ -11,6 +11,7 @@ runtime args described from Python.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,8 +38,12 @@ class CoreWork:
 def grid_cores(mesh, count: int | None = None) -> list[CoreWork]:
     """The first ``count`` cores of the compute grid in column-major order (all when None)."""
     g = mesh.compute_with_storage_grid_size()
-    n = g.x * g.y if count is None else min(count, g.x * g.y)
-    return [CoreWork(ttnn.CoreCoord(i // g.y, i % g.y), i) for i in range(n)]
+    return list(_grid_cores(g.y, g.x * g.y if count is None else min(count, g.x * g.y)))
+
+
+@functools.lru_cache(maxsize=None)  # a few numbers of cores in a process; making 110 of them takes the host 25 us, and each launch asks
+def _grid_cores(rows: int, n: int) -> tuple[CoreWork, ...]:
+    return tuple(CoreWork(ttnn.CoreCoord(i // rows, i % rows), i) for i in range(n))
 
 
 def core_ranges(work, mesh) -> ttnn.CoreRangeSet:

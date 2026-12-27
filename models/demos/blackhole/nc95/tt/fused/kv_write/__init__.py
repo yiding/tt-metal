@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused import resid, small_rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/kv_write/kernels"
@@ -59,6 +59,14 @@ def run_lanes(lanes, rows):
     own position into its own caches), all in one program while their cores fit the grid (one core per column tile:
     36 per lane, so up to 3 lanes on 110 cores); N54 S3b: more lanes run as consecutive groups, one program each
     (a copy: the same bytes either way). Returns the last cache."""
+    if "kv" in small_rust.wanted():
+        from models.demos.blackhole.nc95.tt.fused.kv_write import rust
+
+        form = rust.form(lanes, rows)
+        if small_rust.select("kv", form if isinstance(form, str) else None):
+            return fp.run_program(*rust.program(form))
+    else:
+        small_rust.select("kv")
     grid = lanes[0][0][0][0].device().compute_with_storage_grid_size()
     groups = lane_groups([_units(pairs) for pairs, _, _ in lanes], int(grid.x) * int(grid.y))
     out = None

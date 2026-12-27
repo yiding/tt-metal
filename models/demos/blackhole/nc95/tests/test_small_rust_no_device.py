@@ -70,6 +70,14 @@ def test_the_switch(monkeypatch):
             small_rust.select("kv")
 
 
+def test_a_prompts_kernels_are_parts_of_their_own(monkeypatch):
+    monkeypatch.setenv(small_rust.SWITCH, "attend,kv,chunk_rows,pick,commit,prefix,layout")
+    assert [n for n in small_rust.PARTS if not small_rust.select(n)] == ["slots", "tile_rows", "keep_front"]
+    monkeypatch.setenv(small_rust.SWITCH, "prompt")
+    with pytest.raises(ValueError, match="prompt"):
+        small_rust.wanted()
+
+
 def test_nothing_needs_the_toolchain_with_the_switch_off():
     code = ("import sys; from models.demos.blackhole.nc95.tt.fused import kv_write, small_rust, sparse_attend\n"
             "assert not small_rust.select('kv') and 'ttnn_rust' not in sys.modules")

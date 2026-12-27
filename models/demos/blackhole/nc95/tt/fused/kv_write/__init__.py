@@ -158,7 +158,7 @@ def chunk_rows(k, v, kvp, pos: int, T: int, cores: int | None = None, lo: int = 
     # The whole form has to fit, though only rows lo to T - 1 are written: tile_rows, for the same rows of the index keys, writes it all
     assert 0 <= lo < T <= Tp and pos + Tp <= (pv.rows if pv is not None else int(tuple(kvp.shape)[-2])), (pos, T, lo, Tp, kvp.shape)
     units = Tp // 32
-    if small_rust.select("prompt"):
+    if small_rust.select("chunk_rows"):
         from models.demos.blackhole.nc95.tt.fused.kv_write import rust
 
         return rust.chunk_rows(k, v, kvp, pos, T, lo, pv, len(F.grid_cores(mesh, min(-(-units // 2), cores or 10**9))))
@@ -196,7 +196,7 @@ def keep_front(x, cache, pos: int, front: int, pv=None):
     assert int(tuple(cache.padded_shape)[-1]) == W and W % 32 == 0, (x.shape, cache.shape)
     rows = pv.rows if pv is not None else int(tuple(cache.padded_shape)[-2])
     assert pos % 32 == 0 and 0 < front < 32 and pos + 32 <= rows, (pos, front)
-    if small_rust.select("prompt"):
+    if small_rust.select("keep_front"):
         from models.demos.blackhole.nc95.tt.fused.kv_write import rust
 
         return rust.keep_front(x, cache, pos, front, pv)
@@ -232,7 +232,7 @@ def tile_rows(x, cache, pos: int, rows: int, pv=None):
     S, Tp = (pv.rows if pv is not None else int(tuple(cache.padded_shape)[-2])), int(tuple(x.padded_shape)[-2])
     if not (pos % 32 == 0 and rows % 32 == 0 and 0 < rows <= Tp and pos + rows <= S):
         raise ValueError(f"kv_write.tile_rows: pos {pos}, rows {rows}, x rows {Tp}, cache rows {S}")
-    if small_rust.select("prompt"):
+    if small_rust.select("tile_rows"):
         from models.demos.blackhole.nc95.tt.fused.kv_write import rust
 
         return rust.tile_rows(x, cache, pos, rows, pv, TILE_ROWS_CORES)

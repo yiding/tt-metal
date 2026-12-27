@@ -104,10 +104,10 @@ def row_args(kernel, *, rows: int, entry: int) -> list:
 
 
 class Plan:
-    """A program that was built once. Only its tensors' addresses change from call to call, and they are only in the
-    common run-time arguments: the same list for the three kernels of a part, which are next to each other. What the
-    library checks when it builds a program (links, arguments) depends on nothing else, so it doesn't have to be done
-    again."""
+    """A program that was built once. Only its tensors' addresses and numbers of pages change from call to call, and they
+    are only in the common run-time arguments, a pair for each tensor: the same list for the three kernels of a part, which
+    are next to each other. What the library checks when it builds a program (links, arguments) depends on nothing else, so
+    it doesn't have to be done again."""
 
     def __init__(self, desc, addresses):
         self.kernels, self.cbs, self.semaphores = list(desc.kernels), desc.cbs, desc.semaphores
@@ -178,7 +178,8 @@ def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, 
             rows.part(tensors[1], list(zip(at[n:], row_args(rows, rows=T, entry=entry))), compute=compute())])
 
     # The library's checks of the tensors, in each call, and all that the program takes from them: the compile-time
-    # arguments (pages, layouts, places) and the addresses. The cores follow from the rows and the mesh.
+    # arguments (page sizes, layouts, places) and the addresses with the numbers of pages. The cores follow from
+    # the rows and the mesh.
     args = [rust.safe_program.tensor_args(k.KERNEL, t) for k, t in zip((tiles, rows), tensors)]
     key = (SOURCES["rows"], entry, *rows.constants.values(), *(w for compile_time, _ in args for w in compile_time))
     return planned(build, key, [addresses for _, addresses in args], mesh)

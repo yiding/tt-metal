@@ -7,8 +7,8 @@ post (kernels/post.rs).
 Same tensors as the C++ kernels, so both can be mixed. The rows of tokens that don't count are 0 (the C++ post leaves there
 0 times silu(z), which is NaN if z is).
 
-A program is kept and used again for each span of the same size: only its tensors' addresses change, and the numbers in
-SHARED, which are the same for all cores and the last arguments of each.
+A program is kept and used again for each span of the same size: only its tensors' addresses and lengths change, and the
+numbers in SHARED, which are the same for all cores and the last arguments of each.
 
 It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
 """
@@ -83,8 +83,8 @@ def runs(units: int, cores: int) -> list:
 
 
 class Plan:
-    """A program that was built once. From call to call only the tensors' addresses change, which are the common run-time
-    arguments of its three kernels, and the numbers of SHARED, the last run-time arguments of each core."""
+    """A program that was built once. From call to call only the tensors' addresses and numbers of pages change, which are the
+    common run-time arguments of its three kernels, and the numbers of SHARED, the last run-time arguments of each core."""
 
     def __init__(self, desc, addresses, shared, cores):
         self.kernels, self.cbs, self.semaphores = list(desc.kernels), desc.cbs, desc.semaphores
@@ -150,7 +150,7 @@ def program(name: str, tensors: dict, form: dict, *, units: int, shared: dict, m
         return rust.fused([k.part(tensors, args, compute=config)])
 
     # The library's checks of the tensors, in each call, and all that the program takes from them: the compile-time
-    # arguments (pages, layouts, places) and the addresses.
+    # arguments (page sizes, layouts, places) and the addresses with the numbers of pages.
     compile_time, addresses = rust.safe_program.tensor_args(k.KERNEL, tensors)
     key = (SOURCES[name], len(at), *k.constants.values(), *compile_time)
     return planned(build, key, addresses, numbers, at, mesh)

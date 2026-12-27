@@ -27,8 +27,9 @@ class Program:
         self.number = {t.buffer_address(): i for i, t in enumerate([*staging, *slots])}
         if len(self.number) != len(staging) + len(slots) or len(self.number) > 1 << 16:
             raise ValueError(f"xcache: {len(staging)} staging tensors and {len(slots)} slot tensors at {len(self.number)} addresses")
-        # Two data movement cores copy, each every second chunk, so a chunk is half of the C++ kernel's: 83 KB of L1 in all
-        run, chunk = copier.run // TILE_BYTES, chunk_bytes // TILE_BYTES // 2
+        # Two data movement cores copy, each every second chunk, with three in L1. Chunks are a quarter of the C++ kernel's: 41 KB of
+        # L1 in all (C++ 55 KB). With half of its size a copy took 5 to 17 us longer
+        run, chunk = copier.run // TILE_BYTES, chunk_bytes // TILE_BYTES // 4
         if run % (2 * chunk):
             raise ValueError(f"xcache: {run} tiles of an expert in a bank are not a whole number of pairs of {chunk} tiles")
         k = small_rust.helper().kernel(KERNEL, STAGING=len(staging), SLOTS=len(slots), RUN=run, CHUNK=chunk, WORDS=copier.row_words)

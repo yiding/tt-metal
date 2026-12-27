@@ -216,10 +216,10 @@ def test_the_copier_refuses_a_tensor_that_it_does_not_know(small):
     c = SimpleNamespace(run=576 * 24, row_words=16, list=Tensor((1,), 0), mesh=Tensor((1,), 0).device(), cores=64)
     p = copier.Program(c, staging, slots, 576 * 8)
     assert [p.place(staging[1], 0), p.place(slots[0], 77), p.place(slots[5], 1)] == [1 << 16, 4 << 16 | 77, 9 << 16 | 1]
-    assert small.built[0][1] == dict(STAGING=4, SLOTS=6, RUN=24, CHUNK=4, WORDS=16)
+    assert small.built[0][1] == dict(STAGING=4, SLOTS=6, RUN=24, CHUNK=2, WORDS=16)
     with pytest.raises(ValueError, match="not one that the copy program has"):
         p.place(banked(99), 0)
     with pytest.raises(ValueError, match="addresses"):
         copier.Program(c, staging, [*slots, staging[0]], 576 * 8)
     with pytest.raises(ValueError, match="pairs"):
-        copier.Program(c, staging, slots, 576 * 10)
+        copier.Program(c, staging, slots, 576 * 32)

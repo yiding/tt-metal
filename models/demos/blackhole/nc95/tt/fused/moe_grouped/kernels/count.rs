@@ -14,19 +14,25 @@ use pages::*;
 
 kernel! {
     moe_count
-    // LOCAL: the card's experts, a multiple of 16
-    constants { LOCAL }
+    // LOCAL: the card's experts, a multiple of 16. BYTES: of an id
+    constants { LOCAL, BYTES }
     buffers {
-        ids:    Ids    = 0, U16, Reader => Reader, push 1, pop 1, depth 3;
+        ids:    Ids    = 0, <Width<BYTES> as Id>::Format, Reader => Reader, push 1, pop 1, depth 3;
         owner:  Owner  = 1, Line<U16, { EXPERTS }>, Reader => Reader, push 1, pop 1, depth 1;
         hist:   Hist   = 2, Line<U32, { LOCAL + 16 }>, Reader => Reader, push 1, pop 1, depth 1;
         list:   List   = 3, Line<U16, { LIST }>, Reader => Reader, push 1, pop 1, depth 1;
     }
     // owner: not 0 for the card's experts, which are numbered in this order. hist: (start in the list, pairs) for each expert, then all pairs of the chunk.
-    tensors { ids: U16, owner: Line<U16, { EXPERTS }>, hist: Line<U32, { LOCAL + 16 }>, lists: Line<U16, { LIST }> }
+    tensors { ids: <Width<BYTES> as Id>::Format, owner: Line<U16, { EXPERTS }>, hist: Line<U32, { LOCAL + 16 }>, lists: Line<U16, { LIST }> }
     // chunk: rows of a chunk. real: rows that count, of all.
     args { core: u32, chunks: u32, chunk: u32, rows: u32, real: u32 }
 }
+
+/// The model's router gives ids of 32 bits. Those of 16 are for a caller that has them so.
+pub struct Width<const BYTES: u32>;
+pub trait Id { type Format: Format; }
+impl Id for Width<2> { type Format = U16; }
+impl Id for Width<4> { type Format = U32; }
 
 fn moe_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| dm.scope(|s| {

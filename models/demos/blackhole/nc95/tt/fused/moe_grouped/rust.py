@@ -4,7 +4,7 @@
 """moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST. So far the dispatch (kernels/count.rs,
 expert.rs and map.rs) and combine.rs, with the C++ kernels' pages, so that each step can be the one or the other.
 
-One program serves all sizes of a prompt: rows, chunks, capacity and rounds are run-time arguments, as are the page counts of
+One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are run-time arguments, as are the page counts of
 the tensors (toolchain 57d67a1 or later; an older one builds a program for each size), and all programs have the same cores.
 
 A program is kept and used again. What it is kept under comes from the toolchain (`tensor_args`), the kernel's constants and
@@ -32,6 +32,7 @@ STATS = {"built": 0, "used_again": 0, "other_numbers": 0, "checked": 0}
 # kernels/pages.rs and map.rs
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
 LATENT = 768  # combine.rs
+IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (ttnn.topk) gives uint32
 
 
 def wanted() -> tuple:
@@ -147,7 +148,7 @@ def grid(mesh, cores: int | None = None) -> list:
 
 def unsupported_dispatch(idx, geo, job_tiles: int, sched_words: int, top_k: int, cores: int) -> str | None:
     """Why this form takes the C++ path, or None. cores: of the grid"""
-    if idx.layout != ttnn.TILE_LAYOUT or idx.dtype != ttnn.uint16:
+    if idx.layout != ttnn.TILE_LAYOUT or idx.dtype not in IDS:
         return f"ids in {idx.dtype}, {idx.layout}"
     if top_k != SLOTS or sched_words != JOBS_PAGE:
         return f"top {top_k}, {sched_words} numbers for a column"
@@ -173,7 +174,7 @@ def dispatch(idx, owner, geo, job_tiles: int, cores: int | None = None):
     make = lambda pages, numbers, dtype=ttnn.uint32: F.allocate((1, 1, pages, numbers), dtype, ttnn.ROW_MAJOR_LAYOUT, mesh)  # noqa: E731
     hist = make(geo.cores, E + 16)
     lists = make(geo.cores, LIST, ttnn.uint16)
-    d = program("count", dict(ids=idx, owner=owner, hist=hist, lists=lists), dict(LOCAL=E),
+    d = program("count", dict(ids=idx, owner=owner, hist=hist, lists=lists), dict(LOCAL=E, BYTES=IDS[idx.dtype]),
                 dict(chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, real=geo.tokens), at, mesh)
     F.run([idx, owner, hist, lists], d)
     runs = make(E, RUNS)

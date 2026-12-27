@@ -22,6 +22,8 @@ For each case, all words of all pages:
   few       the same with only as many cores as there are chunks
   trace     (--trace) calls of all sizes recorded, then replayed with other ids
 
+--bytes: of an id, 4 (default, what the model's router gives) or 2.
+
 At the end: programs that the Rust calls added, exactly 3 for all sizes (with toolchain 57d67a1 or later). --capacity: rows of the sorted buffer for
 each token, a small one needs a second round. --expect-diff: with TT_METAL_RUST_FLAGS=--wrong, exactly the planted errors.
 
@@ -44,6 +46,7 @@ NONE = 0xFFFFFFFF
 FORMS = [32, 64, 128, 256, 512, 768, 1024, *range(1536, 8193, 512)]
 FILLS = (0x7FC07F80, 0x00000000, 0xFFFFFFFF)  # what free L1 holds
 OLD = 0x5A5A5A5A  # what free DRAM holds
+POISON = {2: [0xFFFF, 512, 0x7FC0], 4: [-1, 512, 0x7FC00000]}  # by the bytes of an id
 NAMES = ("row map", "sorted tokens", "jobs", "rounds")
 ROUTES = ("mixed", "one", "none", "once", "equal", "rests")
 
@@ -141,13 +144,13 @@ def model(ids, owned, geo, job, numbers, wrong=False):
 
 
 class Bench:
-    def __init__(self, mesh, seed, experts):
+    def __init__(self, mesh, seed, experts, bytes_=4):
         import ttnn
 
         from models.demos.blackhole.nc95.tt.fused import l1_fill, moe_grouped as MG
 
         self.ttnn, self.mesh, self.MG, self.rust, self.l1_fill = ttnn, mesh, MG, MG.rust, l1_fill
-        self.rng, self.fills, self.E = np.random.default_rng(seed), 0, experts
+        self.rng, self.fills, self.E, self.bytes = np.random.default_rng(seed), 0, experts, bytes_
         self.own(np.sort(self.rng.choice(512, experts, replace=False)))
         self.job = MG.RMAX if MG.SPLIT else 0
 
@@ -162,13 +165,16 @@ class Bench:
         return self.MG.geometry(real, local_experts=self.E, columns=g.x * g.y, rows=rows)
 
     def ids(self, ids, real, poison, host=False):
-        """[rows, 10] in tiles; poison: the other columns and rows hold experts of this card and numbers that are no expert"""
+        """[rows, 10] in tiles; poison: the other columns and rows hold experts of this card and numbers
+        that are no expert, with 32 bits also some whose low half is one"""
         t, x = self.ttnn, np.zeros((len(ids), 32), np.int64)
         if poison:
-            x[:] = np.resize(np.concatenate([self.owned[:7], [0xFFFF, 512, 0x7FC0]]), x.shape)
+            x[:] = np.resize(np.concatenate([self.owned[:7], POISON[self.bytes]]), x.shape)
+            if self.bytes == 4:
+                x[:, 3::5] = 0x7FC00000 + self.owned[3]
         x[: real if poison else len(ids), :10] = ids[: real if poison else len(ids)]
         x = torch.from_numpy(x).to(torch.int32).view(1, 1, len(ids), 32)
-        return t.from_torch(x, dtype=t.uint16, layout=t.TILE_LAYOUT, **({} if host else {"device": self.mesh}))
+        return t.from_torch(x, dtype={2: t.uint16, 4: t.uint32}[self.bytes], layout=t.TILE_LAYOUT, **({} if host else {"device": self.mesh}))
 
     def dirty(self, l1=True):
         """free DRAM holds OLD, free L1 one of FILLS"""
@@ -215,6 +221,7 @@ def main():
     ap.add_argument("--real", type=int, nargs="*", default=None)
     ap.add_argument("--routes", nargs="*", default=["mixed"], choices=ROUTES)
     ap.add_argument("--experts", type=int, default=256, help="of this card")
+    ap.add_argument("--bytes", type=int, default=4, choices=[2, 4], help="of an id; the model's have 4")
     ap.add_argument("--capacity", type=float, default=0, help="rows of the sorted buffer for each token (default: the module's, 6)")
     ap.add_argument("--arms", nargs="*", default=["cpp", "rust", "poison", "few"], choices=["cpp", "rust", "poison", "few"])
     ap.add_argument("--trace", action="store_true")
@@ -225,7 +232,7 @@ def main():
     mesh = R.open_mesh(1, trace_region_size=32 << 20) if a.trace else R.open_mesh(1)
     res, t0 = {"args": vars(a), "cases": [], "ok": False}, time.time()
     try:
-        b = Bench(mesh, a.seed, a.experts)
+        b = Bench(mesh, a.seed, a.experts, a.bytes)
         if a.capacity:
             b.MG.CAPACITY_FACTOR = a.capacity
         entries, added = mesh.num_program_cache_entries, {"rust": 0, "few": 0}

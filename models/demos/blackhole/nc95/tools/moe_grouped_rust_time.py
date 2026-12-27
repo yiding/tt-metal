@@ -159,7 +159,7 @@ def main():
                 got = {arm: rec.record(lambda: b.dispatch(arm, x, geo)) for arm in ("cpp", "rust")}
                 want = model(ids, b.owned, geo, b.job, MG.SCHED_WORDS)
                 bad = {arm: judge([b.read(y) for y in out], want, False) for arm, (_, out) in got.items()}
-                head = {"rows": rows, "tokens": real, "layer": layer, "bad": {k: v for k, v in bad.items() if v}}
+                head = {"rows": rows, "tokens": real, "layer": layer, "bytes of an id": b.bytes, "bad": {k: v for k, v in bad.items() if v}}
                 if "dispatch" in a.programs and rows in a.sizes:
                     for i, name in enumerate(PROGRAMS):
                         arms = {n: got[n.rstrip("2")][0][i] for n in ("cpp", "rust", "rust2", "cpp2")}

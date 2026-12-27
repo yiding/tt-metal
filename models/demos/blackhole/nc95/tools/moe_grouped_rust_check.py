@@ -148,11 +148,14 @@ class Bench:
 
         self.ttnn, self.mesh, self.MG, self.rust, self.l1_fill = ttnn, mesh, MG, MG.rust, l1_fill
         self.rng, self.fills, self.E = np.random.default_rng(seed), 0, experts
-        self.owned = np.sort(self.rng.choice(512, experts, replace=False))
-        owner = torch.zeros(1, 512, dtype=torch.int32)
-        owner[0, self.owned] = 1
-        self.owner = ttnn.from_torch(owner, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh)
+        self.own(np.sort(self.rng.choice(512, experts, replace=False)))
         self.job = MG.RMAX if MG.SPLIT else 0
+
+    def own(self, experts):
+        """The card has these experts."""
+        t, owner = self.ttnn, torch.zeros(1, 512, dtype=torch.int32)
+        owner[0, experts] = 1
+        self.owned, self.owner = experts, t.from_torch(owner, dtype=t.uint16, layout=t.ROW_MAJOR_LAYOUT, device=self.mesh)
 
     def geometry(self, rows, real):
         g = self.mesh.compute_with_storage_grid_size()

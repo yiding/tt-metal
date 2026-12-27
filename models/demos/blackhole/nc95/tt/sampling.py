@@ -166,7 +166,7 @@ def fx(bits: np.ndarray) -> np.ndarray:
     M = (b & 0x7FFFFF) | 0x800000
     sh = e - (150 - FX)
     up = np.minimum(np.maximum(sh, 0), 38)
-    dn = np.minimum(np.maximum(-sh, 0), 63)
+    dn = np.minimum(np.maximum(-sh, 0), 62)  # (63 would overflow below, and +1 come out for a negative number)
     pos = np.where(sh >= 0, M << up, M >> dn)
     negv = np.where(sh >= 0, -(M << up), -((M + (np.int64(1) << dn) - 1) >> dn))
     v = np.where(neg == 1, negv, pos)

@@ -200,7 +200,7 @@ def main():
             "acc_hist": np.bincount([x for r in results for x in r["acc"]], minlength=4).tolist()}
     print(json.dumps(summ), flush=True)
     if a.out:
-        json.dump({"summary": summ, "results": results}, open(a.out, "w"), indent=1)
+        json.dump({"ok": bool(results) and not bad, "summary": summ, "results": results}, open(a.out, "w"), indent=1)
     raise SystemExit(1 if bad else 0)
 
 

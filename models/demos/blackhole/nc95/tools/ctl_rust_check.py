@@ -87,6 +87,72 @@ def forms(lanes, depths):
         yield 1, 2, True, 2, 3
 
 
+class Decoders:
+    """decoders' tensors as tt/lanes.py makes them, on all cards of a mesh"""
+
+    def __init__(self, mesh):
+        import ttnn
+
+        self.mesh, self.rep = mesh, ttnn.ReplicateTensorToMesh(mesh)
+
+    def _host(self, x, dtype):
+        import torch
+        import ttnn
+
+        return ttnn.from_torch(torch.tensor(x, dtype=torch.int32), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+
+    def dev(self, x):
+        """a numpy array as fp32 tiles"""
+        import torch
+        import ttnn
+
+        return ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(x)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.mesh,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=self.rep)
+
+    def new(self, B, k, emb, cards, place=None):
+        import torch
+        import ttnn
+
+        from models.demos.blackhole.nc95.tt.fused.samp_ctl import SampCtl, SharedLaws
+        from models.demos.blackhole.nc95.tt.fused.spec_ctl import Ctl
+
+        tile, rows = (lambda n: self.dev(np.zeros((1, 1, n, 1), np.float32))), k + 1
+        pos = lambda: ttnn.from_torch(torch.zeros(1, dtype=torch.int32), dtype=ttnn.int32, device=self.mesh, mesh_mapper=self.rep)  # noqa: E731
+        first = [[pos() for _ in range(rows)] for _ in range(B)]
+        vp = dict(vpos_f=[tile(rows) for _ in range(B)], vpos_i=first) if emb else {}
+        c = Ctl(self.mesh, B, rows, k, [p[0] for p in first], [tile(B * rows) for _ in range(B)], [tile(1) for _ in range(B)], [pos() for _ in range(B)], **vp)
+        laws = {} if place is None else dict(laws=SharedLaws(self.mesh, 64, cards, 4, k), lane=place)
+        return c, SampCtl(c, 64, cards, **laws)
+
+    def set(self, c, s, positions, drafts, params, laws):
+        import ttnn
+
+        from models.demos.blackhole.nc95.tt.fused.samp_ctl import words_tensor
+
+        for l, at in enumerate(positions):
+            ttnn.copy_host_to_device_tensor(self._host([at], ttnn.int32), c.p_i[l])
+        c.set_drafts(drafts)
+        s.set_params(params)
+        ttnn.copy_host_to_device_tensor(self._host(words_tensor(laws, 64).tolist(), ttnn.uint32), s.qbuf)
+
+    def seen(self, c, s):
+        """all numbers of all tensors as bits, one card's after the other's"""
+        import torch
+        import ttnn
+
+        t = {"drafts": c.drafts, "accepted": c.abuf, "record": c.rec, "laws": s.qbuf, "params": s.sp}
+        t |= {f"{n} {l}": x[l] for l in range(c.B) for n, x in (("position", c.p_i), ("chosen", c.onehot), ("chain", c.cpos_i), ("chain tile", c.cpos_f))}
+        if c.emb:
+            t |= {"draft ids": c.idx_d, "chain ids": c.idx_c, "verify ids": c.idx_v} | {f"next tile {l}": x for l, x in enumerate(c.vpos_f)}
+            t |= {f"next {l} {r}": x for l, v in enumerate(c.vpos_i) for r, x in enumerate(v)}
+        whole = ttnn.Shape([1, 1, 32, 32])
+        out = {}
+        for n, x in t.items():
+            x = torch.stack([ttnn.to_torch(d) for d in ttnn.get_device_tensors(ttnn.reshape(x, whole, whole) if x.layout == ttnn.TILE_LAYOUT else x)]).contiguous()
+            out[n] = (x.view(torch.int32) if x.dtype == torch.float32 else x).long().numpy() & 0xFFFFFFFF
+        return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lanes", type=int, nargs="*", default=[1, 2, 3, 4])
@@ -96,64 +162,31 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import torch
-    import ttnn
 
     from models.demos.blackhole.nc95.tools.i3_check import PARAMS
     from models.demos.blackhole.nc95.tt import runtime as R
     from models.demos.blackhole.nc95.tt.fused import sampler_rust
-    from models.demos.blackhole.nc95.tt.fused.samp_ctl import SampCtl, SharedLaws, words_tensor
-    from models.demos.blackhole.nc95.tt.fused.spec_ctl import Ctl
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
     mesh = R.open_mesh(1)
     res, t0 = {"args": vars(a), "ok": False, "calls": 0, "accepted": [0] * 4, "bad": []}, time.time()
-    dev = lambda x: ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(x)), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # noqa: E731
-    number = lambda x: ttnn.from_torch(torch.tensor([x], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)  # noqa: E731
-    words = lambda w, n: ttnn.from_torch(words_tensor(w, n), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)  # noqa: E731
-
-    def tensors(B, k, emb, cards, place):
-        """a decoder's tensors as tt/lanes.py makes them"""
-        tile, rows = (lambda n: dev(np.zeros((1, 1, n, 1), np.float32))), k + 1
-        pos = lambda: ttnn.from_torch(torch.zeros(1, dtype=torch.int32), dtype=ttnn.int32, device=mesh)  # noqa: E731
-        first = [[pos() for _ in range(rows)] for _ in range(B)]
-        vp = dict(vpos_f=[tile(rows) for _ in range(B)], vpos_i=first) if emb else {}
-        c = Ctl(mesh, B, rows, k, [p[0] for p in first], [tile(B * rows) for _ in range(B)], [tile(1) for _ in range(B)], [pos() for _ in range(B)], **vp)
-        laws = {} if place is None else dict(laws=SharedLaws(mesh, 64, cards, 4, k), lane=place)
-        return c, SampCtl(c, 64, cards, **laws)
-
-    def seen(c, s):
-        """all numbers of all tensors as bits"""
-        t = {"drafts": c.drafts, "accepted": c.abuf, "record": c.rec, "laws": s.qbuf, "params": s.sp}
-        t |= {f"{n} {l}": x[l] for l in range(c.B) for n, x in (("position", c.p_i), ("chosen", c.onehot), ("chain", c.cpos_i), ("chain tile", c.cpos_f))}
-        if c.emb:
-            t |= {"draft ids": c.idx_d, "chain ids": c.idx_c, "verify ids": c.idx_v} | {f"next tile {l}": x for l, x in enumerate(c.vpos_f)}
-            t |= {f"next {l} {r}": x for l, v in enumerate(c.vpos_i) for r, x in enumerate(v)}
-        whole = ttnn.Shape([1, 1, 32, 32])
-        out = {}
-        for n, x in t.items():
-            x = ttnn.to_torch(ttnn.reshape(x, whole, whole) if x.layout == ttnn.TILE_LAYOUT else x).contiguous()
-            out[n] = (x.view(torch.int32) if x.dtype == torch.float32 else x).long().numpy() & 0xFFFFFFFF
-        return out
+    of = Decoders(mesh)
 
     try:
         for B, k, emb, cards, place in forms(a.lanes, a.depths):
             g = np.random.default_rng([a.seed, B, k, emb, cards, place or 0])
-            both, rows, before = {n: tensors(B, k, emb, cards, place) for n in ("cpp", "rust")}, k + 1, len(res["bad"])
+            both, rows, before = {n: of.new(B, k, emb, cards, place) for n in ("cpp", "rust")}, k + 1, len(res["bad"])
             for case in range(a.cases):
                 mix = MIXES[case % len(MIXES)][:B]
                 head = made_pairs(g, cards, B * rows)
                 tokens = NC95Device.pick_top1(torch.from_numpy(np.nan_to_num(head, nan=0.0))).view(B, rows).tolist()
                 drafts, laws, at = made_drafts(g, tokens, k), made_laws(g), [int(g.integers(0, 1 << 20)) for _ in range(B)]
                 for c, s in both.values():
-                    for l in range(B):
-                        ttnn.copy_host_to_device_tensor(number(at[l]), c.p_i[l])
-                    c.set_drafts(drafts)
-                    s.set_params([PARAMS[n] for n in mix])
-                    ttnn.copy_host_to_device_tensor(words(laws, 64), s.qbuf)
-                head, drawn, rest = dev(head), dev(made_rows(g, cards, B * rows)), dev(made_rows(g, cards, B))
+                    of.set(c, s, at, drafts, [PARAMS[n] for n in mix], laws)
+                head, drawn, rest = of.dev(head), of.dev(made_rows(g, cards, B * rows)), of.dev(made_rows(g, cards, B))
                 calls = [("accept", lambda c, s: c.accept(head)), ("sampled accept", lambda c, s: s.accept(drawn)), ("final", lambda c, s: s.final(drawn, rest))]
                 for n in range(k + 1):
-                    pair, row = dev(made_pairs(g, cards, B)), dev(made_rows(g, cards, B))
+                    pair, row = of.dev(made_pairs(g, cards, B)), of.dev(made_rows(g, cards, B))
                     calls += [(f"pick {n}", lambda c, s, x=pair, n=n: c.pick(x, bump=n > 0)), (f"sampled pick {n}", lambda c, s, x=pair, y=row: s.pick(y, x))]
                 if emb:
                     calls.append(("advance", lambda c, s: c.advance(head)))
@@ -162,7 +195,7 @@ def main():
                     for who, switch in (("cpp", "0"), ("rust", "ctl")):
                         os.environ[sampler_rust.SWITCH] = switch
                         call(*both[who])
-                        got[who] = seen(*both[who])
+                        got[who] = of.seen(*both[who])
                     res["calls"] += 1
                     if name == "sampled accept":
                         for l in range(B):

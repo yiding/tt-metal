@@ -316,18 +316,23 @@ def closed_form(count, first, column, columns, job):
             out.append((e, first[e] + at, min(n - at * 32, job * 32)))
             next_ += columns
         before += full
-    load = [job + 3 if c < before % columns else 0 for c in range(columns)]
     tiles = [check.tiles_of(n) for n in count]
+    groups = [[before % columns, job + 3], [columns, 0]]  # (end, load) of columns with the same work
     for rest in range(job - 1, 0, -1):
-        left, mine, i, level = sum(t % job == rest for t in tiles), [], 0, min(load)
+        left, mine, i = sum(t % job == rest for t in tiles), [], 0
         while i < left:
-            for c in range(columns):
-                if load[c] == level and i < left:
-                    if c == column:
-                        mine.append(i)
-                    load[c] += rest + 3
-                    i += 1
-            level += 1
+            level, start, g = min(load for _, load in groups), 0, 0
+            while g < len(groups) and i < left:
+                end, load = groups[g]
+                if load == level:
+                    if end - start > left - i:
+                        groups.insert(g, [start + left - i, load])
+                        assert len(groups) <= 5  # what the kernel has room for
+                    if start <= column < groups[g][0]:
+                        mine.append(i + column - start)
+                    groups[g][1] += rest + 3
+                    i += min(end - start, left - i)
+                start, g = end, g + 1
         of = [e for e, t in enumerate(tiles) if t % job == rest]
         out += [(e, first[e] + tiles[e] - rest, count[e] - (tiles[e] - rest) * 32) for e in (of[i] for i in mine)]
     return out

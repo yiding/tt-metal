@@ -14,7 +14,8 @@ over from the call before is noticed: a full span comes before each smaller one.
   padding   all other numbers of the span are exactly 0, and nothing is written outside of it
   poison    the same with NaN, inf and 3e38 in all that doesn't count: tokens, rows, columns, free L1, the old output: the same bits
   again     the same call twice more
-  cores     the same on --cores cores (default 2 and 5), whose runs are longer
+  cores     the same on --cores cores (default 1 and 5), whose runs are longer. A program that can't run on so few takes the
+            fewest it can
 --trace: a trace of the calls, replayed with other inputs, gives what calls without a trace give, and no program is built after the first ones.
 Then `controls`: a wrong number in each output, in its padding and outside of the span have to be noticed.
 --expect-diff: with TT_METAL_RUST_FLAGS=--wrong, exactly the kernels' planted errors have to be found in each case.
@@ -429,7 +430,7 @@ def main():
     ap.add_argument("--kernels", nargs="*", default=list(KERNELS), choices=list(KERNELS))
     ap.add_argument("--sizes", type=int, nargs="*", default=[256], help="tokens of a span")
     ap.add_argument("--heads", type=int, default=12)
-    ap.add_argument("--cores", type=int, nargs="*", default=[2, 5], help="Rust also on so many cores")
+    ap.add_argument("--cores", type=int, nargs="*", default=[1, 5], help="Rust also on so many cores, or the fewest that can do it")
     ap.add_argument("--cases", nargs="*", help="real:front:row instead of all")
     ap.add_argument("--wide", action="store_true", help="a full span before each front too")
     ap.add_argument("--same-bits", action="store_true", help="also stop at other bits than C++'s in live rows")
@@ -466,7 +467,7 @@ def main():
                     done(r | {"s": round(time.time() - t0, 1)})
                 if a.trace:
                     done(trace(b, k, cases[:6]))
-            if not a.expect_diff:
+            if not a.expect_diff and keep:
                 done(controls(keep[0], a.same_bits))
         res["ran"], res["plans"], res["programs"] = b.rust.RAN, b.rust.STATS, mesh.num_program_cache_entries()
         seen = [s for c in res["cases"] for s in c.get("seen", {}).values()]

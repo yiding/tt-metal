@@ -18,6 +18,8 @@ const ALL: Set = Set::from_bits(!0);
 const CHANNELS: usize = 22;
 /// Columns of tiles that a section computes: 4 of q, 4 of k, 2 of v. A k or v has one channel per householder, a q only that of the last
 const COLUMNS: u32 = 10;
+/// TT_LANG_ROWS=1, the library's check for rows without data, needs registers of its own. With it the conv keeps its values in Dst, and the interleave runs in three parts, with the same results.
+const ROWS_CHECK: bool = cfg!(TT_LANG_ROWS);
 
 kernel! {
     pre
@@ -223,10 +225,11 @@ fn pre(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let [x] = b.zeros.tx.reserve(s).tiles();
             Filled::of([x.fill(Element::new(0.0))]).push();
             let zeros = b.zeros.rx.wait(s);
-            s.writes(|w| for (h, from, to) in heads() { for row in 3 * from.max(rows)..3 * to { for column in 0..COLUMNS {
+            // A group for each row of pages: one can have up to 255 writes.
+            for (h, from, to) in heads() { for row in 3 * from.max(rows)..3 * to { s.writes(|w| for column in 0..COLUMNS {
                 let page = page(h, row, column);
                 if column < 4 { w.tile(&zeros, 0, &t.q, page) } else if column < 8 { w.tile(&zeros, 0, &t.k, page) } else { w.tile(&zeros, 0, &t.v, page) }
-            } } });
+            }) } }
         }
     }));
 }
@@ -276,17 +279,22 @@ fn kv(c: &mut Trisc, x: &Front<X>, before: &Front<Before>, taps: &Front<Taps>, c
             let (x0, x1, x2, p, o0, o1, o2, w) = c.sfpu.columns(ALL, $v, $f);
             (x0, x1, x2, p, o0.scratch(), o1.scratch(), o2.scratch(), w)
         } } }
-        let v = half!(v #[inline(always)] |v| conv::<false, 0, 3, 4, 5, 7, 4, 16, 20, 24, 28, _, _>(v));
-        let v = half!(v #[inline(always)] |v| conv::<true, 0, 3, 4, 5, 7, 4, 0, 4, 8, 12, _, _>(v));
-        let v = half!(v #[inline(always)] |v| conv::<false, 1, 3, 4, 5, 7, 8, 16, 20, 24, 28, _, _>(v));
-        let v = half!(v #[inline(always)] |v| conv::<true, 1, 3, 4, 5, 7, 8, 0, 4, 8, 12, _, _>(v));
-        let v = half!(v #[inline(always)] |v| conv::<false, 2, 3, 4, 5, 7, 12, 16, 20, 24, 28, _, _>(v));
-        let (x0, x1, x2, p, o0, o1, o2, w) = c.sfpu.columns(ALL, v, #[inline(always)] |v| conv::<true, 2, 3, 4, 5, 7, 12, 0, 4, 8, 12, _, _>(v));
+        let v = half!(v #[inline(always)] |v| conv::<false, 0, 3, 4, 5, 6, 7, 4, 16, 20, 24, 28, _, _>(v));
+        let v = half!(v #[inline(always)] |v| conv::<true, 0, 3, 4, 5, 6, 7, 4, 0, 4, 8, 12, _, _>(v));
+        let v = half!(v #[inline(always)] |v| conv::<false, 1, 3, 4, 5, 6, 7, 8, 16, 20, 24, 28, _, _>(v));
+        let v = half!(v #[inline(always)] |v| conv::<true, 1, 3, 4, 5, 6, 7, 8, 0, 4, 8, 12, _, _>(v));
+        let v = half!(v #[inline(always)] |v| conv::<false, 2, 3, 4, 5, 6, 7, 12, 16, 20, 24, 28, _, _>(v));
+        let (x0, x1, x2, p, o0, o1, o2, w) = c.sfpu.columns(ALL, v, #[inline(always)] |v| conv::<true, 2, 3, 4, 5, 6, 7, 12, 0, 4, 8, 12, _, _>(v));
         let mut silu = c.sfpu.silu();
         let y = [silu.apply(x0), silu.apply(x1), silu.apply(x2)];
         let y = c.sfpu.columns(ALL, y, #[inline(always)] |v| { round::<0, _>(v); round::<1, _>(v); round::<2, _>(v) });
         let [x0, x1, x2] = if count.0 > 0 || count.1 < 32 { c.sfpu.columns(ALL, y, #[inline(always)] |v| { mask::<0, _>(v, count); mask::<1, _>(v, count); mask::<2, _>(v, (count.0, if cfg!(wrong) { count.1 + 1 } else { count.1 })) }) } else { y };
-        let (_, _, _, _, o0, o1, o2, _) = c.sfpu.columns(ALL, (x0, x1, x2, p, o0, o1, o2, w), #[inline(always)] |v| weave::<true, 1, 2, 4, 5, 6, _, _>(v));
+        let v = (x0, x1, x2, p, o0, o1, o2, w);
+        let (_, _, _, _, o0, o1, o2, _) = if ROWS_CHECK {
+            let v = c.sfpu.columns(ALL, v, #[inline(always)] |v| weave::<1, true, 1, 2, 4, 5, 6, _, _>(v));
+            let v = c.sfpu.columns(ALL, v, #[inline(always)] |v| weave::<2, true, 1, 2, 4, 5, 6, _, _>(v));
+            c.sfpu.columns(ALL, v, #[inline(always)] |v| weave::<4, true, 1, 2, 4, 5, 6, _, _>(v))
+        } else { c.sfpu.columns(ALL, v, #[inline(always)] |v| weave::<7, true, 1, 2, 4, 5, 6, _, _>(v)) };
         [o0, o1, o2].into()
     }).push();
 }
@@ -298,20 +306,25 @@ fn q(c: &mut Trisc, x: &Front<X>, before: &Front<Before>, taps: &Front<Taps>, co
         let mut copy = c.unpack.copy();
         let (x2, p, w) = (copy.tile(x2, x, column), copy.tile_like(p, before, column), copy.tile_like(w, taps, column));
         drop(copy);
-        let (x2, p, o0, o1, o2, w) = c.sfpu.columns(ALL, (x2, p, o0.scratch(), o1.scratch(), o2.scratch(), w), #[inline(always)] |v| conv::<false, 0, 1, 2, 3, 5, 12, 16, 20, 24, 28, _, _>(v));
-        let (x2, p, o0, o1, o2, w) = c.sfpu.columns(ALL, (x2, p, o0.scratch(), o1.scratch(), o2.scratch(), w), #[inline(always)] |v| conv::<true, 0, 1, 2, 3, 5, 12, 0, 4, 8, 12, _, _>(v));
+        let (x2, p, o0, o1, o2, w) = c.sfpu.columns(ALL, (x2, p, o0.scratch(), o1.scratch(), o2.scratch(), w), #[inline(always)] |v| conv::<false, 0, 1, 2, 3, 4, 5, 12, 16, 20, 24, 28, _, _>(v));
+        let (x2, p, o0, o1, o2, w) = c.sfpu.columns(ALL, (x2, p, o0.scratch(), o1.scratch(), o2.scratch(), w), #[inline(always)] |v| conv::<true, 0, 1, 2, 3, 4, 5, 12, 0, 4, 8, 12, _, _>(v));
         let y = [c.sfpu.silu().apply(x2)];
         let y = c.sfpu.columns(ALL, y, #[inline(always)] |v| round::<0, _>(v));
         let [x2] = if count.0 > 0 || count.1 < 32 { c.sfpu.columns(ALL, y, #[inline(always)] |v| mask::<0, _>(v, count)) } else { y };
-        let (_, _, o0, o1, o2, _) = c.sfpu.columns(ALL, (x2, p, o0, o1, o2, w), #[inline(always)] |v| weave::<false, 0, 0, 2, 3, 4, _, _>(v));
+        let v = (x2, p, o0, o1, o2, w);
+        let (_, _, o0, o1, o2, _) = if ROWS_CHECK {
+            let v = c.sfpu.columns(ALL, v, #[inline(always)] |v| weave::<1, false, 0, 0, 2, 3, 4, _, _>(v));
+            let v = c.sfpu.columns(ALL, v, #[inline(always)] |v| weave::<2, false, 0, 0, 2, 3, 4, _, _>(v));
+            c.sfpu.columns(ALL, v, #[inline(always)] |v| weave::<4, false, 0, 0, 2, 3, 4, _, _>(v))
+        } else { c.sfpu.columns(ALL, v, #[inline(always)] |v| weave::<7, false, 0, 0, 2, 3, 4, _, _>(v)) };
         [o0, o1, o2].into()
     }).push();
 }
 
 /// y for 16 tokens of the channel in place I, before silu, in the places of x, which are its rows Q0, Q1, Q2 and Q3 and the three after each. y[4 a + k] goes to row a of register k: `mask` and `weave` know that.
-/// The tokens before are in place P and the taps in W, both in rows R to R + 3, but the lower half (not UPPER) has the ones before in x. O0 and O1 are free.
+/// The tokens before are in place P and the taps in W, both in rows R to R + 3, but the lower half (not UPPER) has the ones before in x. O0, O1 and S are free.
 #[inline(always)]
-fn conv<const UPPER: bool, const I: usize, const P: usize, const O0: usize, const O1: usize, const W: usize, const R: u32, const Q0: u32, const Q1: u32, const Q2: u32, const Q3: u32, const N: usize, M: Marks>(v: &Lanes<N, M>) {
+fn conv<const UPPER: bool, const I: usize, const P: usize, const O0: usize, const O1: usize, const S: usize, const W: usize, const R: u32, const Q0: u32, const Q1: u32, const Q2: u32, const Q3: u32, const N: usize, M: Marks>(v: &Lanes<N, M>) {
     // Each result has the taps in places of its own. Else the compiler keeps them in registers, and there are too few.
     let tap = v.load::<vFloat, W, R>();
     let ([t0, t1, t2, t3], _) = transpose([tap; 4], [tap; 4]);
@@ -323,16 +336,18 @@ fn conv<const UPPER: bool, const I: usize, const P: usize, const O0: usize, cons
     let p = if UPPER { v.load::<vFloat, P, R>() } else { v.load::<vFloat, I, 12>() };
     // Register k has tokens 4 a + k, and those of a are 4 tokens earlier. The oldest one is added first, as in C++.
     let ([_, a1, a2, a3], [b0, b1, b2, b3]) = transpose([p, x0, x1, x2], [x0, x1, x2, x3]);
-    let y = mul(a1, v.load::<vFloat, O0, 0>()); let y = mad(a2, v.load::<vFloat, O0, 4>(), y); let y = mad(a3, v.load::<vFloat, O0, 8>(), y);
-    v.store::<I, Q0>(mad(b0, v.load::<vFloat, O0, 12>(), y));
-    let y = mul(a2, v.load::<vFloat, O0, 16>()); let y = mad(a3, v.load::<vFloat, O0, 20>(), y); let y = mad(b0, v.load::<vFloat, O0, 24>(), y);
-    v.store::<I, Q1>(mad(b1, v.load::<vFloat, O0, 28>(), y));
-    let y = mul(a3, v.load::<vFloat, O1, 0>()); let y = mad(b0, v.load::<vFloat, O1, 4>(), y); let y = mad(b1, v.load::<vFloat, O1, 8>(), y);
-    v.store::<I, Q2>(mad(b2, v.load::<vFloat, O1, 12>(), y));
-    let y = mul(b0, v.load::<vFloat, O1, 16>()); let y = mad(b1, v.load::<vFloat, O1, 20>(), y);
+    if ROWS_CHECK { v.store::<S, 0>(a1); v.store::<S, 4>(a2); v.store::<S, 8>(a3); v.store::<S, 12>(b0); v.store::<S, 16>(b1); v.store::<S, 20>(b2); v.store::<S, 24>(b3) }
+    macro_rules! kept { ($x:ident $r:literal) => { if ROWS_CHECK { v.load::<vFloat, S, $r>() } else { $x } } }
+    let y = mul(kept!(a1 0), v.load::<vFloat, O0, 0>()); let y = mad(kept!(a2 4), v.load::<vFloat, O0, 4>(), y); let y = mad(kept!(a3 8), v.load::<vFloat, O0, 8>(), y);
+    v.store::<I, Q0>(mad(kept!(b0 12), v.load::<vFloat, O0, 12>(), y));
+    let y = mul(kept!(a2 4), v.load::<vFloat, O0, 16>()); let y = mad(kept!(a3 8), v.load::<vFloat, O0, 20>(), y); let y = mad(kept!(b0 12), v.load::<vFloat, O0, 24>(), y);
+    v.store::<I, Q1>(mad(kept!(b1 16), v.load::<vFloat, O0, 28>(), y));
+    let y = mul(kept!(a3 8), v.load::<vFloat, O1, 0>()); let y = mad(kept!(b0 12), v.load::<vFloat, O1, 4>(), y); let y = mad(kept!(b1 16), v.load::<vFloat, O1, 8>(), y);
+    v.store::<I, Q2>(mad(kept!(b2 20), v.load::<vFloat, O1, 12>(), y));
+    let y = mul(kept!(b0 12), v.load::<vFloat, O1, 16>()); let y = mad(kept!(b1 16), v.load::<vFloat, O1, 20>(), y);
     // TT_METAL_RUST_FLAGS=--wrong has three errors for the checks. Here, for k0 and v0: every fourth token is without the product with the one before it.
-    let y = if cfg!(wrong) && P == 3 && I == 0 { y } else { mad(b2, v.load::<vFloat, O1, 24>(), y) };
-    v.store::<I, Q3>(mad(b3, v.load::<vFloat, O1, 28>(), y));
+    let y = if cfg!(wrong) && P == 3 && I == 0 { y } else { mad(kept!(b2 20), v.load::<vFloat, O1, 24>(), y) };
+    v.store::<I, Q3>(mad(kept!(b3 24), v.load::<vFloat, O1, 28>(), y));
 }
 #[inline(always)]
 fn round<const I: usize, const N: usize>(v: &Lanes<N>) { macro_rules! row { ($r:literal) => { v.store::<I, $r>(bf16(v.load::<vFloat, I, $r>())) } } rows!(row); }
@@ -346,9 +361,9 @@ fn mask<const I: usize, const N: usize>(v: &Lanes<N>, (from, to): (u32, u32)) {
     rows!(row);
 }
 /// Token t = 4 a + k of householder i goes to row 3 t + i = 12 a + (3 k + i) of the three tiles in places O0 to O2. So output registers 12 a + 4 b for a = 0 to 3 are the transpose of the four registers (k, i) with
-/// 3 k + i = 4 b to 4 b + 3. ALL_THREE: the householders are in places 0, X1 and X2. Else only the last one is there, in X2, and the others are 0.
+/// 3 k + i = 4 b to 4 b + 3. ALL_THREE: the householders are in places 0, X1 and X2. Else only the last one is there, in X2, and the others are 0. PARTS: which of the three transposes, a bit for each.
 #[inline(always)]
-fn weave<const ALL_THREE: bool, const X1: usize, const X2: usize, const O0: usize, const O1: usize, const O2: usize, const N: usize, M: Marks>(v: &Lanes<N, M>) {
+fn weave<const PARTS: u32, const ALL_THREE: bool, const X1: usize, const X2: usize, const O0: usize, const O1: usize, const O2: usize, const N: usize, M: Marks>(v: &Lanes<N, M>) {
     macro_rules! from {
         (0 $r:literal) => { if ALL_THREE { v.load::<vFloat, 0, $r>() } else { splat(0.0) } };
         (1 $r:literal) => { if ALL_THREE { v.load::<vFloat, X1, $r>() } else { splat(0.0) } };
@@ -356,12 +371,18 @@ fn weave<const ALL_THREE: bool, const X1: usize, const X2: usize, const O0: usiz
     }
     macro_rules! to { ($x:expr; $t0:ident $r0:literal, $t1:ident $r1:literal, $t2:ident $r2:literal, $t3:ident $r3:literal) => { { let [a, b, c, d] = $x; v.store::<$t0, $r0>(a); v.store::<$t1, $r1>(b); v.store::<$t2, $r2>(c); v.store::<$t3, $r3>(d) } } }
     // The first 16 tokens are 48 rows, 12 a + 4 b for b = 0, 1 and 2, and so are the others from row 48 on.
-    let (x, y) = transpose([from!(0 0), from!(1 0), from!(2 0), from!(0 4)], [from!(1 4), from!(2 4), from!(0 8), from!(1 8)]);
-    // The second error of --wrong: in q, tokens 0 and 4 change places. The third is in `kv`: k2 and v2 count a token too many.
-    if cfg!(wrong) && !ALL_THREE { to!(x; O0 12, O0 0, O0 24, O1 4) } else { to!(x; O0 0, O0 12, O0 24, O1 4) }
-    to!(y; O0 4, O0 16, O0 28, O1 8);
-    let (x, y) = transpose([from!(2 8), from!(0 12), from!(1 12), from!(2 12)], [from!(0 16), from!(1 16), from!(2 16), from!(0 20)]);
-    to!(x; O0 8, O0 20, O1 0, O1 12); to!(y; O1 16, O1 28, O2 8, O2 20);
-    let (x, y) = transpose([from!(1 20), from!(2 20), from!(0 24), from!(1 24)], [from!(2 24), from!(0 28), from!(1 28), from!(2 28)]);
-    to!(x; O1 20, O2 0, O2 12, O2 24); to!(y; O1 24, O2 4, O2 16, O2 28);
+    if PARTS & 1 != 0 {
+        let (x, y) = transpose([from!(0 0), from!(1 0), from!(2 0), from!(0 4)], [from!(1 4), from!(2 4), from!(0 8), from!(1 8)]);
+        // The second error of --wrong: in q, tokens 0 and 4 change places. The third is in `kv`: k2 and v2 count a token too many.
+        if cfg!(wrong) && !ALL_THREE { to!(x; O0 12, O0 0, O0 24, O1 4) } else { to!(x; O0 0, O0 12, O0 24, O1 4) }
+        to!(y; O0 4, O0 16, O0 28, O1 8);
+    }
+    if PARTS & 2 != 0 {
+        let (x, y) = transpose([from!(2 8), from!(0 12), from!(1 12), from!(2 12)], [from!(0 16), from!(1 16), from!(2 16), from!(0 20)]);
+        to!(x; O0 8, O0 20, O1 0, O1 12); to!(y; O1 16, O1 28, O2 8, O2 20);
+    }
+    if PARTS & 4 != 0 {
+        let (x, y) = transpose([from!(1 20), from!(2 20), from!(0 24), from!(1 24)], [from!(2 24), from!(0 28), from!(1 28), from!(2 28)]);
+        to!(x; O1 20, O2 0, O2 12, O2 24); to!(y; O1 24, O2 4, O2 16, O2 28);
+    }
 }

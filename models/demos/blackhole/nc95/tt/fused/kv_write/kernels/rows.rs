@@ -6,6 +6,8 @@
 //! With a page table a cache is a pool of blocks that the lanes share, but the small caches of the first rows have none.
 #![forbid(unsafe_code)]
 use crate::safe::*;
+mod places;
+use places::Places;
 
 const LANES: usize = 4;
 /// k, v and the index keys
@@ -55,19 +57,15 @@ where T: Buffer<Format = Bf16, From = P, To = P>, N: Buffer<Format = Line<I32, 1
         (cache_paged || a.pages).then(|| r.page(table.tx.reserve(r), &t.table, a.entry[l]))));
     x.push();
     let (x, start) = (tile.rx.wait(dm), start.numbers(dm).get(0).value() as u32);
-    let blocks = blocks.as_ref().map(|x| x.numbers(dm));
-    // The place of the lane's row `row`. None behind the table's end, where C++ takes what is in memory there.
-    let place = |row: u32, paged: bool| match &blocks {
-        Some(x) if paged => (row >> a.shift < TABLE).then(|| (x.get(row >> a.shift).value() as u32) << a.shift | row & (1 << a.shift) - 1),
-        _ => Some(row)
-    };
+    let pool = Places { blocks: blocks.as_ref().map(|x| x.numbers(dm)), shift: a.shift };
+    let own = Places::<TABLE> { blocks: None, shift: 0 };
     dm.writes(|w| for r in 0..a.rows {
         let (from, row) = (a.first[l] + r, start.wrapping_add(r));
-        if row < a.limit[cache] && let Some(to) = place(row, cache_paged) {
+        if row < a.limit[cache] && let Some(to) = (if cache_paged { &pool } else { &own }).row(row) {
             let to = to ^ (cfg!(wrong) && job == 0) as u32;
             w.rows(x.rows_at::<1>(0, from), t.caches.get(cache as u32).rows_at::<1>(to / 32 * input.pages() + tile_column, to % 32))
         }
-        if a.column[i as usize] != NONE && let Some(to) = place(row, a.pages) {
+        if a.column[i as usize] != NONE && let Some(to) = (if a.pages { &pool } else { &own }).row(row) {
             let packed = t.packed.get(lane);
             if to < packed.pages() { w.segment(&x, (0, from), &packed, to, a.column[i as usize] + 32 * tile_column) }
         }

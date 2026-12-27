@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""kv_write's rows of a step in safe Rust (kernels/rows.rs), with `kv` in NC95_SMALL_RUST (small_rust.py): the same bytes in the caches.
+"""kv_write in safe Rust, with `kv` (the rows of a step, kernels/rows.rs) and `prompt` (chunk_rows, tile_rows, keep_front) in
+NC95_SMALL_RUST (small_rust.py): the same bytes in the caches.
 
-One program for each number of lanes, for any number of rows, with all lanes in it: C++ needs a program for each number of rows, and
-two of them for four lanes.
+A step's rows: one program for each number of lanes, for any number of rows, with all lanes in it. C++ needs a program for each number of
+rows, and two of them for four lanes. A prompt's: one program for each tensor width and each number of cores, as in C++.
 """
 
 from __future__ import annotations
@@ -15,7 +16,8 @@ import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import resid, small_rust
 
-KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "rows.rs")
+KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
+KERNEL, CHUNK_ROWS, TILE_ROWS, KEEP_FRONT = (os.path.join(KERNELS, f"{n}.rs") for n in ("rows", "chunk_rows", "tile_rows", "keep_front"))
 LANES, INPUTS, NONE = 4, 3, 0xFFFFFFFF  # those of the kernel
 
 
@@ -78,5 +80,37 @@ def program(form):
     args = [((c.x, c.y), {"core": i}) for i, c in enumerate(resid.cores_for(mesh, -(-tiles // 2)))]
     constants = dict(TABLE=16 if table is None else int(tuple(table.shape)[-1]))
     made = small_rust.program(KERNEL, constants, tensors, shared, args, mesh)
-    order = [*tensors["inputs"], *tensors["position"], table, *tensors["packed"], *tensors["caches"]]
+    # As in C++ the last one is the last cache of the last lane: generic_op gives it the topology of the first one
+    order = [*tensors["inputs"], *tensors["position"], table, *tensors["caches"], *tensors["packed"]]
     return [t for i, t in enumerate(order) if t is not None and all(t is not x for x in order[:i])], made
+
+
+def _through(pv):
+    """(constants, the page table, shared arguments) for a cache that is a lane's own (None) or its view of a pool"""
+    if pv is None:
+        return dict(TABLE=16), None, dict(paged=False, entry=0, shift=0)
+    return dict(TABLE=int(pv.width)), pv.table, dict(paged=True, entry=int(pv.lane), shift=int(pv.lbs))
+
+
+def _run(source, name: str, cores: int, tensors: dict, shared: dict, pv, target):
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    constants, table, places = _through(pv)
+    mesh = target.device()
+    args = [((w.core.x, w.core.y), {name: w.index}) for w in F.grid_cores(mesh, cores)]
+    made = small_rust.program(source, constants, {**tensors, "table": table}, {**shared, **places}, args, mesh)
+    return F.run([t for t in (*tensors.values(), table) if t is not None and t is not target] + [target], made)
+
+
+def chunk_rows(k, v, kvp, pos: int, T: int, lo: int, pv, cores: int):
+    return _run(CHUNK_ROWS, "core", cores, dict(v=v, k=k, packed=kvp), dict(cores=cores, start=int(pos), lo=int(lo), end=int(T)), pv, kvp)
+
+
+def tile_rows(x, cache, pos: int, rows: int, pv, cores: int):
+    shared = dict(cores=cores, columns=int(tuple(x.padded_shape)[-1]) // 32, rows=rows // 32, start=pos // 32)
+    return _run(TILE_ROWS, "core", cores, dict(x=x, cache=cache), shared, pv, cache)
+
+
+def keep_front(x, cache, pos: int, front: int, pv):
+    columns = int(tuple(x.padded_shape)[-1]) // 32
+    return _run(KEEP_FRONT, "column", columns, dict(x=x, cache=cache), dict(columns=columns, start=pos // 32, rows=int(front)), pv, cache)

@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""kv_rows in safe Rust (kernels/copy_rows.rs), with `prefix` in NC95_SMALL_RUST (small_rust.py): the same bytes. As in C++ one program for
+all launches: the caches are two lists of PAIRS tensors, and a job has the numbers of its source and target there."""
+
+from __future__ import annotations
+
+import os
+
+from models.demos.blackhole.nc95.tt.fused import small_rust
+
+KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "copy_rows.rs")
+PAIRS = 24
+JOBS = 40
+
+
+def pairs_of(jobs) -> list:
+    """The caches of these jobs, each once"""
+    found = {}
+    for j in jobs:
+        for p in (j.src, j.dst):
+            found.setdefault((p.kv.buffer_address(), p.ik.buffer_address()), p)
+    return list(found.values())
+
+
+def unsupported(jobs) -> str | None:
+    n = len(pairs_of(jobs))
+    return f"{n} caches" if n > PAIRS else None
+
+
+def program(jobs, coords, group: int):
+    pairs = pairs_of(jobs)
+    number = {(p.kv.buffer_address(), p.ik.buffer_address()): i for i, p in enumerate(pairs)}
+    at = lambda p: number[p.kv.buffer_address(), p.ik.buffer_address()]  # noqa: E731
+    words = [[at(j.src) | at(j.dst) << 16, int(j.src_row) // group, int(j.dst_row) // group, int(j.rows) // group] for j in jobs]
+    rest = [None] * (PAIRS - len(pairs))
+    tensors = dict(packed=[p.kv for p in pairs] + rest, keys=[p.ik for p in pairs] + rest)
+    shared = dict(cores=len(coords), count=len(jobs), jobs=words + [[0] * 4] * (JOBS - len(jobs)))
+    constants = dict(WIDTH=int(tuple(pairs[0].kv.shape)[-1]), PAIRS=PAIRS)
+    return small_rust.program(KERNEL, constants, tensors, shared, [((c.x, c.y), {"core": i}) for i, c in enumerate(coords)], pairs[0].kv.device())

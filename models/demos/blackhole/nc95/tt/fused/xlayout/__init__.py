@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
+from models.demos.blackhole.nc95.tt.fused import small_rust
 
 BANKS = 8
 TB = 576  # bfp4_b tile bytes
@@ -103,6 +104,11 @@ def relayout(w, bw: int, ks: int = 1, order: int = 0, cores: int = 64):
     crs = F.core_ranges(work, mesh)
     rt = [(c.core, [w.buffer_address(), out.buffer_address(), min(c.index * per, total), min((c.index + 1) * per, total)])
           for c in work]
+    if small_rust.select("layout"):
+        from models.demos.blackhole.nc95.tt.fused.xlayout import rust
+
+        F.run([w, out], rust.program(w, out, lay, [(c, min(c.index * per, total), min((c.index + 1) * per, total)) for c in work]))
+        return out, lay
     k = F.reader(F.kernel_source("xlayout", "relayout.cpp"), crs, F.accessor_args(w), rt, named=lay.named())
     F.run([w, out], F.program([k], [F.cb(0, ttnn.bfloat4_b, TB, 2 * lay.unit_tiles, crs)]))
     return out, lay

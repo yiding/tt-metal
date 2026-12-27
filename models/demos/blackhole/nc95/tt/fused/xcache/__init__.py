@@ -25,6 +25,7 @@ import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
+from models.demos.blackhole.nc95.tt.fused import small_rust
 from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
 BANKS = XL.BANKS
@@ -90,6 +91,8 @@ class SlotCopier:
     list (one mesh write on queue 0) and runs the cached program on queue 0; the program and its runtime args never
     change. ``capacity``: experts per card per copy (each is 8 bank items)."""
 
+    rust = None  # the program in Rust (rust.Program), which has numbers of tensors instead of addresses in the list
+
     def __init__(self, mesh, tp: int, run_bytes: int, capacity: int, *, cores: int = CORES) -> None:
         self.mesh, self.tp, self.run = mesh, int(tp), int(run_bytes)
         self.capacity = int(capacity)
@@ -113,6 +116,13 @@ class SlotCopier:
         self.descriptor = F.program([k], [F.cb(0, ttnn.uint32, self.row_words * 4 + 2 * CHUNK, 1, crs)])
         self.copies = 0
 
+    def know(self, staging, slots) -> None:
+        """All tensors that copies will have as source or target, before the first copy: for the kernel in Rust."""
+        if "slots" in small_rust.wanted():
+            from models.demos.blackhole.nc95.tt.fused.xcache import rust
+
+            self.rust = rust.Program(self, staging, slots, CHUNK)
+
     def words(self, items):
         """Per-bank items ``(bank, src, dst)`` of copies ``(src Banked, src expert, dst Banked, dst expert)``."""
         out = []
@@ -122,7 +132,10 @@ class SlotCopier:
                     raise ValueError(f"xcache: run {expert_run(t.layout)} of {t.layout} != the copier's {self.run}")
                 if not 0 <= x < t.layout.E:
                     raise ValueError(f"xcache: expert {x} outside [0, {t.layout.E}) of {t.layout}")
-            a, b = src.buffer_address() + e * self.run, dst.buffer_address() + s * self.run
+            if self.rust is not None:
+                a, b = self.rust.place(src, e), self.rust.place(dst, s)
+            else:
+                a, b = src.buffer_address() + e * self.run, dst.buffer_address() + s * self.run
             out += [(bank, a, b) for bank in range(BANKS)]
         return out
 
@@ -153,7 +166,9 @@ class SlotCopier:
         if not total:
             return 0
         ttnn.copy_host_to_device_tensor(self.list_host, self.list, cq_id=0)
-        F.run([self.list, self.list], self.descriptor)  # generic_op: at least an input and an output
+        small_rust.select("slots", None if self.rust is not None else "tensors that the copier doesn't know")
+        # generic_op: at least an input and an output
+        F.run([self.list, self.list], self.descriptor if self.rust is None else self.rust.descriptor)
         self.copies += 1
         return total
 

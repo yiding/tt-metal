@@ -20,7 +20,7 @@ import os
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused import resid, small_rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/gdp_commit/kernels"
@@ -62,15 +62,19 @@ def run(states, a, abuf=None):
             f += n
     grid = mesh.compute_with_storage_grid_size()
     assert len(work) <= grid.x * grid.y, (len(work), grid)
+    io = [] if abuf is None else [abuf]
+    for st in states:
+        io += [st["snap"], st["hist"]]
+    for st in states:
+        io += [st["S"], st["win"]]
+    if small_rust.select("commit", f"{len(states)} states" if len(states) > 36 else None):
+        from models.demos.blackhole.nc95.tt.fused.gdp_commit import rust
+
+        return fp.run_program(io, rust.program(states, aa, abuf))
     cs = resid.cores_for(mesh, len(work))
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     ab = 0 if abuf is None else abuf.buffer_address()
     rt = [(c, [kind, src, dst, first, count, a, nS, ab, R]) for c, (kind, src, dst, first, count, nS, a) in zip(cs, work)]
     k = fp.reader_kernel(COPY, crs, [], rt)
     cbs = [fp.cb_descriptor(0, ttnn.float32, 4096, 4, crs)]
-    io = [] if abuf is None else [abuf]
-    for st in states:
-        io += [st["snap"], st["hist"]]
-    for st in states:
-        io += [st["S"], st["win"]]
     return fp.run_program(io, fp.program_descriptor([k], cbs))

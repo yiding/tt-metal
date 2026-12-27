@@ -14,9 +14,14 @@ import pytest
 ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import Tensor, library  # noqa: E402,F401
-from models.demos.blackhole.nc95.tt.fused import kv_write, small_rust  # noqa: E402
+from models.demos.blackhole.nc95.tt import fused as F  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import kv_rows, kv_write, small_rust  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused.gdp_commit import rust as commit  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused.kv_rows import rust as copies  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.kv_write import rust as kv  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused.row_pick import rust as pick  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust as attend  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused.xcache import rust as copier  # noqa: E402
 
 NONE = kv.NONE
 
@@ -125,7 +130,7 @@ def test_kv_runs_all_lanes_in_one_program(small, monkeypatch):
     lanes, _ = lanes_of(4)
     last = kv_write.run_lanes(lanes, 3)
     ((source, constants, _, at, shared),) = small.built
-    assert source == kv.KERNEL and constants == dict(TABLE=128) and len(ran) == 1 and last.address == 23
+    assert source == kv.KERNEL and constants == dict(TABLE=128) and len(ran) == 1 and last.address == 6
     # 20 tiles of each lane, two for each core
     assert [a for _, a in at] == [dict(core=i) for i in range(40)] and len({c for c, _ in at}) == 40
     assert sorted(t.address for t in ran[0][0]) == sorted([1, 2, 3, 4, 5, 6, *(10 * i + l for i in (1, 2, 3) for l in range(4))])
@@ -135,3 +140,84 @@ def test_kv_runs_all_lanes_in_one_program(small, monkeypatch):
     kv_write.run_lanes(lanes_of(2)[0], 3)
     assert len(small.built) == 2 and len(small.built[1][3]) == 20
     assert small_rust.RAN["kv"] == {"rust": 3, "cpp": 0, "cpp_because": {}}
+
+
+class Padded(Tensor):
+    @property
+    def padded_shape(self):
+        return self.shape
+
+
+@pytest.fixture
+def ran(small, monkeypatch):
+    """[(the tensors of a launch, its program)]"""
+    out = []
+    monkeypatch.setattr(F, "run", lambda io, d: out.append((io, d)) or io[-1])
+    return out
+
+
+def test_a_prompts_rows(small, ran):
+    pv = SimpleNamespace(table=Tensor((1, 1, 32, 128), 9), lane=3, lbs=11, rows=262144, width=128)
+    k, v, x, small_cache, pool, kvp = (Padded((1, 1, r, w), i) for i, (r, w) in enumerate([(8192, 256), (8192, 256), (8192, 128), (2048, 256), (1 << 19, 128), (1 << 19, 512)], 1))
+    kv.chunk_rows(k, v, kvp, 4096, 700, 17, pv, 64)
+    kv.tile_rows(x, pool, 4096, 8192, pv, 16)
+    kv.tile_rows(k, small_cache, 1024, 512, None, 16)
+    kv.keep_front(x, pool, 4096, 17, pv)
+    where = dict(paged=True, entry=3, shift=11)
+    want = [(kv.CHUNK_ROWS, 128, 64, dict(cores=64, start=4096, lo=17, end=700, **where)), (kv.TILE_ROWS, 128, 16, dict(cores=16, columns=4, rows=256, start=128, **where)),
+            (kv.TILE_ROWS, 16, 16, dict(cores=16, columns=8, rows=16, start=32, paged=False, entry=0, shift=0)), (kv.KEEP_FRONT, 128, 4, dict(columns=4, start=128, rows=17, **where))]
+    assert [(s, c["TABLE"], len(at), shared) for s, c, _, at, shared in small.built] == want
+    # The target is the last one of each launch, as in C++
+    assert [io[-1].address for io, _ in ran] == [6, 5, 4, 5] and [len(io) for io, _ in ran] == [4, 3, 2, 3]
+    # Other rows are the same program
+    kv.chunk_rows(k, v, kvp, 0, 8192, 0, pv, 64)
+    kv.keep_front(x, pool, 64, 1, pv)
+    assert len(small.built) == 4
+
+
+def test_pick_is_one_program_for_any_row(small):
+    x, out = Tensor((1, 1, 64, 1024), 1), Tensor((1, 1, 1, 1024), 2)
+    x.dtype = ttnn.float32
+    work = F.grid_cores(x.device(), 32)
+    for r in (0, 37):
+        pick.program(x, out, r, work)
+    ((source, constants, _, at, shared),) = small.built
+    assert (source, constants, len(at), shared) == (pick.KERNEL, dict(BYTES=4), 32, dict(cores=32, row=0))
+
+
+def test_commit_has_two_cores_for_a_state(small):
+    states = [{k: Tensor((1,), 10 * i + j) for j, k in enumerate(("S", "snap", "win", "hist"))} for i in range(32)]
+    commit.program(states, [1] * 32, None)
+    commit.program(states, [3] * 32, Tensor((1, 32), 999))
+    (_, constants, tensors, at, shared), told = small.built[0], small.built[-1]
+    assert constants == dict(STATES=32) and [t.address for t in tensors["snapshots"]] == [10 * i + 1 for i in range(32)] and tensors["accepted"] is None
+    assert [x for _, x in at] == [dict(state=i // 2, half=i % 2) for i in range(64)] and len({c for c, _ in at}) == 64
+    assert shared == dict(told=False, row=[1] * 32) and told[4] == dict(told=True, row=[3] * 32) and told[2]["accepted"].address == 999
+
+
+def test_prefix_jobs_have_numbers_of_caches(small):
+    pairs = [kv_rows.Pair(Tensor((1, 1, 8192, 512), 100 + i), Tensor((1, 1, 8192, 128), 200 + i)) for i in range(26)]
+    stage, coords = pairs[-1], [ttnn.CoreCoord(i % 8, i // 8) for i in range(64)]
+    jobs = [kv_rows.Job(p, 4096, stage, 2048 * i, 2048) for i, p in enumerate(pairs[:9])]
+    copies.program(jobs, coords, 32)
+    (_, constants, tensors, at, shared), = small.built
+    assert constants == dict(WIDTH=512, PAIRS=24) and len(at) == 64 and shared["cores"] == 64 and shared["count"] == 9
+    for i, (word, first, to, n) in enumerate(shared["jobs"][:9]):
+        assert tensors["packed"][word & 0xFFFF] is pairs[i].kv and tensors["keys"][word >> 16] is stage.ik and (first, to, n) == (128, 64 * i, 64)
+    assert len(tensors["packed"]) == len(tensors["keys"]) == 24 and shared["jobs"][9:] == [[0] * 4] * 31
+    copies.program(jobs[:9][::-1], coords, 32)
+    assert len(small.built) == 1  # other jobs of as many caches
+    assert copies.unsupported(jobs) is None and copies.unsupported([kv_rows.Job(p, 0, stage, 0, 32) for p in pairs[:24]]) == "25 caches"
+
+
+def test_the_copier_refuses_a_tensor_that_it_does_not_know(small):
+    banked = lambda i: SimpleNamespace(t=Tensor((1,), i), buffer_address=lambda: 1000 + i)  # noqa: E731
+    staging, slots = [banked(i) for i in range(4)], [banked(i) for i in range(10, 16)]
+    c = SimpleNamespace(run=576 * 24, row_words=16, list=Tensor((1,), 0), mesh=Tensor((1,), 0).device(), cores=64)
+    p = copier.Program(c, staging, slots, 576 * 8)
+    assert [p.place(staging[1], 0), p.place(slots[0], 77), p.place(slots[5], 1)] == [1 << 16, 4 << 16 | 77, 9 << 16 | 1]
+    assert small.built[0][1] == dict(STAGING=4, SLOTS=6, RUN=24, CHUNK=8, WORDS=16)
+    with pytest.raises(ValueError, match="not one that the copy program has"):
+        p.place(banked(99), 0)
+    with pytest.raises(ValueError, match="addresses"):
+        copier.Program(c, staging, [*slots, staging[0]], 576 * 8)

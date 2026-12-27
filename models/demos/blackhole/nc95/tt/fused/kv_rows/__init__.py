@@ -17,6 +17,7 @@ from typing import Any, Sequence
 
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused import small_rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/kv_rows/kernels"
@@ -105,6 +106,30 @@ def _cores(count: int) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet(ranges)
 
 
+def _in_rust(batch, coords):
+    """The launch's program in Rust, or None if it stays with C++"""
+    if "prefix" not in small_rust.wanted():
+        small_rust.select("prefix")
+        return None
+    from models.demos.blackhole.nc95.tt.fused.kv_rows import rust
+
+    return rust.program(batch, coords, GROUP) if small_rust.select("prefix", rust.unsupported(batch)) else None
+
+
+def _in_cpp(batch, core_set, coords, rb: int):
+    flat = []
+    for j in batch:
+        flat += [j.src.kv.buffer_address(), j.src.ik.buffer_address(), int(j.src_row),
+                 j.dst.kv.buffer_address(), j.dst.ik.buffer_address(), int(j.dst_row), int(j.rows) // GROUP]
+    flat += [0] * (7 * MAX_JOBS - len(flat))
+    kernel = fp.reader_kernel(
+        COPY, core_set, [*fp.accessor_args(batch[0].src.kv), *fp.accessor_args(batch[0].src.ik)],
+        [(c, [len(batch), i, len(coords), rb, *flat]) for i, c in enumerate(coords)],
+    )
+    unit = GROUP * rb + IK_TILES * TILE_BYTES
+    return fp.program_descriptor([kernel], cbs=[fp.cb_descriptor(0, ttnn.uint32, 2 * unit + SLACK, 1, core_set)])
+
+
 def run(jobs: Sequence[Job], *, cores: int = CORES) -> None:
     """Run the row copies (one launch per MAX_JOBS jobs; enqueued, not synchronized). Every launch is the same
     program (fixed argument count), so it is warmed by any one run."""
@@ -114,21 +139,11 @@ def run(jobs: Sequence[Job], *, cores: int = CORES) -> None:
     rb = check_jobs(jobs)
     core_set = _cores(cores)
     coords = [ttnn.CoreCoord(j % GRID_X, j // GRID_X) for j in range(cores)]
-    unit = GROUP * rb + IK_TILES * TILE_BYTES
     for first in range(0, len(jobs), MAX_JOBS):
         batch = jobs[first : first + MAX_JOBS]
-        flat = []
-        for j in batch:
-            flat += [j.src.kv.buffer_address(), j.src.ik.buffer_address(), int(j.src_row),
-                     j.dst.kv.buffer_address(), j.dst.ik.buffer_address(), int(j.dst_row), int(j.rows) // GROUP]
-        flat += [0] * (7 * MAX_JOBS - len(flat))
-        kernel = fp.reader_kernel(
-            COPY, core_set, [*fp.accessor_args(batch[0].src.kv), *fp.accessor_args(batch[0].src.ik)],
-            [(c, [len(batch), i, cores, rb, *flat]) for i, c in enumerate(coords)],
-        )
-        cbs = [fp.cb_descriptor(0, ttnn.uint32, 2 * unit + SLACK, 1, core_set)]
+        desc = _in_rust(batch, coords) or _in_cpp(batch, core_set, coords, rb)
         io = [batch[0].src.kv, batch[-1].dst.kv]
         topo = [(t, t.tensor_topology()) for t in io]
-        fp.run_program(io, fp.program_descriptor([kernel], cbs=cbs), meta=None)
+        fp.run_program(io, desc, meta=None)
         for t, tp in topo:  # generic_op stamps its output with the first input's topology
             t.update_tensor_topology(tp)

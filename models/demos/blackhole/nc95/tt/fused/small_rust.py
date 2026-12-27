@@ -12,8 +12,11 @@ from __future__ import annotations
 import os
 
 SWITCH = "NC95_SMALL_RUST"
-# attend: sparse_attend's q_rows and o_rows with their _lanes. kv: kv_write's rows and rows_rm, the rows of a step
-PARTS = ("attend", "kv")
+# attend: sparse_attend's q_rows and o_rows with their _lanes. kv: kv_write's rows and rows_rm, the rows of a step. slots: xcache's
+# copies of experts; decided when the copier gets its tensors (SlotCopier.know), so the switch has to stay the same from then on
+# prompt: kv_write's chunk_rows, tile_rows and keep_front, the rows of a prompt. pick: row_pick
+# commit: gdp_commit. prefix: kv_rows, for the prefix cache. layout: xlayout's relayout, when the experts are loaded
+PARTS = ("attend", "kv", "slots", "prompt", "pick", "commit", "prefix", "layout")
 # How many calls of each part each path launched (or recorded into a trace) in this process, and why the C++ path ran with the switch
 # on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in PARTS}

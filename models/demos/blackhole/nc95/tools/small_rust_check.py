@@ -10,6 +10,18 @@ it: what a kernel changes, and what it has to leave.
 - kv: the rows of one to four lanes, with one position each, that cross tiles, blocks of the pool and the end of the small caches; flat
   caches, the packed cache, and the pools behind a page table, with blocks that no lane has. All rows of all caches are compared.
 
+- slots: copies from staging tensors to slots of the cached layers, and back. All bytes of all tensors are compared: the slots that are
+  not a target, of all layers, and the staging places. --wrong-item gives the Rust kernel a list with one wrong tensor number: then this
+  has to fail, too.
+- prompt: chunk_rows, tile_rows and keep_front, with parts that begin and end inside a tile, for a lane's own caches and for pools behind a
+  page table. All rows of both tensors are compared.
+- pick: any row, first and last ones of tiles and of their faces. The other rows of the output's tiles are 0.
+- commit: states of several lanes, each with its own row, given by the host or by a tensor, there also with all rows accepted. S, the
+  window with the rows behind its three, the snapshots and the history are compared.
+- prefix: groups of rows between caches and a staging place, one job, several, and more than a launch takes. All rows of all caches.
+- layout: both matrices of the experts, compared with the layout that the host works out. Tiles behind the last unit aren't compared:
+  neither kernel writes them.
+
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so python models/demos/blackhole/nc95/tools/small_rust_check.py --out x.json
 
 With TT_METAL_RUST_FLAGS=--wrong each kernel puts something to a place beside the right one: then this has to fail, with the C++ arm still equal.
@@ -28,15 +40,22 @@ CALLS = [[1], [3], [6], [16], [2], [3, 3], [6, 3], [6, 6], [4], [3, 3, 3, 3], [1
 # name: rows of the small caches (None: caches of all rows, no packed one), rows of a block (None: flat), rows of a lane
 KV = {"old": (None, None, 256), "flat": (64, None, 256), "paged": (64, 64, 256), "blocks": (64, 32, 512)}
 
+PARTS = ("attend", "kv", "slots", "prompt", "pick", "commit", "prefix", "layout")
+
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parts", nargs="*", default=["attend", "kv"])
+    ap.add_argument("--parts", nargs="*", default=list(PARTS), choices=PARTS)
     ap.add_argument("--calls", type=int, nargs="*", default=list(range(len(CALLS))))
     ap.add_argument("--kv", nargs="*", default=list(KV))
     ap.add_argument("--lanes", type=int, nargs="*", default=[1, 2, 3, 4])
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 3])
-    ap.add_argument("--big", action="store_true", help="kv: the server's sizes, 2048 rows of the small caches and of a block, 64 blocks")
+    ap.add_argument("--big", action="store_true", help="kv, prompt, commit, prefix: the server's sizes; caches of 2048 rows, blocks of 2048, a part of 8192 rows")
+    ap.add_argument("--layers", type=int, default=2, help="slots: cached layers")
+    ap.add_argument("--slots", type=int, default=3, help="slots: of a layer")
+    ap.add_argument("--staged", type=int, default=2, help="slots: staging places")
+    ap.add_argument("--divide", type=int, default=1, help="slots, layout: the experts' hidden size by this")
+    ap.add_argument("--wrong-item", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -45,23 +64,30 @@ def main():
 
     from models.demos.blackhole.nc95.tt import paged as P
     from models.demos.blackhole.nc95.tt import runtime as R
-    from models.demos.blackhole.nc95.tt.fused import kv_write, small_rust, sparse_attend
+    from models.demos.blackhole.nc95.tt import banked_host as BH
+    from models.demos.blackhole.nc95.tt.fused import gdp_commit, kv_rows, kv_write, row_pick, small_rust, sparse_attend
+    from models.demos.blackhole.nc95.tt.fused import xcache as XC
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     mesh = R.open_mesh(1)
     res, t0 = {"args": vars(a), "ok": False, "results": []}, time.time()
     g = np.random.default_rng(a.seed)
     bits = lambda *shape: g.integers(0, 1 << 16, shape, np.uint16)  # noqa: E731
+    calls = dict.fromkeys(PARTS, 0)  # of each part, by each kernel
     TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 
     def up(x, layout=TILE):
-        return ttnn.from_torch(torch.from_numpy(x.view(np.int16).copy()).view(torch.bfloat16), dtype=ttnn.bfloat16, layout=layout, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        """bf16 of 16 bits, fp32 of 32"""
+        x, ty, dt = (torch.from_numpy(x.view(np.int16).copy()), torch.bfloat16, ttnn.bfloat16) if x.dtype == np.uint16 else (torch.from_numpy(x.view(np.int32).copy()), torch.float32, ttnn.float32)
+        return ttnn.from_torch(x.view(ty), dtype=dt, layout=layout, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def ints(x):
         return ttnn.from_torch(torch.tensor(x, dtype=torch.int32), dtype=ttnn.int32, layout=RM, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def down(t):
         full = ttnn.Shape(list(t.padded_shape))
-        return ttnn.to_torch(ttnn.reshape(t, full, full) if t.layout == TILE else t).contiguous().view(torch.int16).numpy().view(np.uint16)
+        x = ttnn.to_torch(ttnn.reshape(t, full, full) if t.layout == TILE else t).contiguous()
+        return x.view(torch.int16).numpy().view(np.uint16) if t.dtype == ttnn.bfloat16 else x.view(torch.int32).numpy().view(np.uint32)
 
     def arms(part, run):
         """run(old bits of the memory) for both kernels: what it returns, by name"""
@@ -76,14 +102,29 @@ def main():
         for t in [up(np.full(s, old, np.uint16), layout) for s, layout in shapes]:
             ttnn.deallocate(t)
 
-    def done(case, cpp, rust):
+    def all_same(got):
+        """[(tensor, what it should have)]; frees the tensors"""
+        same = True
+        for i, (t, want) in enumerate(got):
+            x = down(t)
+            if not np.array_equal(x, want):
+                rows = np.unique(np.nonzero(x != want)[2])
+                print(f"DIFFERENT {os.environ[small_rust.SWITCH]}: tensor {i} of the case, {len(rows)} rows, {rows[0]} to {rows[-1]}", flush=True)
+                same = False
+            ttnn.deallocate(t)
+        return same
+
+    def done(case, cpp, rust, n=1):
+        """n: the calls in the case"""
+        part = {"q_rows": "attend", "o_rows": "attend"}.get(case["part"], case["part"])
+        calls[part] += n
         res["results"].append({**case, "cpp": bool(cpp), "rust": bool(rust)})
         print("CASE", res["results"][-1], f"{time.time() - t0:.0f}s", flush=True)
 
     def attend(rows):
         T, first = sum(rows), np.cumsum([0, *rows])
         calls = [(int(f), r) for f, r in zip(first, rows)]
-        forms = [("lanes", calls)] + ([("one", None)] if len(rows) == 1 else [])
+        forms = ([("lanes", calls)] if max(rows) <= sparse_attend.ROWS_MAX else []) + ([("one", None)] if len(rows) == 1 else [])
         x = bits(1, 1, 32, HQ * HD)
         q = ttnn.reshape(up(x), ttnn.Shape([1, 1, T, HQ * HD]), ttnn.Shape([1, 1, 32, HQ * HD]))
         want_q = []
@@ -181,7 +222,194 @@ def main():
         for t in (*xt.values(), *([table] if bs else [])):
             ttnn.deallocate(t)
 
+    def matrix(kind, E):
+        """The banked layout of w1 or w2, with the hidden size by --divide"""
+        b = BH.matrix_layout(kind, E)
+        return BH.Layout(E, b.KT // (a.divide if kind == "w2" else 1), b.NT // (a.divide if kind == "w1" else 1), b.BW, b.KS, b.order)
+
+    def slots():
+        lay = {k: {e: XL.Layout(b.E, b.KT, b.NT, b.BW, b.KS, b.order) for e in (1, a.slots) for b in (matrix(k, e),)} for k in ("w1", "w2")}
+        run = XC.expert_run(lay["w1"][1])
+        places = [("staging", j, k) for j in range(a.staged) for k in lay] + [("slots", l, k) for l in range(a.layers) for k in lay]
+        twins = {p: XC.banked_twin(mesh, 1, lay[p[2]][1 if p[0] == "staging" else a.slots]) for p in places}
+        first = {p: g.integers(0, 256, (8, t.views[0].size // 8), np.uint8) for p, t in twins.items()}
+        # As the manager does it: each staged expert to a slot, w1 and w2; one of each layer; one alone; then a slot back to a staging place
+        both = lambda *x: [(("staging", j, k), 0, ("slots", l, k), s) for j, l, s in x for k in lay]  # noqa: E731
+        n = min(a.staged, a.layers * a.slots)
+        turns = [both(*((j, j % a.layers, j // a.layers) for j in range(n))), both((0, a.layers - 1, a.slots - 1)),
+                 [(("slots", 0, k), a.slots - 1, ("staging", 1, k), 0) for k in lay], both((1, 0, 0))]
+
+        def run_all(old):
+            for p, t in twins.items():
+                t.views[0][:] = first[p].reshape(-1)
+                t.write()
+            want, same = {p: x.copy() for p, x in first.items()}, []
+            copier = XC.SlotCopier(mesh, 1, run, capacity=2 * a.staged)
+            copier.know(*([twins[p].banked for p in places if p[0] == part] for part in ("staging", "slots")))
+            if a.wrong_item and copier.rust is not None:
+                real, count = copier.rust.place, iter(range(1 << 30))
+                copier.rust.place = lambda b, e: real(b, e) + ((1 << 16) if next(count) == 1 else 0)
+            for turn in turns:
+                copier.copy([[(twins[p].banked, e, twins[q].banked, s) for p, e, q, s in turn]])
+                for p, e, q, s in turn:
+                    want[q][:, s * run : (s + 1) * run] = want[p][:, e * run : (e + 1) * run]
+                got = {p: XC._writable(ttnn.from_device(t.banked.t), 0).reshape(8, -1) for p, t in twins.items()}
+                same.append(sorted(str(p) for p in places if not np.array_equal(got[p], want[p])))
+            copier.close()
+            if any(same):
+                print("different after each turn:", same, flush=True)
+            return not any(same)
+
+        done({"part": "slots", "layers": a.layers, "slots": a.slots, "staged": a.staged, "turns": len(turns)}, **arms("slots", run_all), n=len(turns))
+        for t in twins.values():
+            t.deallocate()
+
+    def pool(S, bs):
+        """(where a row of lane 1 is, all rows of the cache, its view) for a cache of S rows for a lane; bs None: the lane's own"""
+        if not bs:
+            return (lambda r: r), S, None
+        pools = P.BlockPool(2 * (S // bs) + 3, bs, order=a.seed + 7)
+        width = P.table_width(S // bs)
+        for l in range(2):
+            pools.assign(l, S)
+        table = ints(torch.tensor(pools.table_rows(width), dtype=torch.int32).view(1, 1, P.TABLE_ROWS, width).tolist())
+        return (lambda r: pools.row(1, r)), pools.nblocks * bs, P.PageView(table, 1, bs, S, width, pools)
+
+    def prompt():
+        for bs in (None, 32, 64) if not a.big else (None, 2048):
+            Tp, S = (8192, 32768) if a.big else (96, 256)
+            place, total, pv = pool(S, bs)
+            more, at = {} if pv is None else {"pv": pv}, lambda n: [place(r) for r in n]  # noqa: B023
+            k, v, before = bits(1, 1, Tp, HD), bits(1, 1, Tp, HD), bits(1, 1, total, 2 * HD)
+            for T, lo, pos in ((Tp, 0, 0), (Tp - 26, 0, S // 2), (Tp - 1, 5, 32), (45, 33, S - 96), (3, 2, 64)):
+                want = before.copy()
+                want[0, 0, at(range(pos + lo, pos + T))] = np.concatenate([v, k], axis=3)[0, 0, lo:T]
+
+                def chunk(_):
+                    x = [up(v), up(k), up(before, RM)]
+                    kv_write.chunk_rows(x[1], x[0], x[2], pos, T, lo=lo, **more)  # noqa: B023
+                    return all_same(list(zip(x, (v, k, want))))  # noqa: B023
+
+                done({"part": "prompt", "form": "chunk_rows", "block": bs, "T": T, "lo": lo, "pos": pos}, **arms("prompt", chunk))
+            for W in (HD, 128):
+                x, before = bits(1, 1, Tp, W), bits(1, 1, total, W)
+                for rows, pos in ((Tp, 0), (Tp, S - Tp), (32, 64), (64, 32)):
+                    want = before.copy()
+                    want[0, 0, at(range(pos, pos + rows))] = x[0, 0, :rows]
+
+                    def tiles(_):
+                        ts = [up(x), up(before)]  # noqa: B023
+                        kv_write.tile_rows(*ts, pos, rows, **more)  # noqa: B023
+                        return all_same(list(zip(ts, (x, want))))  # noqa: B023
+
+                    done({"part": "prompt", "form": "tile_rows", "block": bs, "W": W, "rows": rows, "pos": pos}, **arms("prompt", tiles))
+                for front, pos in ((1, 0), (16, 64), (17, S - 32), (31, 96)):
+                    want = x.copy()
+                    want[0, 0, :front] = before[0, 0, at(range(pos, pos + front))]
+
+                    def front_rows(_):
+                        ts = [up(x), up(before)]  # noqa: B023
+                        kv_write.keep_front(*ts, pos, front, **more)  # noqa: B023
+                        return all_same(list(zip(ts, (want, before))))  # noqa: B023
+
+                    done({"part": "prompt", "form": "keep_front", "block": bs, "W": W, "front": front, "pos": pos}, **arms("prompt", front_rows))
+            if pv is not None:
+                ttnn.deallocate(pv.table)
+
+    def pick():
+        for x in (bits(1, 1, 64, 1024), bits(1, 1, 64, 4096), g.integers(0, 1 << 32, (1, 1, 64, 1024), np.uint32)):
+            t = up(x)
+            for r in (0, 15, 16, 31, 37, 63):
+                want = np.zeros((1, 1, 32, x.shape[3]), x.dtype)
+                want[0, 0, 0] = x[0, 0, r]
+
+                def one(old):
+                    ttnn.deallocate(up(np.full(want.shape, old, x.dtype)))  # noqa: B023
+                    out = row_pick.run(t, r)  # noqa: B023
+                    assert tuple(out.shape) == (1, 1, 1, x.shape[3]) and out.dtype == t.dtype, out  # noqa: B023
+                    return all_same([(out, want)])  # noqa: B023
+
+                done({"part": "pick", "format": str(t.dtype), "W": x.shape[3], "row": r}, **arms("pick", one))
+            ttnn.deallocate(t)
+
+    def commit():
+        H, dk, dv, C = (12, 128, 64, 8448) if a.big else (3, 64, 96, 224)
+        for lanes, layers, R in ((1, 2, 3), (4, 2, 6), (4, 9, 3), (1, 1, 13)):
+            n = lanes * layers
+            old = [dict(S=g.integers(0, 1 << 32, (1, H, dk, dv), np.uint32), snap=g.integers(0, 1 << 32, (R, H, dk, dv), np.uint32), win=bits(1, 1, 32, C), hist=bits(1, 1, 32, C)) for _ in range(n)]
+            short = lambda t, rows: ttnn.reshape(t, ttnn.Shape([1, 1, rows, C]), ttnn.Shape([1, 1, 32, C]))  # noqa: E731,B023
+            for told in (False, True):
+                accepted = [int(x) for x in g.integers(0, R, lanes)]
+                if told:
+                    accepted[-1] = R - 1  # nothing of this lane is copied
+                words = g.integers(0, 1 << 31, 32).tolist()
+                words[:lanes] = accepted
+                abuf = ttnn.from_torch(torch.tensor([words], dtype=torch.int64), dtype=ttnn.uint32, layout=RM, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                want = [dict(x) for x in old]
+                for i, x in enumerate(want):
+                    row = accepted[i // layers]
+                    if not told or row < R - 1:
+                        x["S"], x["win"] = x["snap"][row : row + 1], x["win"].copy()
+                        x["win"][0, 0, :3] = x["hist"][0, 0, row + 1 : row + 4]
+
+                def back(_):
+                    states = [dict(fused=True, S=up(x["S"]), snap=up(x["snap"]), win=short(up(x["win"]), 3), hist=short(up(x["hist"]), R + 3)) for x in old]  # noqa: B023
+                    gdp_commit.run(states, [i // layers if told else accepted[i // layers] for i in range(n)], abuf=abuf if told else None)  # noqa: B023
+                    return all_same([(s[k], x[k]) for s, x in zip(states, want) for k in x])  # noqa: B023
+
+                done({"part": "commit", "lanes": lanes, "states": n, "rows": R, "told": told, "accepted": accepted}, **arms("commit", back))
+                ttnn.deallocate(abuf)
+
+    def prefix():
+        S, caches = (8192, 10) if a.big else (512, 4)
+        before = [(bits(1, 1, S, 2 * HD), bits(1, 1, S, 128)) for _ in range(caches)]
+        last = caches - 1  # the staging place
+        # (from, its row, to, its row, rows)
+        turns = {"one": [(0, 32, last, 0, 64)], "save": [(c, 32 * c, last, 64 * c, 64) for c in range(last)], "restore": [(last, 64 * c, c, 96, 64) for c in range(last)],
+                 "one group": [(1, S - 32, 0, 0, 32)], "whole": [(1, 0, 2, 0, S)],
+                 "two cores": [(1, 0, 2, 0, S), (0, 64, 3, 128, 96)], "two launches": [(0, 32 * (i * 5 % 16), 1 + i // 16, 32 * (i % 16), 32) for i in range(43)]}
+        for name, jobs in turns.items():
+            want = [(kv.copy(), ik.copy()) for kv, ik in before]
+            for s, r, d, to, n in jobs:
+                for w, x in zip(want[d], before[s]):
+                    w[0, 0, to : to + n] = x[0, 0, r : r + n]
+
+            def copies(_):
+                pairs = [kv_rows.Pair(up(kv, RM), up(ik)) for kv, ik in before]
+                kv_rows.run([kv_rows.Job(pairs[s], r, pairs[d], to, n) for s, r, d, to, n in jobs], cores=2 if name == "two cores" else kv_rows.CORES)  # noqa: B023
+                return all_same([t for p, w in zip(pairs, want) for t in ((p.kv, w[0]), (p.ik, w[1]))])  # noqa: B023
+
+            done({"part": "prefix", "form": name, "jobs": len(jobs)}, **arms("prefix", copies), n=-(-len(jobs) // kv_rows.MAX_JOBS))
+
+    def layout():
+        for kind in ("w1", "w2"):
+            for E in (1, 3):
+                lay = matrix(kind, E)
+                w = ttnn.from_torch(torch.randn(1, E, lay.KT * 32, lay.NT * 32), dtype=ttnn.bfloat4_b, layout=TILE, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                source = XC._writable(ttnn.from_device(w), 0).copy()
+                want = BH.banked_image(source, lay)
+                # The places in all banks that have a unit
+                units = np.arange(lay.bank_units * 8).reshape(lay.bank_units, 8).T < E * lay.U
+                there = np.repeat(units, lay.unit_tiles * XL.TB, axis=1)
+
+                def relay(old):
+                    x = XL.bank_buffer(lay, mesh)  # noqa: B023
+                    spec = ttnn.from_device(x)
+                    XC._writable(spec, 0)[:] = old & 0xFF
+                    ttnn.copy_host_to_device_tensor(spec, x)
+                    ttnn.deallocate(x)
+                    out, got_lay = XL.relayout(w, lay.BW, lay.KS, lay.order)  # noqa: B023
+                    got, kept = XC._writable(ttnn.from_device(out), 0).reshape(want.shape), XC._writable(ttnn.from_device(w), 0)  # noqa: B023
+                    ttnn.deallocate(out)
+                    return np.array_equal(got[there], want[there]) and np.array_equal(kept, source)  # noqa: B023
+
+                done({"part": "layout", "matrix": kind, "experts": E, "not_units": int((~units).sum())}, **arms("layout", relay))
+                ttnn.deallocate(w)
+
     try:
+        for name, run_part in (("slots", slots), ("prompt", prompt), ("pick", pick), ("commit", commit), ("prefix", prefix), ("layout", layout)):
+            if name in a.parts:
+                run_part()
         if "attend" in a.parts:
             for i in a.calls:
                 attend(CALLS[i])
@@ -191,8 +419,7 @@ def main():
                     for rows in a.rows:
                         kv(name, lanes, rows)
         ran = small_rust.RAN
-        n = {p: sum((r["part"] == "kv") == (p == "kv") for r in res["results"]) for p in small_rust.PARTS}
-        res["ok"] = len(res["results"]) > 0 and all(r["cpp"] and r["rust"] for r in res["results"]) and all((ran[p]["rust"], ran[p]["cpp"]) == (n[p], n[p]) for p in n)
+        res["ok"] = len(res["results"]) > 0 and all(r["cpp"] and r["rust"] for r in res["results"]) and all((ran[p]["rust"], ran[p]["cpp"]) == (calls[p], calls[p]) for p in PARTS)
     finally:
         R.close_mesh(mesh)
         res["ran"] = small_rust.RAN

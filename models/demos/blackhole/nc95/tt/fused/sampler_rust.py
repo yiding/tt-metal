@@ -12,8 +12,9 @@ from __future__ import annotations
 import os
 
 SWITCH = "NC95_SAMPLER_RUST"
-# argmax: head_argmax. ctl: spec_ctl and samp_ctl, which work on the same tensors
-PARTS = ("argmax", "ctl")
+# argmax: head_argmax. ctl: spec_ctl and samp_ctl, which work on the same tensors. sample: head_sample, but not the drafts' rows, which
+# it copies into the qcache
+PARTS = ("argmax", "ctl", "sample")
 # How many calls of each part each path launched (or recorded into a trace) in this process, and why the C++ path ran with the switch
 # on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in PARTS}

@@ -223,11 +223,11 @@ def main():
                     st = [HS.rows(lg[c], pair, sp, dr, ar[c], pos, B=B, R=Rr, K=K, probe=True, cores=a.cores)
                           for c in range(2)]
                     stats = dev(torch.cat([ttnn.to_torch(s) for s in st], 0))
-                    o = {"pair": [bits(p) for p in pr], "pair tile": [tile(p) for p in pr], "rows": [bits(s) for s in st]}
+                    o = {"pair": [bits(p) for p in pr], "pair tile": [tile(p) for p in pr], "rows": [bits(s) for s in st], "rows tile": [tile(s) for s in st]}
                     if Rr > 1:
                         rs = [HS.residual(lg[c], pair, sp, dr, ar[c], pos, B=B, R=Rr, K=K, qc=qcd[c], abuf=ab, qbuf=qb,
                                           stats=stats, cores=a.cores) for c in range(2)]
-                        o["residual"] = [bits(s) for s in rs]
+                        o["residual"], o["residual tile"] = [bits(s) for s in rs], [tile(s) for s in rs]
                     if Rr == 1:
                         qo = [dev(torch.zeros(1, 1, 32, Vc)) for _ in range(2)]
                         ds = [HS.rows(lg[c], pair, sp, dr, ar[c], pos, B=B, R=1, K=K, draft=True, qc=qo[c], cores=a.cores)

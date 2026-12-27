@@ -12,6 +12,9 @@ Output per card fp32 [1, 1, O, 16] (face 0; integers as fp32): col 1 token (glob
 6/7 W(probe). The caller all-gathers it on dim 0; the card merge (pick a card by S) is spec_ctl's or the host's
 (`sampling.merge_cards`). Inputs read on the device: lane params `sp` (sampling.SamplingParams.words per lane), the
 gathered greedy pairs (row maxima), the draft list (+ pick counter, word 31), int32 position tensors per lane.
+
+With `sample` in NC95_SAMPLER_RUST the kernels are kernels/rows.rs and kernels/residual.rs (rust.py), with the same tile. Rows that
+are copied into the qcache stay with the C++ kernel.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ import os
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused import resid, sampler_rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/head_sample/kernels"
@@ -56,9 +59,22 @@ def _run(mode, lg, pair, sp, drafts, vocab_ar, pos, *, T, B, R, K, domk=0, posm=
     V = T if mode == 0 else 2 * B
     O = T if mode == 0 else B
     assert V <= 16 and O <= 16 and len(pos) == B, (V, O, len(pos), B)
+    out = fp.allocate([1, 1, O, COLS], FP32, ttnn.TILE_LAYOUT, mesh)
+    why = "rows copied into the qcache" if qcw else "not one draft for each row but the last" if mode == 1 and K != R - 1 else None
+    if sampler_rust.select("sample", why):
+        from models.demos.blackhole.nc95.tt.fused.head_sample import rust
+
+        assert qbase + B * K <= 8, (qbase, B, K)
+        small = (lg, pair, sp, drafts, vocab_ar, pos, out)
+        if mode == 0:
+            made = rust.rows(*small, B=B, R=R, K=K, chains=bool(domk), probe=bool(probe), cores=N)
+        else:
+            made = rust.residual(*small, B=B, R=R, qc=qc, abuf=abuf, qbuf=qbuf, stats=stats, cores=N, qbase=qbase)
+        fp.run_program(*made)
+        out.update_tensor_topology(lg.tensor_topology())
+        return out
     cs = resid.cores_for(mesh, N)
     noc = resid.noc_coords(mesh)
-    out = fp.allocate([1, 1, O, COLS], FP32, ttnn.TILE_LAYOUT, mesh)
     qct = qc if qc is not None else lg
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     per, extra = divmod(G, N)

@@ -32,6 +32,10 @@ const LIVE: u32 = ROWS.next_multiple_of(4);
 /// Whether the reader fills W before its first weight read and not while it reads. Weight reads that start while the latents are still on their way slow both down, and the cores with hidden
 /// columns then don't keep step. Measured on the cards, us per call of filling first at 3, 6, 9 and 12 rows: 0, -13, -13, +3. The bits are the same.
 const FILL_FIRST: bool = matches!(ROWS, 6 | 9);
+/// The 32 cores without hidden columns have time: they need their first part of w2 only when all of h is here. If they read at once, they are in the way of the 64 others, for whom all wait.
+/// HOLD: they read one part of w2 at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards.
+const HOLD: bool = matches!(ROWS, 3 | 12);
+const HOLD_ROUTE: bool = matches!(ROWS, 3);
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
 const BANKS: u32 = 8;
 
@@ -222,6 +226,9 @@ fn square(c: &mut Trisc, from: &mut Consumer<Compact>, to: &mut Producer<Squares
 fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| {
         let blank = a.columns.is_some().then(|| { let [tile] = b.blank.tx.room::<1>(dm).block().tiles(); Filled::of([tile.fill(Element::new(0.0))]).push(); b.blank.rx.wait(dm) });
+        // How much of h is here says only when to read. All its tiles are announced in every call, those without slots too, and their senders wait for nothing from the cores that wait here.
+        let hidden = b.get_hidden.announced();
+        if HOLD_ROUTE && a.columns.is_none() { hidden.wait_for(dm, 1) }
         dm.scope(|s| {
             // The latents don't depend on the route, so they are asked for with it. The rows after the last one are copies of a tile of 0.
             let route = s.start_reads(|r| (r.line(b.ids.tx.reserve(r), &t.ids, 0), r.pages(b.slots.tx.reserve(r), &t.weights, |i| i)));
@@ -250,7 +257,13 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 let mut to = b.w1.tx.blocks(s);
                 for turn in 0..2 { read_parts(s, &mut to, &t.w1, column(pair, turn), HIDDEN * QUARTERS, experts, &mut idle) }
             }
-            read_parts(s, &mut b.w2.tx.blocks(s), &t.w2, a.column * QUARTERS + a.quarter, LATENT * QUARTERS, experts, &mut idle);
+            let (mut to, part, mut experts) = (b.w2.tx.blocks(s), a.column * QUARTERS + a.quarter, experts);
+            if HOLD && a.columns.is_none() && let Some((first, others)) = experts.split_at_checked(1) {
+                read_parts(s, &mut to, &t.w2, part, LATENT * QUARTERS, first, &mut idle);
+                while !hidden.poll(s, Hidden::COUNT) { idle() }
+                experts = others;
+            }
+            read_parts(s, &mut to, &t.w2, part, LATENT * QUARTERS, experts, &mut idle);
             latent.wait();
             for slot in left { fill(slot) }
             weights.done().push();

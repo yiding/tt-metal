@@ -155,7 +155,8 @@ def chunk_rows(k, v, kvp, pos: int, T: int, cores: int | None = None, lo: int = 
         assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT and tuple(t.padded_shape)[-1] == 256, (t.dtype, t.padded_shape)
     assert kvp.dtype == ttnn.bfloat16 and kvp.layout == ttnn.ROW_MAJOR_LAYOUT and tuple(kvp.shape)[-1] == 512, kvp.shape
     Tp = int(tuple(k.padded_shape)[-2])
-    assert 0 <= lo < T <= Tp and pos + T <= (pv.rows if pv is not None else int(tuple(kvp.shape)[-2])), (pos, T, lo, Tp, kvp.shape)
+    # The whole form has to fit, though only rows lo to T - 1 are written: tile_rows, for the same rows of the index keys, writes it all
+    assert 0 <= lo < T <= Tp and pos + Tp <= (pv.rows if pv is not None else int(tuple(kvp.shape)[-2])), (pos, T, lo, Tp, kvp.shape)
     units = Tp // 32
     if small_rust.select("prompt"):
         from models.demos.blackhole.nc95.tt.fused.kv_write import rust

@@ -281,7 +281,7 @@ def main():
             place, total, pv = pool(S, bs)
             more, at = {} if pv is None else {"pv": pv}, lambda n: [place(r) for r in n]  # noqa: B023
             k, v, before = bits(1, 1, Tp, HD), bits(1, 1, Tp, HD), bits(1, 1, total, 2 * HD)
-            for T, lo, pos in ((Tp, 0, 0), (Tp - 26, 0, S // 2), (Tp - 1, 5, 32), (45, 33, S - 96), (3, 2, 64)):
+            for T, lo, pos in ((Tp, 0, 0), (Tp - 26, 0, S // 2), (Tp - 1, 5, 32), (45, 33, S - Tp), (3, 2, 64)):
                 want = before.copy()
                 want[0, 0, at(range(pos + lo, pos + T))] = np.concatenate([v, k], axis=3)[0, 0, lo:T]
 

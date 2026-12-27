@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST. So far the dispatch (kernels/count.rs,
-expert.rs and map.rs) and combine.rs, with the C++ kernels' pages, so that each step can be the one or the other.
+"""moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST. The dispatch (kernels/count.rs,
+expert.rs and map.rs), gemm.rs and combine.rs, with the C++ kernels' pages, so that each step can be the one or the other.
 
 One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are
 run-time arguments, as are the page counts of the tensors, and all programs have the same cores.
@@ -23,7 +23,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 SWITCH = "NC95_MOE_GROUPED_RUST"
-STEPS = ("dispatch", "combine")
+STEPS = ("dispatch", "gemm", "combine")
 # How many calls of each step each path launched (or recorded into a trace) in this process, and why the C++ path ran with
 # the switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in STEPS}
@@ -31,7 +31,8 @@ PLANS, PLANS_MAX = fp.MeshCache(), 256
 STATS = {"built": 0, "used_again": 0, "checked": 0}
 # kernels/pages.rs and map.rs
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
-LATENT = 768  # combine.rs
+LATENT = 768  # combine.rs, gemm.rs
+JOB, LIMIT = 4, 16.0  # gemm.rs: tile rows of a job at most, and relu_square.rs
 IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (ttnn.topk) gives uint32
 
 
@@ -165,6 +166,39 @@ def dispatch(idx, owner, geo, job_tiles: int, cores: int | None = None):
     for t in (hist, lists, runs):
         ttnn.deallocate(t)
     return out
+
+
+# ---------------------------------------------------------------- the experts' product
+
+
+def unsupported_gemm(lat_rm, routing, w1, w2, geo, sched_words: int, clamp: float, hifi3: bool) -> str | None:
+    """Why this form takes the C++ path, or None. w1, w2: as moe_grouped.gemm has them, in banks or not"""
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+    if not (isinstance(w1, XL.Banked) and isinstance(w2, XL.Banked)):
+        return "weights that aren't in banks"
+    a, b = w1.layout, w2.layout
+    if (a.BW, a.KS, a.order) != (1, 1, 0) or (b.BW, b.KS, b.order) != (1, 4, 0):
+        return f"weights in the banks as {a}, {b}"
+    if (lat_rm.dtype, lat_rm.layout) != (ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT) or (routing.dtype, routing.layout) != (ttnn.float32, ttnn.TILE_LAYOUT):
+        return f"latent rows in {lat_rm.dtype}, routing weights in {routing.dtype}"
+    if clamp != LIMIT or not hifi3 or sched_words != JOBS_PAGE:
+        return f"limit {clamp}, {'' if hifi3 else 'not '}HiFi3, {sched_words} numbers for a column"
+    if geo.local_experts % 32 or geo.columns > CHUNKS:
+        return f"{geo.local_experts} experts, {geo.columns} columns"
+    return None
+
+
+def gemm(lat_rm, d, routing, w1, w2, out_sorted, round_: int):
+    """As moe_grouped.gemm: the sorted rows of this round. A core for each column of jobs"""
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    mesh, geo = lat_rm.device(), d.geo
+    tensors = dict(latent=lat_rm, jobs=d.schedule, tokens=d.sorted_tokens, routing=routing, w1=w1.t, w2=w2.t, sorted=out_sorted)
+    p = program("gemm", tensors, dict(LOCAL=geo.local_experts, JOB=JOB),
+                dict(columns=geo.columns, round=round_, rounds=geo.max_passes, rows=geo.rows, capacity=geo.cap_tiles), grid(mesh, geo.columns), mesh,
+                compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True))
+    F.run([*tensors.values()], p)
 
 
 # ---------------------------------------------------------------- combine

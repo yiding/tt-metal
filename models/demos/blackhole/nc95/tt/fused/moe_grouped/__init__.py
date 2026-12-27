@@ -155,7 +155,8 @@ def dispatch(idx, owner, geo: Geometry) -> Dispatch:
     index_bytes = 4 if idx.dtype in (ttnn.uint32, ttnn.int32) else 2
     if not tiled and index_bytes != 2:
         raise ValueError(f"ROW_MAJOR routing indices must be uint16, got {idx.dtype}")
-    job_tiles = RMAX if SPLIT else 0
+    # Rust's gemm takes jobs of up to 4 tile rows at once; the C++ one splits what is longer than RMAX itself.
+    job_tiles = (rust.JOB if "gemm" in rust.wanted() else RMAX) if SPLIT else 0
     why = rust.unsupported_dispatch(idx, geo, job_tiles, SCHED_WORDS, TOP_K, len(F.grid_cores(mesh))) if rust.wanted() else None
     if rust.select("dispatch", why):
         return Dispatch(geo, *rust.dispatch(idx, owner, geo, job_tiles))
@@ -218,8 +219,11 @@ def dispatch(idx, owner, geo: Geometry) -> Dispatch:
 
 def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp: float):
     """Pass ``pass_index``'s expert rows into ``out_sorted`` (ROW_MAJOR fp32 [cap_rows, 768], weighted)."""
-    mesh = lat_rm.device()
     geo = d.geo
+    why = rust.unsupported_gemm(lat_rm, rl, w1, w2, geo, SCHED_WORDS, clamp, FIDELITY == ttnn.MathFidelity.HiFi3) if rust.wanted() else None
+    if rust.select("gemm", why):
+        return rust.gemm(lat_rm, d, rl, w1, w2, out_sorted, pass_index)
+    mesh = lat_rm.device()
     rot = (lambda i: i) if ROT else (lambda i: 0)  # noqa: E731
     work = F.grid_cores(mesh, geo.columns)
     crs = F.core_ranges(work, mesh)

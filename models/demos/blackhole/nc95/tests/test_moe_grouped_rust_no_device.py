@@ -20,6 +20,7 @@ ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_check as check  # noqa: E402
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_combine as combine  # noqa: E402
+from models.demos.blackhole.nc95.tools import moe_grouped_rust_gemm as product  # noqa: E402
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_routed as routed  # noqa: E402
 from models.demos.blackhole.nc95.tools import moe_grouped_rust_time as timing  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG  # noqa: E402
@@ -68,6 +69,47 @@ def test_combine_forms():
     why = lambda *t, k=MG.TOP_K, latent=MG.LATENT: rust.unsupported_combine(t, k, latent)  # noqa: E731
     assert why(row(), row()) is None
     assert why(row(), row(), k=8) and why(row(), row(), latent=1024) and why(row(dtype=ttnn.bfloat16), row()) and why(row(), row(layout=ttnn.TILE_LAYOUT))
+
+
+def test_gemm_forms(monkeypatch):
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+    lat = SimpleNamespace(dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    rl = SimpleNamespace(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+    w = lambda KT, NT, KS, **kw: XL.Banked(None, XL.Layout(**dict(E=256, KT=KT, NT=NT, BW=1, KS=KS, order=0) | kw))  # noqa: E731
+    w1, w2 = w(24, 128, 1), w(128, 24, 4)
+    ok = dict(lat_rm=lat, routing=rl, w1=w1, w2=w2, geo=geometry(1024), sched_words=MG.SCHED_WORDS, clamp=16.0, hifi3=True)
+    assert rust.unsupported_gemm(**ok) is None and all(rust.unsupported_gemm(**ok | dict(geo=geometry(n))) is None for n in check.FORMS)
+    for kw in (dict(w1=w1.t), dict(w2=w(128, 24, 1)), dict(w1=w(24, 128, 1, BW=2)), dict(w2=w(128, 24, 4, order=1)), dict(lat_rm=rl), dict(routing=lat), dict(clamp=8.0), dict(hifi3=False),
+               dict(sched_words=1024), dict(geo=geometry(1024, local_experts=16)), dict(geo=geometry(1024, columns=120))):
+        assert rust.unsupported_gemm(**ok | kw), kw
+
+
+def test_jobs_are_as_long_as_the_gemm_takes_them(monkeypatch):
+    """The Rust gemm gets jobs of up to 4 tile rows, the C++ one those of up to RMAX as before."""
+    got = []
+    monkeypatch.setattr(MG.F, "grid_cores", lambda mesh, n=None: [None] * (n or 110))
+    monkeypatch.setattr(rust, "dispatch", lambda idx, owner, geo, job_tiles: got.append(job_tiles) or (1, 2, 3, 4))
+    idx = SimpleNamespace(**vars(IDS), device=lambda: "mesh")
+    for v in ("1", "dispatch,gemm", "dispatch", "dispatch,combine"):
+        monkeypatch.setenv(rust.SWITCH, v)
+        MG.dispatch(idx, None, geometry(1024))
+    assert got == [rust.JOB, rust.JOB, MG.RMAX, MG.RMAX] and rust.JOB == 4
+
+
+def test_gemm_notices():
+    tokens = np.array([5, 9, check.NONE, check.NONE])  # the last row is of no expert
+    cpp = np.arange(1, 4 * 768 + 1).reshape(4, 768)
+    ok = cpp.copy()
+    ok[2], ok[3] = 0, check.OLD
+    assert not product.differences(cpp, ok, tokens, 3)
+    for at, what in (((1, 767), "other bits"), ((2, 3), "rows without a token"), ((3, 0), "rows of no expert")):
+        other = ok.copy()
+        other[at] ^= 1
+        assert product.differences(cpp, other, tokens, 3) == {what: 1}
+    assert "nothing to compare" in product.differences(cpp * 0, cpp * 0, tokens, 3)
+    x = product.latent(64, 1).float()
+    assert torch.isfinite(x).all() and x[3::8].abs().max() > 1e30 and 100 < x[7::8].abs().max() <= 128 and x[7::8].abs().min() < 1e-36
 
 
 def test_one_step_alone(monkeypatch):
@@ -213,6 +255,8 @@ def test_the_kernels_constants():
     assert [int(m[n]) for n in ("JOBS_PAGE", "MOST")] == [rust.JOBS_PAGE, rust.MOST] and rust.JOBS_PAGE == MG.SCHED_WORDS
     c = constants("combine.rs")
     assert [int(c[n]) for n in ("K", "LATENT")] == [rust.SLOTS, rust.LATENT] == [MG.TOP_K, MG.LATENT] and c["NONE"] == "u32::MAX" and MG.UNOWNED == 0xFFFFFFFF
+    g, r = constants("gemm.rs"), constants("relu_square.rs")
+    assert [int(g[n]) for n in ("LATENT", "HIDDEN", "QUARTERS", "JOBS_PAGE", "MOST")] == [MG.LATENT_TILES, 32, MG.HIDDEN_TILES // 32, rust.JOBS_PAGE, rust.MOST] and float(r["LIMIT"]) == rust.LIMIT
     assert f"a.capacity < {rust.CAPACITY}" in open(os.path.join(rust.KDIR, "map.rs")).read()
 
 
@@ -220,7 +264,7 @@ def test_the_kernels_constants():
 def test_kernels_are_safe(name):
     text = open(os.path.join(rust.KDIR, name)).read()
     assert "unsafe {" not in text and "unsafe fn" not in text
-    assert name in ("deal.rs", "pages.rs") or "#![forbid(unsafe_code)]" in text  # those two are modules of the others
+    assert name in ("deal.rs", "pages.rs", "relu_square.rs") or "#![forbid(unsafe_code)]" in text  # those are modules of the others
 
 
 def closed_form(count, first, column, columns, job):

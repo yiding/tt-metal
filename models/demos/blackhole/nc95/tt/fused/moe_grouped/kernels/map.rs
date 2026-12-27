@@ -152,7 +152,6 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     let runs = s.reads(|r| r.page(b.runs.tx.reserve(r), &t.runs, e));
                     let runs = runs.numbers(s);
                     let (mut line, mut have) = ([NONE; 32], 0);
-                    #[allow(unused_assignments)]
                     macro_rules! write { () => { {
                         tokens.next(s).numbers(|i| Element::new(line[i as usize])).push();
                         let block = tokens_out.next(s);
@@ -194,7 +193,8 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                             }
                         }
                     }
-                    if have > 0 { write!() }
+                    #[allow(unused_assignments)]
+                    { if have > 0 { write!() } }
                 }
                 e += a.cores;
             }

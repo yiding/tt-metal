@@ -148,5 +148,6 @@ def run(jobs: Sequence[Job], *, cores: int = CORES) -> None:
         io = [batch[0].src.kv, batch[-1].dst.kv]
         topo = [(t, t.tensor_topology()) for t in io]
         fp.run_program(io, desc, meta=None)
+        del desc  # the library changes a program that nobody else has, which is faster than a copy
         for t, tp in topo:  # generic_op stamps its output with the first input's topology
             t.update_tensor_topology(tp)

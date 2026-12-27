@@ -34,7 +34,27 @@ def fresh(monkeypatch):
 
 @pytest.fixture
 def small(library, monkeypatch):  # noqa: F811
+    class Kept:
+        """A program that `renew` gives other tensors and shared numbers; only its first tensors' formats don't change"""
+
+        def __init__(self, parts, sizes):
+            self.program, self.sizes, self.formats = library.fused(parts), sizes, formats(parts)
+
+        def renew(self, parts, sizes):
+            ((*_, tensors, cores, shared),) = parts
+            assert cores is None and sizes == self.sizes
+            if formats(parts) != self.formats:
+                raise ValueError("another layout than the kept program has")
+            for k in self.program.kernels:
+                k.common_runtime_args = list(library.safe_program.tensor_args(None, tensors, shared)[1])
+            library.renewed += 1
+            return self.program
+
+    formats = lambda parts: [getattr(t, "format", None) for t in parts[0][2].values()]  # noqa: E731
+    library.kept, library.renewed = Kept, 0
     monkeypatch.setattr(small_rust, "helper", lambda: library)
+    monkeypatch.setattr(small_rust, "PLANS", small_rust.fp.MeshCache())
+    monkeypatch.setattr(small_rust.fp, "plans_mode", lambda: "on")
     return library
 
 
@@ -183,6 +203,20 @@ def test_pick_is_one_program_for_any_row(small):
         pick.program(x, out, r, work)
     ((source, constants, _, at, shared),) = small.built
     assert (source, constants, len(at), shared) == (pick.KERNEL, dict(BYTES=4), 32, dict(cores=32, row=0))
+
+
+def test_another_layout_is_another_program_and_check_notices_an_old_one(small, monkeypatch):
+    made = lambda t, row=0: small_rust.program("a.rs", dict(N=1), dict(x=t), dict(row=row), 2, lambda: [((0, i), dict(core=i)) for i in range(2)], t.device())  # noqa: E731
+    a, b = Tensor((1, 1, 32, 32), 8), Tensor((1, 1, 32, 32), 16)
+    b.format = "sharded"
+    words = [made(t, r).kernels[0].common_runtime_args for t, r in ((a, 0), (b, 1), (a, 2), (b, 3))]
+    assert words == [[8, 0], [16, 1], [8, 2], [16, 3]] and len(small.built) == 2 and small.renewed == 2
+    monkeypatch.setattr(small_rust.fp, "plans_mode", lambda: "check")
+    monkeypatch.setattr(small_rust.fp, "describe", lambda d: str([k.common_runtime_args for k in d.kernels]))
+    made(a, 5)
+    monkeypatch.setattr(small.kept, "renew", lambda self, parts, sizes: self.program)
+    with pytest.raises(RuntimeError, match="not the one that a new build gives: a.rs"):
+        made(a, 6)
 
 
 def test_commit_has_two_cores_for_a_state(small):

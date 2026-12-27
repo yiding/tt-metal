@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
+
 SWITCH = "NC95_SMALL_RUST"
 # attend: sparse_attend's q_rows and o_rows with their _lanes. kv: kv_write's rows and rows_rm, the rows of a step. slots: xcache's
 # copies of experts; decided when the copier gets its tensors (SlotCopier.know), so the switch has to stay the same from then on
@@ -20,6 +22,9 @@ PARTS = ("attend", "kv", "slots", "prompt", "pick", "commit", "prefix", "layout"
 # How many calls of each part each path launched (or recorded into a trace) in this process, and why the C++ path ran with the switch
 # on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in PARTS}
+
+PLANS = fp.MeshCache()  # for each key a list of programs that the library keeps (ttnn_rust.kept)
+PLANS_MAX = 256
 
 
 def wanted() -> tuple:
@@ -59,12 +64,32 @@ def helper():
 
 def program(source, constants: dict, tensors: dict, shared: dict | None, cores, args, mesh):
     """The ProgramDescriptor of one kernel on several cores. args(): [((x, y), the core's arguments)], called only when the program is built;
-    cores: all numbers that they follow from, besides the constants. One program is kept for each. The tensors' addresses and numbers of
-    pages and `shared` (None if the kernel has none) change from call to call."""
-    from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
-
+    cores: all numbers that they follow from, besides the constants. One program is kept for each, and for each layout of the tensors. Their
+    addresses and numbers of pages and `shared` (None if the kernel has none) change from call to call. Don't keep what this returns after
+    the launch: the library changes it for the next one. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or check (each call's
+    program is compared with a new one)."""
     rust = helper()
-    k = rust.kernel(source, **constants)
-    compiled, common = rust.safe_program.tensor_args(k.KERNEL, tensors, shared)  # the library's checks, in each call
-    build = lambda: k.program(tensors, args(), shared=shared)  # noqa: E731
-    return planned(build, (source, *k.constants.values(), cores, *compiled), [common], mesh)
+    k, mode = rust.kernel(source, **constants), fp.plans_mode()
+    part = lambda args: [k.part(tensors, args, shared=shared)]  # noqa: E731
+    if mode == "off":
+        return rust.fused(part(args()))
+    key, same, desc = (source, *k.constants.values(), cores), dict(cores=cores), None
+    plans = PLANS.get(mesh, *key)
+    if plans is None:
+        if len(PLANS) >= PLANS_MAX:
+            PLANS.clear()
+        plans = PLANS.put(mesh, [], *key)
+    for plan in plans:  # nearly always one: another only if a tensor has another layout, which `renew` refuses
+        try:
+            desc = plan.renew(part(None), sizes=same)
+            break
+        except ValueError:
+            pass
+    if desc is None:
+        plans.append(rust.kept(part(args()), sizes=same))
+        desc = plans[-1].program
+    if mode == "check":
+        new = rust.fused(part(args()))
+        if (new.custom_program_hash, fp.describe(new)) != (desc.custom_program_hash, fp.describe(desc)):
+            raise RuntimeError(f"the kept program is not the one that a new build gives: {os.path.basename(source)}, {cores}, {shared}")
+    return desc

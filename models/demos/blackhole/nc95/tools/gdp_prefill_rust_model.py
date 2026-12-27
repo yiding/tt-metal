@@ -12,11 +12,14 @@ the calls). Parts:
           own error: how far the numbers move by themselves.
   fronts  a prompt cut at a token that isn't at the start of a tile: the state at its end against that of the whole prompt,
           each with the same kernel.
+  cuts    (only if asked for) the same with many short prompts: 32 cuts with one token before the cut in its tile, 64 with 2 to
+          31. The last hidden row, more rows at the prompt's end and behind the cut, the states, and in each GDP layer the output
+          in the first 4 rows behind the cut. And C++ once more with a random change of the states at the cut, as in kl.
 
     run_model.py x.ran.json gdp_prefill_rust_model --dir <oracle> --out x.json
     ... gdp_prefill_rust_model.py --judge x.json --out verdict.json     # --workers processes on the host
 
-The rules (lab note "2026-12-27 - nc95 gdp_prefill in rust", L, M1 and M3) are in judge().
+The rules (lab note "2026-12-27 - nc95 gdp_prefill in rust", L, M1, M3 and M3b) are in judge() and judge_cuts().
 """
 
 import argparse
@@ -151,12 +154,74 @@ def difference(x, y):
     return {k: math.sqrt(sum(v) / len(v)) for k, v in each.items()}
 
 
+def cuts():
+    """(text's number, its first token, cut, tokens): 32 with cut % 32 == 1, 64 with 2 to 31"""
+    g, r = torch.Generator().manual_seed(27), []
+    pick = lambda a, b: int(torch.randint(a, b, (1,), generator=g))  # noqa: E731
+    for i, front in enumerate([1] * 32 + [2 + n % 30 for n in range(64)]):
+        tokens = pick(300, 1501)
+        r.append((i % 5, pick(0, 1900), 32 * pick(1, (tokens - 32 - front) // 32 + 1) + front, tokens))
+    return r
+
+
+class Seen:
+    """keeps the hidden rows of a prefill's last pass, and each GDP layer's output there"""
+
+    def __init__(self, m, module):
+        self.m, self.module, self.run, self.first = m, module, module.run, m._first_token
+
+    def __enter__(self):
+        def run(*x, **form):
+            o = self.run(*x, **form)
+            self.out.append(cards(o)[:, 0, 0])
+            return o
+
+        def first(h, *x):
+            self.hidden = cards(h)[0, 0, 0]
+            return self.first(h, *x)
+
+        self.module.run, self.m._first_token = run, first
+        return self
+
+    def __exit__(self, *_):
+        self.module.run = self.run
+        del self.m._first_token
+
+    def prefill(self, toks, st, seg):
+        self.out = []
+        self.m.prefill(toks, st, seg=seg)
+
+
+def one_cut(m, st, seen, toks, cut, arm, noise=None, seed=0, whole=None):
+    """How far the cut prompt is from the whole one (or from `whole`, of an earlier call), both with one kernel. noise: change
+    the states at the cut"""
+    from models.demos.blackhole.nc95.tools.gdp_seeds_tf import change
+
+    use(arm)
+    P, got = len(toks), []
+    for stops in ((P,), (cut, P))[whole is not None :]:
+        m.reset_state(st)
+        for stop in stops:
+            if stop > cut and len(stops) == 2 and noise:
+                change(m, st, noise, seed)
+            seen.prefill(toks[:stop], st, 4 * SPAN)
+        at = cut % 32 if len(stops) == 2 else cut  # the first token behind the cut: the last pass starts at its tile
+        got.append({"last": seen.hidden[at + P - cut - 1].double(), "last 32": seen.hidden[at + P - cut - 32 : at + P - cut].double(),
+                    "behind": seen.hidden[at : at + 32].double(), "layers": [o[:, at : at + 4].double() for o in seen.out],
+                    "state": {k: v for k, v in state_of(m, st).items() if k != "last hidden"}})
+    whole, part = whole or got[0], got[-1]
+    apart = lambda x, y: math.sqrt(float((y - x).square().mean() / x.square().mean()))  # noqa: E731
+    assert len(whole["layers"]) == len(part["layers"]) > 0
+    return {**{k: apart(whole[k], part[k]) for k in ("last", "last 32", "behind")}, **difference(whole["state"], part["state"]),
+            "layers": [[apart(x[:, n], y[:, n]) for n in range(4)] for x, y in zip(whole["layers"], part["layers"])]}, whole
+
+
 def measure(a):
     from models.demos.blackhole.nc95.tt import runtime as RT
 
     corpus = {c["id"]: c for c in json.load(open(f"{a.dir}/corpus.json"))}
     top = max(len(corpus[t]["tokens"]) for t in (*a.kl, *a.layers, a.front_text))
-    out = {"args": vars(a), "load": [load_avg()], "layers": {}, "kl": {}, "fronts": [], "seconds": {}, "done": False}
+    out = {"args": vars(a), "load": [load_avg()], "layers": {}, "kl": {}, "fronts": [], "cuts": [], "seconds": {}, "done": False}
     save = lambda: json.dump(out, open(a.out, "w"), indent=1)  # noqa: E731
     head = None
     if "kl" in a.parts:
@@ -207,6 +272,19 @@ def measure(a):
                         r[arm] = difference(*got)
                     out["fronts"].append(r)
                     print(json.dumps(r), flush=True)
+            if part == "cuts":
+                from models.demos.blackhole.nc95.tt.fused import gdp_prefill
+
+                texts = ("ctx8k_s", "ifb93", "ifb204", "ifb195", "long")
+                with Seen(m, gdp_prefill) as seen:
+                    for i, (text, at, cut, P) in enumerate(cuts()):
+                        toks = corpus[texts[text]]["tokens"][at : at + P]
+                        r = {"text": texts[text], "at": at, "cut": cut, "front": cut % 32, "tokens": P}
+                        r["cpp"], whole = one_cut(m, st, seen, toks, cut, "cpp")
+                        r["noise"], _ = one_cut(m, st, seen, toks, cut, "cpp", a.noise, 1000 + i, whole)
+                        r["rust"], _ = one_cut(m, st, seen, toks, cut, "rust")
+                        out["cuts"].append(r)
+                        print(texts[text], cut, P, *(f"{x} {r[x]['last']:.4f}" for x in ("cpp", "noise", "rust")), flush=True)
             out["seconds"][part] = round(time.time() - t0, 1)
             save()
         out["ran"], out["plans"], out["done"] = rust.RAN, rust.STATS, True
@@ -267,6 +345,29 @@ def pooled(pairs):
     return {"cpp": c, "rust": r, "ratio": r / c}
 
 
+def ratio(pairs):
+    """the geometric mean of y / x over the pairs, and that times and by 2 standard errors of the logarithm"""
+    d = torch.tensor([math.log(y / x) for x, y in pairs], dtype=torch.float64)
+    mean, two = float(d.mean()), 2 * float(d.std()) / math.sqrt(len(d))
+    return [math.exp(mean), math.exp(mean - two), math.exp(mean + two)]
+
+
+def judge_cuts(rows):
+    """M3b, fixed before the run. Rust / C++ of the last hidden row's difference, paired by cut, for all cuts and for those with one
+    token before them: a fault if the mean logarithm is above 0 by more than 2 standard errors, undecided if it isn't but the
+    geometric mean is above 1.10 (then more cuts), else it passes. All else is only for information."""
+    v = {}
+    for name, group in (("all", rows), ("front 1", [r for r in rows if r["front"] == 1])):
+        each = lambda arm, get: ratio([[get(r["cpp"]), get(r[arm])] for r in group])  # noqa: B023, E731
+        x = v[name] = {"cuts": len(group)}
+        for arm in ("rust", "noise"):
+            x[arm] = {k: each(arm, lambda r: r[k]) for k in ("last", "last 32", "behind", "S")}  # noqa: B023
+            x[f"{arm}, layers, rows 0 to 3"] = [[each(arm, lambda r: r["layers"][i][n]) for n in range(4)] for i in range(len(group[0]["cpp"]["layers"]))]  # noqa: B023
+        mean, low, _ = x["rust"]["last"]
+        x["verdict"] = "fault" if low > 1 else "undecided" if mean > 1.10 else "passes"
+    return v | {"ok": all(x["verdict"] == "passes" for x in v.values())}
+
+
 def judge(d, errors):
     """The rules, fixed before the run. d: measure()'s record; errors: per text layer_errors() of every layer and card."""
     v, bad = {"layers": {}, "kl": {}, "fronts": {}}, []
@@ -314,7 +415,7 @@ def judge(d, errors):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", help="n43_oracle.py's output (corpus.json, TEXT.pt)")
-    ap.add_argument("--parts", nargs="+", default=["layers", "kl", "fronts"], choices=["layers", "kl", "fronts"])
+    ap.add_argument("--parts", nargs="+", default=["layers", "kl", "fronts"], choices=["layers", "kl", "fronts", "cuts"])
     ap.add_argument("--layers", nargs="+", default=["ifb93", "ctx8k_s"], help="texts: one of prose, one with code")
     ap.add_argument("--kl", nargs="+", default=["long", "ifb195", "ifb93", "ifb204", "ctx8k_g", "ctx8k_s", "ctx32k_g", "ctx32k_s"])
     ap.add_argument("--front-text", default="ctx8k_s")
@@ -333,10 +434,15 @@ def main():
         for text, t in d["layers"].items():
             errors[text] = pool.map(layer_errors, [(t["file"], n, c) for n in range(t["layers"]) for c in range(2)], chunksize=1)
     v = judge(d, errors)
+    if d.get("cuts"):
+        v["cuts"] = judge_cuts(d["cuts"])
+        v["ok"] = v["ok"] and v["cuts"]["ok"]
     json.dump(v | {"errors": errors}, open(a.out, "w"), indent=1)
     for part in ("layers", "kl", "kl pooled", "fronts"):
         for k, x in v.get(part, {}).items() if part != "kl pooled" else [("all", v.get(part))]:
             print(part, k, json.dumps(x))
+    for k in ("all", "front 1") if "cuts" in v else ():
+        print("cuts", k, json.dumps({n: x for n, x in v["cuts"][k].items() if "layers" not in n}))
     print("ok", v["ok"], v["bad"])
     return 0 if v["ok"] else 1
 

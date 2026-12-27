@@ -266,3 +266,60 @@ def test_model_rules_notice_a_window(tmp_path):
     d["fronts"][0]["rust"]["win"] = 1e-9
     e["x"][3]["window"] = False
     assert model.judge(d, e)["bad"] == ["x: another window", "cut prompts: win"]
+
+
+def test_cuts():
+    c = model.cuts()
+    assert sum(x[2] % 32 == 1 for x in c) == 32 and len(c) == 96 and {x[2] % 32 for x in c} == set(range(1, 32)) and c == model.cuts()
+    assert all(300 <= P <= 1500 and 32 < cut <= P - 32 and at + P <= 3500 for _, at, cut, P in c)
+
+
+@pytest.mark.parametrize("one, others, spread, verdicts", [
+    (1.0, 1.0, 0.6, ("passes", "passes")), (2.0, 1.0, 0.1, ("fault", "fault")), (1.3, 0.8, 0.3, ("passes", "fault")),
+    (1.2, 1.0, 1.0, ("passes", "undecided")), (1.05, 1.05, 0.02, ("fault", "fault"))])
+def test_cuts_rule(one, others, spread, verdicts):
+    """one, others: Rust / C++ with one token before the cut, and else; spread: of its logarithm, half the cuts each way"""
+    rows, value = [], lambda x: {**{k: x for k in ("last", "last 32", "behind", "S")}, "win": 0.0, "layers": [[x] * 4] * 2}
+    for i, (_, _, cut, _) in enumerate(model.cuts()):
+        f = (one if cut % 32 == 1 else others) * 2.718281828 ** (spread if i % 2 else -spread)
+        rows.append({"front": cut % 32, "cpp": value(0.1), "noise": value(0.1), "rust": value(0.1 * f)})
+    v = model.judge_cuts(rows)
+    assert (v["all"]["verdict"], v["front 1"]["verdict"]) == verdicts and v["ok"] == (verdicts == ("passes", "passes")), v
+
+
+def test_one_cut():
+    """the rows that belong together are compared: a model whose hidden rows and outputs are the tokens' numbers"""
+    ns = SimpleNamespace
+
+    class Fake:
+        def reset_state(self, st):
+            st["pos"], self.states = 0, 0
+
+        def _first_token(self, h):
+            pass
+
+    m, st, off = Fake(), {}, {"by": 0.0}
+    module = ns(run=lambda x: x)
+    whole_state = lambda *_: {"S 0": torch.ones(2), "win 0": torch.ones(2), "last hidden": torch.ones(2)}  # noqa: E731
+
+    def prefill(toks, st, seg):
+        a = st["pos"] // 32 * 32
+        rows = torch.tensor([1.0 + t if t >= st["pos"] else -99.0 for t in range(a, len(toks))]).view(-1, 1)
+        rows[-1] += off["by"] if a else 0.0
+        module.run(rows)
+        st["pos"] = len(toks)
+        m._first_token(rows)
+
+    m.prefill = prefill
+    old, old_state, old_env = model.cards, model.state_of, os.environ.get(rust.SWITCH)
+    model.cards, model.state_of = (lambda t: torch.stack([t, t]).view(2, 1, 1, *t.shape)), whole_state
+    try:
+        with model.Seen(m, module) as seen:
+            same, whole = model.one_cut(m, st, seen, list(range(300)), 65, "cpp")
+            off["by"] = 0.5
+            other, _ = model.one_cut(m, st, seen, list(range(300)), 65, "rust", whole=whole)
+    finally:
+        model.cards, model.state_of = old, old_state
+        os.environ.pop(rust.SWITCH) if old_env is None else os.environ.update({rust.SWITCH: old_env})
+    assert same == {"last": 0, "last 32": 0, "behind": 0, "S": 0, "win": 0, "layers": [[0] * 4]}, same
+    assert other["last"] > 0 and other["last 32"] > 0 and other["behind"] == 0 and "_first_token" not in vars(m)

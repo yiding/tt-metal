@@ -33,6 +33,7 @@ CORE_ORDER = (36, 74, 24, 75, 23, 65, 66, 83, 16, 41, 58, 9, 0, 43, 3, 61, 70, 3
               33, 35, 21, 95, 68, 78, 7, 4, 79, 89, 42, 94, 12, 77, 87, 85, 25, 82, 5, 86, 14, 19, 67, 6,
               55, 48, 8, 53, 56, 47, 39, 93, 44, 45, 40, 50, 1, 88, 76, 84, 92, 73, 37, 60, 90, 63, 80, 62)
 PROGRAMS = rust_kept.Programs()
+REST = 0  # what happens to rows that no product reads, see the kernel's FILLED. Only tools change it
 
 
 def unsupported(*, banked, rows, k, L, H) -> str | None:
@@ -79,7 +80,7 @@ def program(tensors: dict, cs, form: int, clamp: float, *, rank: int = 0, links=
     """The ProgramDescriptor. cs: the cores of parts 0 to 95. rank, links and ready_sem: of the gather form (line_gather)."""
     mesh = tensors["latent"].device()
     rows = int(tuple(tensors["latent"].shape)[-2])
-    k = kernel_of(helper(), SOURCE, ROWS=rows, FORM=form, CLAMP=struct.unpack("<I", struct.pack("<f", clamp))[0])
+    k = kernel_of(helper(), SOURCE, ROWS=rows, FORM=form, CLAMP=struct.unpack("<I", struct.pack("<f", clamp))[0], REST=REST)
     at = [(int(c.x), int(c.y)) for c in cs]
     ends = [(int(c.x), int(c.y)) for c in links]
 

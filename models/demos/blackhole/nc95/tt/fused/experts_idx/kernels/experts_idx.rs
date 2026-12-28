@@ -36,13 +36,16 @@ const FILL_FIRST: bool = matches!(ROWS, 6 | 9);
 /// HOLD: they read one part of w2 at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards.
 const HOLD: bool = matches!(ROWS, 3 | 12);
 const HOLD_ROUTE: bool = matches!(ROWS, 3);
+/// Rows from LIVE on, which no product reads (rust.py's REST). 1: `ranked` and `weights` get 0 there, while the cores wait anyway, and so `partial` and `out`. 2: only `partial` and `out`, in Dst before they
+/// are packed. 4, a planted read for tools: the last row of the result is row 31 of `out`, if that isn't finite (forms 1 and 2).
+const FILLED: u32 = if REST & 1 != 0 { 32 } else { LIVE };
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
 const BANKS: u32 = 8;
 
 kernel! {
     experts_idx
     // FORM: see `Form`. CLAMP is an f32.
-    constants { ROWS, FORM, CLAMP }
+    constants { ROWS, FORM, CLAMP, REST }
     buffers {
         ids:      Ids      = 0,  Live<U16>,  Reader  => Reader,  push 1, pop 1, depth 1;
         slots:    SlotW    = 1,  Fp32,       Reader  => Reader,  push TILES, pop TILES, depth TILES;
@@ -183,13 +186,17 @@ impl Output_ for Form<0> {
         dm.writes(|w| { w.rows(x.rows::<0, ROWS>(), to.rows::<0, ROWS>(column)); w.rows(z.rows::<ROWS, { 32 - ROWS }>(), to.rows::<ROWS, { 32 - ROWS }>(column)) });
     }
 }
+/// Which row of `out` is the result's last one: with the planted read (REST) another one
+#[inline(always)]
+fn last_row(dm: &mut Dm<Writer>, out: &Front<Out>) -> u32 { if REST & 4 != 0 && !out.view(dm, 0).get(31, 0).value().is_finite() { 31 } else { ROWS - 1 } }
 pub type Row = Line<Fp32, { 32 * LATENT }>;
 impl Output_ for Form<1> {
     type Out = Row;
     type Format = Row;
     #[inline(always)]
     fn write<const S: usize, const O: usize>(dm: &mut Dm<Writer>, from: &Front<Out>, _: &mut Ends<Zero>, (_, to): (&Tensor<Row, S>, &Tensor<Row, O>), column: u32, first_page: u32, _: Option<Gather>) {
-        dm.writes(|w| for row in 0..ROWS { w.segment(from, (0, row), to, first_page + row, 32 * column) });
+        let last = last_row(dm, from);
+        dm.writes(|w| for row in 0..ROWS { w.segment(from, (0, if row == ROWS - 1 { last } else { row }), to, first_page + row, 32 * column) });
     }
 }
 impl Output_ for Form<2> {
@@ -199,9 +206,11 @@ impl Output_ for Form<2> {
     #[inline(always)]
     fn write<const S: usize, const O: usize>(dm: &mut Dm<Writer>, from: &Front<Out>, _: &mut Ends<Zero>, (staging, to): (&Tensor<Self::Format, S>, &Tensor<Row, O>), column: u32, first_page: u32, gather: Option<Gather>) {
         let Some(gather) = gather else { return };
+        let last = last_row(dm, from);
         dm.writes(|w| for row in 0..ROWS {
-            w.segment(from, (0, row), to, first_page + row, 32 * column);
-            w.segment(from, (0, row), staging, gather.first_page + row, 32 * column % (16 * LATENT));
+            let of = if row == ROWS - 1 { last } else { row };
+            w.segment(from, (0, of), to, first_page + row, 32 * column);
+            w.segment(from, (0, of), staging, gather.first_page + row, 32 * column % (16 * LATENT));
         });
         gather.ready.up(dm);
     }
@@ -246,9 +255,9 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let experts = &experts[..groups];
 
             // Row t of tile j has the weight of the expert with rank j in all columns.
-            let (mut weights, mut left) = (b.weights.tx.reserve(s).by_rows(), 0..LIVE * K);
+            let (mut weights, mut left) = (b.weights.tx.reserve(s).by_rows(), 0..FILLED * K);
             let mut fill = |slot| weights.fill_row(slot % K, slot / K, if slot < SLOTS { weight(slot) } else { Element::new(0.0) });
-            if FILL_FIRST { for slot in left.by_ref() { fill(slot) } }
+            if FILL_FIRST { for slot in left.by_ref().take((LIVE * K) as usize) { fill(slot) } }
             let mut idle = || {
                 latent.poll();
                 if let Some(slot) = left.next() { fill(slot) }
@@ -336,6 +345,12 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     y = x.spent();
                 }
             }
+            if REST & 2 != 0 {
+                [sum] = c.sfpu.columns(Set::from_bits(!0), [sum], |l| {
+                    macro_rules! rows { ($($row:literal)*) => { $(if $row >= LIVE { l.store::<0, $row>(splat(0.0)) })* } }
+                    rows!(0 4 8 12 16 20 24 28);
+                });
+            }
             sum.into()
         }, |[x]| match a.role {
             Role::Owner { .. } => c.pack.tile(x, b.out.tx.reserve(&c.on)).push(),
@@ -351,9 +366,9 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let route = Route(|i| route.get(i).value());
             let (slots, groups) = (route.slots(), route.groups());
             // Rows of experts that are not here count as 0. They are filled in while this waits for something.
-            let mut here = [0u32; (LIVE * K).div_ceil(32) as usize];
+            let mut here = [0u32; (FILLED * K).div_ceil(32) as usize];
             for i in 0..slots { let (row, rank) = route.slot(i); let slot = row * K + rank; here[slot as usize / 32] |= 1 << slot % 32 }
-            let mut absent = (0..LIVE * K).filter(|&i| here[i as usize / 32] >> i % 32 & 1 == 0);
+            let mut absent = (0..FILLED * K).filter(|&i| here[i as usize / 32] >> i % 32 & 1 == 0);
             let mut ranked = b.ranked.tx.reserve(s).by_rows();
 
             if let Some(Columns { to, .. }) = a.columns {

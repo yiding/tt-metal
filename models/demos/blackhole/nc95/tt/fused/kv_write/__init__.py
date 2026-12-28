@@ -20,12 +20,9 @@ from __future__ import annotations
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import small_rust
 from models.demos.blackhole.nc95.tt.fused.kv_write import rust
 from models.demos.blackhole.nc95.tt.fused.rust_toolchain import refuse
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
-
-KDIR = "models/demos/blackhole/nc95/tt/fused/kv_write/kernels"
 
 
 def run(pairs, pos):
@@ -60,16 +57,11 @@ def chunk_rows(k, v, kvp, pos: int, T: int, cores: int | None = None, lo: int = 
     return rust.chunk_rows(k, v, kvp, pos, T, lo, pv, len(F.grid_cores(mesh, min(-(-units // 2), cores or 10**9))))
 
 
-KEEP_FRONT = f"{KDIR}/keep_front.cpp"
-
-
 def keep_front(x, cache, pos: int, front: int, pv=None):
     """N34: rows 0..front-1 of row tile 0 of x (bf16 TILE [1, 1, T, W], DRAM interleaved) <- cache rows
     pos..pos+front-1 (bf16 TILE [1, 1, S, W], pos tile-aligned), in place in x: a continuation pass's front rows are
     history, so the whole-tile cache fill of x at pos that follows rewrites those cache rows with their own values. One
     data-movement core per column tile, a RISC copy (exact); pos and front are runtime args (one program per W)."""
-    from models.demos.blackhole.nc95.tt import fused as F
-
     W = int(tuple(x.padded_shape)[-1])
     for t in (x, cache):
         assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
@@ -77,17 +69,7 @@ def keep_front(x, cache, pos: int, front: int, pv=None):
     assert int(tuple(cache.padded_shape)[-1]) == W and W % 32 == 0, (x.shape, cache.shape)
     rows = pv.rows if pv is not None else int(tuple(cache.padded_shape)[-2])
     assert pos % 32 == 0 and 0 < front < 32 and pos + 32 <= rows, (pos, front)
-    if small_rust.keep_front():
-        return rust.keep_front(x, cache, pos, front, pv)
-    mesh = x.device()
-    work = F.grid_cores(mesh, W // 32)
-    crs = F.core_ranges(work, mesh)
-    ct = F.accessor_args(x) + F.accessor_args(cache)
-    pa, defs = (pv.args(), [("PAGED", "1")]) if pv is not None else ([], [])  # N54: cache = the lane's pool view
-    k0 = F.reader(KEEP_FRONT, crs, ct, [(w.core, [x.buffer_address(), cache.buffer_address(), w.index, W // 32, pos // 32,
-                                                  front] + pa) for w in work], defs)
-    cbs = [F.cb(0, ttnn.bfloat16, 2048, 2, crs)] + ([F.cb(1, ttnn.uint32, pv.page_bytes, 1, crs)] if pa else [])
-    return F.run([x] + ([pv.table] if pa else []) + [cache], F.program([k0], cbs))
+    return rust.keep_front(x, cache, pos, front, pv)
 
 
 TILE_ROWS_CORES = 16

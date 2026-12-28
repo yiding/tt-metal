@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""kv_write's programs in safe Rust: the rows of a step (kernels/rows.rs) and those of a prompt (chunk_rows.rs, tile_rows.rs;
-keep_front.rs, which runs with NC95_SMALL_RUST=1, small_rust.py).
+"""kv_write's programs in safe Rust: the rows of a step (kernels/rows.rs) and those of a prompt (chunk_rows.rs, tile_rows.rs,
+keep_front.rs).
 
 A step's rows: one program for each number of lanes, for any number of rows, with all lanes in it. A prompt's: one program for each tensor
 width and each number of cores.

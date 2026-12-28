@@ -115,7 +115,6 @@ def test_moe_grouped_drops_its_programs(launched):
 
 def test_the_small_kernels_drop_their_programs(launched, monkeypatch):
     lib, out = launched
-    monkeypatch.setenv(small_rust.SWITCH, "1")
     pv = SimpleNamespace(table=tensor((1, 1, 32, 128), 9), lane=3, lbs=11, rows=262144, width=128)
     k, v, x, pool, kvp = (tensor((1, 1, r, w), 100 + i) for i, (r, w) in enumerate([(8192, 256), (8192, 256), (8192, 128), (1 << 19, 128), (1 << 19, 512)]))
     monkeypatch.setattr(kv_rows, "check_jobs", lambda jobs: 1024)

@@ -66,10 +66,6 @@
 #   version, so a launch without a toolchain, or with one that lacks something they use, stops here (exit 2), not at the
 #   open. Its python/ goes last on PYTHONPATH.
 #
-# NC95_SMALL_RUST* (0: default, C++; 1: Rust) chooses the language of the one kernel that exists in both: keep_front, the
-#   first rows of a prompt's part (tt/fused/small_rust.py). The same bytes; a launch takes a few us longer in Rust.
-#   The launcher leaves the variable alone unless it is set.
-#
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
 #   JOIN: waiting prompts that have at most NC95_PREFILL_JOIN_TOKENS (2048) tokens left to compute in total are prefilled
@@ -147,7 +143,7 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
     exit 2
 fi
 
-# The kernels' toolchain, and the kernel that exists in both languages (see above)
+# The kernels' toolchain (see above)
 export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-fea8832}"
 if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
     echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel, python/ttnn_rust.py). nc95's kernels need one" >&2
@@ -168,12 +164,6 @@ r.segments|pub fn segments<|rust/safe/data_movement.rs
 LIBRARY
 export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
 kernels_note="kernels in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"
-if [[ -z "${NC95_SMALL_RUST:-}" || "$NC95_SMALL_RUST" == 0 ]]; then unset NC95_SMALL_RUST
-elif [[ "$NC95_SMALL_RUST" == 1 ]]; then kernels_note+=", keep_front too (NC95_SMALL_RUST=1)"
-else
-    echo "nc95_vllm_serve.sh: NC95_SMALL_RUST must be 0 or 1, got '$NC95_SMALL_RUST'" >&2
-    exit 2
-fi
 
 export TT_METAL_SHARE_KERNEL_CACHE="${TT_METAL_SHARE_KERNEL_CACHE:-1}"
 if [[ "$TT_METAL_SHARE_KERNEL_CACHE" != 0 && "$TT_METAL_SHARE_KERNEL_CACHE" != 1 ]]; then

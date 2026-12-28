@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of the small kernels in Rust (tt/fused/small_rust.py): the switch of the one that exists in C++ too, what each call gives the kernels, which
+"""No-device checks of the small kernels in Rust (tt/fused/small_rust.py): what each call gives the kernels, which
 forms they don't have, and when a program is used again. The kernels themselves: tools/small_rust_check.py, on the simulator or a card."""
 
 from types import SimpleNamespace
@@ -23,28 +23,12 @@ from models.demos.blackhole.nc95.tt.fused.xcache import rust as copier  # noqa: 
 NONE = kv.NONE
 
 
-@pytest.fixture(autouse=True)
-def fresh(monkeypatch):
-    monkeypatch.delenv(small_rust.SWITCH, raising=False)
-
-
 @pytest.fixture
 def small(library, monkeypatch):  # noqa: F811
     monkeypatch.setattr(small_rust, "helper", lambda: library)
     monkeypatch.setattr(small_rust, "PLANS", small_rust.fp.MeshCache())
     monkeypatch.setattr(small_rust.fp, "plans_mode", lambda: "on")
     return library
-
-
-def test_the_switch(monkeypatch):
-    assert not small_rust.keep_front()
-    for v in ("", "0", "1"):
-        monkeypatch.setenv(small_rust.SWITCH, v)
-        assert small_rust.keep_front() == (v == "1")
-    for v in ("yes", "keep_front", "slots", "0,1"):
-        monkeypatch.setenv(small_rust.SWITCH, v)
-        with pytest.raises(ValueError, match=small_rust.SWITCH):
-            small_rust.keep_front()
 
 
 def test_attend_is_one_program_for_any_calls(small):

@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The small data-movement kernels against the host, one device, simulator or card. keep_front, which has a C++ kernel beside the Rust one
-(NC95_SMALL_RUST, tt/fused/small_rust.py), runs with both.
+"""The small data-movement kernels against the host, one device, simulator or card.
 
 Made up tensors of any bits, NaN too. Each case has what it should give, made on the host, and what the kernel gives is compared with that, all of
 it: what a kernel changes, and what it has to leave.
@@ -24,12 +23,11 @@ it: what a kernel changes, and what it has to leave.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so python models/demos/blackhole/nc95/tools/small_rust_check.py --out x.json
 
-With TT_METAL_RUST_FLAGS=--wrong each kernel puts something to a place beside the right one: then this has to fail, with the C++ ones still right.
+With TT_METAL_RUST_FLAGS=--wrong each kernel puts something to a place beside the right one: then this has to fail.
 """
 
 import argparse
 import json
-import os
 import time
 
 import numpy as np
@@ -65,7 +63,7 @@ def main():
     from models.demos.blackhole.nc95.tt import paged as P
     from models.demos.blackhole.nc95.tt import runtime as R
     from models.demos.blackhole.nc95.tt import banked_host as BH
-    from models.demos.blackhole.nc95.tt.fused import gdp_commit, kv_rows, kv_write, row_pick, small_rust, sparse_attend
+    from models.demos.blackhole.nc95.tt.fused import gdp_commit, kv_rows, kv_write, row_pick, sparse_attend
     from models.demos.blackhole.nc95.tt.fused import xcache as XC
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
@@ -73,14 +71,6 @@ def main():
     res, t0 = {"args": vars(a), "ok": False, "results": []}, time.time()
     g = np.random.default_rng(a.seed)
     bits = lambda *shape: g.integers(0, 1 << 16, shape, np.uint16)  # noqa: E731
-    made, real = [0], small_rust.program  # how often one of the kernels in Rust was launched
-    ran_as_said = True
-
-    def counted(*x, **kw):
-        made[0] += 1
-        return real(*x, **kw)
-
-    small_rust.program = counted
     TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 
     def up(x, layout=TILE):
@@ -96,17 +86,9 @@ def main():
         x = ttnn.to_torch(ttnn.reshape(t, full, full) if t.layout == TILE else t).contiguous()
         return x.view(torch.int16).numpy().view(np.uint16) if t.dtype == ttnn.bfloat16 else x.view(torch.int32).numpy().view(np.uint32)
 
-    def arms(part, run):
-        """run(old bits of the memory) for the Rust kernel, and for the C++ one of keep_front: what it returns, by name"""
-        nonlocal ran_as_said
-        got = {}
-        both = part == "keep_front"
-        for who, switch, old in ([("cpp", "0", 0x1234)] if both else []) + [("rust", str(int(both)), 0xABCD)]:
-            os.environ[small_rust.SWITCH] = switch
-            before = made[0]
-            got[who] = bool(run(old))
-            ran_as_said &= not both or (made[0] > before) == (who == "rust")
-        return got
+    def arms(run):
+        """run(old bits of the memory): whether the kernel gives what it should"""
+        return {"rust": bool(run(0xABCD))}
 
     def used(shapes, old):
         """Give memory for these tensors that has other bits already: the next ones of these shapes come to the same places"""
@@ -120,7 +102,7 @@ def main():
             x = down(t)
             if not np.array_equal(x, want):
                 rows = np.unique(np.nonzero(x != want)[2])
-                print(f"DIFFERENT {os.environ[small_rust.SWITCH]}: tensor {i} of the case, {len(rows)} rows, {rows[0]} to {rows[-1]}", flush=True)
+                print(f"DIFFERENT: tensor {i} of the case, {len(rows)} rows, {rows[0]} to {rows[-1]}", flush=True)
                 same = False
             ttnn.deallocate(t)
         return same
@@ -161,8 +143,8 @@ def main():
                 ttnn.deallocate(out)
                 return np.array_equal(got, want_o)
 
-            done({"part": "q_rows", "form": form, "rows": rows}, **arms("attend", q_rows))
-            done({"part": "o_rows", "form": form, "rows": rows}, **arms("attend", o_rows))
+            done({"part": "q_rows", "form": form, "rows": rows}, **arms(q_rows))
+            done({"part": "o_rows", "form": form, "rows": rows}, **arms(o_rows))
         for t in (q, *os_):
             ttnn.deallocate(t)
 
@@ -224,7 +206,7 @@ def main():
                     ttnn.deallocate(t)
                 return same
 
-            done({"part": "kv", "form": name, "lanes": lanes, "rows": rows, "at": at}, **arms("kv", run))
+            done({"part": "kv", "form": name, "lanes": lanes, "rows": rows, "at": at}, **arms(run))
             for t in pos:
                 ttnn.deallocate(t)
         for t in (*xt.values(), *([table] if bs else [])):
@@ -268,7 +250,7 @@ def main():
                 print("different after each turn:", same, flush=True)
             return not any(same)
 
-        done({"part": "slots", "layers": a.layers, "slots": a.slots, "staged": a.staged, "turns": len(turns)}, **arms("slots", run_all))
+        done({"part": "slots", "layers": a.layers, "slots": a.slots, "staged": a.staged, "turns": len(turns)}, **arms(run_all))
         for t in twins.values():
             t.deallocate()
 
@@ -298,7 +280,7 @@ def main():
                     kv_write.chunk_rows(x[1], x[0], x[2], pos, T, lo=lo, **more)  # noqa: B023
                     return all_same(list(zip(x, (v, k, want))))  # noqa: B023
 
-                done({"part": "chunk_rows", "block": bs, "T": T, "lo": lo, "pos": pos}, **arms("chunk_rows", chunk))
+                done({"part": "chunk_rows", "block": bs, "T": T, "lo": lo, "pos": pos}, **arms(chunk))
             for W in (HD, 128):
                 x, before = bits(1, 1, Tp, W), bits(1, 1, total, W)
                 for rows, pos in ((Tp, 0), (Tp, S - Tp), (32, 64), (64, 32)):
@@ -310,7 +292,7 @@ def main():
                         kv_write.tile_rows(*ts, pos, rows, **more)  # noqa: B023
                         return all_same(list(zip(ts, (x, want))))  # noqa: B023
 
-                    done({"part": "tile_rows", "block": bs, "W": W, "rows": rows, "pos": pos}, **arms("tile_rows", tiles))
+                    done({"part": "tile_rows", "block": bs, "W": W, "rows": rows, "pos": pos}, **arms(tiles))
                 for front, pos in ((1, 0), (16, 64), (17, S - 32), (31, 96)):
                     want = x.copy()
                     want[0, 0, :front] = before[0, 0, at(range(pos, pos + front))]
@@ -320,7 +302,7 @@ def main():
                         kv_write.keep_front(*ts, pos, front, **more)  # noqa: B023
                         return all_same(list(zip(ts, (want, before))))  # noqa: B023
 
-                    done({"part": "keep_front", "block": bs, "W": W, "front": front, "pos": pos}, **arms("keep_front", front_rows))
+                    done({"part": "keep_front", "block": bs, "W": W, "front": front, "pos": pos}, **arms(front_rows))
             if pv is not None:
                 ttnn.deallocate(pv.table)
 
@@ -337,7 +319,7 @@ def main():
                     assert tuple(out.shape) == (1, 1, 1, x.shape[3]) and out.dtype == t.dtype, out  # noqa: B023
                     return all_same([(out, want)])  # noqa: B023
 
-                done({"part": "pick", "format": str(t.dtype), "W": x.shape[3], "row": r}, **arms("pick", one))
+                done({"part": "pick", "format": str(t.dtype), "W": x.shape[3], "row": r}, **arms(one))
             ttnn.deallocate(t)
 
     def commit():
@@ -365,7 +347,7 @@ def main():
                     gdp_commit.run(states, [i // layers if told else accepted[i // layers] for i in range(n)], abuf=abuf if told else None)  # noqa: B023
                     return all_same([(s[k], x[k]) for s, x in zip(states, want) for k in x])  # noqa: B023
 
-                done({"part": "commit", "lanes": lanes, "states": n, "rows": R, "told": told, "accepted": accepted}, **arms("commit", back))
+                done({"part": "commit", "lanes": lanes, "states": n, "rows": R, "told": told, "accepted": accepted}, **arms(back))
                 ttnn.deallocate(abuf)
 
     def prefix():
@@ -387,7 +369,7 @@ def main():
                 kv_rows.run([kv_rows.Job(pairs[s], r, pairs[d], to, n) for s, r, d, to, n in jobs], cores=2 if name == "two cores" else kv_rows.CORES)  # noqa: B023
                 return all_same([t for p, w in zip(pairs, want) for t in ((p.kv, w[0]), (p.ik, w[1]))])  # noqa: B023
 
-            done({"part": "prefix", "form": name, "jobs": len(jobs)}, **arms("prefix", copies))
+            done({"part": "prefix", "form": name, "jobs": len(jobs)}, **arms(copies))
 
     def layout():
         for kind in ("w1", "w2"):
@@ -411,7 +393,7 @@ def main():
                     ttnn.deallocate(out)
                     return np.array_equal(got[there], want[there]) and np.array_equal(kept, source)  # noqa: B023
 
-                done({"part": "layout", "matrix": kind, "experts": E, "not_units": int((~units).sum())}, **arms("layout", relay))
+                done({"part": "layout", "matrix": kind, "experts": E, "not_units": int((~units).sum())}, **arms(relay))
                 ttnn.deallocate(w)
 
     try:
@@ -426,11 +408,9 @@ def main():
                 for lanes in a.lanes:
                     for rows in a.rows:
                         kv(name, lanes, rows)
-        res["ok"] = len(res["results"]) > 0 and all(r["rust"] and r.get("cpp", True) for r in res["results"]) and ran_as_said
+        res["ok"] = len(res["results"]) > 0 and all(r["rust"] for r in res["results"])
     finally:
         R.close_mesh(mesh)
-        res["ran_as_said"] = ran_as_said
-        res["cpp_ok"] = all(r.get("cpp", True) for r in res["results"])
         res["noticed"] = sorted({r["part"] for r in res["results"] if not r["rust"]})
         json.dump(res, open(a.out, "w"), indent=1)
     print("RESULT", "OK" if res["ok"] else "FAIL", len(res["results"]), "cases, different:", res["noticed"], flush=True)

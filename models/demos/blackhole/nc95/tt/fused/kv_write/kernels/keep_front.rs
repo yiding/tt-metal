@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! kv_write's keep_front in safe Rust, in place of keep_front.cpp and with the same bytes: the first rows of a prompt's part, in its first row of tiles, get what the cache has in the rows where the part will go. Each core has a column of tiles.
+//! kv_write's keep_front in safe Rust: the first rows of a prompt's part, in its first row of tiles, get what the cache has in the rows where the part will go. Each core has a column of tiles.
 #![forbid(unsafe_code)]
 use crate::safe::*;
 mod places;

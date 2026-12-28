@@ -9,6 +9,7 @@ buffer_address + ((e * KT + kt) * (NT / 8) + n % (NT / 8)) * 576, bit-identical 
 """
 
 import argparse
+import os
 import random
 import sys
 
@@ -50,7 +51,7 @@ def main():
                 rt += [n // bt, ((e * KT + kt) * bt + n % bt) * TB]
             core = ttnn.CoreCoord(0, 0)
             crs = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
-            k = F.reader(F.kernel_source("xprobe", "bank_copy.cpp"), crs, F.accessor_args(out), [(core, rt)],
+            k = F.reader(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "bank_copy.cpp"), crs, F.accessor_args(out), [(core, rt)],
                          named={"tile_bytes": TB})
             F.run([wd, out], F.program([k], [F.cb(0, ttnn.bfloat4_b, TB, 1, crs)]))
             got = ttnn.to_torch(out).float().reshape(32, len(picks), 32)

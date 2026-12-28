@@ -91,23 +91,6 @@ def writer(source, cores, ct_args, rt_args, defines=(), named=()):
     return _kernel(source, cores, ct_args, rt_args, defines, ttnn.WriterConfigDescriptor(), named)
 
 
-CB_COUNT = 64
-
-
-def compute(source, cores, ct_args=(), rt_args=(), defines=(), named=(), *, fidelity=ttnn.MathFidelity.HiFi4,
-            fp32_dest=True, unpack_to_dest_fp32=(), full_sync=False):
-    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=fp32_dest,
-                                       dst_full_sync_en=full_sync, bfp8_pack_precise=False)
-    if unpack_to_dest_fp32:
-        modes = [ttnn.UnpackToDestMode.Default] * CB_COUNT
-        for i in unpack_to_dest_fp32:
-            modes[int(i)] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        vector = getattr(ttnn, "VectorUnpackToDestMode", None) or getattr(
-            ttnn._ttnn.program_descriptor, "VectorUnpackToDestMode", None)
-        cfg.unpack_to_dest_mode = vector(modes) if vector else modes
-    return _kernel(source, cores, ct_args, rt_args, defines, cfg, named)
-
-
 def program(kernels, cbs=(), semaphores=()):
     return ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
 

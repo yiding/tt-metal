@@ -8,6 +8,7 @@ bit-identical to the interleaved source tiles, for several unit shapes. One devi
 """
 
 import argparse
+import os
 import random
 import sys
 
@@ -46,7 +47,7 @@ def main():
                 rt += list(lay.tile(e, kt, n))
             core = ttnn.CoreCoord(0, 0)
             crs = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
-            kern = F.reader(F.kernel_source("xprobe", "bank_copy.cpp"), crs, F.accessor_args(out), [(core, rt)],
+            kern = F.reader(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "bank_copy.cpp"), crs, F.accessor_args(out), [(core, rt)],
                             named={"tile_bytes": XL.TB})
             F.run([wb, out], F.program([kern], [F.cb(0, ttnn.bfloat4_b, XL.TB, 1, crs)]))
             got = ttnn.to_torch(out).float().reshape(32, len(picks), 32)

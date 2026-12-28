@@ -10,7 +10,7 @@ Block 0 is the null block: never handed to a lane; unused table entries point at
 
 Lane l's logical row g lives at pool row table[l][g // bs] * bs + g % bs. The table is one int32 ROW_MAJOR device
 tensor [1, 1, 32, W] at a fixed address (a trace input), rewritten in place by a host write only when a lane's ids
-change. Readers and writers take a `PageView` (table, lane row, rows); the kernels share tt/fused/kernels/paged.h.
+change. Readers and writers take a `PageView` (table, lane row, rows); in the kernels: tt/fused/kv_write/kernels/places.rs.
 
 Switch: NC95_KV_PAGED (nc95-internal, default 0 = today's flat caches, programs and memory). Host-only parts
 (`BlockPool`, `runs`) import no ttnn, so the no-device tests can drive them.
@@ -118,16 +118,8 @@ class PageView:
     pool: BlockPool | None = None
 
     @property
-    def page_bytes(self) -> int:
-        return self.width * 4
-
-    @property
     def lbs(self) -> int:
         return lbs_of(self.bs)
-
-    def args(self) -> list[int]:
-        """paged.h runtime args: table address, lane row, page bytes, lbs."""
-        return [self.table.buffer_address(), self.lane, self.page_bytes, self.lbs]
 
 
 class Pools:

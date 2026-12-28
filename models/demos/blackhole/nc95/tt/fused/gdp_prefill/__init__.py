@@ -17,6 +17,7 @@ beta = g = 0, so the state passes them unchanged. The kernels are in safe Rust (
 
 from __future__ import annotations
 
+import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
@@ -25,6 +26,11 @@ from models.demos.blackhole.nc95.tt.fused.rust_toolchain import refuse
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 DK, DV, NH = 128, 64, 3
+# Cores per head that carry the state through the chunk op's steps of 32 rows. Left to itself, ttnn takes 1, by a table
+# (t_step_us) with 2.63 us per step for 1 core and 3.17 for 2. Measured with 12 heads on Blackhole it is 4.07 and 2.34: a
+# span of 2048 tokens takes 507 us with 2 cores and 810 with 1, every size is shorter with 2, and the bits are the same
+# (28 Dec 2026, note "nc95 recurrence of prompts in rust"). Can go once ttnn's own choice is 2.
+STATE_CORES = 2
 
 
 def supported(heads: int, db) -> bool:
@@ -62,14 +68,29 @@ def flat_inputs(mesh, heads: int, n: int):
             F.allocate([1, R, heads], FP32, ttnn.TILE_LAYOUT, mesh))
 
 
-def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, real: int | None = None, front: int = 0):
+def constants(mesh) -> dict:
+    """The chunk op's four constant tensors (six fp32 tiles on each card) as it makes them itself: the unit, lower
+    triangular and all-one tile, and the masks of three quadrants. Without them it uploads them in every call. The model makes
+    them once, before any recording, and nothing frees them."""
+    i = torch.arange(32)
+    top, left = (i < 16).view(32, 1), (i < 16).view(1, 32)
+    x = dict(eye=torch.eye(32), tril=torch.ones(32, 32).tril(), ones=torch.ones(32, 32),
+             masks=torch.cat([top & left, ~top & ~left, ~top & left], dim=1).float())
+    return {n: ttnn.from_torch(t.reshape(1, 1, 32, -1).contiguous(), dtype=FP32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for n, t in x.items()}
+
+
+def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, real: int | None = None, front: int = 0,
+        const: dict | None = None):
     """The whole prefill mixer of one GDP layer over P's T tokens in spans of `span` (a multiple of 32) tokens.
     win (bf16 [1, 1, 3, C]) and S (fp32 [1, H, 128, 64]) are the fused state, updated in place. Returns out.
     N32: `real` (default T) = the real tokens of a fixed row form of T rows; the rest are pad rows with identity state
     updates (zero q / k / v, beta = g = 0), the next conv window comes from the last real rows, and their out rows are
     the gated norm of a zero o (0). The same programs serve every `real` (run-time argument).
     N34: `front` (< 32) rows at the start are history (a continuation from a position off the tile grid; `real` counts
-    them): identity updates, zero out rows, and the first real row's conv reads the state's window (pre)."""
+    them): identity updates, zero out rows, and the first real row's conv reads the state's window (pre).
+    const: `constants`, or None (tools): the op uploads its own."""
     assert span % 32 == 0
     mesh = P.device()
     T = int(tuple(P.shape)[-2])
@@ -88,7 +109,8 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, rea
             ttnn.copy(win_out, win)
         o, Sn = ttnn.transformer.chunk_gated_delta_rule(
             q, k, v, g, beta, scale=DK**-0.5, initial_state=Sk, output_final_state=True, chunk_size=32,
-            output_head_major=True, num_key_heads=H)
+            output_head_major=True, num_key_heads=H, program_config=ttnn.ChunkGdnFusedProgramConfig(num_receivers=STATE_CORES),
+            **(const or {}))
         for t in (q, k, v, g, beta):
             ttnn.deallocate(t)
         if Sk is not S:

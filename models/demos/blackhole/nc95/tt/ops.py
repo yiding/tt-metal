@@ -67,6 +67,7 @@ class Ops:
 
         self.ds = dsmm.Registry()
         self._ds_att = {}  # N29 producer-written activation shards (ds_attach)
+        self.gdp_constants = None  # gdp_prefill.constants, made by the first GDP layer
         if self.tp == 2:
             from models.demos.blackhole.nc95.tt.fused import line_gather
 

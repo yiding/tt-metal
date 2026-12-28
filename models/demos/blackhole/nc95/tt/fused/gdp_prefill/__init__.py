@@ -76,9 +76,9 @@ def constants(mesh) -> dict:
     top, left = (i < 16).view(32, 1), (i < 16).view(1, 32)
     x = dict(eye=torch.eye(32), tril=torch.ones(32, 32).tril(), ones=torch.ones(32, 32),
              masks=torch.cat([top & left, ~top & ~left, ~top & left], dim=1).float())
-    return {n: ttnn.from_torch(t.reshape(1, 1, 32, -1).contiguous(), dtype=FP32, layout=ttnn.TILE_LAYOUT, device=mesh,
-                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            for n, t in x.items()}
+    host = {n: ttnn.from_torch(t.reshape(1, 1, 32, -1).contiguous(), dtype=FP32, layout=ttnn.TILE_LAYOUT,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)) for n, t in x.items()}
+    return {n: ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG) for n, t in host.items()}  # made into tiles here, not by a program on the card
 
 
 def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, real: int | None = None, front: int = 0,

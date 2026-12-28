@@ -100,7 +100,8 @@ def test_run(monkeypatch):
 
 def test_the_chunk_ops_constants(monkeypatch):
     """as chunk_gated_delta_rule.cpp makes them (build_const_tiles), number by number"""
-    monkeypatch.setattr(ttnn, "from_torch", lambda x, **kw: x)
+    monkeypatch.setattr(ttnn, "from_torch", lambda x, dtype, layout, mesh_mapper: x)  # without a device: no program for it
+    monkeypatch.setattr(ttnn, "to_device", lambda x, mesh, **kw: x)
     monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda mesh: None)
     x = gdp_prefill.constants(None)
     assert {n: tuple(t.shape) for n, t in x.items()} == dict(eye=(1, 1, 32, 32), tril=(1, 1, 32, 32), ones=(1, 1, 32, 32), masks=(1, 1, 32, 96)) and all(t.dtype == torch.float32 for t in x.values())

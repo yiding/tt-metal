@@ -61,64 +61,19 @@
 #   grid points only (every prefill bitwise to cold); 0 prefills every prompt cold. The server log's prefill line
 #   names the start ("prefix {mode, start, drafter}").
 #
-# NC95_GDP_STEP_RUST* (1: default, the user's decision of 2026-12-26; 0: the C++ kernels, the way back) runs the GDP
-#   step's kernel in safe Rust (tt/fused/gdp_step/rust.py): about 2 ms per decode step faster, as accurate against
-#   float64, not bit-identical. tt-metal compiles it with its Rust toolchain, TT_METAL_RUST_TOOLCHAIN* (default: the
-#   fixed copy below, one folder per commit of the library that nobody changes afterwards), whose python/ goes last on
-#   PYTHONPATH. A toolchain that isn't there stops the launch here (exit 2), not the open. With 0 here, in
-#   NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST, the three of the norms, NC95_GDP_PREFILL_RUST,
-#   NC95_PAGE_ROWS_RUST, NC95_SAMPLER_RUST, NC95_SMALL_RUST and NC95_MOE_GROUPED_RUST neither variable is touched.
-#
-# NC95_ROUTE_RUST* (1: default; 0: the C++ kernels, the way back) runs the router tail's kernels (the ten best experts
-#   of each row and their weights) in safe Rust, with the same toolchain (tt/fused/moe_route/rust.py): 0.4 ms per decode
-#   step faster at 1 stream, 1.2 to 1.4 at 4. The same experts, the weights not bit-identical, closer to float64.
-#
-# NC95_DSA_SELECT_RUST* (1: default, the user's decision of 2026-12-26; 0: the ops, the way back) runs the DSA's selection
-#   of all lanes in one program in safe Rust (tt/fused/dsa_select/rust.py), with the same toolchain, 87c4877 or later:
-#   about 1.1 ms per decode step faster at 4 streams, 0.7 at 3, 0.3 at 2, nothing measurable at 1. Rows of equal score are
-#   ordered by their place, which the ops don't do, so replies aren't token for token those of the ops; as close to the
-#   reference. Without the paged KV pool (NC95_KV_PAGED=0) the ops run whatever it says.
-#
-# NC95_XIDX_RUST* (1: default, the user's decision of 2026-12-26; 0: the C++ kernels, the way back) runs the kernels of the
-#   MoE layers' experts in safe Rust, with the same toolchain, 5840ad8 or later (tt/fused/experts_idx/rust.py). Bit for
-#   bit the same results. Per decode step 0.2 ms faster at 1 stream, 0.3 at 4, the same at 3, 0.1 ms slower at 2.
-#   NC95_XIDX_RUST_ORDER* (1: default; 0: the way back, the C++ kernels' order) puts its parts on cores in an order of their own,
-#   so that the reads of weights meet on fewer links: 0.1 ms per decode step faster at 1 stream, 0.3 at 2, 0.4 at 3 and 4, the
-#   same results. Without NC95_XIDX_RUST=1 it does nothing.
-#
-# NC95_LN_RUST*, NC95_RESID_RUST*, NC95_RESID_ROWS_RUST* (1: default, the user's decision of 2026-12-27; 0: the C++ kernels,
-#   the way back) run the DSA index's LayerNorm, the residual program of a decode step and that of a prompt's chunk in safe
-#   Rust (tt/fused/resid/rust.py), with the same toolchain. Bit for bit the same results. All three: 0.8 ms per decode step
-#   faster at 1 stream, 1.0 at 4; a prompt of 1000 tokens 12 ms, one of 8000 17 ms. NC95_RESID_RUST=1 needs a toolchain
-#   with r.segments: d7dbc3e or later, 87c4877 has none.
-#
-# NC95_GDP_PREFILL_RUST* (1: default; 0: the C++ kernels, the way back) runs our two programs around ttnn's gated delta rule
-#   in a prompt's GDP layers in safe Rust (tt/fused/gdp_prefill/rust.py), with the same toolchain: a prompt of 8000 tokens
-#   36 ms faster, one of 1000 5 ms, nothing in a decode step. As accurate against float64 and the reference, not
-#   bit-identical, so replies aren't token for token those of the C++ kernels. As many programs as
-#   those have.
+# TT_METAL_RUST_TOOLCHAIN* (default: the fixed copy below, one folder per commit of the library that nobody changes
+#   afterwards): the Rust toolchain that tt-metal compiles nc95's kernels with. They are in safe Rust and have no other
+#   version, so a launch without a toolchain, or with one that lacks something they use, stops here (exit 2), not at the
+#   open. Its python/ goes last on PYTHONPATH.
 #
 # NC95_MOE_GROUPED_RUST* (dispatch,gemm,combine: default; 0: the C++ kernels, the way back; or another list of these steps in
 #   this order; 1: all) runs the sorting of a prompt's rows by expert (dispatch), the experts' product (gemm) and the sum of
-#   each row's ten experts (combine) in safe Rust (tt/fused/moe_grouped/rust.py), with the same toolchain. gemm needs one with
-#   matmul_column; dispatch,combine is the way back for it alone. Bit for bit the same results, nothing in a decode step.
-#   dispatch and combine: a prompt of 1000 tokens 10 ms faster, one of 8000 19 ms, one of 32000 81 ms. One program serves all
-#   sizes.
+#   each row's ten experts (combine) in safe Rust (tt/fused/moe_grouped/rust.py). Bit for bit the same results.
 #
-# NC95_PAGE_ROWS_RUST* (1: default; 0: the C++ kernel, the way back) turns the rows that a prompt's DSA selected into rows of
-#   the paged KV pool in safe Rust (tt/fused/page_rows/rust.py), with the same toolchain, f57164a or later: a prompt of 1000
-#   tokens 5 ms faster, one of 8000 37 ms, one of 32000 149 ms. Bit for bit the same results; one program for all sizes.
-#
-# NC95_SAMPLER_RUST* (argmax,ctl,sample,unshard,mask: default; 0: the C++ kernels, the way back; 1: all parts; or another list of
-#   the parts argmax, ctl, sample, unshard and mask, see tt/fused/sampler_rust.py) runs the sampler's kernels in safe Rust,
-#   with the same toolchain, adbb631 or later. Bit for bit the same results. argmax,ctl,sample,unshard: only
-#   the mask of a grammar in C++.
-#
-# NC95_SMALL_RUST* (attend,kv,chunk_rows,pick,commit,prefix,layout: default; 0: the C++ kernels, the way back; 1: all parts; or another list of the parts
-#   attend, kv, slots, chunk_rows, tile_rows, keep_front, pick, commit, prefix and layout,
-#   see tt/fused/small_rust.py) runs the small kernels that only move rows, tiles and experts in safe Rust, with the same
-#   toolchain, 7c41e62 or later for launches that don't cost the host more. The same bytes. slots, tile_rows and keep_front
-#   are in C++ by default: a launch of theirs takes a few us longer in Rust.
+# NC95_SMALL_RUST* (0: default, the C++ kernels; 1: all three; or a list of slots, tile_rows and keep_front, see
+#   tt/fused/small_rust.py) runs the three kernels that exist in both languages in safe Rust: the copies of the expert
+#   cache (slots) and two that write a prompt's rows to a cache of tiles. The same bytes; a launch takes a few us longer
+#   in Rust. The launcher leaves the variable alone unless it is set.
 #
 # NC95_PREFILL_JOIN*, NC95_PREFILL_SKIP_CACHED* (1: default here with the paged pool, 2 streams or more and a plugin that
 #   can do it; 0: the way back, one prompt per step and every chunk from the start; the model's own default is 0).
@@ -197,98 +152,42 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
     exit 2
 fi
 
-# The kernels in Rust and their toolchain (see NC95_GDP_STEP_RUST, NC95_ROUTE_RUST, NC95_DSA_SELECT_RUST, NC95_XIDX_RUST,
-# the three of the norms, NC95_LN_RUST, NC95_RESID_RUST and NC95_RESID_ROWS_RUST, NC95_GDP_PREFILL_RUST, NC95_PAGE_ROWS_RUST,
-# NC95_SAMPLER_RUST, NC95_SMALL_RUST and NC95_MOE_GROUPED_RUST above)
-export NC95_GDP_STEP_RUST="${NC95_GDP_STEP_RUST:-1}" NC95_ROUTE_RUST="${NC95_ROUTE_RUST:-1}"
-export NC95_DSA_SELECT_RUST="${NC95_DSA_SELECT_RUST:-1}" NC95_XIDX_RUST="${NC95_XIDX_RUST:-1}"
-export NC95_LN_RUST="${NC95_LN_RUST:-1}" NC95_RESID_RUST="${NC95_RESID_RUST:-1}" NC95_RESID_ROWS_RUST="${NC95_RESID_ROWS_RUST:-1}"
-export NC95_GDP_PREFILL_RUST="${NC95_GDP_PREFILL_RUST:-1}" NC95_PAGE_ROWS_RUST="${NC95_PAGE_ROWS_RUST:-1}"
-for name in NC95_GDP_STEP_RUST NC95_ROUTE_RUST NC95_DSA_SELECT_RUST NC95_XIDX_RUST NC95_LN_RUST NC95_RESID_RUST NC95_RESID_ROWS_RUST NC95_GDP_PREFILL_RUST NC95_PAGE_ROWS_RUST; do
-    if [[ "${!name}" != 0 && "${!name}" != 1 ]]; then
-        echo "nc95_vllm_serve.sh: $name must be 0 or 1, got '${!name}'" >&2
+# The kernels' toolchain, and the three small kernels that exist in both languages (see above)
+export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-7c41e62}"
+if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
+    echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel, python/ttnn_rust.py). nc95's kernels need one" >&2
+    exit 2
+fi
+while IFS='|' read -r what text file; do
+    if ! grep -rqs "$text" "$TT_METAL_RUST_TOOLCHAIN/$file"; then
+        echo "nc95_vllm_serve.sh: nc95's kernels need a Rust toolchain with $what, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none" >&2
         exit 2
     fi
-done
-export NC95_SAMPLER_RUST="${NC95_SAMPLER_RUST:-argmax,ctl,sample,unshard,mask}"
-case "$NC95_SAMPLER_RUST" in
-    0) sampler_note="sampler in C++ (NC95_SAMPLER_RUST=0)" ;;
-    1) ;;
-    *) [[ "$NC95_SAMPLER_RUST" =~ ^(argmax|ctl|sample|unshard|mask)(,(argmax|ctl|sample|unshard|mask))*$ ]] || { echo "nc95_vllm_serve.sh: NC95_SAMPLER_RUST must be 0, 1 or a list of argmax,ctl,sample,unshard,mask, got '$NC95_SAMPLER_RUST'" >&2; exit 2; } ;;
-esac
-export NC95_SMALL_RUST="${NC95_SMALL_RUST:-attend,kv,chunk_rows,pick,commit,prefix,layout}"
-case "$NC95_SMALL_RUST" in
-    0) small_note="small kernels in C++ (NC95_SMALL_RUST=0)" ;;
-    1) ;;
-    *) [[ "$NC95_SMALL_RUST" =~ ^(attend|kv|slots|chunk_rows|tile_rows|keep_front|pick|commit|prefix|layout)(,(attend|kv|slots|chunk_rows|tile_rows|keep_front|pick|commit|prefix|layout))*$ ]] || { echo "nc95_vllm_serve.sh: NC95_SMALL_RUST must be 0, 1 or a list of attend,kv,slots,chunk_rows,tile_rows,keep_front,pick,commit,prefix,layout, got '$NC95_SMALL_RUST'" >&2; exit 2; } ;;
-esac
+done <<'LIBRARY'
+kept programs|^def kept(|python/ttnn_rust.py
+matmul_column|pub fn matmul_column<|rust/safe/compute.rs
+announced|pub fn announced(|rust/safe/links.rs
+tables in L1|pub fn table(|rust/safe
+change_half_rows|pub fn change_half_rows<|rust/safe/tiles.rs
+r.segments|pub fn segments<|rust/safe/data_movement.rs
+LIBRARY
+export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
+kernels_note="kernels in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"
+small='(slots|tile_rows|keep_front)'
+if [[ -z "${NC95_SMALL_RUST:-}" || "$NC95_SMALL_RUST" == 0 ]]; then unset NC95_SMALL_RUST
+elif [[ "$NC95_SMALL_RUST" == 1 ]]; then kernels_note+=", slots, tile_rows and keep_front too (NC95_SMALL_RUST=1)"
+elif [[ "$NC95_SMALL_RUST" =~ ^$small(,$small)*$ ]]; then kernels_note+=", $NC95_SMALL_RUST too (NC95_SMALL_RUST)"
+else
+    echo "nc95_vllm_serve.sh: NC95_SMALL_RUST must be 0, 1 or a list of slots,tile_rows,keep_front, got '$NC95_SMALL_RUST'" >&2
+    exit 2
+fi
 export NC95_MOE_GROUPED_RUST="${NC95_MOE_GROUPED_RUST:-dispatch,gemm,combine}"
 case "$NC95_MOE_GROUPED_RUST" in
-    0) moe_note="MoE of prompts in C++ (NC95_MOE_GROUPED_RUST=0)" ;;
-    1 | dispatch | gemm | combine | dispatch,gemm | dispatch,combine | gemm,combine | dispatch,gemm,combine) ;;
+    0) kernels_note+=", the MoE of prompts in C++ (NC95_MOE_GROUPED_RUST=0)" ;;
+    1 | dispatch,gemm,combine) ;;
+    dispatch | gemm | combine | dispatch,gemm | dispatch,combine | gemm,combine) kernels_note+=", of the MoE of prompts only $NC95_MOE_GROUPED_RUST" ;;
     *) echo "nc95_vllm_serve.sh: NC95_MOE_GROUPED_RUST must be 0, 1 or a list of dispatch,gemm,combine in this order, got '$NC95_MOE_GROUPED_RUST'" >&2; exit 2 ;;
 esac
-if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT_RUST" == 1 || "$NC95_XIDX_RUST" == 1 ||
-    "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ||
-    "$NC95_PAGE_ROWS_RUST" == 1 || "$NC95_SAMPLER_RUST" != 0 || "$NC95_SMALL_RUST" != 0 || "$NC95_MOE_GROUPED_RUST" != 0 ]]; then
-    export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-7c41e62}"
-    cpp_kernels="NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0, NC95_LN_RUST=0, NC95_RESID_RUST=0, NC95_RESID_ROWS_RUST=0,"
-    cpp_kernels+=" NC95_GDP_PREFILL_RUST=0, NC95_PAGE_ROWS_RUST=0, NC95_SAMPLER_RUST=0, NC95_SMALL_RUST=0 and NC95_MOE_GROUPED_RUST=0 for the C++ kernels"
-    if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
-        echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
-            "python/ttnn_rust.py). Set it, or $cpp_kernels" >&2
-        exit 2
-    fi
-    if ! grep -qs "^def kept(" "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py"; then
-        echo "nc95_vllm_serve.sh: the kernels in Rust need a toolchain with kept programs, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none. Set another, or $cpp_kernels" >&2
-        exit 2
-    fi
-    if [[ "$NC95_MOE_GROUPED_RUST" == 1 || "$NC95_MOE_GROUPED_RUST" == *gemm* ]] && ! grep -qs "pub fn matmul_column<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/compute.rs"; then
-        echo "nc95_vllm_serve.sh: NC95_MOE_GROUPED_RUST=$NC95_MOE_GROUPED_RUST needs a Rust toolchain with matmul_column, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (dispatch,combine: the product in C++)" >&2
-        exit 2
-    fi
-    if [[ "$NC95_XIDX_RUST" == 1 ]] && ! grep -qs "pub fn announced(" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/links.rs"; then
-        echo "nc95_vllm_serve.sh: NC95_XIDX_RUST=1 needs a Rust toolchain with announced, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_XIDX_RUST=0: the C++ kernels)" >&2
-        exit 2
-    fi
-    if [[ "$NC95_PAGE_ROWS_RUST" == 1 ]] && ! grep -rqs "pub fn table(" "$TT_METAL_RUST_TOOLCHAIN/rust/safe"; then
-        echo "nc95_vllm_serve.sh: NC95_PAGE_ROWS_RUST=1 needs a Rust toolchain with tables in L1, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_PAGE_ROWS_RUST=0: the C++ kernel)" >&2
-        exit 2
-    fi
-    if [[ "$NC95_SAMPLER_RUST" != 0 ]] && ! grep -qs "pub fn change_half_rows<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/tiles.rs"; then
-        echo "nc95_vllm_serve.sh: NC95_SAMPLER_RUST=$NC95_SAMPLER_RUST needs a Rust toolchain with change_half_rows, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_SAMPLER_RUST=0: the C++ kernels)" >&2
-        exit 2
-    fi
-    if [[ "$NC95_RESID_RUST" == 1 ]] && ! grep -qs "pub fn segments<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/data_movement.rs"; then
-        echo "nc95_vllm_serve.sh: NC95_RESID_RUST=1 needs a Rust toolchain with r.segments, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_RESID_RUST=0: the C++ kernel)" >&2
-        exit 2
-    fi
-    export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
-fi
-if [[ "$NC95_GDP_STEP_RUST" == 1 ]]; then gdp_note="GDP step in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note="GDP step in C++ (NC95_GDP_STEP_RUST=0)"; fi
-if [[ "$NC95_GDP_PREFILL_RUST" == 1 ]]; then gdp_note+="; GDP of prompts in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else gdp_note+="; GDP of prompts in C++ (NC95_GDP_PREFILL_RUST=0)"; fi
-if [[ "$NC95_MOE_GROUPED_RUST" != 0 ]]; then moe_note="MoE of prompts in Rust: $NC95_MOE_GROUPED_RUST (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-if [[ "$NC95_PAGE_ROWS_RUST" == 1 ]]; then page_note="page rows in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else page_note="page rows in C++ (NC95_PAGE_ROWS_RUST=0)"; fi
-if [[ "$NC95_SAMPLER_RUST" == 1 ]]; then sampler_note="sampler in Rust: all parts (toolchain $TT_METAL_RUST_TOOLCHAIN)"
-elif [[ "$NC95_SAMPLER_RUST" != 0 ]]; then sampler_note="sampler in Rust: $NC95_SAMPLER_RUST (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-if [[ "$NC95_SMALL_RUST" == 1 ]]; then small_note="small kernels in Rust: all parts (toolchain $TT_METAL_RUST_TOOLCHAIN)"
-elif [[ "$NC95_SMALL_RUST" != 0 ]]; then small_note="small kernels in Rust: $NC95_SMALL_RUST (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-if [[ "$NC95_ROUTE_RUST" == 1 ]]; then route_note="router tail in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; else route_note="router tail in C++ (NC95_ROUTE_RUST=0)"; fi
-export NC95_XIDX_RUST_ORDER="${NC95_XIDX_RUST_ORDER:-1}"
-case "$NC95_XIDX_RUST_ORDER" in
-    1) order_note="with their own core order" ;;
-    0) order_note="with the C++ kernels' core order (NC95_XIDX_RUST_ORDER=0)" ;;
-    *) echo "nc95_vllm_serve.sh: NC95_XIDX_RUST_ORDER must be 0 or 1, got '$NC95_XIDX_RUST_ORDER'" >&2; exit 2 ;;
-esac
-if [[ "$NC95_XIDX_RUST" == 1 ]]; then xidx_note="experts in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN) $order_note"; else xidx_note="experts in C++ (NC95_XIDX_RUST=0)"; fi
-norms_rust="" norms_cpp=""
-for name in NC95_LN_RUST:LayerNorm NC95_RESID_RUST:residual-step NC95_RESID_ROWS_RUST:residual-prompt; do
-    switch="${name%%:*}"
-    if [[ "${!switch}" == 1 ]]; then norms_rust+=" ${name#*:}"; else norms_cpp+=" ${name#*:} ($switch=0)"; fi
-done
-norms_note=""
-[[ -n "$norms_rust" ]] && norms_note+="; norms in Rust:$norms_rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"
-[[ -n "$norms_cpp" ]] && norms_note+="; norms in C++:$norms_cpp"
 
 export TT_METAL_SHARE_KERNEL_CACHE="${TT_METAL_SHARE_KERNEL_CACHE:-1}"
 if [[ "$TT_METAL_SHARE_KERNEL_CACHE" != 0 && "$TT_METAL_SHARE_KERNEL_CACHE" != 1 ]]; then
@@ -538,10 +437,8 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
 # (the 1-2 stream text as before S3b: a launch without the pool stays byte-identical)
 if ((max_num_seqs > 2)); then v1_note="max_num_seqs 2-4 slow the other requests' steps too"
 else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
-if [[ "$NC95_DSA_SELECT_RUST" == 0 ]]; then select_note="DSA selection by the ops (NC95_DSA_SELECT_RUST=0)"
-elif [[ "$NC95_KV_PAGED" == 0 ]]; then select_note="DSA selection by the ops (NC95_KV_PAGED=0: the Rust kernel needs the paged pool)"
-else select_note="DSA selection in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $gdp_note; $route_note; $select_note; $xidx_note$norms_note; $moe_note; $page_note; $sampler_note; $small_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+if [[ "$NC95_KV_PAGED" == 0 ]]; then kernels_note+="; DSA selection by the ops (NC95_KV_PAGED=0: the kernel needs the paged pool)"; fi
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $kernels_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

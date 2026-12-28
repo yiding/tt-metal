@@ -38,7 +38,7 @@ def toolchain(tmp_path):
     (tmp_path / "python").mkdir()
     (tmp_path / "bin" / "tt-rust-kernel").write_text("#!/bin/sh\n")
     (tmp_path / "bin" / "tt-rust-kernel").chmod(0o755)
-    (tmp_path / "python" / "ttnn_rust.py").write_text("")
+    (tmp_path / "python" / "ttnn_rust.py").write_text("def kept(parts, semaphores={}, sizes=None):\n")
     return tmp_path
 
 
@@ -60,6 +60,9 @@ def test_rust_is_the_default_and_0_is_the_way_back(toolchain):
 def test_no_toolchain_stops_the_launch(toolchain):
     p, *_ = _launch(TT_METAL_RUST_TOOLCHAIN=toolchain / "none")
     assert p.returncode == 2 and "no Rust toolchain" in p.stderr and "NC95_GDP_STEP_RUST=0" in p.stderr
+    (toolchain / "python" / "ttnn_rust.py").write_text("")  # an older one: every Rust kernel's program is one that the library keeps
+    p, *_ = _launch(TT_METAL_RUST_TOOLCHAIN=toolchain)
+    assert p.returncode == 2 and "kept programs" in p.stderr and "NC95_GDP_STEP_RUST=0" in p.stderr
     (toolchain / "python" / "ttnn_rust.py").unlink()
     p, *_ = _launch(TT_METAL_RUST_TOOLCHAIN=toolchain)
     assert p.returncode == 2 and "no Rust toolchain" in p.stderr

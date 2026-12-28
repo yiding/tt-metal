@@ -232,10 +232,15 @@ if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT
     "$NC95_LN_RUST" == 1 || "$NC95_RESID_RUST" == 1 || "$NC95_RESID_ROWS_RUST" == 1 || "$NC95_GDP_PREFILL_RUST" == 1 ||
     "$NC95_PAGE_ROWS_RUST" == 1 || "$NC95_SAMPLER_RUST" != 0 || "$NC95_SMALL_RUST" != 0 || "$NC95_MOE_GROUPED_RUST" != 0 ]]; then
     export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-7c41e62}"
+    cpp_kernels="NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0, NC95_LN_RUST=0, NC95_RESID_RUST=0, NC95_RESID_ROWS_RUST=0,"
+    cpp_kernels+=" NC95_GDP_PREFILL_RUST=0, NC95_PAGE_ROWS_RUST=0, NC95_SAMPLER_RUST=0, NC95_SMALL_RUST=0 and NC95_MOE_GROUPED_RUST=0 for the C++ kernels"
     if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
         echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel," \
-            "python/ttnn_rust.py). Set it, or NC95_GDP_STEP_RUST=0, NC95_ROUTE_RUST=0, NC95_DSA_SELECT_RUST=0, NC95_XIDX_RUST=0," \
-            "NC95_LN_RUST=0, NC95_RESID_RUST=0, NC95_RESID_ROWS_RUST=0, NC95_GDP_PREFILL_RUST=0, NC95_PAGE_ROWS_RUST=0, NC95_SAMPLER_RUST=0, NC95_SMALL_RUST=0 and NC95_MOE_GROUPED_RUST=0 for the C++ kernels" >&2
+            "python/ttnn_rust.py). Set it, or $cpp_kernels" >&2
+        exit 2
+    fi
+    if ! grep -qs "^def kept(" "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py"; then
+        echo "nc95_vllm_serve.sh: the kernels in Rust need a toolchain with kept programs, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none. Set another, or $cpp_kernels" >&2
         exit 2
     fi
     if [[ "$NC95_MOE_GROUPED_RUST" == 1 || "$NC95_MOE_GROUPED_RUST" == *gemm* ]] && ! grep -qs "pub fn matmul_column<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/compute.rs"; then
@@ -252,10 +257,6 @@ if [[ "$NC95_GDP_STEP_RUST" == 1 || "$NC95_ROUTE_RUST" == 1 || "$NC95_DSA_SELECT
     fi
     if [[ "$NC95_SAMPLER_RUST" != 0 ]] && ! grep -qs "pub fn change_half_rows<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/tiles.rs"; then
         echo "nc95_vllm_serve.sh: NC95_SAMPLER_RUST=$NC95_SAMPLER_RUST needs a Rust toolchain with change_half_rows, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_SAMPLER_RUST=0: the C++ kernels)" >&2
-        exit 2
-    fi
-    if [[ "$NC95_SMALL_RUST" != 0 ]] && ! grep -qs "^def kept(" "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py"; then
-        echo "nc95_vllm_serve.sh: NC95_SMALL_RUST=$NC95_SMALL_RUST needs a Rust toolchain with kept programs, TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN has none (NC95_SMALL_RUST=0: the C++ kernels)" >&2
         exit 2
     fi
     if [[ "$NC95_RESID_RUST" == 1 ]] && ! grep -qs "pub fn segments<" "$TT_METAL_RUST_TOOLCHAIN/rust/safe/data_movement.rs"; then

@@ -9,6 +9,7 @@
 //! "2026-12-27 - nc95 moe_grouped in rust").
 //!
 //! Rows without a token are 0 in all that is computed, and in the sorted rows.
+//! So are those behind the last expert's, which nobody reads: each core writes a part of them whenever it waits for a product.
 #![forbid(unsafe_code)]
 use crate::safe::{*, sfpu::*};
 mod relu_square;
@@ -32,7 +33,10 @@ const ROUTES: u32 = 8;
 /// Numbers of a page of jobs, and the most jobs, as in map.rs
 const JOBS_PAGE: u32 = 784;
 const MOST: u32 = 64;
-const WORDS: u32 = (1 + 2 * MOST).next_multiple_of(8);
+const WORDS: u32 = (2 + 2 * MOST).next_multiple_of(8);
+/// The tile rows of all experts in the round: in a page of jobs, as in map.rs, and in `plan`
+const USED: u32 = JOBS_PAGE - 1;
+const PLAN_USED: u32 = 1 + 2 * MOST;
 /// In the sorted tokens: nothing
 const NONE: u32 = u32::MAX;
 
@@ -85,7 +89,7 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let job_number = |dm: &On<Reader>, i: u32| jobs.numbers(dm).get(i);
         let count = job_number(dm, 0).value();
         assert!(count <= MOST);
-        b.plan.tx.reserve(dm).numbers(|i| if i == 0 { Element::new(count) } else { let (job, what) = ((i - 1) / 2, (i - 1) % 2); if job < count { job_number(dm, 3 + 3 * job + what) } else { Element::new(0) } }).push();
+        b.plan.tx.reserve(dm).numbers(|i| if i == 0 { Element::new(count) } else if i == PLAN_USED { job_number(dm, USED) } else { let (job, what) = ((i - 1) / 2, (i - 1) % 2); if job < count { job_number(dm, 3 + 3 * job + what) } else { Element::new(0) } }).push();
         for job in 0..count {
             let [expert, first, rows] = [0, 1, 2].map(|i| job_number(dm, 2 + 3 * job + i).value());
             let tiles = rows.div_ceil(32);
@@ -174,6 +178,9 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let plan = b.plan2.rx.wait(dm);
         b.zeros.tx.reserve(dm).numbers(|_| Element::new(0.0)).push();
         let zeros = b.zeros.rx.wait(dm);
+        // This core's part of the rows behind the last expert's. A round without tokens writes nothing: they are as the round before left them.
+        let used = plan.numbers(dm).get(PLAN_USED).value() * 32;
+        let mut rest = (if used == 0 && a.round > 0 { a.capacity * 32 } else { used + a.core }..a.capacity * 32).step_by(a.columns as usize);
         for job in 0..plan.numbers(dm).get(0).value() {
             let [first, rows] = [1, 2].map(|i| plan.numbers(dm).get(2 * job + i).value());
             // TT_METAL_RUST_FLAGS=--wrong: the first job's first two rows change places, for the check.
@@ -181,9 +188,11 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             // The rows without a token, each with one request, while the job's first tiles are computed
             dm.writes(|w| for row in rows..rows.next_multiple_of(32) { w.page(&zeros, &t.sorted, to(row)); });
             for i in 0..LATENT { for tile in 0..rows.div_ceil(32) {
+                while !b.out.rx.ready(dm) { if let Some(row) = rest.next() { dm.writes(|w| { w.page(&zeros, &t.sorted, row); }) } }
                 let out = b.out.rx.wait(dm);
                 dm.writes(|w| for row in 0..Ord::min(rows - tile * 32, 32) { w.segment(&out, (0, row), &t.sorted, to(tile * 32 + row), column(i) * 32) });
             } }
         }
+        dm.writes(|w| for row in rest { w.page(&zeros, &t.sorted, row); });
     });
 }

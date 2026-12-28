@@ -131,7 +131,6 @@ def model(ids, owned, geo, limit, numbers, wrong=False):
     ends = starts[1:] + [geo.cores]
     rows = np.full((geo.rows, 16), NONE, np.int64)
     tokens = np.full((geo.max_passes * geo.cap_tiles, 32), NONE, np.int64)
-    used = np.zeros(len(tokens), bool)
     jobs = np.zeros((geo.max_passes * geo.columns, numbers), np.int64)
     rounds = np.zeros((geo.max_passes, 16), np.int64)
     for p, (a, b) in enumerate(zip(starts, ends)):
@@ -143,13 +142,13 @@ def model(ids, owned, geo, limit, numbers, wrong=False):
         at = first[e[order]] * 32 + np.arange(len(order)) - (np.cumsum(count) - count)[e[order]]
         rows[token[order], slot[order]] = at
         tokens[p * geo.cap_tiles + at // 32, at % 32] = token[order]
-        used[p * geo.cap_tiles : p * geo.cap_tiles + tiles.sum()] = True
         jobs[p * geo.columns : (p + 1) * geo.columns] = job_pages(count, first, geo.columns, limit or next((n for n in (1, 2, 3, 4) if tiles.sum() <= n * geo.columns and n < most), most), numbers)
+        jobs[p * geo.columns : (p + 1) * geo.columns, -1] = tiles.sum()
         if wrong:
             jobs[[p * geo.columns, p * geo.columns + 1]] = jobs[[p * geo.columns + 1, p * geo.columns]]
         rounds[p, :2] = a * geo.chunk, min(b * geo.chunk, geo.rows)
     full = lambda x: (x, np.ones(len(x), bool))  # noqa: E731
-    return dict(zip(NAMES, (full(rows), (tokens, used), full(jobs), full(rounds)))) | {"rounds used": len(starts)}
+    return dict(zip(NAMES, (full(rows), full(tokens), full(jobs), full(rounds)))) | {"rounds used": len(starts)}
 
 
 class Bench:
@@ -210,16 +209,13 @@ class Bench:
             self.ttnn.deallocate(x)
 
 
-def judge(got, want, old):
-    """what is wrong: {name: words}. old: pages without data have to hold OLD"""
+def judge(got, want):
+    """what is wrong: {name: words}"""
     bad = {}
     for name, x in zip(NAMES, got):
         w, used = want[name]
         if n := int((x[: len(w)][used] != w[used]).sum()):
             bad[name] = n
-        rest = np.concatenate([x[: len(w)][~used], x[len(w) :]])
-        if old and (n := int((rest != OLD).sum())):
-            bad[f"{name}, unused pages"] = n
     return bad
 
 
@@ -266,10 +262,10 @@ def main():
                         b.free([t, *out])
                         if a.expect_diff:
                             # exactly the pages with these errors, and they are noticed if there is a pair
-                            bad, seen = judge(got, model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE, wrong=True), True), judge(got, want, True)
+                            bad, seen = judge(got, model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE, wrong=True)), judge(got, want)
                             if bad or bool(seen) != bool((want["row map"][0] != NONE).any()):
                                 case["bad"][arm] = {"not as planted": bad, "noticed": seen}
-                        elif bad := judge(got, want, True):
+                        elif bad := judge(got, want):
                             case["bad"][arm] = bad
                     res["cases"].append(case)
                     print("CASE", json.dumps(case), f"{time.time() - t0:.0f} s", flush=True)
@@ -290,8 +286,8 @@ def main():
 
 def traced(b, sizes, kind, reuse):
     """One trace with a call for each size; the replay gets other ids and rubbish in the outputs. No program is built for it. reuse: as in
-    the model, a call's outputs can be where the buffers between the programs of an earlier call were, which the replay writes again: then
-    the pages that a call doesn't use hold those and aren't looked at. Without, all of them stay allocated, and unused pages have to be untouched."""
+    the model, a call's outputs can be where the buffers between the programs of an earlier call were, which the replay writes again.
+    Without, all of them stay allocated."""
     t, calls, n = b.ttnn, [], b.mesh.num_program_cache_entries()
     for rows in sizes:
         geo = b.geometry(rows, rows - 5)
@@ -317,7 +313,7 @@ def traced(b, sizes, kind, reuse):
                 t.copy_host_to_device_tensor(t.from_torch(torch.full(tuple(y.shape), OLD, dtype=torch.int32), dtype=t.uint32, layout=t.ROW_MAJOR_LAYOUT), y)
         t.execute_trace(b.mesh, tid, cq_id=0, blocking=True)
         for i, ((geo, _, out), want) in enumerate(zip(calls, wants)):
-            if x := judge([b.read(y) for y in out], want, not reuse):
+            if x := judge([b.read(y) for y in out], want):
                 bad[f"turn {turn}, call {i}, {geo.rows} rows"] = x
     new = b.mesh.num_program_cache_entries() - n
     t.release_trace(b.mesh, tid)

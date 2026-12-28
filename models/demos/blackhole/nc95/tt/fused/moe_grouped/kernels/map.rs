@@ -18,6 +18,8 @@ use pages::*;
 
 /// Numbers of a page of jobs: how many, their tile rows, then expert, first tile row and rows of each
 const JOBS_PAGE: u32 = 784;
+/// The page's last number: the tile rows of all experts in the round, for gemm.rs
+const USED: u32 = JOBS_PAGE - 1;
 /// The most jobs of a column that this kernel can deal; rust.py checks it.
 const MOST: usize = 64;
 /// Pages of which a part is read together: chunks or experts. For chunks that there are not nothing is read: they would all be reads of one page, and its bank would
@@ -205,6 +207,14 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 }
                 e += a.cores;
             }
+            // Nor do the pages behind the last expert's have a token, and nobody reads them.
+            let mut page = all + a.core;
+            while page < a.capacity {
+                tokens.next(s).numbers(|_| Element::new(NONE)).push();
+                let block = tokens_out.next(s);
+                sent_tokens.add(s.start_writes(|w| w.page(block, &t.sorted, round * a.capacity + page)));
+                page += a.cores;
+            }
 
             let limit = Limit::new(if a.limit > 0 { a.limit } else { (1..most_of_a_job(LOCAL)).map(|n| (all > n * a.columns) as u32).sum::<u32>() + 1 });
             let mut column = a.core;
@@ -216,6 +226,7 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 jobs.next(s).numbers(|i| Element::new(match i {
                     0 => n as u32,
                     1 => tiles,
+                    USED => all,
                     i => { let job = (i - 2) / 3; if job < n as u32 { let (e, at, rows) = of[job as usize]; [e, at, rows][(i - 2 - job * 3) as usize] as u32 } else { 0 } }
                 })).push();
                 let block = jobs_out.next(s);

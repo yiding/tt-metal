@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 import os
 import random
 import time
@@ -34,6 +35,7 @@ from types import SimpleNamespace
 import torch
 
 from models.demos.blackhole.nc95.tools.recorded import Records
+from models.demos.blackhole.nc95.tools.unused_rows import UnusedRows, wrong
 
 K, L, H = 10, 768, 4096
 PLANTS = (float("nan"), 3e38, float("inf"))
@@ -84,6 +86,7 @@ def main(argv=None) -> int:
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
+    ap.add_argument("--plant", choices=["read", "leak"], help="a planted read of the rows that no product reads (tools/unused_rows.py), which finds nothing; leak: the kernel leaves them as they were, and a case has to be different if NaN or inf was in L1 and its first and last row aren't equal, else the same")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--unrecorded", action="store_true", help="also cases that aren't recorded, judged by the reference alone")
     ap.add_argument("--half", action="store_true", help="half of the hidden columns of every expert on each card")
@@ -93,6 +96,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.half:
         a.unrecorded = a.alone = True
+    if a.plant and (a.clean or "tile" in a.forms and a.tp == 1):
+        ap.error("--plant needs what --clean leaves out, and only the forms with rows have it")
 
     from models.demos.blackhole.nc95.tt import runtime as R
 
@@ -103,6 +108,7 @@ def main(argv=None) -> int:
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
     from models.demos.blackhole.nc95.tt.moe import MoELayer
 
+    unused = UnusedRows(None, ("buffers",) if a.plant == "read" else (), "buffers" if a.plant == "leak" else None).install()
     records = Records("experts_idx", a.record, a.unrecorded)
     g = torch.Generator().manual_seed(a.seed)
     TILE, RM, DRAM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG
@@ -207,7 +213,7 @@ def main(argv=None) -> int:
                     lat, ids, ws = case = draw(T, groups, shape)
                     dev = shaped([ttnn.to_device(t, mesh, memory_config=DRAM) for t in inputs(*case, next(plants))], T)
                     if not a.clean:
-                        dirty_l1(next(plants))
+                        dirty_l1(old := next(plants))
                     o, missed = launch(dev, form)
                     got = bits(o)
                     for t in (*dev, o):
@@ -240,8 +246,11 @@ def main(argv=None) -> int:
                         rest = [i + T * c for c in range(a.tp) for i in range(T) if i + T * c not in stay]
                         r["alone"] = all(torch.equal(x[stay], y[stay]) for x, y in rows)
                         r["others_changed"] = T == 1 or not any(torch.equal(x[rest], y[rest]) for x, y in rows)
+                    ends = want.reshape(len(ws), T, L) if a.plant else None
+                    seen = a.plant and bool((ends[:, 0] != ends[:, -1]).any())  # the planted read puts row 0 in the place of the last one
                     r["ok"] = not r["padding_not_0"] and not r["cache_miss"] and r.get("alone", True) and r.get("others_changed", True) and (
-                        (r["same"] != bool((ws != 0).any()) if not a.half else r["err"] > a.bound or not (ws != 0).any()) if a.expect_diff
+                        r["same"] != (not math.isfinite(old) and seen) if a.plant == "leak"
+                        else (r["same"] != bool((ws != 0).any()) if not a.half else r["err"] > a.bound or not (ws != 0).any()) if a.expect_diff
                         else r["same"] and r["finite"] and r["err"] <= a.bound)
                     res["cases"].append(r)
                     print(json.dumps(r), f"{time.time() - t0:.0f} s", flush=True)
@@ -278,9 +287,12 @@ def main(argv=None) -> int:
                     ttnn.deallocate(o)
                     for t in dev:
                         ttnn.deallocate(t)
+        counts = {k: v for k, v in unused.counts().items() if k == "buffers"}
+        res.update(counts=counts, counted=[x for x in wrong(counts, unused.leak) if x.startswith("buffers")])  # moe_grouped doesn't run here
+        print("rows that no product reads", counts, res["counted"], flush=True)
     finally:
         records.close()
-        res.update(ok=bool(res["cases"]) and all(r["ok"] for r in res["cases"]), n=len(res["cases"]),
+        res.update(ok=bool(res["cases"]) and all(r["ok"] for r in res["cases"]) and res.get("counted") == [], n=len(res["cases"]),
                    finished=False, load_end=os.getloadavg(), wall_s=round(time.time() - t0, 1))
         json.dump(res, open(a.out, "w"), indent=1)
         R.close_mesh(mesh)

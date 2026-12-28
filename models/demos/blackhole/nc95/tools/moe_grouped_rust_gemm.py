@@ -4,7 +4,7 @@
 """moe_grouped's product alone (kernels/gemm.rs), on the simulator or a card: every bit of the sorted rows.
 
 They have to be the bits that were written down (tools/recorded.py), whatever the length of the jobs: as map.rs chooses it, and with each of --limits.
-Rows that no token has are 0, and the pages behind the last expert's stay as they were. The latent comes as in the model, tiles that to_layout
+Rows that no token has are 0, and so are the pages behind the last expert's. The latent comes as in the model, tiles that to_layout
 makes rows. In each fourth row its numbers have any finite bf16 pattern, in half of these below 128, as a huge number hides the small ones of its row.
 
 --half: the card has the first half of the hidden columns of all 512 experts. Then each token's row for each of its experts has to have the bits that the
@@ -41,7 +41,7 @@ def differences(got, tokens, used):
     """got: the bits [rows, 768] of the sorted rows; tokens: [rows], NONE for a row without a token; used: how many rows the
     experts have. What is wrong, whatever the numbers of the tokens' rows are"""
     live, inside = tokens != NONE, np.arange(len(tokens)) < used
-    bad = {"rows without a token": int((got[inside & ~live] != 0).sum()), "rows of no expert": int((got[~inside] != OLD).sum()), "rows not written": int((got[live] == OLD).all(1).sum())}
+    bad = {"rows without a token": int((got[inside & ~live] != 0).sum()), "rows of no expert": int((got[~inside] != 0).sum()), "rows not written": int((got[live] == OLD).all(1).sum())}
     if not live.any() or not (got[live] & 0x7FFFFFFF).any():
         bad["nothing to compare"] = 1
     return {k: v for k, v in bad.items() if v}
@@ -110,7 +110,6 @@ def main():
                 s = t.from_torch(torch.full((1, 1, geo.cap_rows, 768), OLD, dtype=torch.int32).view(torch.float32), dtype=t.float32, layout=t.ROW_MAJOR_LAYOUT, device=mesh)
                 MG.gemm(lat, d, rl, *w, s, pass_index=0, clamp=16.0)
                 got = bits(t, s)
-                # Pages of tile rows that no expert has are never written.
                 tiles, tokens = int(b.read(d.schedule)[: geo.columns, 1].sum()), b.read(d.sorted_tokens)[: geo.cap_tiles].reshape(-1)
                 tokens[tiles * 32 :] = NONE
                 name, y = f"limit {limit}" if limit else "as served", differences(got, tokens, tiles * 32)

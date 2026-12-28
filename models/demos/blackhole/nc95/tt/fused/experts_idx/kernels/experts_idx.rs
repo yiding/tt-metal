@@ -42,6 +42,8 @@ const FILL_FIRST: bool = if WIDE == 64 { ROWS < 6 } else { matches!(ROWS, 6 | 9)
 /// from 6 rows on.
 const HOLD: bool = WIDE == 64 || matches!(ROWS, 3 | 12);
 const HOLD_ROUTE: bool = if WIDE == 64 { ROWS >= 6 } else { ROWS == 3 };
+/// Rows of `ranked` and `weights` that get a number: all of a tile. No product reads those from LIVE on, they are 0, and so in `partial` and `out`. They are filled while the cores wait anyway.
+const FILLED: u32 = 32;
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
 const BANKS: u32 = 8;
 
@@ -257,9 +259,9 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let experts = &experts[..groups];
 
             // Row t of tile j has the weight of the expert with rank j in all columns.
-            let (mut weights, mut left) = (b.weights.tx.reserve(s).by_rows(), 0..LIVE * K);
+            let (mut weights, mut left) = (b.weights.tx.reserve(s).by_rows(), 0..FILLED * K);
             let mut fill = |slot| weights.fill_row(slot % K, slot / K, if slot < SLOTS { weight(slot) } else { Element::new(0.0) });
-            if FILL_FIRST { for slot in left.by_ref() { fill(slot) } }
+            if FILL_FIRST { for slot in left.by_ref().take((LIVE * K) as usize) { fill(slot) } }
             let mut idle = || {
                 latent.poll();
                 if let Some(slot) = left.next() { fill(slot) }
@@ -325,9 +327,8 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             }
         }
         // The products in the order of the ranks, then the other quarters.
-        // Rows from LIVE on are old numbers in `weights` and `ranked`, and so in `partial` and `out`:
-        // no product reads them and they are never written to the output tensor. A new reader of
-        // `out` has to zero them first.
+        // Rows from LIVE on are 0 in `weights` and `ranked`. No product or sum touches them, so `partial` and `out` have there what
+        // `ranked` has.
         let (weights, ranked) = (b.weights.rx.wait(&c.on), b.ranked.rx.wait(&c.on));
         c.dst.section(|[x, y, w]| {
             // Rank j's row for each row, times its weight. Gives the place of the weight back.
@@ -366,9 +367,9 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let route = Route(|i| route.get(i).value());
             let (slots, groups) = (route.slots(), route.groups());
             // Rows of experts that are not here count as 0. They are filled in while this waits for something.
-            let mut here = [0u32; (LIVE * K).div_ceil(32) as usize];
+            let mut here = [0u32; (FILLED * K).div_ceil(32) as usize];
             for i in 0..slots { let (row, rank) = route.slot(i); let slot = row * K + rank; here[slot as usize / 32] |= 1 << slot % 32 }
-            let mut absent = (0..LIVE * K).filter(|&i| here[i as usize / 32] >> i % 32 & 1 == 0);
+            let mut absent = (0..FILLED * K).filter(|&i| here[i as usize / 32] >> i % 32 & 1 == 0);
             let mut ranked = b.ranked.tx.reserve(s).by_rows();
 
             if let Some(Columns { to, .. }) = a.columns {

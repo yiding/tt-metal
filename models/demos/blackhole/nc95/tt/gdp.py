@@ -17,7 +17,7 @@ import os
 import torch
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import gdp_prefill, gdp_step
+from models.demos.blackhole.nc95.tt.fused import gdp_prefill, gdp_step, linears
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 PREFILL_CHUNKED = os.environ.get("NC95_GDP_CHUNKED", "1") == "1"  # prefill through chunk_gated_delta_rule (N4 step 3)
@@ -273,8 +273,11 @@ class GDPLayer:
         ops = self.ops
         T = int(tuple(x.shape)[-2])
         xs = ops.ds_shard(x, self.wqkvz, self.wdb)  # one activation shard for both DRAM-sharded linears (or None)
-        P = ops.linear(x, self.wqkvz, xs=xs)  # bf16 [1, 1, T, C + H*dv]
-        db = ops.linear(x, self.wdb, xs=xs)  # bf16 [1, 1, T, 64]: decay(H) | beta(3H) | pad
+        # P bf16 [1, 1, T, C + H*dv], db bf16 [1, 1, T, 64]: decay(H) | beta(3H) | pad
+        if xs is not None and linears.ENABLED:
+            P, db = linears.run(xs, [self.wqkvz, self.wdb], [ops.ds.plan(w) for w in (self.wqkvz, self.wdb)])
+        else:
+            P, db = ops.linear(x, self.wqkvz, xs=xs), ops.linear(x, self.wdb, xs=xs)
         if xs is not None:
             ttnn.deallocate(xs)
         on = self.mix(P, db, st, verify, chunked, real=real, wo_shard=True, front=front)

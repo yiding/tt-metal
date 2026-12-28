@@ -1,0 +1,123 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""tt/fused/linears against ttnn's matmul on one card or the simulator: the bits of each linear, and the rows of the outputs that aren't live, which have to be 0
+with anything in x's.
+
+    python models/demos/blackhole/nc95/tools/linears_rust_check.py --out x.json [--pair small] [--rows 1 3 12] [--trace]
+
+--pair small: a weight with fewer rows and columns, for the simulator. --trace: also repeated runs, from a trace. x has ordinary numbers, or ("order") small whole numbers and a pair of
++-2^40, whose sum says which numbers were added before which. Each case also with the padding rows of x NaN, inf and 3e38."""
+
+import argparse
+import json
+import os
+
+import torch
+
+from models.demos.blackhole.nc95.tt import runtime as R
+
+TILE = 32
+# (name, K, N, format, plan): as tt/dsmm.py. The step runs only the first pair with this kernel.
+PAIRS = dict(gdp=[("qkvz", 3072, 9216, "bfloat8_b", "r3w6"), ("db", 3072, 64, "bfloat16", "r1w12")],
+             small=[("qkvz", 1536, 768, "bfloat8_b", "r3w6"), ("db", 1536, 64, "bfloat16", "r1w12")],
+             dsa=[("qkv", 3072, 2688, "bfloat8_b", "r3w12")],  # its partner iwp is in one bank, which the kernel doesn't take yet
+             moe=[("down", 3072, 768, "bfloat8_b", "r3w12"), ("gate", 3072, 512, "bfloat16", "r2w12")])
+
+
+def host(t):
+    """all rows of the last tiles, those behind the live ones too"""
+    full = R.ttnn.Shape(list(t.padded_shape))
+    return R.ttnn.to_torch(R.ttnn.reshape(t, full, full)).reshape(-1, int(t.padded_shape[-1])).contiguous()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--rows", type=int, nargs="*", default=[1, 3, 6, 9, 12, 32])
+    ap.add_argument("--trace", action="store_true")
+    ap.add_argument("--seeds", type=int, default=2)
+    ap.add_argument("--pair", choices=list(PAIRS), default="gdp")
+    ap.add_argument("--source", help="another kernel, for a deliberate error")
+    a = ap.parse_args()
+    mesh = R.open_mesh(1, trace_region_size=64 << 20)
+    import ttnn
+
+    R.ttnn = ttnn
+    from models.demos.blackhole.nc95.tt import dsmm
+    from models.demos.blackhole.nc95.tt.fused import linears
+
+    res = {"load": os.getloadavg(), "cases": [], "ok": False}
+    ck = R.compute_configs(mesh)["hifi4"]
+    if a.source:
+        linears.SOURCE = os.path.abspath(a.source)
+    k, names = PAIRS[a.pair][0][1], [p[0] for p in PAIRS[a.pair]]
+    plans, dtypes = [dsmm.Plan(k, n, 8, v) for _, _, n, _, v in PAIRS[a.pair]], [getattr(ttnn, p[3]) for p in PAIRS[a.pair]]
+
+    def up(x, dtype, config=ttnn.DRAM_MEMORY_CONFIG):
+        return ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=config)
+
+    def note(name, **kw):
+        res["cases"].append(dict(case=name, **kw))
+        print("CASE", name, kw, flush=True)
+
+    try:
+        for seed in [*(f"order {i}" for i in range(8)), *range(a.seeds)]:
+            order = isinstance(seed, str)
+            g = torch.Generator().manual_seed(100 + int(seed[6:]) if order else seed)
+            # Rows of very different sizes, so that the order of a sum shows in its bits
+            wide = lambda *s: torch.randn(s, generator=g) * torch.exp2(torch.randint(-6, 7, (*s[:-1], 1), generator=g).float())  # noqa: E731
+            ones = lambda n: torch.zeros(1, 1, k, n).index_fill_(2, torch.arange(0, k, TILE), 1.0)  # noqa: E731
+            weights = [ttnn.to_memory_config(up(ones(p.n) if order else wide(1, 1, k, p.n) * 0.02, dt), p.weight_memory_config()) for p, dt in zip(plans, dtypes)]
+            for rows in [32] if order else a.rows:
+                live = torch.randn(1, 1, 32, k, generator=g) * torch.exp2(torch.randint(-8, 9, (1, 1, 1, k), generator=g).float())
+                if order:
+                    small = torch.randint(1, 3, (32, k // TILE), generator=g).float()
+                    for t in range(32):  # in half of the rows the two large numbers are close to each other
+                        i = int(torch.randint(0, k // TILE - 1, (1,), generator=g))
+                        j = int(torch.randint(i + 1, min(k // TILE, i + 4) if t % 2 else k // TILE, (1,), generator=g))
+                        small[t, i], small[t, j] = 2.0**40, -(2.0**40)
+                    live = torch.zeros(1, 1, 32, k)
+                    live[0, 0, :, ::TILE] = small
+                want = None
+                for padding in ("zero", "nan", "inf", "3e38") if rows < 32 and not order else ("zero",):
+                    x = live.clone()
+                    x[:, :, rows:] = float(padding) if padding != "zero" else 0.0
+                    x = ttnn.reshape(up(x.to(torch.bfloat16), ttnn.bfloat16, plans[0].activation_memory_config()), ttnn.Shape([1, 1, rows, k]), ttnn.Shape([1, 1, 32, k]))
+                    if want is None:
+                        want = [host(dsmm.linear(None, w, p, dtype=ttnn.bfloat16, ck=ck, xs=x))[:rows] for w, p in zip(weights, plans)]
+                    # The outputs lie where NaN was, so that rows without a write show
+                    stale = [up(torch.full((1, 1, 32, p.n), float("nan")).to(torch.bfloat16), ttnn.bfloat16) for p in plans]
+                    at = [t.buffer_address() for t in stale]
+                    [ttnn.deallocate(t) for t in stale]
+                    outs = linears.run(x, weights, plans)
+                    res["on_stale"] = res.get("on_stale", True) and at == [t.buffer_address() for t in outs]
+                    got = [host(y) for y in outs]
+                    for name, y, z in zip(names, got, want):
+                        bits = lambda v: v.contiguous().view(torch.int16)  # noqa: E731
+                        z = z[:, : y.shape[-1]]
+                        note(f"{name} rows {rows} seed {seed} padding {padding}", differ=int((bits(y[:rows]) != bits(z)).sum()), of=z.numel(), numbers=len(torch.unique(z)),
+                             unused_not_zero=int((bits(y[rows:]) != 0).sum()), finite=bool(torch.isfinite(z).all()))
+                    if a.trace and padding in ("zero", "nan"):
+                        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+                        many = [linears.run(x, weights, plans) for _ in range(3)]
+                        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                        for _ in range(20):
+                            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                        same = all(torch.equal(host(y).view(torch.int16), z.view(torch.int16)) for ys in many for y, z in zip(ys, got))
+                        ttnn.release_trace(mesh, tid)
+                        note(f"trace rows {rows} seed {seed} padding {padding}", differ=int(not same), unused_not_zero=0)
+                        [ttnn.deallocate(y) for ys in many for y in ys]
+                    [ttnn.deallocate(y) for y in (*outs, x)]
+            [ttnn.deallocate(w) for w in weights]
+        res["programs"] = dict(linears.PROGRAMS.stats)
+        res["ok"] = bool(res["cases"]) and res["on_stale"] and all(c["differ"] == 0 and c["unused_not_zero"] == 0 for c in res["cases"])
+    finally:
+        R.close_mesh(mesh)
+        json.dump(res, open(a.out, "w"), indent=1)
+    print("RESULT", "ok" if res["ok"] else "DIFFERENT", len(res["cases"]), "cases", res["programs"], "outputs on stale memory:", res["on_stale"])
+    raise SystemExit(not res["ok"])
+
+
+if __name__ == "__main__":
+    main()

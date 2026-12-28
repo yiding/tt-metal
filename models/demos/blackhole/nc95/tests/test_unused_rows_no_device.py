@@ -86,6 +86,16 @@ def test_what_the_check_notices():
         assert C.judge(name, base, base, tail, none) and C.judge(name, base, base, tail * 0, tokens) and C.judge(name, base, one, tail * 0, none)
 
 
+def test_what_is_unused_with_two_rounds():
+    # two rounds of three columns with 5 and 2 tile rows, of 8: both write the sorted rows from 0 on, but each has its own pages of tokens
+    schedule = np.array([[1, 3], [1, 2], [0, 0], [1, 1], [1, 1], [0, 0]], dtype=np.uint32)
+    n, first, pages = C.unused(schedule, 2, 8)
+    assert (n, first, np.flatnonzero(pages).tolist()) == (2, 5, [5, 6, 7, *range(10, 16)])
+    schedule[3:] = 0  # the second round is empty: all of its pages
+    n, first, pages = C.unused(schedule, 2, 8)
+    assert (n, first, np.flatnonzero(pages).tolist()) == (1, 5, [5, 6, 7, *range(8, 16)])
+
+
 def test_the_cost_is_against_todays_mean():
     us = {"today": [100.0, 99, 101], "zeros": [103.0, 1, 1], "again": [101.0, 1, 1]}
     assert T.summary(us) == {"today": 100.5, "noise": 1.0, "zeros": 2.5}

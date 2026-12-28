@@ -33,6 +33,13 @@ CASES = {"nan": (NAN, 0, None), "inf": (INF, 0, None), "3e38": (3e38, 0, None), 
          "zeroed": (NAN, 1, None), "zeroed read nan": (NAN, 1, "sorted"), "zeroed token nan": (NAN, 1, "tokens")}
 
 
+def unused(schedule, rounds, capacity):
+    """schedule [rounds * columns, ..]: the tile rows of a column's jobs are number 1. The rounds with tokens, the first tile row of the sorted rows that no round used (they
+    all write to the same ones), and which pages of sorted tokens (each round has its own) no expert has"""
+    tiles = schedule[:, 1].astype(np.int64).reshape(rounds, -1).sum(1)
+    return int((tiles > 0).sum()), int(tiles.max()), (np.arange(capacity) >= tiles[:, None]).reshape(-1)
+
+
 def judge(name, base, got, tail, tokens):
     """bits [rows, 768] of the result without and with what `name` plants, and those of the sorted rows and tokens behind the last expert's. What is wrong, or None"""
     rows = int((got != base).any(1).sum())
@@ -66,6 +73,8 @@ def main():
             rl = t.from_torch(torch.rand(1, 1, rows, b.E, generator=g) * 0.5 + 0.05, dtype=t.float32, layout=t.TILE_LAYOUT, device=mesh)
             x = b.ids(routes("mixed", rows, b.owned, np.random.default_rng(rows)), rows, False)
 
+            rounds = set()
+
             def call(value, rest, leak):
                 plant, keep = UnusedRows(value, leak, (rest, 0)).install(), {}
                 try:
@@ -73,14 +82,15 @@ def main():
                 finally:
                     plant.remove()
                 d = keep["dispatch"]
-                tiles = int(b.read(d.schedule)[: d.geo.columns, 1].sum())
-                out = bits(o), bits(keep["sorted"])[tiles * 32 :], b.read(d.sorted_tokens)[tiles:]
+                n, first, pages = unused(b.read(d.schedule), d.geo.max_passes, d.geo.cap_tiles)
+                rounds.add(n)  # noqa: B023
+                out = bits(o), bits(keep["sorted"])[first * 32 :], b.read(d.sorted_tokens)[pages]
                 b.free([o, keep["sorted"], d.row_map, d.sorted_tokens, d.schedule, d.passes])
                 return out
 
             base, *_ = call(None, 0, None)
             bad = {name: why for name in a.cases if (why := judge(name, base, *call(*CASES[name])))}
-            r = {"rows": rows, "cases": a.cases, "finite": bool(np.isfinite(base.view(np.float32)).all()), "bad": bad}
+            r = {"rows": rows, "rounds": sorted(rounds), "cases": a.cases, "finite": bool(np.isfinite(base.view(np.float32)).all()), "bad": bad}
             res["runs"].append(r)
             print("UNUSED", json.dumps(r), flush=True)
             b.free([lat, rl, x])

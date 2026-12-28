@@ -89,7 +89,7 @@ def test_the_kernel_declares_what_the_host_gives(rows, form):
 
 
 def test_a_kernel_of_another_tree_stops_the_run(monkeypatch, tmp_path):
-    here = "models/demos/blackhole/nc95/tt/fused/ar_rows/kernels/unshard.cpp"
+    here = "models/demos/blackhole/nc95/tt/fused/line_gather/kernels/rows_dram_send.cpp"
     monkeypatch.setattr(rs_run, "SEEN", set())
     monkeypatch.chdir(rs_run.ROOT)
     rs_run.check(here)

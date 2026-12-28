@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """N49 (B1) op check, TP2 (x2 simulator or cards): ar_rows.unshard(y, T, gather=True) (the all-gather riding in the
-unshard program, tt/fused/line_gather) against today's chain ar_rows.unshard(y, T) + all_gather(dim 0), bitwise, for
+unshard program, tt/fused/line_gather) against ar_rows.unshard(y, T) + all_gather(dim 0), and both against the input, bitwise, for
 each (N, T). Each form runs --calls times back to back (a pool of --inputs distinct inputs per shape, cycled; the outputs kept) before any
 readback, so a data semaphore raised ahead of its DRAM writes, or a count left from an earlier call, shows up as a
 stale or mixed slot. --skew spins one chip (alternating) before each fused call. --interleave alternates the widths call by call (two programs taking the same transport cores
@@ -50,6 +50,9 @@ def main():
 
     def make(N, T):
         host = torch.randn(2, 1, 32, N, generator=g) * torch.exp(torch.randn(2, 1, 32, N, generator=g))
+        # a quarter are any bits: NaN, infinity, denormal numbers
+        bits = torch.randint(-(1 << 31), 1 << 31, host.shape, generator=g, dtype=torch.int64).to(torch.int32)
+        host = torch.where(torch.rand(host.shape, generator=g) < 0.25, bits, host.view(torch.int32)).view(torch.float32)
         y = ttnn.from_torch(host, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
                             mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0), memory_config=shard_cfg(N))
         return y, host[:, :, :T]
@@ -58,7 +61,7 @@ def main():
         return int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank)
 
     def got(t):
-        return [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]
+        return [ttnn.to_torch(d).contiguous().view(torch.int32) for d in ttnn.get_device_tensors(t)]
 
     try:
         line_gather.prepare(mesh)
@@ -90,7 +93,7 @@ def main():
             for (N, _), (y, want), rt, nt in zip(seq, ins, ref, new):
                 gr, gn = got(rt), got(nt)
                 r = {"N": N, "T": T,
-                     "ref_ok": all(torch.equal(x, want.reshape(2, 1, T, N)) for x in gr),
+                     "ref_ok": all(torch.equal(x, want.reshape(2, 1, T, N).contiguous().view(torch.int32)) for x in gr),
                      "new_eq_ref": all(torch.equal(x, y_) for x, y_ in zip(gn, gr)),
                      "shape": list(tuple(nt.shape))}
                 ok &= r["new_eq_ref"] and r["ref_ok"]

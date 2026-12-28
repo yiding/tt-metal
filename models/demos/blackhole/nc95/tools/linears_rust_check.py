@@ -38,6 +38,7 @@ def main():
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--seeds", type=int, default=2)
     ap.add_argument("--pair", choices=list(PAIRS), default="gdp")
+    ap.add_argument("--readers", type=int, help="cores per bank for the first weight in the Rust kernel, in place of its plan's")
     ap.add_argument("--source", help="another kernel, for a deliberate error")
     a = ap.parse_args()
     mesh = R.open_mesh(1, trace_region_size=64 << 20)
@@ -53,6 +54,11 @@ def main():
         linears.SOURCE = os.path.abspath(a.source)
     k, names = PAIRS[a.pair][0][1], [p[0] for p in PAIRS[a.pair]]
     plans, dtypes = [dsmm.Plan(k, n, 8, v) for _, _, n, _, v in PAIRS[a.pair]], [getattr(ttnn, p[3]) for p in PAIRS[a.pair]]
+
+    ours = list(plans)
+    if a.readers:
+        ours[0] = dsmm.Plan(k, plans[0].n, 8, f"r{a.readers}w{plans[0].variant.split('w')[1]}")
+        assert ours[0].bank_tiles == plans[0].bank_tiles, "the weight would lie in another way"
 
     def up(x, dtype, config=ttnn.DRAM_MEMORY_CONFIG):
         return ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=config)
@@ -90,7 +96,7 @@ def main():
                     stale = [up(torch.full((1, 1, 32, p.n), float("nan")).to(torch.bfloat16), ttnn.bfloat16) for p in plans]
                     at = [t.buffer_address() for t in stale]
                     [ttnn.deallocate(t) for t in stale]
-                    outs = linears.run(x, weights, plans)
+                    outs = linears.run(x, weights, ours)
                     res["on_stale"] = res.get("on_stale", True) and at == [t.buffer_address() for t in outs]
                     got = [host(y) for y in outs]
                     for name, y, z in zip(names, got, want):
@@ -100,7 +106,7 @@ def main():
                              unused_not_zero=int((bits(y[rows:]) != 0).sum()), finite=bool(torch.isfinite(z).all()))
                     if a.trace and padding in ("zero", "nan"):
                         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-                        many = [linears.run(x, weights, plans) for _ in range(3)]
+                        many = [linears.run(x, weights, ours) for _ in range(3)]
                         ttnn.end_trace_capture(mesh, tid, cq_id=0)
                         for _ in range(20):
                             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)

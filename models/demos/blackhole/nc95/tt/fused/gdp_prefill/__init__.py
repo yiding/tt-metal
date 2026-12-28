@@ -17,7 +17,6 @@ beta = g = 0, so the state passes them unchanged. The kernels are in safe Rust (
 
 from __future__ import annotations
 
-import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
@@ -68,29 +67,14 @@ def flat_inputs(mesh, heads: int, n: int):
             F.allocate([1, R, heads], FP32, ttnn.TILE_LAYOUT, mesh))
 
 
-def constants(mesh) -> dict:
-    """The chunk op's four constant tensors (six fp32 tiles on each card) as it makes them itself: the unit, lower
-    triangular and all-one tile, and the masks of three quadrants. Without them it uploads them in every call. The model makes
-    them once, before any recording, and nothing frees them."""
-    i = torch.arange(32)
-    top, left = (i < 16).view(32, 1), (i < 16).view(1, 32)
-    x = dict(eye=torch.eye(32), tril=torch.ones(32, 32).tril(), ones=torch.ones(32, 32),
-             masks=torch.cat([top & left, ~top & ~left, ~top & left], dim=1).float())
-    host = {n: ttnn.from_torch(t.reshape(1, 1, 32, -1).contiguous(), dtype=FP32, layout=ttnn.TILE_LAYOUT,
-                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)) for n, t in x.items()}
-    return {n: ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG) for n, t in host.items()}  # made into tiles here, not by a program on the card
-
-
-def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, real: int | None = None, front: int = 0,
-        const: dict | None = None):
+def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, real: int | None = None, front: int = 0):
     """The whole prefill mixer of one GDP layer over P's T tokens in spans of `span` (a multiple of 32) tokens.
     win (bf16 [1, 1, 3, C]) and S (fp32 [1, H, 128, 64]) are the fused state, updated in place. Returns out.
     N32: `real` (default T) = the real tokens of a fixed row form of T rows; the rest are pad rows with identity state
     updates (zero q / k / v, beta = g = 0), the next conv window comes from the last real rows, and their out rows are
     the gated norm of a zero o (0). The same programs serve every `real` (run-time argument).
     N34: `front` (< 32) rows at the start are history (a continuation from a position off the tile grid; `real` counts
-    them): identity updates, zero out rows, and the first real row's conv reads the state's window (pre).
-    const: `constants`, or None (tools): the op uploads its own."""
+    them): identity updates, zero out rows, and the first real row's conv reads the state's window (pre)."""
     assert span % 32 == 0
     mesh = P.device()
     T = int(tuple(P.shape)[-2])
@@ -109,8 +93,7 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, rea
             ttnn.copy(win_out, win)
         o, Sn = ttnn.transformer.chunk_gated_delta_rule(
             q, k, v, g, beta, scale=DK**-0.5, initial_state=Sk, output_final_state=True, chunk_size=32,
-            output_head_major=True, num_key_heads=H, program_config=ttnn.ChunkGdnFusedProgramConfig(num_receivers=STATE_CORES),
-            **(const or {}))
+            output_head_major=True, num_key_heads=H, program_config=ttnn.ChunkGdnFusedProgramConfig(num_receivers=STATE_CORES))
         for t in (q, k, v, g, beta):
             ttnn.deallocate(t)
         if Sk is not S:

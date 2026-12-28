@@ -173,8 +173,6 @@ class GDPLayer:
         onw = ck.f32(prefix + "o_norm.weight")
         self.o_norm = sh(per_card(lambda c: onw[c * H * dv : (c + 1) * H * dv]).reshape(tp, 1, 1, H * dv))
         self.fused = FUSED
-        if FUSED and PREFILL_FUSED and ops.gdp_constants is None:
-            ops.gdp_constants = gdp_prefill.constants(mesh)  # one set for all layers
         self._fused_consts = None
         self._taps_host = taps  # [tp, 4, 1, 1, C] fp32 (bf16-exact), for the fused constants
         self._gc_host = (-A, dt)
@@ -310,7 +308,7 @@ class GDPLayer:
                 and gdp_prefill.supported(H, db)):
             taps, gc = self.fused_consts()
             on = gdp_prefill.run(P, db, st["win"], taps, gc, self.o_norm, st["S"], heads=H, span=PREFILL_SPAN, real=real,
-                                 front=front, const=ops.gdp_constants)
+                                 front=front)
             ttnn.deallocate(P)
             ttnn.deallocate(db)
             return on

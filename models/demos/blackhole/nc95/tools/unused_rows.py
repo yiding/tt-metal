@@ -11,7 +11,7 @@ or a step, and the programs in between write over them, so these places never ha
            `weights` and `ranked` hold it, and `partial` and `out` get it from there
 
 All three at once. The programs are launched before the model's, also in its recordings, so `install` has to come before the open. leak: one of
-the names, a planted read of that place, only if the number there isn't finite: the last page of `sorted` or `tokens` spoils a real token's sum
+the names, a planted read of that place, only if the number there isn't finite: the last page of `sorted` or `tokens` makes a real token's sum 0
 (rows_leak.rs), or experts_idx.rust.REST gets 4. So without rubbish it changes nothing, and with it the run has to be different. rest: the REST of both kernels, which
 writes the rows."""
 

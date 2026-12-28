@@ -89,7 +89,7 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.half:
-        a.experts, a.unrecorded = 512, True
+        a.experts = 512
     records = recorded.Records("moe_grouped_gemm", a.record, a.unrecorded)
     mesh, res = R.open_mesh(1), {"args": vars(a), "runs": [], "ok": False}
     try:

@@ -113,7 +113,7 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.half:
-        a.experts, a.unrecorded = 512, True
+        a.experts = 512
     import ttnn
 
     from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, moe_grouped as MG, xlayout as XL

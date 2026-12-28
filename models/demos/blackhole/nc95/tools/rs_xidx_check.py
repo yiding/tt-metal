@@ -4,19 +4,18 @@
 """experts_idx (tt/fused/experts_idx) against its recorded results (recorded.py), every bit of the output with its padding rows, and against a
 float64 host reference: the relative error may be --bound. Simulator or card.
 
-Cases: rows 1 to 12 x distinct experts on the card (0, 1, few, the most) x shapes ("all": every slot valid,
+Cases: rows 1 to 12 x distinct experts (0, 1, few, the most) x shapes ("all": every slot valid,
 "miss": a third with weight 0) x forms (tile, rows; --tp 2: the gather). Repeated experts span rows and lanes. Before
 every launch the free L1 and the inputs' padding hold NaN, inf or 3e38, another one for each launch (--clean: not).
 The calls of one form after the first have other slots and come from the program cache: a miss there is a failure.
 --trace: each form also as a trace, replayed with other inputs.
---half: each card has half of the hidden columns of every expert, and all slots. Judged by the reference, as nothing is recorded (--unrecorded), and with --alone.
-Rows 13 to 16 are the layer's call (MoELayer.experts_slots: pieces of 8 rows, tiles, no gather), not recorded.
+Each card has half of the hidden columns of every expert, and all slots; one card alone has the first half. Rows 13 to 16 are the layer's call (MoELayer.experts_slots: pieces of 8 rows, tiles, no gather), not recorded.
 --alone: each case once more with every second row changed, which must not change a bit of the others.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so TT_METAL_DISABLE_SFPLOADMACRO=1 \\
     TT_METAL_RUST_TOOLCHAIN=DIR PYTHONPATH=$PWD:DIR/python python models/demos/blackhole/nc95/tools/rs_xidx_check.py --out x.json
 
---expect-diff: the run is a planted error (TT_METAL_RUST_FLAGS=--wrong): ok if every case with a slot on the card is
+--expect-diff: the run is a planted error (TT_METAL_RUST_FLAGS=--wrong): ok if every case with a slot is
 different. --flags in the json records TT_METAL_RUST_FLAGS. --record: write the results down instead of comparing them.
 """
 
@@ -44,7 +43,7 @@ PLANTS = (float("nan"), 3e38, float("inf"))
 def case_ids(rows: int, groups: int, shape: str, E: int, rng: random.Random):
     """ids [S], ws [S] with exactly `groups` distinct experts among the valid slots"""
     S = rows * K
-    if groups == 0:  # no slot on this card: every weight 0 (the reader's nu = 0 path)
+    if groups == 0:  # every weight 0 (the reader's nu = 0 path)
         return torch.tensor([rng.randrange(E) for _ in range(S)], dtype=torch.int32), torch.zeros(S)
     experts = rng.sample(range(E), groups)
     valid = list(range(S))
@@ -89,13 +88,10 @@ def main(argv=None) -> int:
     ap.add_argument("--plant", choices=["read", "leak"], help="a planted read of the rows that no product reads (tools/unused_rows.py), which finds nothing; leak: the kernel leaves them as they were, and a case has to be different if NaN or inf was in L1 and its first and last row aren't equal, else the same")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--unrecorded", action="store_true", help="also cases that aren't recorded, judged by the reference alone")
-    ap.add_argument("--half", action="store_true", help="half of the hidden columns of every expert on each card")
     ap.add_argument("--alone", action="store_true", help="also: a row's result doesn't depend on the other rows")
     ap.add_argument("--bound", type=float, default=3e-3, help="the largest error against float64, relative to the largest number")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    if a.half:
-        a.unrecorded = a.alone = True
     if a.plant and (a.clean or "tile" in a.forms and a.tp == 1):
         ap.error("--plant needs what --clean leaves out, and only the forms with rows have it")
 
@@ -165,14 +161,12 @@ def main(argv=None) -> int:
 
         w1, w2 = weights(L, H, high=0.08), weights(H, L, high=0.03)
         q1, q2 = (ttnn.to_torch(ttnn.get_device_tensors(w)[0])[0].double() for w in (w1, w2))
-        mats = [(q1, q2)] * a.tp  # what each card has
-        if a.half:
-            mats = [(q1[..., c * H // 2 : (c + 1) * H // 2], q2[:, c * H // 2 : (c + 1) * H // 2]) for c in range(a.tp)]
-            for w in (w1, w2):
-                ttnn.deallocate(w)
-            w1, w2 = (ttnn.to_device(host(torch.stack([m[i] for m in mats]).float(), ttnn.bfloat4_b, TILE, per_card=True), mesh, memory_config=DRAM) for i in (0, 1))
-            back = [[ttnn.to_torch(t)[0].double() for t in ttnn.get_device_tensors(w)] for w in (w1, w2)]
-            assert all(torch.equal(back[i][c], mats[c][i]) for i in (0, 1) for c in range(a.tp)), "the halves were rounded again"
+        mats = [(q1[..., c * H // 2 : (c + 1) * H // 2], q2[:, c * H // 2 : (c + 1) * H // 2]) for c in range(a.tp)]  # what each card has
+        for w in (w1, w2):
+            ttnn.deallocate(w)
+        w1, w2 = (ttnn.to_device(host(torch.stack([m[i] for m in mats]).float(), ttnn.bfloat4_b, TILE, per_card=True), mesh, memory_config=DRAM) for i in (0, 1))
+        back = [[ttnn.to_torch(t)[0].double() for t in ttnn.get_device_tensors(w)] for w in (w1, w2)]
+        assert all(torch.equal(back[i][c], mats[c][i]) for i in (0, 1) for c in range(a.tp)), "the halves were rounded again"
         w1b, w2b = XL.Banked(*XL.relayout(w1, 1, 1, 0)), XL.Banked(*XL.relayout(w2, 1, w1.shape[-1] // 1024, 0))
         ttnn.deallocate(w1)
         ttnn.deallocate(w2)
@@ -197,14 +191,12 @@ def main(argv=None) -> int:
             return o, missed
 
         def draw(T, groups, shape, other=""):
-            """the same slots on every card, each valid on one of them at most (tp 2), on this one (tp 1), or on both (--half). The numbers of a
-            case don't depend on the cases before it, as the recorded results have to fit any choice of them"""
+            """the same slots on every card. The numbers of a case don't depend on the cases before it, as the recorded results have to fit any choice of them"""
             seed = zlib.crc32(f"{a.seed} {T} {groups} {shape}{other}".encode())
             rng, g = random.Random(seed), torch.Generator().manual_seed(seed)
             most = min(a.experts, T * K if shape == "all" else 2 * T * K // 3)
             ids, w = case_ids(T, min(groups, most), shape, a.experts, rng)
-            ws = w[None].repeat(a.tp, 1) if a.tp == 1 or a.half else torch.stack([w * (on := torch.rand(len(w), generator=g) < 0.5), w * ~on])
-            return torch.randn(T, L, generator=g).bfloat16().float(), ids, ws
+            return torch.randn(T, L, generator=g).bfloat16().float(), ids, w[None].repeat(a.tp, 1)
 
         for T in a.rows:
             for form in a.forms if a.tp == 1 else ["rows"]:
@@ -222,12 +214,12 @@ def main(argv=None) -> int:
                     live = got[0].view(torch.float32).reshape(-1, L)[: want.shape[0]].double()
                     pad = [int((y.view(torch.float32).reshape(-1, L)[want.shape[0]:].contiguous().view(torch.int32) != 0).sum()) for y in got]
                     r = {"rows": T, "form": form, "shape": shape, "groups": [len(set(ids[w != 0].tolist())) for w in ws],
-                         "same": records.same(f"tp{a.tp} E{a.experts} seed{a.seed}{' half' if a.half else ''} rows{T} {form} {shape} {groups}", [lat, ids, ws, q1[0], q2[0]], got),
+                         "same": records.same(f"tp{a.tp} E{a.experts} seed{a.seed} halves rows{T} {form} {shape} {groups}", [lat, ids, ws, q1[0], q2[0]], got),
                          "padding_not_0": sum(pad), "finite": bool(live.isfinite().all()),
                          "err": float((live - want).abs().max() / want.abs().max().clamp(min=1e-30)),
                          "cache_miss": not first_call and missed}
-                    if a.tp == 2:  # what the layer gives in the end; the same slots, whichever way they are dealt to the cards
-                        whole = reference(lat, ids, ws.amax(0), q1, q2)
+                    if a.tp == 2:  # what the layer gives in the end
+                        whole = reference(lat, ids, ws[0], q1, q2)
                         r["err_sum"] = float((live[:T] + live[T:] - whole).abs().max() / whole.abs().max().clamp(min=1e-30))
                     first_call = False
                     if a.alone:  # every second row and its slots are others, the rest has to stay bit for bit
@@ -250,7 +242,7 @@ def main(argv=None) -> int:
                     seen = a.plant and bool((ends[:, 0] != ends[:, -1]).any())  # the planted read puts row 0 in the place of the last one
                     r["ok"] = not r["padding_not_0"] and not r["cache_miss"] and r.get("alone", True) and r.get("others_changed", True) and (
                         r["same"] != (not math.isfinite(old) and seen) if a.plant == "leak"
-                        else (r["same"] != bool((ws != 0).any()) if not a.half else r["err"] > a.bound or not (ws != 0).any()) if a.expect_diff
+                        else r["same"] != bool((ws != 0).any()) if a.expect_diff
                         else r["same"] and r["finite"] and r["err"] <= a.bound)
                     res["cases"].append(r)
                     print(json.dumps(r), f"{time.time() - t0:.0f} s", flush=True)

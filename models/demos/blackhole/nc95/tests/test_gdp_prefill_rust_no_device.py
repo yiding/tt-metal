@@ -127,6 +127,11 @@ def test_the_check_notices():
     assert bad(z, want={"out": ("exact", x.double(), live)}) and not bad(z)  # which only the recorded bits notice
 
 
+def pre(n, heads=2):
+    b = SimpleNamespace(g=torch.Generator(), seed=1, ttnn=SimpleNamespace(bfloat16="bf16", float32="fp32"), OLD=7.0)
+    return check.Pre(b, n, heads)
+
+
 def test_the_controls(monkeypatch):
     """each planted wrong number is noticed, and the control says so if one isn't"""
     k = pre(32)

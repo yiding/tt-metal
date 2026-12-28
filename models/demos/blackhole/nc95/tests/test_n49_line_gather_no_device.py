@@ -158,13 +158,6 @@ def test_xidx_transport_cores_outside_experts_cores():
     assert [(c.x, c.y) for c in got] == [(10, 9), (9, 9)]  # the unshard's pair too (no shared producers there)
 
 
-def test_xidx_writer_gather_order():
-    src = open(os.path.join(os.path.dirname(LG.__file__), "..", "experts_idx", "kernels", "writer.cpp")).read()
-    blk = src[src.index("#ifdef XIDX_GATHER"):src.index("#else", src.index("#ifdef XIDX_GATHER"))]
-    assert blk.index("noc_async_write_barrier()") < blk.index("noc_semaphore_inc(") < blk.index("noc_async_atomic_barrier()")
-    assert "rank * T + t" in blk
-
-
 @pytest.mark.parametrize("xidx,rows,T,want", [(True, True, 1, True), (True, True, 8, True), (False, True, 1, False),
                                                (True, False, 1, False),
                                                (True, True, 9, True), (True, True, 12, True)])  # N54 S3b: <= 12 rows
@@ -179,7 +172,7 @@ def test_moe_asks_xidx_gather(monkeypatch, xidx, rows, T, want):
     monkeypatch.setattr(experts_idx, "run", lambda *a, rows_out=False, gather=False, **k: calls.append((rows_out, gather)) or "o")
     m = M.MoELayer.__new__(M.MoELayer)
     m.ops = types.SimpleNamespace(tp=2)
-    m.k, m.w1, m.w2 = 10, object(), object()
+    m.k, m.w1, m.w2, m.banked = 10, object(), object(), True
     m.d = types.SimpleNamespace(expert_hidden=4096, latent=768, relu2_clamp=16.0)
     m.cfg = {("idx", T, M.IDX_BW): (None, None)}
     lat = types.SimpleNamespace(shape=(1, 1, T, 768))

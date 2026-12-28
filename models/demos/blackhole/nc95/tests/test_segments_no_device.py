@@ -407,8 +407,8 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
     moe.gate, moe.down, moe.up, moe.sw1, moe.sw2 = "gate", "down", "up", "sw1", "sw2"
     moe.bias_rep, moe.card_off_u, moe.lnorm_rep = "bias", "off", "lnorm"
     moe.d = SimpleNamespace(relu2_clamp=16.0)
-    moe._route_fused = SimpleNamespace(run=lambda logits, b, o, k, e_local, scale, dense=True, remap=None: (
-        log.op(f"route:{logits.name}:dense={dense}:remap={remap}"), "routing", "ids", "w")[1:])
+    moe._route_fused = SimpleNamespace(run=lambda logits, b, o, k, e_local, scale, remap=None: (
+        log.op(f"route:{logits.name}:remap={remap}"), "ids", "w")[1:])
     moe.experts_slots = lambda lat, ids, w, rows=False, weights=None: log.op(
         f"experts:{lat.name}:rows={rows}" + ("" if weights is None else f":weights={weights}"),
         SimpleNamespace(name="acc", shape=(1, 1, T, 768), rows=rows))
@@ -447,7 +447,7 @@ def test_cached_moe_call_cuts_after_the_route_and_adds_host_lat_before_the_laten
     shared = ["linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True"]
     experts = ["experts:down:rows=True"]
     assert log == [
-        "ds_shard", "linear:down", "linear:gate", "route:gate:dense=False:remap=remap(down)", "deallocate",
+        "ds_shard", "linear:down", "linear:gate", "route:gate:remap=remap(down)", "deallocate",
         "cut:3",                                                    # expert cut: the record is written
         *(shared + experts if shared_first else experts + shared),  # window
         "resume:3",                                                 # resume cut: host_lat written
@@ -547,9 +547,9 @@ def test_resident_moe_call_is_unchanged_by_the_refactor(monkeypatch) -> None:
     log = _Log()
     moe, x = _moe_with_fakes(monkeypatch, log)
     moe.cache = None
-    moe.route_slots = lambda xs, dense=True: (log.op(f"route_slots:dense={dense}"), "routing", "ids", "w")[1:]
+    moe.route_slots = lambda xs: (log.op("route_slots"), "ids", "w")[1:]
     out = moe(x, SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), parts=True)
-    assert log == ["ds_shard", "route_slots:dense=False", "linear:down", "deallocate", "experts:down:rows=True",
+    assert log == ["ds_shard", "route_slots", "linear:down", "deallocate", "experts:down:rows=True",
                    "all_reduce:acc:True", "norm:ar(acc):cfg(up)", "linear:up", "linear:sw1", "relu2:sw2",
                    "linear_ar:sw2:True", "all_reduce:sw2:True"]
     assert out == ("zparts", "ar(sw2)", "up")
@@ -734,7 +734,7 @@ def test_pre_post_order_puts_the_route_before_and_the_shared_expert_after_the_re
     log = _Log()
     moe, x = _moe_with_fakes(monkeypatch, log)
     pre = moe.pre(x)
-    assert log == ["ds_shard", "linear:down", "linear:gate", "route:gate:dense=False:remap=remap(down)", "deallocate",
+    assert log == ["ds_shard", "linear:down", "linear:gate", "route:gate:remap=remap(down)", "deallocate",
                    "cut:3"]
     log.clear()
     out = moe.post(SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), pre, parts=True)

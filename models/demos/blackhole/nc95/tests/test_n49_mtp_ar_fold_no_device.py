@@ -1,13 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of N49 (H2): the MTP layer's ARs folded into one-stream norms (resid.run add=, RESID_A). Kernel
-sources keep the composed order; resid.run's argument rules; _mtp_x_fused routes through the fold only with TP > 1
+"""No-device checks of N49 (H2): the MTP layer's ARs folded into one-stream norms (resid.run add=): resid.run's argument rules, the
+composed order in torch (the kernel's own numbers: tools/norm_rust_check.py, forms f1, f2); _mtp_x_fused routes through the fold only with TP > 1
 and NC95_MTP_AR_FOLD on (fake ops / layers; imports ttnn, opens no device)."""
 
-import re
 import types
-from pathlib import Path
 
 import pytest
 import torch
@@ -16,48 +14,6 @@ ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tt import model as M  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import resid  # noqa: E402
-
-KD = Path(resid.__file__).parent / "kernels"
-
-
-def _src(name):
-    return (KD / name).read_text()
-
-
-def _block(src, start):
-    i = src.index(start)
-    depth, j = 0, src.index("{", i)
-    for k in range(j, len(src)):
-        depth += {"{": 1, "}": -1}.get(src[k], 0)
-        if depth == 0:
-            return src[i:k + 1]
-    raise AssertionError(start)
-
-
-def test_compute_fold_order():
-    """v = (S_0 + zs z) + (S_1 + zs z) ... then + a: z on each part before the card sum, the addend last"""
-    c = _src("compute.cpp")
-    b = _block(c, "if constexpr (fold1)")
-    i_z = b.index("mul_s<LIVE, ROWS>(2, zs_bits)")
-    i_parts = b.index("for (uint32_t p = 1; p < SP; ++p)")
-    i_a = b.index("copy_in(cb_y, k, 1)")
-    assert i_z < i_parts < i_a
-    loop = _block(b, "for (uint32_t p = 1; p < SP; ++p)")
-    assert loop.index("add<LIVE, ROWS>(1, 2, 1)") < loop.index("add<LIVE, ROWS>(0, 1, 0)")
-    assert "pack_tile(0, cb_sn)" in b and "CircularBuffer(cb_sn).push_back(K)" in b
-    # the reads then mix the one summed stream; the fold's cb_sn is released at the end
-    assert "constexpr uint32_t SPR = fold1 ? 1 : SP;" in c and "p < SPR" in c
-    assert re.search(r"if constexpr \(fold1\) \{\s*CircularBuffer\(cb_sn\)\.pop_front\(K\);", c)
-    assert 'static_assert(!fold1 || (NS == 1 && !do_write), "fold: one stream");' in c
-
-
-def test_reader_writer_fold():
-    r = _src("reader.cpp")
-    assert "constexpr bool y_in = do_write || fold1;" in r
-    assert r.count("if constexpr (y_in)") == 2  # the addend (cb_y) and z read with the fold too
-    w = _src("writer.cpp")
-    assert "constexpr uint32_t sn_streams = sn_mode == 2 ? 1 : 3;" in w
-    assert "wait_front(sn_streams * K)" in w and "s < sn_streams" in w
 
 
 def test_run_argument_rules():

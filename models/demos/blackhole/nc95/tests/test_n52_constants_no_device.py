@@ -148,7 +148,6 @@ LAZY = {
     ("tt/fused/sparse_attend/__init__.py", "_CK"): "host compute-kernel config",
     ("tt/fused/resid/__init__.py", "_NOC"): "host NoC map (the probe tensor is deallocated)",
     ("tt/fused/resid/__init__.py", "_BF16_NW"): "NC95Device.make_constants (serving open)",
-    ("tt/fused/gdp_step/__init__.py", "_OFFSET"): "leak check builds only: host number (no tensor kept)",
     # attributes
     ("tt/moe.py", "_mg_owner"): "NC95Device.make_constants (serving open)",
     ("tt/moe.py", "_xsh"): "read only (set by the DS setup at load)",

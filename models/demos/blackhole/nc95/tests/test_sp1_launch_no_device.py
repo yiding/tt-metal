@@ -9,11 +9,11 @@ switches; a value given by hand wins; the launch line says what is on, and why n
 
 import pytest
 
-from models.demos.blackhole.nc95.tests.test_gdp_rust_launch_no_device import _launch
+from models.demos.blackhole.nc95.tests.test_rust_launch_no_device import _launch
 from models.demos.blackhole.nc95.tools.nc95_vllm_core import JOIN_ENV, JOIN_TOKENS_ENV, SKIP_ENV
 
 BOTH = (JOIN_ENV, SKIP_ENV)
-UNSET = {JOIN_ENV: "", SKIP_ENV: "", JOIN_TOKENS_ENV: "", "NC95_GDP_STEP_RUST": 0, "NC95_KV_PAGED": "", "NC95_VLLM_MTP": ""}  # empty counts as not set
+UNSET = {JOIN_ENV: "", SKIP_ENV: "", JOIN_TOKENS_ENV: "", "NC95_KV_PAGED": "", "NC95_VLLM_MTP": ""}  # empty counts as not set
 
 
 def switches(summary, env):

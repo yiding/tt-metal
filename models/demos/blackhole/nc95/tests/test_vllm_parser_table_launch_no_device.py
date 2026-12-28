@@ -6,10 +6,10 @@
     PYTHONPATH=$PWD python -m pytest models/demos/blackhole/nc95/tests/test_vllm_parser_table_launch_no_device.py
 """
 
-from models.demos.blackhole.nc95.tests.test_gdp_rust_launch_no_device import _launch
+from models.demos.blackhole.nc95.tests.test_rust_launch_no_device import _launch
 
 ENV, SHIM = "NC95_VLLM_PARSER_CACHE", "NC95_VLLM_MISTRAL_COMPAT"
-UNSET = {ENV: "", SHIM: "", "NC95_VLLM_PLUGIN_SRC": "", "NC95_GDP_STEP_RUST": 0}  # empty counts as not set
+UNSET = {ENV: "", SHIM: "", "NC95_VLLM_PLUGIN_SRC": ""}  # empty counts as not set
 
 
 def test_on_by_default_and_0_changes_only_the_switch():

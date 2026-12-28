@@ -24,7 +24,7 @@ PLANS_MAX = 256
 
 
 def wanted() -> tuple:
-    v = os.environ.get(SWITCH, "0")
+    v = os.environ.get(SWITCH) or "0"
     if v in ("0", "1"):
         return PARTS if v == "1" else ()
     names = tuple(v.split(","))

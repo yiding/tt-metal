@@ -10,7 +10,7 @@ toolchain is needed, and set, for it alone too.
 
 import pytest
 
-from models.demos.blackhole.nc95.tests.test_gdp_rust_launch_no_device import _launch, toolchain  # noqa: F401
+from models.demos.blackhole.nc95.tests.test_rust_launch_no_device import _launch, toolchain  # noqa: F401
 
 SWITCH, DEFAULT = "NC95_MOE_GROUPED_RUST", "dispatch,gemm,combine"
 OTHERS_OFF = {"NC95_GDP_STEP_RUST": 0}  # _launch has the rest at 0

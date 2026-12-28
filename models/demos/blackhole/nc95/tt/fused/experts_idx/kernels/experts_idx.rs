@@ -10,7 +10,8 @@
 //! also have one of its hidden columns: they compute it for all slots, and send it to all cores of the quarter.
 //!
 //! DRAM bounds the time. So the reader does nothing but read, one part of one expert's weights at a time, always the next one that has room: first the core's hidden column, then its part
-//! of w2. What it has to fill in for the end is done while a read is under way, but see `FILL_FIRST`. The order of the cores (../rust.py) keeps the banks and the NoC's links evenly busy.
+//! of w2. It asks for the first ones (`EARLY`) as soon as the route is here, and the writer, which has nothing else to do then, gets the latents. What the reader has to fill in for the end
+//! is done while a read is under way, but see `FILL_FIRST`. The order of the cores (../rust.py) keeps the banks and the NoC's links evenly busy.
 //!
 //! The slots of an expert follow each other in h, and there are no gaps for slots that don't count, so fewer tiles go through relu^2, over the NoC and through the second product.
 //! Nothing old gets into a product: the latents' rows after the last one, and the rows of a column's last tile that no slot has, are 0.
@@ -32,8 +33,9 @@ const SLOTS: u32 = ROWS * K;
 const TILES: u32 = SLOTS.div_ceil(32);
 /// The SFPU computes with four rows together. Those after the last one count as rows without an expert, so nothing old gets into a sum.
 const LIVE: u32 = ROWS.next_multiple_of(4);
-/// Whether the reader fills W before its first weight read and not while it reads. Weight reads that start while the latents are still on their way slow both down, and the cores with hidden
-/// columns then don't keep step. Measured on the cards at 3, 6, 9 and 12 rows: filling first pays only at 3 rows (-4 us per call). The bits are the same.
+/// Parts of w1 that a core asks for before it makes the plan, which takes longer than reading them: as many as there is room for.
+const EARLY: usize = 4;
+/// Whether the cores without a hidden column fill `weights` before their first read and not while they read, so that they leave the banks to the others at the start. Chosen by the number of rows, as measured on the cards.
 const FILL_FIRST: bool = ROWS < 6;
 /// The 32 cores without hidden columns have time: they need their first part of w2 only when all of h is here. If they read at once, they are in the way of the 64 others, for whom all wait.
 /// So they read the first two parts of w2 at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards.
@@ -51,8 +53,8 @@ kernel! {
         ids:      Ids      = 0,  Live<U16>,  Reader  => Reader,  push 1, pop 1, depth 1;
         slots:    SlotW    = 1,  Fp32,       Reader  => Reader,  push TILES, pop TILES, depth TILES;
         plan:     Plan     = 2,  Line<U32, { WORDS }>, Reader => Compute, push 1, pop 1, depth 1, also plan2: Plan2 = 3 => Writer, pop 1;
-        latent:   Latent   = 4,  Bf16,       Reader  => Compute, push LATENT, pop LATENT, depth LATENT;
-        w1:       W1       = 5,  Bfp4,       Reader  => Compute, push LATENT, pop LATENT, depth 4 * LATENT;
+        latent:   Latent   = 4,  Bf16,       Writer  => Compute, push LATENT, pop LATENT, depth LATENT;
+        w1:       W1       = 5,  Bfp4,       Reader  => Compute, push LATENT, pop LATENT, depth EARLY as u32 * LATENT;
         w2:       W2       = 6,  Bfp4,       Reader  => Compute, push HIDDEN, pop HIDDEN, depth 2 * PIECE;
         // A hidden column: of all rows for one expert, of 32 slots, and these after relu^2.
         product:  Product  = 7,  Live<Bf16>, Compute => Writer,  push 1, pop 1, depth 4;
@@ -68,7 +70,7 @@ kernel! {
         // Rows from ROWS on have no meaning, see the last sum.
         out:      Out      = 16, Fp32,       Compute => Writer,  push 1, pop 1, depth 1;
         zero:     Zero     = 17, Fp32,       Writer  => Writer,  push 1, pop 1, depth 1;
-        blank:    Blank_   = 18, Bf16,       Reader  => Reader,  push 1, pop 1, depth 1;
+        blank:    Blank_   = 18, Bf16,       Writer  => Writer,  push 1, pop 1, depth 1;
     }
     links {
         get_hidden: Hidden, received by Writer: Hidden_;
@@ -227,22 +229,31 @@ fn square(c: &mut Trisc, from: &mut Consumer<Compact>, to: &mut Producer<Squares
 
 fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| {
-        let blank = a.own.is_some().then(|| { let [tile] = b.blank.tx.room::<1>(dm).block().tiles(); Filled::of([tile.fill(Element::new(0.0))]).push(); b.blank.rx.wait(dm) });
         // How much of h is here says only when to read. All its tiles are announced in every call, those without slots too, and their senders wait for nothing from the cores that wait here.
         let hidden = b.get_hidden.announced();
         if HOLD_ROUTE && a.own.is_none() { hidden.wait_for(dm, 1) }
         dm.scope(|s| {
-            // The latents don't depend on the route, so they are asked for with it. The rows after the last one are copies of a tile of 0.
             let route = s.start_reads(|r| (r.line(b.ids.tx.reserve(r), &t.ids, 0), r.pages(b.slots.tx.reserve(r), &t.weights, |i| i)));
-            let mut latent = blank.as_ref().map(|zero| {
-                let zero = zero.view(s, 0);
-                s.start_reads(|r| r.tiles(b.latent.tx.reserve(r), |x, i| r.stack(x, (t.latent.rows::<0, ROWS>(i), zero.rows::<ROWS, { 32 - ROWS }>())))).then(|x| x.push())
-            });
             let (ids, slots) = route.wait();
             ids.push(); slots.push();
             let (ids, slots) = (b.ids.rx.wait(s), b.slots.rx.wait(s));
             let slots: [_; TILES as usize] = core::array::from_fn(|i| slots.view(s, i as u32));
             let weight = |slot: u32| slots[slot as usize / 32].get(slot % 32, 0);
+            // The first experts, in the order of the plan.
+            let (mut w1, mut early) = (b.w1.tx.blocks(s), Queue::<_, EARLY>::new());
+            let (mut soon, mut n) = ([u32::MAX; EARLY], 0);
+            if let Some(HiddenColumn { hidden, .. }) = a.own {
+                let Part { bank, first, step } = part(hidden, HIDDEN * QUARTERS, LATENT, 0);
+                let (bank, ids) = (t.w1.shard(bank), ids.view(s, 0));
+                for slot in 0..SLOTS {
+                    if n == EARLY { break }
+                    if weight(slot).value().to_bits() == 0 { continue }
+                    let expert = ids.get(slot / 16, slot % 16).value();
+                    if soon.contains(&expert) { continue }
+                    soon[n] = expert; n += 1;
+                    early.add(s.start_reads(|r| r.runs(w1.next(r), bank, 1, LATENT, |_| (0, first + expert as u32 * step))));
+                }
+            }
             let mut experts = [0; SLOTS as usize];
             let groups = plan(&ids.view(s, 0), weight, &mut experts, b.plan.tx.reserve(s));
             let experts = &experts[..groups];
@@ -250,12 +261,14 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             // Row t of tile j has the weight of the expert with rank j in all columns.
             let (mut weights, mut left) = (b.weights.tx.reserve(s).by_rows(), 0..FILLED * K);
             let mut fill = |slot| weights.fill_row(slot % K, slot / K, if slot < SLOTS { weight(slot) } else { Element::new(0.0) });
-            if FILL_FIRST { for slot in left.by_ref().take((LIVE * K) as usize) { fill(slot) } }
+            if FILL_FIRST && a.own.is_none() { for slot in left.by_ref().take((LIVE * K) as usize) { fill(slot) } }
             let mut idle = || {
-                latent.poll();
                 if let Some(slot) = left.next() { fill(slot) }
             };
-            if let Some(HiddenColumn { hidden, .. }) = a.own { read_parts(s, &mut b.w1.tx.blocks(s), &t.w1, part(hidden, HIDDEN * QUARTERS, LATENT, 0), experts, &mut idle) }
+            if let Some(HiddenColumn { hidden, .. }) = a.own {
+                while !early.poll() { idle() }
+                if let Some(others) = experts.get(n..) { read_parts(s, &mut w1, &t.w1, part(hidden, HIDDEN * QUARTERS, LATENT, 0), others, &mut idle) }
+            }
             let hidden_from = a.quarter * HIDDEN;
             let mine = || part(a.column * PIECES + hidden_from / PIECE, LATENT * PIECES, PIECE, hidden_from % PIECE);
             let (mut to, mut experts) = (b.w2.tx.blocks(s), experts);
@@ -265,7 +278,6 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 experts = others;
             }
             read_parts(s, &mut to, &t.w2, mine(), experts, &mut idle);
-            latent.wait();
             for slot in left { fill(slot) }
             weights.done().push();
         });
@@ -343,7 +355,14 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
 
     k.writer(|dm| {
         if let Role::Owner { .. } = a.role { <Form<FORM>>::prepare(dm, &mut b.zero) }
+        let blank = a.own.is_some().then(|| { let [tile] = b.blank.tx.room::<1>(dm).block().tiles(); Filled::of([tile.fill(Element::new(0.0))]).push(); b.blank.rx.wait(dm) });
         dm.scope(|s| {
+            // The rows after the last one are copies of a tile of 0. Compute gets the latents only when all of them are here.
+            let latent = blank.as_ref().map(|zero| {
+                let zero = zero.view(s, 0);
+                s.start_reads(|r| r.tiles(b.latent.tx.reserve(r), |x, i| r.stack(x, (t.latent.rows::<0, ROWS>(i), zero.rows::<ROWS, { 32 - ROWS }>())))).then(|x| x.push())
+            });
+            latent.wait();
             let route = b.plan2.rx.wait(s);
             let route = route.numbers(s);
             let route = Route(|i| route.get(i).value());

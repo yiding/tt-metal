@@ -18,6 +18,7 @@ import json
 
 import torch
 
+from models.demos.blackhole.nc95.tools.common import banked_experts
 from models.demos.blackhole.nc95.tt import runtime as R
 
 
@@ -84,6 +85,7 @@ def main():
                              layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DR)
         w2 = ttnn.from_torch(torch.randn(1, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b,
                              layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DR)
+        w1, w2 = banked_experts(w1, w2)
         bias = moe_route.replicate_rows(torch.randn(EA, generator=g) * 0.1, mesh)
         off = moe_route.card_offsets(mesh, 1, E)
         nw = resid.replicate_rows(1 + 0.1 * torch.randn(L, generator=g), mesh)
@@ -103,11 +105,11 @@ def main():
                 outs = []
                 for lg in (lg_a, torch.cat([lg_b, lg_a])):
                     dirty_l1()
-                    wd, ids, ws = moe_route.run(dev(lg, ttnn.float32), bias, off, k=k, e_local=E, scale=2.5)
-                    outs.append((host(wd), ttnn.to_torch(ids).to(torch.int64).flatten(), host(ws).flatten(), ids, ws))
-                (wa, ia, sa, ids_a, ws_a), (wb, ib, sb, ids_b, ws_b) = outs
+                    ids, ws = moe_route.run(dev(lg, ttnn.float32), bias, off, k=k, e_local=E, scale=2.5)
+                    outs.append((ttnn.to_torch(ids).to(torch.int64).flatten(), host(ws).flatten(), ids, ws))
+                (ia, sa, ids_a, ws_a), (ib, sb, ids_b, ws_b) = outs
                 S = Rr * k
-                r["route"] = {"w_eq": bool(torch.equal(wa, wb[..., Rr:, :])), "ids_eq": bool(torch.equal(ia, ib[S:])),
+                r["route"] = {"ids_eq": bool(torch.equal(ia, ib[S:])),
                               "ws_eq": bool(torch.equal(sa, sb[S:])), "on_card": int((sa != 0).sum())}
                 print("route", Rr, r["route"], flush=True)
             if "experts" in a.parts:
@@ -140,9 +142,9 @@ def main():
             r = {"same_rows": T}
             lg = torch.randn(1, EA, generator=g)
             lg[:, :E] += 1.0
-            wd, _, ws = moe_route.run(dev(lg.expand(T, EA).contiguous(), ttnn.float32), bias, off, k=k, e_local=E, scale=2.5)
-            wh = host(wd).reshape(T, EA)
-            r["route_w"] = [bool(torch.equal(wh[i], wh[0])) for i in range(T)]
+            ids, ws = moe_route.run(dev(lg.expand(T, EA).contiguous(), ttnn.float32), bias, off, k=k, e_local=E, scale=2.5)
+            ih, wh = ttnn.to_torch(ids).to(torch.int64).reshape(T, k), host(ws).reshape(T, k)
+            r["route"] = [bool(torch.equal(ih[i], ih[0]) and torch.equal(wh[i], wh[0])) for i in range(T)]
             x = (torch.randn(1, L, generator=g) * torch.exp(torch.randn(1, L, generator=g))).expand(T, L).contiguous()
             nh = host(resid.norm(dev(x, ttnn.float32), nw)).reshape(T, L)
             r["norm"] = [bool(torch.equal(nh[i], nh[0])) for i in range(T)]

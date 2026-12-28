@@ -3,16 +3,16 @@
 
 """Simulator cycles of one experts_idx call: N cached calls with nothing else in between. The simulator prints its clock
 at exit ("[cycles] seconds"), so (clock at --calls 21 - clock at --calls 1) / 20 is one call. Its DRAM answers at once:
-this shows the processors' work and waits on each other, not the reads.  rs_xidx_cycles.py ROWS GROUPS RUST CALLS"""
+this shows the processors' work and waits on each other, not the reads.  rs_xidx_cycles.py ROWS GROUPS CALLS"""
 
 import random
 import sys
 
 import torch
 
-from models.demos.blackhole.nc95.tools.xi1_sweep_check import H, K, L, case_ids
+from models.demos.blackhole.nc95.tools.rs_xidx_check import H, K, L, case_ids
 
-rows, groups, rust, calls = map(int, sys.argv[1:5])
+rows, groups, calls = map(int, sys.argv[1:4])
 from models.demos.blackhole.nc95.tt import runtime as R  # noqa: E402
 
 mesh = R.open_mesh(1)
@@ -30,7 +30,7 @@ lat = ttnn.from_torch(torch.randn(1, 1, rows, L), dtype=ttnn.bfloat16, **kw)
 ids = ttnn.from_torch(ids.view(1, 1, 1, -1), dtype=ttnn.uint16, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
 ws = ttnn.from_torch(ws.view(1, 1, -1, 1), dtype=ttnn.float32, **kw)
 for _ in range(calls):
-    o = experts_idx.run(lat, ids, ws, w1, w2, K, 16.0, rows_out=True, rust=bool(rust))
+    o = experts_idx.run(lat, ids, ws, w1, w2, K, 16.0, rows_out=True)
     ttnn.synchronize_device(mesh)
     ttnn.deallocate(o)
 R.close_mesh(mesh)

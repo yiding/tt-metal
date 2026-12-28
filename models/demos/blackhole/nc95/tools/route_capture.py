@@ -43,7 +43,7 @@ class Recorder:
         x, bias = cards(logits), cards(bias_rep)
         assert torch.equal(x[0], x[1]) and torch.equal(bias[0], bias[1]), "the cards' logits or biases differ"
         out = self.real(logits, bias_rep, card_off, **more)
-        self.calls.append((x[0, 0, 0], bias[0, 0, 0, 0], cards(out[1])[:, 0, 0, 0].to(torch.int32), cards(out[2])[:, 0, 0, :, 0]))
+        self.calls.append((x[0, 0, 0], bias[0, 0, 0, 0], cards(out[0])[:, 0, 0, 0].to(torch.int32), cards(out[1])[:, 0, 0, :, 0]))
         return out
 
 

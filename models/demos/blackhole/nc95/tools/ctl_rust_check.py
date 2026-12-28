@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""spec_ctl and samp_ctl in Rust (tt/fused/{spec_ctl,samp_ctl}/kernels/ctl.rs) against the C++ kernels, one device, simulator or card.
+"""spec_ctl and samp_ctl (tt/fused/{spec_ctl,samp_ctl}/kernels/ctl.rs) against their recorded results (recorded.py), one device, simulator or card.
 
-Two sets of a decoder's tensors with the same numbers, one for each path. The calls of a speculative step in the server's order, with
-made up heads and draws: accept, final, the picks and one pick too many, advance. After each call all tensors have to be the same bits,
-also the unused numbers of the tiles. n22_ctl_check and n23_ctl_check with NC95_SAMPLER_RUST=ctl compare with the host's law.
+The calls of a speculative step in the server's order, with made up heads and draws: accept, final, the picks and one pick too many, advance.
+After each call all tensors have to be the recorded bits, also the unused numbers of the tiles. n22_ctl_check and n23_ctl_check compare
+with the host's law.
 
 Among the logits are equal ones on both cards, both zeros, infinities and NaN; among the draws rows without any weight, drafts without a
 law and tokens that no row can have (grammar's NO_TOKEN); greedy lanes beside sampled ones and alone; the laws at a lane's own place.
@@ -21,6 +21,8 @@ import os
 import time
 
 import numpy as np
+
+from models.demos.blackhole.nc95.tools import recorded
 
 LOGITS = np.array([0, 1 << 31, 0x3FC00000, 0x3FC00000, 0xC0000000, 0x40500000, 0xFF800000, 0x7FC00000, 0xFFC00000], np.uint32)
 NO_TOKEN = 0xFFFFFFFF
@@ -68,11 +70,6 @@ def made_drafts(g, tokens, k):
         n = int(g.integers(0, k + 1))
         out.append([int(lane[i]) if i < n else int(g.choice([NO_TOKEN, int(g.integers(1 << 18))])) for i in range(k)])
     return out
-
-
-def differ(a, b):
-    """names of the tensors that aren't the same bits"""
-    return [n for n in a if a[n].shape != b[n].shape or not np.array_equal(a[n], b[n])] + [n for n in b if n not in a]
 
 
 def forms(lanes, depths):
@@ -159,60 +156,56 @@ def main():
     ap.add_argument("--depths", type=int, nargs="*", default=[2, 3])
     ap.add_argument("--cases", type=int, default=8, help="speculative steps for each form")
     ap.add_argument("--seed", type=int, default=0)
+    recorded.arguments(ap)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import torch
 
     from models.demos.blackhole.nc95.tools.i3_check import PARAMS
     from models.demos.blackhole.nc95.tt import runtime as R
-    from models.demos.blackhole.nc95.tt.fused import sampler_rust
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
     mesh = R.open_mesh(1)
     res, t0 = {"args": vars(a), "ok": False, "calls": 0, "accepted": [0] * 4, "bad": []}, time.time()
-    of = Decoders(mesh)
+    of, records = Decoders(mesh), recorded.Records("ctl", a.record, a.unrecorded)
 
     try:
         for B, k, emb, cards, place in forms(a.lanes, a.depths):
             g = np.random.default_rng([a.seed, B, k, emb, cards, place or 0])
-            both, rows, before = {n: of.new(B, k, emb, cards, place) for n in ("cpp", "rust")}, k + 1, len(res["bad"])
+            (c, s), rows, before = of.new(B, k, emb, cards, place), k + 1, len(res["bad"])
             for case in range(a.cases):
                 mix = MIXES[case % len(MIXES)][:B]
                 head = made_pairs(g, cards, B * rows)
                 tokens = NC95Device.pick_top1(torch.from_numpy(np.nan_to_num(head, nan=0.0))).view(B, rows).tolist()
                 drafts, laws, at = made_drafts(g, tokens, k), made_laws(g), [int(g.integers(0, 1 << 20)) for _ in range(B)]
-                for c, s in both.values():
-                    of.set(c, s, at, drafts, [PARAMS[n] for n in mix], laws)
-                head, drawn, rest = of.dev(head), of.dev(made_rows(g, cards, B * rows)), of.dev(made_rows(g, cards, B))
-                calls = [("accept", lambda c, s: c.accept(head)), ("sampled accept", lambda c, s: s.accept(drawn)), ("final", lambda c, s: s.final(drawn, rest))]
+                of.set(c, s, at, drafts, [PARAMS[n] for n in mix], laws)
+                given = [head, made_rows(g, cards, B * rows), made_rows(g, cards, B), np.array([*at, *sum(drafts, []), *laws], np.int64)]
+                head, drawn, rest = (of.dev(x) for x in given[:3])
+                calls = [("accept", lambda: c.accept(head)), ("sampled accept", lambda: s.accept(drawn)), ("final", lambda: s.final(drawn, rest))]
                 for n in range(k + 1):
-                    pair, row = of.dev(made_pairs(g, cards, B)), of.dev(made_rows(g, cards, B))
-                    calls += [(f"pick {n}", lambda c, s, x=pair, n=n: c.pick(x, bump=n > 0)), (f"sampled pick {n}", lambda c, s, x=pair, y=row: s.pick(y, x))]
+                    given += [made_pairs(g, cards, B), made_rows(g, cards, B)]
+                    pair, row = (of.dev(x) for x in given[-2:])
+                    calls += [(f"pick {n}", lambda x=pair, n=n: c.pick(x, bump=n > 0)), (f"sampled pick {n}", lambda x=pair, y=row: s.pick(y, x))]
                 if emb:
-                    calls.append(("advance", lambda c, s: c.advance(head)))
+                    calls.append(("advance", lambda: c.advance(head)))
+                seen = []
                 for name, call in calls:
-                    got = {}
-                    for who, switch in (("cpp", "0"), ("rust", "ctl")):
-                        os.environ[sampler_rust.SWITCH] = switch
-                        call(*both[who])
-                        got[who] = of.seen(*both[who])
+                    call()
+                    seen.append(of.seen(c, s))
                     res["calls"] += 1
                     if name == "sampled accept":
                         for l in range(B):
-                            res["accepted"][int(got["cpp"]["accepted"].reshape(-1)[l])] += 1
-                    if bad := differ(got["cpp"], got["rust"]):
-                        res["bad"].append({"form": [B, k, emb, cards, place], "case": case, "mix": mix, "call": name, "tensors": bad})
-                        print("BAD", res["bad"][-1], flush=True)
-                        break  # what comes after it starts from other numbers
-                else:
-                    continue
-                break
+                            res["accepted"][int(seen[-1]["accepted"].reshape(-1)[l])] += 1
+                # A line for each call says which one was the first with other bits
+                key = f"lanes{B} drafts{k} emb{int(emb)} cards{cards} place{place} seed{a.seed} case{case}"
+                if bad := [name for i, (name, _) in enumerate(calls) if not records.same(f"{key} {i}", given, [seen[i][n] for n in sorted(seen[i])])]:
+                    res["bad"].append({"form": [B, k, emb, cards, place], "case": case, "mix": mix, "calls": bad})
+                    print("BAD", res["bad"][-1], flush=True)
             print("form", [B, k, emb, cards, place], res["calls"], "calls", len(res["bad"]) - before, "bad", f"{time.time() - t0:.0f}s", flush=True)
-        ran = sampler_rust.RAN["ctl"]
-        res["ok"] = not res["bad"] and res["calls"] > 0 and ran == {"rust": res["calls"], "cpp": res["calls"], "cpp_because": {}}
+        records.close()
+        res["ok"] = not res["bad"] and res["calls"] > 0
     finally:
         R.close_mesh(mesh)
-        res["ran"] = sampler_rust.RAN
         json.dump(res, open(a.out, "w"), indent=1)
     print("RESULT", "OK" if res["ok"] else "FAIL", res["calls"], "calls", len(res["bad"]), "bad, accepted", res["accepted"], flush=True)
     return 0 if res["ok"] else 1

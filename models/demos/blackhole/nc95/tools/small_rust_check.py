@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The small data-movement kernels in Rust (NC95_SMALL_RUST, tt/fused/small_rust.py) against the C++ ones, one device, simulator or card.
+"""The small data-movement kernels against the host, one device, simulator or card. The three that have a C++ kernel beside the Rust one
+(NC95_SMALL_RUST, tt/fused/small_rust.py) run with both.
 
-Made up tensors of any bits, NaN too. Each case has what it should give, made on the host, and both arms are compared with that, all of
+Made up tensors of any bits, NaN too. Each case has what it should give, made on the host, and what the kernel gives is compared with that, all of
 it: what a kernel changes, and what it has to leave.
-- attend: q_rows and o_rows for the calls of one to four streams. The memory of the outputs has other bits before, different ones for
-  each arm, so a place that a kernel doesn't write is noticed.
+- attend: q_rows and o_rows for the calls of one to four streams. The memory of the outputs has other bits before, so a place that a kernel doesn't write is noticed.
 - kv: the rows of one to four lanes, with one position each, that cross tiles, blocks of the pool and the end of the small caches; flat
   caches, the packed cache, and the pools behind a page table, with blocks that no lane has. All rows of all caches are compared.
 
@@ -20,11 +20,11 @@ it: what a kernel changes, and what it has to leave.
   window with the rows behind its three, the snapshots and the history are compared.
 - prefix: groups of rows between caches and a staging place, one job, several, and more than a launch takes. All rows of all caches.
 - layout: both matrices of the experts, compared with the layout that the host works out. Tiles behind the last unit aren't compared:
-  neither kernel writes them.
+  the kernel doesn't write them.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so python models/demos/blackhole/nc95/tools/small_rust_check.py --out x.json
 
-With TT_METAL_RUST_FLAGS=--wrong each kernel puts something to a place beside the right one: then this has to fail, with the C++ arm still equal.
+With TT_METAL_RUST_FLAGS=--wrong each kernel puts something to a place beside the right one: then this has to fail, with the C++ ones still right.
 """
 
 import argparse
@@ -55,7 +55,6 @@ def main():
     ap.add_argument("--slots", type=int, default=3, help="slots: of a layer")
     ap.add_argument("--staged", type=int, default=2, help="slots: staging places")
     ap.add_argument("--divide", type=int, default=1, help="slots, layout: the experts' hidden size by this")
-    ap.add_argument("--switch", help="NC95_SMALL_RUST of the second arm in all cases, a list of parts: the others have to run in C++ there too")
     ap.add_argument("--wrong-item", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", required=True)
@@ -74,7 +73,14 @@ def main():
     res, t0 = {"args": vars(a), "ok": False, "results": []}, time.time()
     g = np.random.default_rng(a.seed)
     bits = lambda *shape: g.integers(0, 1 << 16, shape, np.uint16)  # noqa: E731
-    calls = dict.fromkeys(small_rust.PARTS, 0)  # of each part, by each kernel
+    made, real = [0], small_rust.helper().kernel  # how often a program was put together from a Rust kernel
+    ran_as_said = True
+
+    def counted(*x, **kw):
+        made[0] += 1
+        return real(*x, **kw)
+
+    small_rust.helper().kernel = counted
     TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 
     def up(x, layout=TILE):
@@ -91,11 +97,14 @@ def main():
         return x.view(torch.int16).numpy().view(np.uint16) if t.dtype == ttnn.bfloat16 else x.view(torch.int32).numpy().view(np.uint32)
 
     def arms(part, run):
-        """run(old bits of the memory) for both kernels: what it returns, by name"""
+        """run(old bits of the memory) for the Rust kernel, and for the C++ one of a part that has it: what it returns, by name"""
+        nonlocal ran_as_said
         got = {}
-        for who, switch, old in (("cpp", "0", 0x1234), ("rust", a.switch or part, 0xABCD)):
+        for who, switch, old in ([("cpp", "0", 0x1234)] if part in small_rust.PARTS else []) + [("rust", part if part in small_rust.PARTS else "0", 0xABCD)]:
             os.environ[small_rust.SWITCH] = switch
-            got[who] = run(old)
+            before = made[0]
+            got[who] = bool(run(old))
+            ran_as_said &= (made[0] > before) == (who == "rust")
         return got
 
     def used(shapes, old):
@@ -115,11 +124,8 @@ def main():
             ttnn.deallocate(t)
         return same
 
-    def done(case, cpp, rust, n=1):
-        """n: the calls in the case"""
-        part = {"q_rows": "attend", "o_rows": "attend"}.get(case["part"], case["part"])
-        calls[part] += n
-        res["results"].append({**case, "cpp": bool(cpp), "rust": bool(rust)})
+    def done(case, **right):
+        res["results"].append({**case, **right})
         print("CASE", res["results"][-1], f"{time.time() - t0:.0f}s", flush=True)
 
     def attend(rows):
@@ -261,7 +267,7 @@ def main():
                 print("different after each turn:", same, flush=True)
             return not any(same)
 
-        done({"part": "slots", "layers": a.layers, "slots": a.slots, "staged": a.staged, "turns": len(turns)}, **arms("slots", run_all), n=len(turns))
+        done({"part": "slots", "layers": a.layers, "slots": a.slots, "staged": a.staged, "turns": len(turns)}, **arms("slots", run_all))
         for t in twins.values():
             t.deallocate()
 
@@ -380,7 +386,7 @@ def main():
                 kv_rows.run([kv_rows.Job(pairs[s], r, pairs[d], to, n) for s, r, d, to, n in jobs], cores=2 if name == "two cores" else kv_rows.CORES)  # noqa: B023
                 return all_same([t for p, w in zip(pairs, want) for t in ((p.kv, w[0]), (p.ik, w[1]))])  # noqa: B023
 
-            done({"part": "prefix", "form": name, "jobs": len(jobs)}, **arms("prefix", copies), n=-(-len(jobs) // kv_rows.MAX_JOBS))
+            done({"part": "prefix", "form": name, "jobs": len(jobs)}, **arms("prefix", copies))
 
     def layout():
         for kind in ("w1", "w2"):
@@ -419,12 +425,11 @@ def main():
                 for lanes in a.lanes:
                     for rows in a.rows:
                         kv(name, lanes, rows)
-        ran = small_rust.RAN
-        res["ok"] = len(res["results"]) > 0 and all(r["cpp"] and r["rust"] for r in res["results"]) and all((ran[p]["rust"], ran[p]["cpp"]) == ((n, n) if not a.switch or p in a.switch.split(",") else (0, 2 * n)) for p, n in calls.items())
+        res["ok"] = len(res["results"]) > 0 and all(r["rust"] and r.get("cpp", True) for r in res["results"]) and ran_as_said
     finally:
         R.close_mesh(mesh)
-        res["ran"] = small_rust.RAN
-        res["cpp_ok"] = all(r["cpp"] for r in res["results"])
+        res["ran_as_said"] = ran_as_said
+        res["cpp_ok"] = all(r.get("cpp", True) for r in res["results"])
         res["noticed"] = sorted({r["part"] for r in res["results"] if not r["rust"]})
         json.dump(res, open(a.out, "w"), indent=1)
     print("RESULT", "OK" if res["ok"] else "FAIL", len(res["results"]), "cases, different:", res["noticed"], flush=True)

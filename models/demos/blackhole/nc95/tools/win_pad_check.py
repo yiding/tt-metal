@@ -2,17 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Window / history tile padding check (simulator or card, one device): the GDP state's conv window (bf16 [1, 1, 3, C])
-and verify history ([1, 1, R + 3, C]) carry tile padding rows (>= 3, >= R + 3) that no program zeroes: gdp_step's
-writer sends its scratch tile's rows >= 3 (L1 left by earlier programs) to the window. This plants non-finite bf16
+and verify history ([1, 1, R + 3, C]) have tile padding rows (>= 3, >= R + 3). This plants non-finite bf16
 (+-inf, NaN, 0xFFFF) and the largest finite magnitudes in those rows and runs the consumers against the same state with
 zero padding:
-  prefill  gdp_prefill.run (pre2: the window enters a 0/1 slot matmul over all 32 rows at row tile 0), front 0
+  prefill  gdp_prefill.run, front 0
            (prompt after a reset state) and front > 0 (a continuation off the tile grid, N34);
   step     gdp_step verify, then a folded verify per accepted row a (the fold redirect reads history rows); with
            --dirty, l1_fill leaves NaN / +inf in every core's CB region first (the scratch tile's leftovers), and the
-           window padding the step writes is recorded. --no-pad-zero: the 916bb15e writer (WIN_PAD_ZERO off).
-Pass: every output and every live row of the state, window, snapshots and history is bitwise equal to the clean run;
-with gdp_step.WIN_PAD_ZERO (default) the window padding a step writes is all zero.
+           window padding the step writes is recorded.
+Pass: every output and every live row of the state, window, snapshots and history is bitwise equal to the clean run,
+and the window padding a step writes is all zero.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so python models/demos/blackhole/nc95/tools/win_pad_check.py --out x.json
 """
@@ -51,7 +50,6 @@ def main():
     ap.add_argument("--seed", type=int, default=5)
     ap.add_argument("--dirty", type=int, default=1, help="before each step: l1_fill (NaN / +inf in every core's CB region)")
     ap.add_argument("--dirty-kb", type=int, default=1024)
-    ap.add_argument("--no-pad-zero", action="store_true", help="gdp_step.WIN_PAD_ZERO = False (the form before the fix)")
     ap.add_argument("--out")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -59,8 +57,6 @@ def main():
 
     from models.demos.blackhole.nc95.tt.fused import gdp_prefill, gdp_step, l1_fill
 
-    if a.no_pad_zero:
-        gdp_step.WIN_PAD_ZERO = False
     g = torch.Generator().manual_seed(a.seed)
     rnd = lambda *s, scale=1.0: torch.randn(*s, generator=g) * scale  # noqa: E731
     dk, dv, nh = 128, 64, 3
@@ -173,12 +169,10 @@ def main():
                                     "hist": raw(st["hist"])[..., : rows + 3, :], "pad1": pad1}
                 c, p = got[False], got[True]
                 r = {"part": "step", "acc": acc, "rows": rows, "heads": H,
-                     "win_pad_zero": gdp_step.WIN_PAD_ZERO,
                      **{f"{k}_bitwise": bool(torch.equal(c[k], p[k])) for k in c if k != "pad1"},
                      "step_win_pad_all_zero": bool((p["pad1"] == 0).all()) and bool((c["pad1"] == 0).all()),
                      "step_win_pad_nonfinite": int((~torch.isfinite(p["pad1"].view(torch.bfloat16).float())).sum())}
-                r["ok"] = all(v for k, v in r.items() if k.endswith("_bitwise")) and (
-                    r["step_win_pad_all_zero"] or not gdp_step.WIN_PAD_ZERO)
+                r["ok"] = all(v for k, v in r.items() if k.endswith("_bitwise")) and r["step_win_pad_all_zero"]
                 report(r)
     finally:
         R.close_mesh(mesh)

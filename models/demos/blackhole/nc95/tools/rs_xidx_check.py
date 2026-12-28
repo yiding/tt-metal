@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""experts_idx with its Rust kernels (tt/fused/experts_idx/rust.py) against the C++ program, every bit of the output
-with its padding rows, and both against a float64 host reference (relative error, information). Simulator or card.
+"""experts_idx (tt/fused/experts_idx) against its recorded results (recorded.py), every bit of the output with its padding rows, and against a
+float64 host reference: the relative error may be --bound. Simulator or card.
 
 Cases: rows 1 to 12 x distinct experts on the card (0, 1, few, the most) x shapes ("all": every slot valid,
 "miss": a third with weight 0) x forms (tile, rows; --tp 2: the gather). Repeated experts span rows and lanes. Before
@@ -14,7 +14,7 @@ The calls of one form after the first have other slots and come from the program
     TT_METAL_RUST_TOOLCHAIN=DIR PYTHONPATH=$PWD:DIR/python python models/demos/blackhole/nc95/tools/rs_xidx_check.py --out x.json
 
 --expect-diff: the run is a planted error (TT_METAL_RUST_FLAGS=--wrong): ok if every case with a slot on the card is
-different. --flags in the json records TT_METAL_RUST_FLAGS.
+different. --flags in the json records TT_METAL_RUST_FLAGS. --record: write the results down instead of comparing them.
 """
 
 from __future__ import annotations
@@ -25,12 +25,34 @@ import json
 import os
 import random
 import time
+import zlib
 
 import torch
 
-from models.demos.blackhole.nc95.tools.xi1_sweep_check import H, K, L, case_ids
+from models.demos.blackhole.nc95.tools.recorded import Records
 
+K, L, H = 10, 768, 4096
 PLANTS = (float("nan"), 3e38, float("inf"))
+
+
+def case_ids(rows: int, groups: int, shape: str, E: int, rng: random.Random):
+    """ids [S], ws [S] with exactly `groups` distinct experts among the valid slots"""
+    S = rows * K
+    if groups == 0:  # no slot on this card: every weight 0 (the reader's nu = 0 path)
+        return torch.tensor([rng.randrange(E) for _ in range(S)], dtype=torch.int32), torch.zeros(S)
+    experts = rng.sample(range(E), groups)
+    valid = list(range(S))
+    if shape == "miss":
+        rng.shuffle(valid)
+        valid = sorted(valid[: max(groups, (2 * S) // 3)])
+    ids = [rng.randrange(E) for _ in range(S)]
+    ws = [0.0] * S
+    order = list(valid)
+    rng.shuffle(order)
+    for j, s in enumerate(order):  # every group gets at least one slot
+        ids[s] = experts[j % groups]
+        ws[s] = rng.uniform(0.01, 0.3)
+    return torch.tensor(ids, dtype=torch.int32), torch.tensor(ws, dtype=torch.float32)
 
 
 def reference(lat, ids, ws, w1, w2, clamp=16.0):
@@ -58,6 +80,8 @@ def main(argv=None) -> int:
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
+    ap.add_argument("--record", action="store_true")
+    ap.add_argument("--bound", type=float, default=3e-3, help="the largest error against float64, relative to the largest number")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
 
@@ -69,7 +93,7 @@ def main(argv=None) -> int:
     from models.demos.blackhole.nc95.tt.fused import experts_idx
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
-    rng = random.Random(a.seed)
+    records = Records("experts_idx", a.record)
     g = torch.Generator().manual_seed(a.seed)
     TILE, RM, DRAM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG
     plants = itertools.cycle(PLANTS)
@@ -114,31 +138,33 @@ def main(argv=None) -> int:
         return [x.cpu().to_torch_with_padded_shape().contiguous().view(torch.int32) for x in ttnn.get_device_tensors(o)]
 
     try:
-        kw = dict(device=mesh, layout=TILE, memory_config=DRAM)
-        w1 = ttnn.rand([1, a.experts, L, H], dtype=ttnn.bfloat4_b, low=-0.08, high=0.08, seed=a.seed + 1, **kw)
-        w2 = ttnn.rand([1, a.experts, H, L], dtype=ttnn.bfloat4_b, low=-0.03, high=0.03, seed=a.seed + 2, **kw)
+        def weights(*shape, high):  # by the host, so that they are the same on the simulator and on the cards
+            x = torch.empty(1, a.experts, *shape).uniform_(-high, high, generator=g)
+            return ttnn.from_torch(x, dtype=ttnn.bfloat4_b, layout=TILE, device=mesh, memory_config=DRAM, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+
+        w1, w2 = weights(L, H, high=0.08), weights(H, L, high=0.03)
         q1, q2 = (ttnn.to_torch(ttnn.get_device_tensors(w)[0])[0].double() for w in (w1, w2))
         w1b, w2b = XL.Banked(*XL.relayout(w1, 1, 1, 0)), XL.Banked(*XL.relayout(w2, 1, experts_idx.Q, 0))
         ttnn.deallocate(w1)
         ttnn.deallocate(w2)
         print(f"weights {time.time() - t0:.0f} s", flush=True)
 
-        missed = {}
-
-        def launch(dev, form, rust):
-            before, entries = dict(experts_idx.XR.RAN), mesh.num_program_cache_entries()
-            o = experts_idx.run(*dev, w1b, w2b, K, 16.0, rows_out=form != "tile", gather=a.tp == 2, rust=rust)
-            path = "rust" if rust else "cpp"
-            assert experts_idx.XR.RAN[path] == before[path] + 1, (experts_idx.XR.RAN, "the other program ran")
-            missed[path] = mesh.num_program_cache_entries() != entries
+        def launch(dev, form):
+            """the output, and whether the program was built for it"""
+            entries = mesh.num_program_cache_entries()
+            o = experts_idx.run(*dev, w1b, w2b, K, 16.0, rows_out=form != "tile", gather=a.tp == 2)
+            missed = mesh.num_program_cache_entries() != entries
             if os.environ.get("TT_METAL_DEVICE_PROFILER") == "1":
                 for _ in range(300 if os.environ.get("TT_METAL_SIMULATOR") else 0):  # its clock runs while the host talks to it
                     ttnn.to_torch(ttnn.get_device_tensors(dev[1])[0])
                 ttnn.ReadDeviceProfiler(mesh)
-            return o
+            return o, missed
 
         def draw(T, groups, shape):
-            """the same slots on every card, each valid on one of them at most (tp 2), or on this one (tp 1)"""
+            """the same slots on every card, each valid on one of them at most (tp 2), or on this one (tp 1). The numbers of a
+            case don't depend on the cases before it, as the recorded results have to fit any choice of them"""
+            seed = zlib.crc32(f"{a.seed} {T} {groups} {shape}".encode())
+            rng, g = random.Random(seed), torch.Generator().manual_seed(seed)
             most = min(a.experts, T * K if shape == "all" else 2 * T * K // 3)
             ids, w = case_ids(T, min(groups, most), shape, a.experts, rng)
             ws = w[None] if a.tp == 1 else torch.stack([w * (on := torch.rand(len(w), generator=g) < 0.5), w * ~on])
@@ -149,63 +175,63 @@ def main(argv=None) -> int:
                 first_call = True
                 for shape, groups in itertools.product(a.shapes, a.groups):
                     lat, ids, ws = case = draw(T, groups, shape)
-                    got = []
-                    for rust in (False, True):
-                        v = next(plants)
-                        dev = shaped([ttnn.to_device(t, mesh, memory_config=DRAM) for t in inputs(*case, v)], T)
-                        if not a.clean:
-                            dirty_l1(next(plants))
-                        o = launch(dev, form, rust)
-                        got.append(bits(o))
-                        for t in (*dev, o):
-                            ttnn.deallocate(t)
+                    dev = shaped([ttnn.to_device(t, mesh, memory_config=DRAM) for t in inputs(*case, next(plants))], T)
+                    if not a.clean:
+                        dirty_l1(next(plants))
+                    o, missed = launch(dev, form)
+                    got = bits(o)
+                    for t in (*dev, o):
+                        ttnn.deallocate(t)
                     want = torch.cat([reference(lat, ids, w, q1, q2) for w in ws])
-                    live = [x[0].view(torch.float32).reshape(-1, L)[: want.shape[0]].double() for x in got]
-                    pad = [int((y.view(torch.float32).reshape(-1, L)[want.shape[0]:].contiguous().view(torch.int32) != 0).sum())
-                           for x in got for y in x]
+                    live = got[0].view(torch.float32).reshape(-1, L)[: want.shape[0]].double()
+                    pad = [int((y.view(torch.float32).reshape(-1, L)[want.shape[0]:].contiguous().view(torch.int32) != 0).sum()) for y in got]
                     r = {"rows": T, "form": form, "shape": shape, "groups": [len(set(ids[w != 0].tolist())) for w in ws],
-                         "different": sum(int((x != y).sum()) for x, y in zip(*got)), "of": sum(x.numel() for x in got[0]),
-                         "padding_not_0": sum(pad), "finite": all(bool(x.isfinite().all()) for x in live),
-                         "err": [float((x - want).abs().max() / want.abs().max().clamp(min=1e-30)) for x in live],
-                         "cache_miss": not first_call and any(missed.values())}
+                         "same": records.same(f"tp{a.tp} E{a.experts} seed{a.seed} rows{T} {form} {shape} {groups}", [lat, ids, ws, q1[0], q2[0]], got),
+                         "padding_not_0": sum(pad), "finite": bool(live.isfinite().all()),
+                         "err": float((live - want).abs().max() / want.abs().max().clamp(min=1e-30)),
+                         "cache_miss": not first_call and missed}
                     first_call = False
                     r["ok"] = not r["padding_not_0"] and not r["cache_miss"] and (
-                        (r["different"] > 0) == bool((ws != 0).any()) if a.expect_diff
-                        else r["different"] == 0 and r["finite"])
+                        r["same"] != bool((ws != 0).any()) if a.expect_diff
+                        else r["same"] and r["finite"] and r["err"] <= a.bound)
                     res["cases"].append(r)
                     print(json.dumps(r), f"{time.time() - t0:.0f} s", flush=True)
                 if a.trace:
                     first, then = draw(T, 5, "miss"), draw(T, 1000, "all")
                     dev = shaped([ttnn.to_device(t, mesh, memory_config=DRAM) for t in inputs(*first, next(plants))], T)
-                    outs, got = [], {}
-                    for t in (0, 1):
-                        ttnn.deallocate(launch(dev, form, bool(t)))
-                    n = mesh.num_program_cache_entries()
-                    for t in (0, 1):
-                        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-                        outs.append((tid, launch(dev, form, bool(t))))
-                        ttnn.end_trace_capture(mesh, tid, cq_id=0)
-                    for i, case in enumerate((first, then, first)):
+                    eager = []  # the same three calls without a trace
+                    def write(case):
                         for h, d in zip(inputs(*case, next(plants)), dev):
                             h = h if d.layout == RM else ttnn.reshape(h, ttnn.Shape(tuple(d.shape)), ttnn.Shape(tuple(d.padded_shape)))
                             ttnn.copy_host_to_device_tensor(h, d)
-                        for t, (tid, o) in enumerate(outs):
-                            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
-                            got[i, t] = bits(o)
+                    for case in (first, then, first):
+                        write(case)
+                        o, _ = launch(dev, form)
+                        eager.append(bits(o))
+                        ttnn.deallocate(o)
+                    n = mesh.num_program_cache_entries()
+                    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+                    o, _ = launch(dev, form)
+                    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                    got = []
+                    for case in (first, then, first):
+                        write(case)
+                        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                        got.append(bits(o))
                     eq = lambda x, y: all(torch.equal(p, q) for p, q in zip(x, y))
-                    r = {"rows": T, "form": form, "trace": True, "as_cpp": [eq(got[i, 0], got[i, 1]) for i in range(3)],
-                         "again": eq(got[0, 1], got[2, 1]), "inputs_matter": not eq(got[0, 1], got[1, 1]),
+                    r = {"rows": T, "form": form, "trace": True, "as_eager": [eq(x, y) for x, y in zip(got, eager)],
+                         "again": eq(got[0], got[2]), "inputs_matter": not eq(got[0], got[1]),
                          "cache_miss": mesh.num_program_cache_entries() != n}
-                    r["ok"] = all(r["as_cpp"]) and r["again"] and r["inputs_matter"] and not r["cache_miss"]
+                    r["ok"] = all(r["as_eager"]) and r["again"] and r["inputs_matter"] and not r["cache_miss"]
                     res["cases"].append(r)
                     print(json.dumps(r), f"{time.time() - t0:.0f} s", flush=True)
-                    for tid, o in outs:
-                        ttnn.release_trace(mesh, tid)
-                        ttnn.deallocate(o)
+                    ttnn.release_trace(mesh, tid)
+                    ttnn.deallocate(o)
                     for t in dev:
                         ttnn.deallocate(t)
     finally:
-        res.update(ran=experts_idx.XR.RAN, ok=bool(res["cases"]) and all(r["ok"] for r in res["cases"]), n=len(res["cases"]),
+        records.close()
+        res.update(ok=bool(res["cases"]) and all(r["ok"] for r in res["cases"]), n=len(res["cases"]),
                    finished=False, load_end=os.getloadavg(), wall_s=round(time.time() - t0, 1))
         json.dump(res, open(a.out, "w"), indent=1)
         R.close_mesh(mesh)

@@ -77,12 +77,9 @@ def main():
                     return moe_route.run(lg, bias_rep, card_off, k=k, e_local=E, scale=scale)
 
                 wc, ic, sc = composed()
-                wf, i_f, sf = fused()
+                i_f, sf = fused()
                 r_ = {"rows": T, "off": off}
-                wc_h, wf_h = host(wc).float(), host(wf).float()
-                r_["w_equal_frac"] = float((wc_h == wf_h).float().mean())
-                r_["w_maxdiff"] = float((wc_h - wf_h).abs().max())
-                r_["w_support_equal"] = bool(((wc_h != 0) == (wf_h != 0)).all())
+                wc_h = host(wc).float()
                 ic_h, if_h = host(ic).to(torch.int64).flatten(), host(i_f).to(torch.int64).flatten()
                 r_["ids_equal"] = bool((ic_h == if_h).all())
                 sc_h, sf_h = host(sc).float().flatten(), host(sf).float().flatten()
@@ -94,7 +91,9 @@ def main():
                 kv, ki = key.topk(k, dim=-1)
                 ww = s64 * (key >= kv[..., -1:])
                 ww = ww / ww.sum(-1, keepdim=True) * scale
-                r_["w_err_fused"] = float((wf_h.double() - ww).abs().max())
+                g64 = ki.flatten() - off
+                at = (g64 >= 0) & (g64 < E)
+                r_["ws_err_fused"] = float((sf_h.double() - ww.gather(-1, ki).flatten().where(at, torch.zeros(()).double())).abs().max())
                 r_["w_err_composed"] = float((wc_h.double() - ww).abs().max())
                 r_["ids_vs_torch"] = bool(((ki.flatten() - off).where((ki.flatten() >= off) & (ki.flatten() < off + E), torch.zeros_like(ki.flatten())) == if_h).all())
                 if a.time:

@@ -18,6 +18,7 @@ import sys
 
 import torch
 
+from models.demos.blackhole.nc95.tools.common import banked_experts
 from models.demos.blackhole.nc95.tt import runtime as R
 
 
@@ -62,6 +63,7 @@ def main():
                              device=mesh, mesh_mapper=shard, memory_config=DR)
         w2 = ttnn.from_torch(torch.randn(2, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT,
                              device=mesh, mesh_mapper=shard, memory_config=DR)
+        w1, w2 = banked_experts(w1, w2)
         for T in a.rows:
             S = k * T
 

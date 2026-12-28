@@ -68,7 +68,7 @@ def family(op, comp, site, kind):
         return "lm_head"  # N31 chunked head (+ its unshard)
     if site in ("experts_idx.run",):
         return "experts_idx"
-    if site in ("moe_route.run", "moe_route.run_mc"):
+    if site == "moe_route.run":
         return "moe_route"
     if site == "gdp_step.run":
         return "gdp_step"

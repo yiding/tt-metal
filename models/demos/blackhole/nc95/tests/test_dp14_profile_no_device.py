@@ -61,7 +61,7 @@ def _program_plan(m, n):
             lin(0, f0.gate, 0), lin(0, f0.down, 0), ("ttnn.generic_op", "moe", "experts_idx.run", 0, VERIFY, None, 0),
             lin(0, f0.up, 0), lin(0, f0.sw1, 0), lin(0, f0.sw2, 0)]
     plan += [("ttnn.generic_op", "resid", "resid.run", 0, VERIFY, None, 0)] * n
-    plan += [lin(1, f1.down, 0), lin(1, f1.gate, 0), ("ttnn.generic_op", "moe", "moe_route.run_mc", 1, VERIFY, None, 0),
+    plan += [lin(1, f1.down, 0), lin(1, f1.gate, 0), ("ttnn.generic_op", "moe", "moe_route.run", 1, VERIFY, None, 0),
              lin(1, g1.wqkvz, 1), lin(1, g1.wdb, 1), lin(1, g1.wo, 1),
              ("ttnn.generic_op", "gdp", "gdp_step.run", 1, VERIFY, None, 1),
              ("ttnn.generic_op", "moe", "experts_idx.run", 1, VERIFY, None, 1), lin(1, f1.sw1, 1), lin(1, f1.sw2, 1),
@@ -229,7 +229,7 @@ def test_prof_mode_packs_programs_with_weight_names_and_segments(tmp_path, monke
 
 def test_prof_mode_records_base_ids_and_csv_ranges(tmp_path, monkeypatch):
     """NX1: every measured step keeps its programs' base ids (pack order) and the byte range of the device CSV its read
-    appended (TT_METAL_PROFILER_DIR/.logs/profile_log_device.csv), so tools/nx1_zones can join zones to programs"""
+    appended (TT_METAL_PROFILER_DIR/.logs/profile_log_device.csv), so zones can be joined to programs"""
     box = []
     _install(monkeypatch, box, support=6000)
     logs = tmp_path / "prof" / ".logs"

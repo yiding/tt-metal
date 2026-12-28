@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""head_argmax in Rust (tt/fused/head_argmax/rust.py) against the C++ kernels and the host, one device, simulator or card.
+"""head_argmax (tt/fused/head_argmax/rust.py) against the host, one device, simulator or card.
 
 Every number of rows from 1 to 16, and numbers of cores that don't divide the tiles. All 1024 numbers of the output tile must be the
 same bits. The logits hold what the model never gives, too: rows of one number, both zeros, subnormal numbers, infinities, NaN of both
@@ -65,8 +65,8 @@ def expected(rows, first):
 
 
 def judge(want, got):
-    """names of the results that aren't `want`"""
-    return [n for n, x in got.items() if not np.array_equal(want, x)]
+    """how many numbers of the tile are wrong"""
+    return int((want != got).sum())
 
 
 def main():
@@ -80,7 +80,7 @@ def main():
     import ttnn
 
     from models.demos.blackhole.nc95.tt import runtime as R
-    from models.demos.blackhole.nc95.tt.fused import head_argmax, sampler_rust
+    from models.demos.blackhole.nc95.tt.fused import head_argmax
 
     mesh = R.open_mesh(1)
     res, t0 = {"args": vars(a), "ok": False, "calls": 0, "bad": []}, time.time()
@@ -99,25 +99,20 @@ def main():
                     padded[:T] = rows
                     lg = ttnn.reshape(dev(padded), ttnn.Shape([1, 1, T, V]), ttnn.Shape([1, 1, 32, V]))
                     tokens = dev(np.arange(card * V, (card + 1) * V, dtype=np.float32).view(np.uint32)[None])
-                    out = {}
-                    for name, switch in (("cpp", "0"), ("rust", "argmax")):
-                        os.environ[sampler_rust.SWITCH] = switch
-                        t = head_argmax.run(lg, tokens, cores=cores)
-                        assert tuple(t.shape) == (1, 1, T, 2)
-                        out[name] = whole(t)
-                        ttnn.deallocate(t)
+                    t = head_argmax.run(lg, tokens, cores=cores)
+                    assert tuple(t.shape) == (1, 1, T, 2)
+                    out = whole(t)
+                    ttnn.deallocate(t)
                     res["calls"] += 1
                     if bad := judge(expected(rows, card * V), out):
-                        res["bad"].append({"form": form, "rows": T, "card": card, "kinds": kinds, "who": bad})
+                        res["bad"].append({"form": form, "rows": T, "card": card, "kinds": kinds, "wrong": bad})
                         print("BAD", res["bad"][-1], flush=True)
                     for t in (lg, tokens):
                         ttnn.deallocate(t)
             print("form", form, res["calls"], "calls", len(res["bad"]), "bad", f"{time.time() - t0:.0f}s", flush=True)
-        ran = sampler_rust.RAN["argmax"]
-        res["ok"] = not res["bad"] and res["calls"] > 0 and ran == {"rust": res["calls"], "cpp": res["calls"], "cpp_because": {}}
+        res["ok"] = not res["bad"] and res["calls"] > 0
     finally:
         R.close_mesh(mesh)
-        res["ran"] = sampler_rust.RAN
         json.dump(res, open(a.out, "w"), indent=1)
     print("RESULT", "OK" if res["ok"] else "FAIL", res["calls"], "calls", len(res["bad"]), "bad", flush=True)
     return 0 if res["ok"] else 1

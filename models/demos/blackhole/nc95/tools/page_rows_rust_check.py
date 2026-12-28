@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""page_rows.translate in Rust (tt/fused/page_rows/rust.py) against the C++ kernel and the host, on the simulator or a card.
+"""page_rows.translate (tt/fused/page_rows/rust.py) against the host, on the simulator or a card.
 
 --sizes are rows of a call, one after the other in the given order. For each size and each of --lanes (rows of the page table) a
 call in place, and one that writes to rows of a larger tensor. The ids are of these kinds, row after row:
@@ -11,14 +11,14 @@ call in place, and one that writes to rows of a larger tensor. The ids are of th
   ends      only the first and the last page of the table, and their first and last rows
   none      only 0xFFFFFFFF
 
-Compared, all words: the output with the host's rule and with C++'s output, the rows of a larger output that aren't the call's (they
+Compared, all words: the output with the host's rule, the rows of a larger output that aren't the call's (they
 have to hold what they did), and the ids when the output is another tensor. Free L1 holds rubbish before each call. The page tables
 are random, each lane's another one, with block 0 for some entries that no id uses.
 
   few       the same with only as many cores as --few says, so that each does several rows
   trace     (--trace) calls of all sizes in one recording, then replayed twice with other ids and another page table
 
-At the end: programs that the Rust calls added, 1 for all sizes, lanes and both forms, and with `few` one more.
+At the end: programs that the calls added, 1 for all sizes, lanes and both forms, and with `few` one more.
 --expect-diff: with TT_METAL_RUST_FLAGS=--wrong, exactly the planted error (the first id of a call has its last bit wrong).
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so TT_METAL_RUST_TOOLCHAIN=DIR PYTHONPATH=$PWD:DIR/python QWEN38_TP=1 \\
@@ -89,9 +89,8 @@ class Bench:
         import ttnn
 
         from models.demos.blackhole.nc95.tt.fused import l1_fill, page_rows
-        from models.demos.blackhole.nc95.tt.fused.page_rows import rust
 
-        self.ttnn, self.mesh, self.page_rows, self.rust, self.l1_fill = ttnn, mesh, page_rows, rust, l1_fill
+        self.ttnn, self.mesh, self.page_rows, self.l1_fill = ttnn, mesh, page_rows, l1_fill
         self.rng, self.fills = np.random.default_rng(seed), 0
         self.width, self.blocks, self.bs = width, blocks, bs
         self.host = tables(32, width, blocks, self.rng)
@@ -111,8 +110,7 @@ class Bench:
     def read(self, x):
         return (self.ttnn.to_torch(x).to(torch.int64) & NONE).numpy().reshape(-1, K)
 
-    def call(self, arm, ids, lane, out=None, first=0, cores=None):
-        os.environ[self.rust.SWITCH] = "0" if arm == "cpp" else "1"
+    def call(self, ids, lane, out=None, first=0, cores=None):
         return self.page_rows.translate(ids, self.view(lane), cores, **({} if out is None else dict(out=out, out_row0=first)))
 
     def dirty(self):
@@ -134,8 +132,7 @@ def main():
     ap.add_argument("--width", type=int, default=128, help="blocks that a lane's page table has room for")
     ap.add_argument("--blocks", type=int, default=120, help="blocks that a lane has")
     ap.add_argument("--bs", type=int, default=2048, help="rows of a block")
-    ap.add_argument("--few", type=int, default=0, help="cores of an arm with fewer")
-    ap.add_argument("--no-cpp", action="store_true")
+    ap.add_argument("--few", type=int, default=0, help="also with so many cores")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
@@ -145,40 +142,39 @@ def main():
     res, t0 = {"args": vars(a), "cases": [], "ok": False}, time.time()
     try:
         b = Bench(mesh, a.width, a.blocks, a.bs, a.seed)
-        entries, added = mesh.num_program_cache_entries, {"cpp": 0, "rust": 0, "few": 0}
+        entries, added = mesh.num_program_cache_entries, {"all": 0, "few": 0}
         for i, rows in enumerate(a.sizes):
             for lane in a.lanes:
                 ids = ids_of(rows, a.blocks, a.bs, b.rng, start=i + lane)
                 want = pooled(ids, b.host[lane], a.bs)
                 case = {"rows": rows, "lane": lane, "none": round(float((ids == NONE).mean()), 3), "bad": {}}
-                for arm in ([] if a.no_cpp else ["cpp"]) + ["rust"] + ["few"] * bool(a.few):
+                for arm in ["all"] + ["few"] * bool(a.few):
                     for form in ("in place", "rows of another"):
                         x, first = b.tensor(ids), (0 if form == "in place" else 5 + lane)
                         out = None if form == "in place" else b.tensor(np.full((first + rows + 2, K), OLD))
                         b.dirty()
                         n = entries()
-                        y = b.call(arm, x, lane, out, first, a.few if arm == "few" else None)
+                        y = b.call(x, lane, out, first, a.few if arm == "few" else None)
                         added[arm] += entries() - n
                         got = b.read(y)
-                        bad = judge(got, planted(want) if a.expect_diff and arm != "cpp" else want, first)
+                        bad = judge(got, planted(want) if a.expect_diff else want, first)
                         if out is not None:
                             if n := int((b.read(x) != ids).sum()):
                                 bad["ids"] = n
                             b.ttnn.deallocate(out)
-                        if a.expect_diff and arm != "cpp" and not judge(got, want, first):
+                        if a.expect_diff and not judge(got, want, first):
                             bad["not noticed"] = 1
                         if bad:
                             case["bad"][f"{arm}, {form}"] = bad
                         b.ttnn.deallocate(x)
                 res["cases"].append(case)
                 print("CASE", json.dumps(case), f"{time.time() - t0:.0f} s", flush=True)
-        res["programs"], res["need"] = added, {"rust": 1, "few": int(bool(a.few))}
+        res["programs"], res["need"] = added, {"all": 1, "few": int(bool(a.few))}
         if a.trace:
             res["trace"] = traced(b, a)
             print("TRACE", json.dumps(res["trace"]), flush=True)
-        res["ran"] = b.rust.RAN
         res["ok"] = bool(res["cases"]) and not any(c["bad"] for c in res["cases"]) and all(added[k] == n for k, n in res["need"].items())
-        res["ok"] = res["ok"] and not res["ran"]["cpp_because"] and res["ran"]["rust"] > 0 and (not a.trace or res["trace"]["ok"])
+        res["ok"] = res["ok"] and (not a.trace or res["trace"]["ok"])
     finally:
         R.close_mesh(mesh)
         json.dump(res, open(a.out, "w"), indent=1)
@@ -196,7 +192,7 @@ def traced(b, a):
                 calls.append((rows, lane, first, x, b.tensor(np.full((rows + first, K), OLD)) if first else None))
     tid = t.begin_trace_capture(b.mesh, cq_id=0)
     for rows, lane, first, x, out in calls:
-        b.call("rust", x, lane, out, first)
+        b.call(x, lane, out, first)
     t.end_trace_capture(b.mesh, tid, cq_id=0)
     bad = {}
     for turn in range(2):

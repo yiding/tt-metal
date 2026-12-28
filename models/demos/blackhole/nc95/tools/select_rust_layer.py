@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""NC95_DSA_SELECT_RUST in the attention layer (DSALayer.attend_selected and lanes_attend_rows, paged, with random keys):
-scores, selection and attention with the switch on, against the same with it off where the top-k's ids come from the host,
-in the order that the kernel has to give for these scores. So the attention's output has to be the same bit for bit, on each
+"""dsa_select's own selection (tt/fused/dsa_select/rust.pool_rows) in the attention layer (DSALayer.attend_selected and lanes_attend_rows, paged,
+with random keys): scores, selection and attention, against the same without the kernel, as for a form that it refuses, where the top-k's ids
+come from the host, in the order that the kernel has to give for these scores. So the attention's output has to be the same bit for bit, on each
 card. Above 65,536 positions blocks may order equal scores in another way, so there it takes positions below, or --unsorted.
 
 The ids that the attention gets are compared too, and that their marks are one tail, which sparse_sdpa needs: it looks for the
@@ -69,7 +69,7 @@ def main(argv=None) -> int:
     SR.helper()
     res = {"args": vars(a), "load": load_avg(), "cases": [], "error": None}
     mesh = RT.open_mesh(a.tp)
-    real_run, real_topk = SR.run, DS.topk
+    real_run, real_topk, real_rows = SR.run, DS.topk, SR.pool_rows
     if a.unsorted:
         SR.run = functools.partial(real_run, defines=[("unsorted", "1")])
     rep = ttnn.ReplicateTensorToMesh(mesh)
@@ -132,42 +132,37 @@ def main(argv=None) -> int:
                 dps.append(DSA.DevPos([up(torch.tensor([p + r], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT) for r in range(R)], None, S, pos_f=f, rt=(f, R, S)))
             lp = DSA.LanePos(dps, R)
 
-            def out(switch, views=sts):
-                os.environ[SR.SWITCH] = switch
+            def out(select, views=sts):
+                SR.pool_rows = select
                 asked[:] = pos
                 o = layer.attend_selected(q, qi, wts, views[0], dps[0]) if B == 1 else layer.lanes_attend_rows(q, qi, wts, views, lp)
                 got = [ttnn.to_torch(x)[:, :, : B * R].contiguous().view(torch.int16) for x in ttnn.get_device_tensors(o)]
                 ttnn.deallocate(o)
                 return got, len(asked)
 
-            before = dict(SR.RAN)
             given.clear()
-            (on, left_on), (off, left_off) = out("1"), out("0")
-            c = {"case": name, "rows": R, "positions": pos, "rust": SR.RAN["rust"] - before["rust"], "cpp": SR.RAN["cpp"] - before["cpp"],
+            (on, left_on), (off, left_off) = out(real_rows), out(lambda *x: None)
+            c = {"case": name, "rows": R, "positions": pos,
                  "equal": [torch.equal(x, y) for x, y in zip(on, off)], "topk_calls": [B - left_on, B - left_off],
                  "ids_equal": [torch.equal(x, y) for x, y in zip(*given[:2])],
                  "marks_at_the_end": all(bool(((x == D.NONE).int().diff(dim=1) >= 0).all()) for side in given[:2] for x in side)}
             if B > 1:
                 same = lambda x, y: all(torch.equal(i, j) for i, j in zip(x, y))  # noqa: E731
-                real, SR_views = SR.pool_rows, lambda sc, i32, views, calls: real(sc, i32, [views[1], views[0], *views[2:]], calls)
-                SR.pool_rows = SR_views  # only the selection has the wrong pages
-                c["swapped_differs"] = not same(out("1")[0], off)
-                SR.pool_rows = real
-            c["ok"] = all(c["equal"] + c["ids_equal"]) and len(c["equal"]) == len(c["ids_equal"]) == a.tp and c["marks_at_the_end"] and len(given) == (3 if B > 1 else 2) and c["rust"] == c["cpp"] == 1 and c["topk_calls"] == [0, B] and c.get("swapped_differs", True)
+                # Only the selection has the wrong pages
+                c["swapped_differs"] = not same(out(lambda sc, i32, views, calls: real_rows(sc, i32, [views[1], views[0], *views[2:]], calls))[0], off)
+            c["ok"] = all(c["equal"] + c["ids_equal"]) and len(c["equal"]) == len(c["ids_equal"]) == a.tp and c["marks_at_the_end"] and len(given) == (3 if B > 1 else 2) and c["topk_calls"] == [0, B] and c.get("swapped_differs", True)
             c["s"] = round(time.perf_counter() - t0, 1)
             res["cases"].append(c)
             print("LAYER", json.dumps(c), flush=True)
             for t in (table, kvp, ik, q, qi, wts):
                 ttnn.deallocate(t)
-        res["because"] = SR.RAN["cpp_because"]
     except Exception as e:  # noqa: BLE001 (recorded; exit 3)
         import traceback
 
         res["error"] = f"{type(e).__name__}: {e}"
         traceback.print_exc()
     finally:
-        SR.run, DS.topk, SA.attend, SA.attend_lanes = real_run, real_topk, real_attend, real_lanes
-        os.environ.pop(SR.SWITCH, None)
+        SR.run, DS.topk, SR.pool_rows, SA.attend, SA.attend_lanes = real_run, real_topk, real_rows, real_attend, real_lanes
         RT.close_mesh(mesh)
     res["ok"] = res["error"] is None and len(res["cases"]) == len(a.cases) and all(c["ok"] for c in res["cases"])
     json.dump(res, open(a.out, "w"), indent=1)

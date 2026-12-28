@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""I3 stage A check: head_argmax / head_sample with the candidate list and / or the unrolled scan loop against today's
-kernels, one device (simulator or card). Every output tile (pairs, stats of rows / drafts / residual, qcache) must be bit
-identical between the arms, and today's arm must equal the host mirror (tt/sampling.py): sums, tokens, weights, probe.
+"""head_argmax and head_sample (rows, drafts with their qcache copy, residual) against the host's law (tt/sampling.py), one device
+(simulator or card): maxima, sums, tokens, weights and probes bit for bit, and every other number of the output tiles 0. The cases are
+the hard ones: ties in a chunk, across chunks and across cards, signed zeros, -inf, cuts at a slice's edge, many and few kept columns.
 
 The two cards of the TP2 layout run in turn on the one device (own vocab slice and offset); the gathered pairs and stats
 are built from the device's own per-card outputs. Rows >= T of every logit tile are NaN.
@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import time
+import zlib
 
 import numpy as np
 import torch
@@ -28,8 +29,7 @@ P = S.SamplingParams
 PARAMS = {"rec": P(1.0, 1.0, 0.005, 0, 20261222), "t07": P(0.7, 1.0, 0.05, 0, 12345678901234),
           "t13_mp0": P(1.3, 1.0, 0.0, 0, (1 << 63) + 77), "mp0": P(1.0, 1.0, 0.0, 0, 5), "mp1": P(1.0, 1.0, 1.0, 0, 9),
           "t2": P(2.0, 1.0, 0.005, 0, 77), "greedy": S.GREEDY}
-ARMS = {"off": (0, 0), "list": (1, 0), "loop": (0, 1), "both": (1, 1), "zones": (1, 1),
-        "rust": (1, 1)}  # zones: both + SAMP_ZONES (NX1); rust: both, with NC95_SAMPLER_RUST=--rust
+KEPT = 64  # columns of a core's slice that are kept in the cases "kept": so many, one fewer, one more, twice as many
 
 
 def shaped(T, V, g):
@@ -94,11 +94,11 @@ def cases(Vc, cores, cap, g):
         ("levels", levels, ["rec", "mp1"], al),
         ("zero_cut", zero_cut, ["rec"], [3]),
         ("all_negative", lambda T: shaped(T, V, g) - 40.0, ["rec", "t07"], [1, 6]),
-        ("list_full-1", kept(cap - 1, 2.0), ["rec"], [1, 6]),
-        ("list_full", kept(cap, 2.0), ["rec"], al),
-        ("list_full+1", kept(cap + 1, 2.0), ["rec"], al),
-        ("list_full+1_flat", kept(cap + 1, 0.0), ["rec", "mp1"], [1, 3]),
-        ("list_2x", kept(2 * cap, 2.0), ["rec"], [3]),
+        ("kept-1", kept(cap - 1, 2.0), ["rec"], [1, 6]),
+        ("kept", kept(cap, 2.0), ["rec"], al),
+        ("kept+1", kept(cap + 1, 2.0), ["rec"], al),
+        ("kept+1_flat", kept(cap + 1, 0.0), ["rec", "mp1"], [1, 3]),
+        ("kept_2x", kept(2 * cap, 2.0), ["rec"], [3]),
         ("flat", lambda T: torch.full((T, V), 1.25), ["rec", "mp1"], [1, 3]),
         ("flat_noise", lambda T: torch.randn(T, V, generator=g) * 0.01, ["rec", "t13_mp0"], [3, 6]),
         ("shaped", lambda T: shaped(T, V, g), ["rec", "t07", "t13_mp0", "mp0", "mp1", "t2"], [3]),
@@ -111,14 +111,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--vc", type=int, default=131072)
     ap.add_argument("--cores", type=int, default=64)
-    ap.add_argument("--arms", nargs="*", default=["list", "loop", "both"])
     ap.add_argument("--only", nargs="*", default=None)
     ap.add_argument("--rows", type=int, nargs="*", default=None, help="row counts instead of the cases' own")
     ap.add_argument("--draws", type=int, default=1, help="repeats per case with new positions (new random draws)")
     ap.add_argument("--real", type=int, default=0, help="real-row tiles of 6 rows (lg1 decode rows, then n23 rows)")
     ap.add_argument("--real-rows", type=int, default=6)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--rust", default="1", help="arm rust: the parts of the sampler that run in Rust, as in NC95_SAMPLER_RUST")
     ap.add_argument("--lanes", type=int, default=2, help="NX1: lanes for row counts it divides (else 2 or 1, as before)")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -126,7 +124,6 @@ def main():
 
     from models.demos.blackhole.nc95.tt.fused import head_argmax as HA
     from models.demos.blackhole.nc95.tt.fused import head_sample as HS
-    from models.demos.blackhole.nc95.tt.fused import sampler_rust
 
     D, Vc, V = ttnn.DRAM_MEMORY_CONFIG, a.vc, 2 * a.vc
     g = torch.Generator().manual_seed(a.seed)
@@ -154,15 +151,20 @@ def main():
         full[0, 0, :T] = x
         return ttnn.reshape(dev(full), ttnn.Shape([1, 1, T, Vc]), ttnn.Shape([1, 1, 32, Vc]))
 
-    def arm(name):
-        HS.LIST, fast = bool(ARMS[name][0]), bool(ARMS[name][1])
-        HS.ZONES = name == "zones"  # NX1: the zoned writer (needs TT_METAL_DEVICE_PROFILER=1 to compile the zones)
-        assert not fast or hasattr(HS, "LOOP"), "no scan loop in this tree"
-        HS.LOOP = HA.LOOP = fast
-        os.environ["NC95_SAMPLER_RUST"] = a.rust if name == "rust" else "0"
+    def law(W, p, pos, row, card, dom, probe=-1):
+        """the 32 numbers of an output row: a draw from a card's weights W, and the weight of the column `probe`"""
+        s, at = S.card_draw(W, p.seed, pos, row, card, a.cores, *dom[:2])
+        w, x = int(W[at]) if s else 0, int(W[probe]) if 0 <= probe < Vc else 0
+        return [0, card * Vc + at, *(h for v in (s, w, x) for h in (v & 0xFFFFFF, v >> 24))]
+
+    def differ(got, want):
+        """rows of a card's tile that aren't these numbers; -0 is no 0"""
+        full = torch.zeros(32, 32, dtype=torch.float32)
+        full[: len(want), : len(want[0])] = torch.tensor(want, dtype=torch.float64).float()
+        return (got.reshape(32, 32) != full.view(torch.int32)).any(-1).nonzero().flatten().tolist()
 
     ar = [dev(torch.arange(c * Vc, (c + 1) * Vc, dtype=torch.float32).view(1, 1, 1, Vc)) for c in range(2)]
-    todo = [(n, f, ps, T) for n, f, pss, Ts in cases(Vc, a.cores, HS.LIST_CAP, g) if not a.only or n in a.only
+    todo = [(n, f, ps, T) for n, f, pss, Ts in cases(Vc, a.cores, KEPT, g) if not a.only or n in a.only
             for ps in pss for T in (a.rows or Ts)]
     if a.real:
         assert V == 262144
@@ -172,10 +174,11 @@ def main():
             src = n23 if i % 4 == 3 else rows
             idx = torch.randint(0, src.shape[0], (a.real_rows,), generator=g)
             todo.append((f"real{i}" + ("_n23" if i % 4 == 3 else "_lg1"), (lambda T, s=src, j=idx: s[j].float()), "rec", a.real_rows))
-    res = {"args": vars(a), "load": os.getloadavg(), "cap": HS.LIST_CAP, "results": []}
+    res = {"args": vars(a), "load": os.getloadavg(), "results": []}
     bad, draws, t0 = 0, 0, time.time()
     try:
         for name, fn, ps, T in todo:
+            g.manual_seed(zlib.crc32(f"{a.seed} {name} {ps} {T}".encode()))  # a case is the same without the others
             x = fn(T).float()
             B = a.lanes if T % a.lanes == 0 else (2 if T % 2 == 0 else 1)
             Rr = T // B
@@ -205,65 +208,58 @@ def main():
                 q = x[[l * Rr + j for l in range(B) for j in range(min(K, Rr))]] if Rr > 1 else x[:B]
                 q = q + torch.where(torch.isfinite(q), torch.randn(q.shape, generator=g) * 0.7, torch.zeros(()))
                 qrow = torch.zeros(2, 1, 1, 32, Vc)
-                qw = [0] * 64
+                qw, Wq = [0] * 64, []
                 for i in range(q.shape[0]):
                     p = pv[i // K]
                     qm = q[i].max()
                     qmb = int(S.f32_bits(qm.reshape(1).numpy())[0])
-                    sq = int(S.weights(S.f32_bits(q[i].numpy()), qmb, p).sum()) if not p.greedy else 0
+                    Wq.append(S.weights(S.f32_bits(q[i].numpy()), qmb, p) if not p.greedy else np.zeros(V, np.int64))
+                    sq = int(Wq[-1].sum())
                     qw[8 * i : 8 * i + 5] = [valid[i // K], sq & 0xFFFFFFFF, sq >> 32, 0, qmb]
                     for c in range(2):
                         qrow[c, 0, 0, i] = q[i, c * Vc : (c + 1) * Vc]
                 qcd, qb, ab = [dev(qrow[c]) for c in range(2)], u32(qw, 64), u32(acc, 32)
-                out = {}
-                for an in ["off"] + a.arms:
-                    arm(an)
-                    pr = [HA.run(lg[c], ar[c]) for c in range(2)]
-                    pair = dev(torch.cat([ttnn.to_torch(p) for p in pr], 0))
-                    st = [HS.rows(lg[c], pair, sp, dr, ar[c], pos, B=B, R=Rr, K=K, probe=True, cores=a.cores)
-                          for c in range(2)]
-                    stats = dev(torch.cat([ttnn.to_torch(s) for s in st], 0))
-                    o = {"pair": [bits(p) for p in pr], "pair tile": [tile(p) for p in pr], "rows": [bits(s) for s in st], "rows tile": [tile(s) for s in st]}
-                    if Rr > 1:
-                        rs = [HS.residual(lg[c], pair, sp, dr, ar[c], pos, B=B, R=Rr, K=K, qc=qcd[c], abuf=ab, qbuf=qb,
-                                          stats=stats, cores=a.cores) for c in range(2)]
-                        o["residual"], o["residual tile"] = [bits(s) for s in rs], [tile(s) for s in rs]
-                    if Rr == 1:
-                        qo = [dev(torch.zeros(1, 1, 32, Vc)) for _ in range(2)]
-                        ds = [HS.rows(lg[c], pair, sp, dr, ar[c], pos, B=B, R=1, K=K, draft=True, qc=qo[c], cores=a.cores)
-                              for c in range(2)]
-                        o["draft"], o["qcache"] = [bits(s) for s in ds], [bits(s) for s in qo]
-                    out[an] = o
-                diff = [f"{an}:{k}:{c}" for an in a.arms for k in out["off"] for c in range(2)
-                        if not torch.equal(out["off"][k][c], out[an][k][c])]
-                # today's arm against the host mirror
-                mirror = []
+                bad_rows = {}
+
+                def check(what, c, t, want):
+                    if wrong := differ(tile(t), want):
+                        bad_rows[f"{what}, card {c}"] = wrong
+
+                pr = [HA.run(lg[c], ar[c]) for c in range(2)]
                 for c in range(2):
-                    h = out["off"]["rows"][c].view(torch.float32).reshape(T, 16).double()
-                    ph = out["off"]["pair"][c].view(torch.float32).reshape(T, 2)
-                    for t in range(T):
-                        p, r = pv[t // Rr], t % Rr
-                        sl = x[t, c * Vc : (c + 1) * Vc]
-                        i0 = int((sl == sl.max()).nonzero()[0])
-                        if torch.isfinite(sl.max()) and (float(ph[t, 0]) != float(sl.max()) or int(ph[t, 1]) != c * Vc + i0):
-                            mirror.append(("pair", c, t))
-                        if p.greedy:
-                            continue
-                        Wc = Wf[t][c * Vc : (c + 1) * Vc]
-                        s, tl = S.card_draw(Wc, p.seed, p0[t // Rr] + r + 1, r, c, a.cores, S.DOM_TGT_CORE, S.DOM_TGT_CARD)
-                        d = drafts[(t // Rr) * K + r] - c * Vc if r < K else -1
-                        exp = (s, c * Vc + tl, int(Wc[tl]) if s else 0, int(Wc[d]) if 0 <= d < Vc else 0)
-                        got = (int(h[t, 2]) + (int(h[t, 3]) << 24), int(h[t, 1]), int(h[t, 4]) + (int(h[t, 5]) << 24),
-                               int(h[t, 6]) + (int(h[t, 7]) << 24))
-                        if exp != got:
-                            mirror.append(("rows", c, t, exp, got))
-                        draws += 1
-                ok = not diff and not mirror
+                    top = [int((sl == sl.max()).nonzero()[0]) for sl in x[:, c * Vc : (c + 1) * Vc]]
+                    check("pair", c, pr[c], [[float(x[t, c * Vc + i]) + 0.0, c * Vc + i] for t, i in enumerate(top)])
+                pair = dev(torch.cat([ttnn.to_torch(p) for p in pr], 0))
+                st = [HS.rows(lg[c], pair, sp, dr, ar[c], pos, B=B, R=Rr, K=K, probe=True, cores=a.cores) for c in range(2)]
+                for c in range(2):
+                    check("rows", c, st[c], [law(Wf[t][c * Vc : (c + 1) * Vc], pv[t // Rr], p0[t // Rr] + t % Rr + 1, t % Rr, c, S.DOMS["tgt"],
+                                                 drafts[t // Rr * K + t % Rr] - c * Vc if t % Rr < K else -1) for t in range(T)])
+                draws += 2 * T
+                if Rr > 1:
+                    stats = dev(torch.cat([ttnn.to_torch(s) for s in st], 0))
+                    rs = [HS.residual(lg[c], pair, sp, dr, ar[c], pos, B=B, R=Rr, K=K, qc=qcd[c], abuf=ab, qbuf=qb, stats=stats, cores=a.cores) for c in range(2)]
+                    left = []
+                    for l in range(B):
+                        Wp, i = Wf[l * Rr + acc[l]], l * K + acc[l]
+                        q_ = Wq[i] if valid[l] else None
+                        left.append(np.zeros(V, np.int64) if pv[l].greedy else S.residual_weights(Wp, q_, int(Wp.sum()), int(q_.sum()) if valid[l] else 0, drafts[i]))
+                    for c in range(2):
+                        check("residual", c, rs[c], [law(left[l][c * Vc : (c + 1) * Vc], pv[l], p0[l] + acc[l] + 1, 0, c, S.DOMS["res"]) for l in range(B)])
+                else:
+                    qo = [dev(torch.zeros(1, 1, 32, Vc)) for _ in range(2)]
+                    ds = [HS.rows(lg[c], pair, sp, dr, ar[c], pos, B=B, R=1, K=K, draft=True, qc=qo[c], cores=a.cores) for c in range(2)]
+                    for c in range(2):
+                        check("draft", c, ds[c], [law(Wf[l][c * Vc : (c + 1) * Vc], pv[l], p0[l] + (1 if npick == 0 else 2), 0, c, S.DOMS["drf"]) for l in range(B)])
+                        kept = torch.zeros(32, Vc)
+                        kept[[l * K + npick for l in range(B)]] = x[:, c * Vc : (c + 1) * Vc]
+                        if not torch.equal(bits(qo[c]).reshape(32, Vc), kept.contiguous().view(torch.int32)):
+                            bad_rows[f"qcache, card {c}"] = True
+                ok = not bad_rows
                 bad += not ok
                 r_ = {"case": name, "params": pn, "T": T, "B": B, "rep": rep, "ok": ok, "acc": acc, "valid": valid,
                       "max_per_core": max(int((w.reshape(2 * a.cores, -1) > 0).sum(1).max()) for w in Wf)}
                 if not ok:
-                    r_["diff"], r_["mirror"] = diff[:12], [str(m) for m in mirror[:4]]
+                    r_["bad"] = bad_rows
                 res["results"].append(r_)
                 print("CASE", json.dumps(r_), f"{time.time() - t0:.0f}s", flush=True)
                 for t in [*pos, dr, *qcd, qb, ab]:
@@ -272,9 +268,9 @@ def main():
                 ttnn.deallocate(t)
     finally:
         R.close_mesh(mesh)
-        res.update(ran=sampler_rust.RAN, ok=not bad and len(res["results"]) == len(todo) * a.draws, bad=bad, draws_per_arm=draws, wall_s=time.time() - t0, load_end=os.getloadavg())
+        res.update(ok=not bad and len(res["results"]) == len(todo) * a.draws, bad=bad, draws=draws, wall_s=time.time() - t0, load_end=os.getloadavg())
         open(a.out, "w").write(json.dumps(res, indent=1) + "\n")
-    print("RESULT", "ALL OK" if not bad and len(res["results"]) else "BAD", len(res["results"]), "cases", bad, "bad", draws, "draws per arm", flush=True)
+    print("RESULT", "ALL OK" if not bad and len(res["results"]) else "BAD", len(res["results"]), "cases", bad, "bad", draws, "draws", flush=True)
     raise SystemExit(1 if bad or not res["results"] else 0)
 
 

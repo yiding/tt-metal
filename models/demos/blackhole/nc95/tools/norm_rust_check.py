@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The norms in Rust (tt/fused/resid/rust.py) against the C++ kernels, bit by bit, on one card or two, or the simulator.
+"""The norms (tt/fused/resid/rust.py) against float64 and their recorded results (recorded.py), on one card or two, or the simulator.
 
 --kernels ln: LayerNorm of --widths (the DSA index's query and key norms) with and without the shard copy.
 For each of --rows:
-  bits    the rows of the step have the bits of the C++ kernels; the shard copy is the output; the errors of both against
-          float64 are in the record
-  padding every other number of the Rust output is 0, padding rows included
+  error   against float64, the largest over the largest number: at most LIMITS
+  bits    the live rows as recorded; the shard copy is the output
+  padding every other number of the output is 0, padding rows included
   poison  the same call with NaN, inf and 3e38 in the unused rows of all inputs, in free L1 and in the summer's page from
           before: the same bits
   again   the same call twice more: the same bits
@@ -15,7 +15,7 @@ For each of --rows:
 --kernels rows: the residual program's prompt form, each of --forms, also with NaN, inf and 3e38 in the last 5 rows: the others keep their bits.
 --trace: a trace of the calls replayed with other inputs gives what calls without a trace give, and no program is built after the first call.
 Then `controls`: one number of a result changed in its last bit, and one number of padding, have to be noticed.
---expect-diff: with TT_METAL_RUST_FLAGS=--wrong, each case has to differ from C++.
+--expect-diff: with TT_METAL_RUST_FLAGS=--wrong, each case has to have other bits than recorded.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so TT_METAL_RUST_TOOLCHAIN=DIR PYTHONPATH=$PWD:DIR/python \
         python models/demos/blackhole/nc95/tools/rs_run.py models/demos/blackhole/nc95/tools/norm_rust_check.py --out x.json
@@ -25,14 +25,18 @@ import argparse
 import json
 import os
 import time
+import zlib
 
 import torch
 
+from models.demos.blackhole.nc95.tools import recorded
 from models.demos.blackhole.nc95.tt import runtime as R
 
 FILLS = (0x7FC07F80, 0x7F61FF80, 0xFFFF7F61)  # NaN, inf and 3e38, as bf16 pairs and as fp32
 RUBBISH = (float("nan"), 3e38, float("inf"), -3e38, 1.0)
 EPS = 1e-6
+# 1.5 times the largest error that the C++ kernels had (3.6e-3, 6.8e-3, 6.6e-3 in 1500 cases)
+LIMITS = {"ln": 5.4e-3, "step": 1.0e-2, "rows": 1.0e-2}
 
 
 class Bench:
@@ -43,7 +47,12 @@ class Bench:
         from models.demos.blackhole.nc95.tt.fused.resid import rust
 
         self.ttnn, self.mesh, self.tp, self.ln, self.resid, self.rust, self.l1_fill = ttnn, mesh, tp, ln, resid, rust, l1_fill
-        self.g, self.fills = torch.Generator().manual_seed(seed), 0
+        self.g, self.fills, self.start = torch.Generator(), 0, seed
+        self.records = None
+
+    def seed(self, what):
+        """The numbers of a case don't depend on the cases before it, as the recorded results have to fit any choice of them"""
+        self.g.manual_seed(zlib.crc32(f"{self.start} {what}".encode()))
 
     def host(self, x, dtype, layout=None):
         t = self.ttnn
@@ -63,9 +72,6 @@ class Bench:
         t, (a, b, n, w) = self.ttnn, x.shape
         d = t.to_device(self.rows_host(x, dtype, planted), self.mesh, memory_config=t.DRAM_MEMORY_CONFIG)
         return t.reshape(d, t.Shape([a, b, n, w]), t.Shape([a, b, 32, w]))
-
-    def switch(self, arm, name):
-        os.environ[self.rust.SWITCHES[name]] = "1" if arm == "rust" else "0"
 
     def dirty(self):
         """rubbish in free L1, and in the pages in which the summer gets the sums"""
@@ -98,10 +104,11 @@ class Ln:
 
     def __init__(self, b, width, shard):
         self.b, self.width, self.shard = b, width, shard
+        b.seed(f"ln {width}")
         g = b.g
         self.w, self.bias = torch.rand(width, generator=g) + 0.5, torch.randn(width, generator=g) * 0.1
         self.wr, self.br = b.resid.replicate_rows(self.w, b.mesh), b.resid.replicate_rows(self.bias, b.mesh)
-        self.label = f"ln {width}{' shard' if shard else ''}"
+        self.label, self.weights = f"ln {width}{' shard' if shard else ''}", [self.w, self.bias]
 
     def data(self, rows):
         g = self.b.g
@@ -124,8 +131,7 @@ class Ln:
         spec = t.ShardSpec(t.CoreRangeSet([t.CoreRange(cards[0], cards[-1])]), [32, 32 * per], t.ShardOrientation.ROW_MAJOR)
         return t.MemoryConfig(t.TensorMemoryLayout.WIDTH_SHARDED, t.BufferType.L1, spec)
 
-    def call(self, arm, dev):
-        self.b.switch(arm, self.name)
+    def call(self, dev):
         r = self.b.ln.run(dev[0], self.wr, self.br, EPS, shard=self.config())
         return list(r) if self.shard else [r]
 
@@ -151,7 +157,8 @@ class Step:
     def __init__(self, b, form):
         f = dict(s=0, y=0, m=False, z=False, a=False, keep=False, shard=0, d=3072) | self.FORMS[form]
         self.b, self.label, self.D, self.f = b, f"step {form}", f["d"], f
-        self.w = [(1 + 0.1 * torch.randn(self.D, generator=b.g)) for _ in range(f["r"])]
+        b.seed(self.label)
+        self.w = self.weights = [(1 + 0.1 * torch.randn(self.D, generator=b.g)) for _ in range(f["r"])]
         self.wr = [b.resid.replicate_rows(w, b.mesh) for w in self.w]
         self.ret, self.wrt, self.by = (0.9, 1.1, 0.7), (0.3, 0.5, 1.2), 0.5
         self.mix = ((0.2, 0.5, 0.9), (0.6, 0.1, 0.33)) if not f["s"] else ((1.0,), (0.7,))
@@ -183,8 +190,7 @@ class Step:
         spec = t.ShardSpec(t.CoreRangeSet([t.CoreRange(cards[0], cards[-1])]), [32, 32 * per], t.ShardOrientation.ROW_MAJOR)
         return t.MemoryConfig(t.TensorMemoryLayout.WIDTH_SHARDED, t.BufferType.L1, spec)
 
-    def call(self, arm, dev):
-        self.b.switch(arm, self.name)
+    def call(self, dev):
         resid, f, rest = self.b.resid, self.f, list(dev[1:])
         s, kw = dev[0], {}
         if f["y"]:
@@ -230,7 +236,8 @@ class Rows:
 
     def __init__(self, b, form, cores):
         self.b, self.cores, (self.ns, self.parts, self.reads) = b, cores, self.FORMS[form]
-        self.w = [(1 + 0.1 * torch.randn(3072, generator=b.g)).bfloat16().float() for _ in range(self.reads)]
+        b.seed(f"rows {form}")
+        self.w = self.weights = [(1 + 0.1 * torch.randn(3072, generator=b.g)).bfloat16().float() for _ in range(self.reads)]
         self.wr = [b.resid.replicate_rows(w, b.mesh) for w in self.w]
         self.ret, self.wrt, self.f = (0.9, 1.1, 0.7), (0.3, 0.5, 1.2), ((0.2, 0.5, 0.9)[: self.ns], (0.6, 0.1, 0.33)[: self.ns])
         self.label = f"rows {form}{f' {cores} cores' if cores else ''}"
@@ -256,8 +263,7 @@ class Rows:
             r.append(d if n % 32 == 0 else t.reshape(d, t.Shape([a, b, n, w]), t.Shape(list(full.shape))))
         return r
 
-    def call(self, arm, dev):
-        self.b.switch(arm, self.name)
+    def call(self, dev):
         y = dict(y=dev[1], ret=self.ret, wr=self.wrt) if self.parts else {}
         new, reads = self.b.resid.run_rows(dev[0], reads=list(zip(self.f, self.wr)), cores=self.cores, **y)
         return ([new] if self.parts else []) + reads
@@ -274,69 +280,75 @@ class Rows:
         return out
 
 
-def outs(b, case, arm, dev, dirty=False):
+def outs(b, case, dev, dirty=False):
     if dirty:
         b.dirty()
-    ts = case.call(arm, dev)
+    ts = case.call(dev)
     r = [b.read(t) for t in ts]
     for t in ts:
         b.ttnn.deallocate(t)
     return r
 
 
-def judge(cpp, rust, rows):
-    """what is wrong: names of outputs, cards"""
-    bad = {}
-    for o, (cs, rs) in enumerate(zip(cpp, rust)):
-        for card, (c, r) in enumerate(zip(cs, rs)):
-            if n := different(c[..., :rows, :].contiguous(), r[..., :rows, :].contiguous()):
-                bad[f"output {o}, card {card}: other bits than C++"] = n
-            if n := int((bits(r[..., rows:, :].contiguous()) != 0).sum()):
+def judge(got, rows, reference, limit, recorded):
+    """(what is wrong, by output and card; the largest error). recorded(live): whether these are the recorded bits of one card's outputs"""
+    bad, worst = {}, 0.0
+    for o, (cards, y) in enumerate(zip(got, reference)):
+        for card, x in enumerate(cards):
+            e = float((x[..., :rows, :].double() - y).abs().max() / y.abs().max())
+            worst = max(worst, e) if e == e else e
+            if not e <= limit:
+                bad[f"output {o}, card {card}: error"] = e
+            if n := int((bits(x[..., rows:, :].contiguous()) != 0).sum()):
                 bad[f"output {o}, card {card}: padding not 0"] = n
-    return bad
+    for card in range(len(got[0])):
+        if not recorded([cards[card][..., :rows, :].contiguous() for cards in got]):
+            bad[f"card {card}: other bits than recorded"] = True
+    return bad, worst
 
 
 def one(b, case, rows, keep):
+    b.seed(f"{case.label.split(' shard')[0] if case.name == 'ln' else case.label} {rows}")
     xs = case.data(rows)
     dev = case.dev(xs)
-    cpp, rust = outs(b, case, "cpp", dev), outs(b, case, "rust", dev)
-    r = {"case": case.label, "rows": rows, "bad": judge(cpp, rust, rows)}
-    for arm, o in (("cpp", cpp), ("rust", rust)):
-        e = [(x[0][..., :rows, :].double() - y).abs().max() / y.abs().max() for x, y in zip(o, case.reference(xs))]
-        r[f"error {arm}"] = float(max(e))
-    if not all(torch.isfinite(x).all() for o in cpp for x in [o[0][..., :rows, :]]):
-        r["bad"]["the C++ output isn't finite"] = True
-    same = lambda what, other: r["bad"].update({f"{what}, output {o}, card {c}": n for o, (p, q) in enumerate(zip(rust, other))  # noqa: E731
+    got, reference = outs(b, case, dev), case.reference(xs)
+    recorded_ = lambda live: b.records.same(f"{case.label}, {rows} rows, seed {b.start}", [*xs, *case.weights], live)  # noqa: E731
+    bad, worst = judge(got, rows, reference, LIMITS[case.name], recorded_)
+    r = {"case": case.label, "rows": rows, "bad": bad, "error": worst}
+    same = lambda what, other: r["bad"].update({f"{what}, output {o}, card {c}": n for o, (p, q) in enumerate(zip(got, other))  # noqa: E731
                                                 for c, (x, y) in enumerate(zip(p, q)) if (n := different(x, y))})
     for _ in range(2):
-        same("again", outs(b, case, "rust", dev))
-    same("poison", outs(b, case, "rust", case.dev(xs, planted=True), dirty=True))
+        same("again", outs(b, case, dev))
+    same("poison", outs(b, case, case.dev(xs, planted=True), dirty=True))
     if case.name == "rows":  # the last rows of a chunk that is longer than its text: what they have doesn't reach the others
         spoilt, k = [x.clone() for x in xs], max(1, rows - 5)
         for x in spoilt:
             x[:, :, k:] = torch.tensor(RUBBISH)[torch.arange(x[:, :, k:].numel()) % len(RUBBISH)].reshape(x[:, :, k:].shape)
-        other = outs(b, case, "rust", case.dev(spoilt))
-        cut = lambda o: [[x[..., :k, :].contiguous() for x in t] for t in o]  # noqa: E731
-        r["bad"] |= {f"rubbish in the last rows, {n}": x for n, x in judge(cut(rust), cut(other), k).items()}
+        other = outs(b, case, case.dev(spoilt))
+        for o, (p, q) in enumerate(zip(got, other)):
+            for card, (x, y) in enumerate(zip(p, q)):
+                if n := different(x[..., :k, :].contiguous(), y[..., :k, :].contiguous()):
+                    r["bad"][f"rubbish in the last rows, output {o}, card {card}"] = n
         if all(torch.isfinite(x).all() for t in other for x in t):
             r["bad"]["rubbish in the last rows"] = "did nothing"
-    if len(rust) > 1 and case.name == "ln" and different(rust[0][0], rust[1][0]):
+    if len(got) > 1 and case.name == "ln" and different(got[0][0], got[1][0]):
         r["bad"]["the shard isn't the output"] = True
-    keep.append((cpp, rust, rows))
+    keep.append((got, rows, reference, LIMITS[case.name], recorded_))
     r["ok"] = not r["bad"]
     return r
 
 
 def trace(b, case, rows):
     t, r = b.ttnn, {"case": case.label, "rows": rows, "part": "trace", "bad": {}}
+    b.seed(f"trace {case.label} {rows}")
     steps, got = [case.data(rows) for _ in range(3)], {}
     for traced in (False, True):
         dev = case.dev(steps[0])
-        first = [case.call("rust", dev) for _ in range(2)]
+        first = [case.call(dev) for _ in range(2)]
         runs, n, tid = [], b.mesh.num_program_cache_entries(), None
         if traced:
             tid = t.begin_trace_capture(b.mesh, cq_id=0)
-            o = [case.call("rust", dev) for _ in range(2)]
+            o = [case.call(dev) for _ in range(2)]
             t.end_trace_capture(b.mesh, tid, cq_id=0)
         for xs in steps[1:]:
             for h, d in zip(case.hosts(xs), dev):
@@ -344,7 +356,7 @@ def trace(b, case, rows):
             if traced:
                 t.execute_trace(b.mesh, tid, cq_id=0, blocking=True)
             else:
-                o = [case.call("rust", dev) for _ in range(2)]
+                o = [case.call(dev) for _ in range(2)]
             runs.append([b.read(x) for y in o for x in y])
         if traced:
             t.release_trace(b.mesh, tid)
@@ -363,14 +375,14 @@ def trace(b, case, rows):
 
 def controls(keep):
     """each has to be noticed"""
-    cpp, rust, rows = keep[0]
+    got, rows, *rest = keep[0]
     r = {"part": "controls", "bad": {}}
     for name, row in (("a live number", rows - 1), ("padding", rows)):
-        if row >= rust[0][0].shape[-2]:
+        if row >= got[0][0].shape[-2]:
             continue  # no padding with whole tiles
-        wrong = [[x.clone() for x in o] for o in rust]
+        wrong = [[x.clone() for x in o] for o in got]
         bits(wrong[0][0])[0, 0, row, 5] ^= 1
-        if not judge(cpp, wrong, rows):
+        if not judge(wrong, rows, *rest)[0]:
             r["bad"][name] = "not noticed"
     r["ok"] = not r["bad"]
     return r
@@ -403,6 +415,7 @@ def main():
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
+    recorded.arguments(ap)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.tp == 2:
@@ -411,22 +424,23 @@ def main():
     res, keep = {"args": vars(a), "load": os.getloadavg(), "cases": []}, []
     try:
         b = Bench(mesh, a.tp, a.seed)
+        b.records = recorded.Records("norm", a.record, a.unrecorded)
         for case in cases(b, a):
             counts = a.prompt_rows if case.name == "rows" else a.rows
             for rows in counts:
                 t0 = time.time()
                 r = one(b, case, rows, keep)
                 if a.expect_diff:
-                    r["ok"] = any("other bits than C++" in k for k in r["bad"]) and not any("padding" in k or "again" in k or "poison" in k for k in r["bad"])
+                    r["ok"] = any("other bits than recorded" in k for k in r["bad"]) and not any("padding" in k or "again" in k or "poison" in k for k in r["bad"])
                 res["cases"].append(r | {"s": round(time.time() - t0, 1)})
                 print(json.dumps(res["cases"][-1]), flush=True)
             if a.trace:
                 res["cases"].append(trace(b, case, counts[-1]))
                 print(json.dumps(res["cases"][-1]), flush=True)
-        if not a.expect_diff:
+        if not a.expect_diff and not a.record and not a.unrecorded:
             res["cases"].append(controls(keep))
             print(json.dumps(res["cases"][-1]), flush=True)
-        res["ran"] = b.rust.RAN
+        b.records.close()
     finally:
         R.close_mesh(mesh)
     res["n"], res["ok"] = len(res["cases"]), all(c["ok"] for c in res["cases"])

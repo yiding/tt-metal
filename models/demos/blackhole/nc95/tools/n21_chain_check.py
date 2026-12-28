@@ -4,7 +4,7 @@
 """N21: MoELayer.experts_slots at 9..16 rows (and 8 / 17 for reference), random bf4 experts (E local), the paths:
   small  = SMALL_FUSED composed chain (sparse_matmul indexed + relu2.run gather + sparse_matmul + slot_sum)
   flat   = the flat composed chain (SMALL_FUSED off: Ops.relu2 + multiply + ttnn.sum)
-  pieces = experts_idx on 8-row pieces (interleaved weights)
+  pieces = experts_idx on 8-row pieces
   host   = fp32 torch reference (bf16 activations as the device rounds them)
 Optionally (--dirty) NaN in free L1 before every call. Reports per row the max abs error vs host.
 
@@ -18,6 +18,7 @@ import types
 
 import torch
 
+from models.demos.blackhole.nc95.tools.common import banked_experts
 from models.demos.blackhole.nc95.tt import runtime as R
 
 
@@ -103,12 +104,13 @@ def main():
                 if p == "pieces":
                     from models.demos.blackhole.nc95.tt.fused import experts_idx
 
+                    b1, b2 = banked_experts(w1, w2)
                     outs = []
                     for r0 in range(0, T, 8):
                         r1 = min(T, r0 + 8)
                         outs.append(ttnn.to_torch(experts_idx.run(
                             ttnn.slice(lt, [0, 0, r0, 0], [1, 1, r1, L]), ttnn.slice(it, [0, 0, 0, r0 * k], [1, 1, 1, r1 * k]),
-                            ttnn.slice(wt, [0, 0, r0 * k, 0], [1, 1, r1 * k, 1]), w1, w2, k, 16.0)).float().reshape(-1, L))
+                            ttnn.slice(wt, [0, 0, r0 * k, 0], [1, 1, r1 * k, 1]), b1, b2, k, 16.0)).float().reshape(-1, L))
                     o = torch.cat(outs)
                 else:
                     o = ttnn.to_torch(m.experts_slots(lt, it, wt)).float().reshape(T, L)

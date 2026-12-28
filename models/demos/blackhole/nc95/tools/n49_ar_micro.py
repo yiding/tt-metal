@@ -27,7 +27,7 @@ import time
 
 import torch
 
-from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tools.common import banked_experts, load_avg
 from models.demos.blackhole.nc95.tt import runtime as R
 
 CLOCK_MHZ = 1350  # Blackhole AICLK (spin cycles per us)
@@ -80,6 +80,7 @@ def main():
                                  layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard, memory_config=DR)
             w2 = ttnn.from_torch(torch.randn(2, E, Hx, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b,
                                  layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard, memory_config=DR)
+            w1, w2 = banked_experts(w1, w2)
             nwl = resid.replicate_rows(1 + 0.1 * torch.randn(L, generator=g), mesh)
 
         def xidx_in(T):

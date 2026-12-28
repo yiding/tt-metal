@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Everything gdp_step gets in the served model, from teacher-forced 3-row steps of a corpus text (two cards, eager, the
-kernel of NC95_GDP_STEP_RUST): for each GDP layer and card the projected rows and logits of every step, the taps, gate
+"""Everything gdp_step gets in the served model, from teacher-forced 3-row steps of a corpus text (two cards, eager): for each GDP layer and card the projected rows and logits of every step, the taps, gate
 constants and output weight, the state and window before the first step; and what it gave: the output of every step and
 the state after the last, so that a replay can prove that it is one. tools/gdp_rust_real.py replays it.
 

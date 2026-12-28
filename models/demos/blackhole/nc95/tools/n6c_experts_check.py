@@ -15,6 +15,7 @@ import types
 
 import torch
 
+from models.demos.blackhole.nc95.tools.common import banked_experts
 from models.demos.blackhole.nc95.tt import runtime as R
 
 
@@ -25,10 +26,8 @@ def main():
     ap.add_argument("--valid", nargs="*", default=["half", "all", "none"],
                     help="slot validity patterns; N20: route<P> = each row k distinct experts of a pool of P (rows share "
                          "experts, as verify rows do), about half of them on this card")
-    ap.add_argument("--dedup", type=int, default=0, help="N20: also the per-slot program (dedup 0), bitwise vs dedup 1")
     ap.add_argument("--save", help="N20: save every case's fused output (torch.save) for a bitwise check vs another tree")
     ap.add_argument("--time", type=int, default=0)
-    ap.add_argument("--banked", type=int, default=0, help="N16: also the banked expert layout (bitwise vs interleaved)")
     ap.add_argument("--no-composed", action="store_true", help="skip the composed chain (card timing of the fused arms)")
     ap.add_argument("--out")
     a = ap.parse_args()
@@ -54,15 +53,8 @@ def main():
                                  _spd=ttnn.from_torch(torch.ones(1, 1, 1, E, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
                                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh))
     res, saved = [], {}
-    import inspect
-
-    has_dedup = "dedup" in inspect.signature(experts_idx.run).parameters
-    if a.banked:
-        from models.demos.blackhole.nc95.tt.fused import xlayout as XL
-
-        w1b = XL.Banked(*XL.relayout(w1, 1, 1, 0))
-        w2b = XL.Banked(*XL.relayout(w2, 1, experts_idx.Q, 0))
-        fake_b = types.SimpleNamespace(**{**vars(fake), "w1": w1b, "w2": w2b, "banked": True, "cfg": {}})
+    w1b, w2b = banked_experts(w1, w2)
+    fake_b = types.SimpleNamespace(**{**vars(fake), "w1": w1b, "w2": w2b, "banked": True, "cfg": {}})
 
     def dirty_l1():
         """fill the free L1 with NaN and free it again: CB space a kernel does not write then holds NaN (N12)"""
@@ -117,10 +109,10 @@ def main():
                 ids = ttnn.from_torch(ids_h.view(1, 1, 1, S).to(torch.int32), dtype=ttnn.uint16,
                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                 ws = ttnn.from_torch(ws_h.view(1, 1, S, 1), dtype=ttnn.float32, **kw)
-                if T > experts_idx.MAX_ROWS:  # N16: rows > 8 only through the banked layer path (8-row pieces)
+                if T > experts_idx.MAX_ROWS:  # through the layer, in pieces
                     f = lambda: M.MoELayer.experts_slots(fake_b, lat, ids, ws)  # noqa: E731
                 else:
-                    f = lambda: experts_idx.run(lat, ids, ws, w1, w2, k, clamp)  # noqa: E731
+                    f = lambda: experts_idx.run(lat, ids, ws, w1b, w2b, k, clamp)  # noqa: E731
 
                 def c():
                     M.EXPERTS_FUSED = False  # the composed chain
@@ -151,28 +143,8 @@ def main():
                       "err_fused_rel": float((xf - ref).abs().max()) / scale,
                       "err_composed_rel": float((xc - ref).abs().max()) / scale,
                       "ref_max": scale, "out_pad_zero": bool((fpad == 0).all())}
-                if a.banked:
-                    fb = lambda: M.MoELayer.experts_slots(fake_b, lat, ids, ws)  # noqa: E731
-                    dirty_l1()
-                    xb = ttnn.to_torch(fb()).double().reshape(T, L)
-                    r_["banked_bitwise"] = bool(torch.equal(xb, xf))
-                if a.dedup and has_dedup:
-                    f0 = lambda: experts_idx.run(lat, ids, ws, w1, w2, k, clamp, dedup=0)  # noqa: E731
-                    dirty_l1()
-                    x0 = ttnn.to_torch(f0()).double().reshape(T, L)
-                    r_["dedup_bitwise"] = bool(torch.equal(x0, xf))
-                    if a.banked:
-                        f0b = lambda: experts_idx.run(lat, ids, ws, w1b, w2b, k, clamp, dedup=0)  # noqa: E731
-                        dirty_l1()
-                        r_["banked_dedup_bitwise"] = bool(torch.equal(ttnn.to_torch(f0b()).double().reshape(T, L), xb))
                 if a.time:
                     r_["fused_us"] = timed(f)
-                    if a.dedup and has_dedup:
-                        r_["fused_nodedup_us"] = timed(f0)
-                        if a.banked:
-                            r_["banked_nodedup_us"] = timed(f0b)
-                    if a.banked:
-                        r_["banked_us"] = timed(fb)
                     if not a.no_composed:
                         r_["composed_us"] = timed(c)
                 print(json.dumps(r_), flush=True)

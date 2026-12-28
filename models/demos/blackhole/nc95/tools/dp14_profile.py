@@ -267,7 +267,7 @@ class Driver:
 def device_csv() -> str | None:
     """the device profiler's CSV (TT_METAL_PROFILER_DIR/.logs/profile_log_device.csv): every ReadDeviceProfiler
     appends the markers it read (tt_metal profiler.cpp dumpDeviceResultsToCSV, synchronous), so the file's size before
-    and after a step's read brackets that step's rows (tools/nx1_zones)"""
+    and after a step's read brackets that step's rows"""
     d = os.environ.get("TT_METAL_PROFILER_DIR")
     return os.path.join(d, ".logs", "profile_log_device.csv") if d else None
 

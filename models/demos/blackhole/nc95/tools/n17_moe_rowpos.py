@@ -70,9 +70,8 @@ def main():
             st["logits"] = cards(ops.linear(xs, moe.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=xsh))
             moe._xsh = xsh
             dirty()
-            routing, ids, w = moe.route_slots(xs)
+            ids, w = moe.route_slots(xs)
             moe._xsh = None
-            st["routing"] = cards(routing)
             st["ids"] = [ttnn.to_torch(x).to(torch.int64).flatten().float() for x in ttnn.get_device_tensors(ids)]
             st["ws"] = [c.flatten() for c in cards(w)]
             dirty()

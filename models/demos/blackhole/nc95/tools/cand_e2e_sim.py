@@ -23,7 +23,7 @@ import time
 import torch
 
 CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
-KNOBS = ("NC95_HEAD_DS", "NC95_RESID_LIVE_ROWS", "NC95_KERNEL_CONFIG_EXTRA_KIB", "NC95_DEVPOS_MASK")
+KNOBS = ("NC95_HEAD_DS", "NC95_KERNEL_CONFIG_EXTRA_KIB", "NC95_DEVPOS_MASK")
 
 
 def cmp(fa, fb):

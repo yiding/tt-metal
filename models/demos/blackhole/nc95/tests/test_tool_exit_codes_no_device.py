@@ -19,7 +19,7 @@ FIXED = [
     "n29_shard_check", "n32_gdp_form_check", "n32_moe_form_check", "n32_row_pick_check", "n33_emb_evict_check",
     "n34_cache_sim", "n34_card_gate", "n34_continue_sim", "n34_gdp_front_check", "n35_sim_smoke", "n8_ds_check",
     "n18_fold_check", "n22_ctl_check", "n27_ccl_leak", "n30_pv_config_check", "n39_rows_check", "n39_sim_fwd",
-    "n39_sim_model", "n40_route_check",
+    "n39_sim_model",
 ]
 
 VERDICT = re.compile(r'print\(.*"(ALL OK|ALL PASS|ALL BITWISE|PASS|FAIL|MISMATCH)')

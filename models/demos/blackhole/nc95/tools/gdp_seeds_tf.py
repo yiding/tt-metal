@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""How far a forced-reply score moves by itself: n38_tf_rows' passes (R:text, tools/n43_tf_rows.plan) with the kernel of
-NC95_GDP_STEP_RUST, repeated with another random change of the GDP states after each prefill, as large as the kernel's
+"""How far a forced-reply score moves by itself: n38_tf_rows' passes (R:text, tools/n43_tf_rows.plan) with the kernel in
+the tree, repeated with another random change of the GDP states after each prefill, as large as the kernel's
 own error (--noise, of each head's rms). Seed 0 has no change. Two kernels are equally good if their scores over the
 seeds are; one run of each can't say, as a text's score moves with any change of the bits.
 

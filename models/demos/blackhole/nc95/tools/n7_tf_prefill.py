@@ -27,7 +27,7 @@ CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
 ORACLE_H = "/data/q38fn-ws/validation/nc95-n0/n1/oracle_h"
 
 
-ARMS = {"composed": 0, "select": 1, "gather": 3}  # NC95_DSA_PREFILL_SELECT per arm; suffixes _mg: fused moe_grouped, _gp: fused GDP prefill, _rp: fused resid prefill rows, _p2: GDP pre rows v2, _sp: moe_grouped split jobs, _h3: moe_grouped HiFi3, _s<N>: prefill segment rows (N26), _fx: N32 fixed row forms (pad rows, PrefillPos; real rows scored)
+ARMS = {"composed": 0, "select": 1, "gather": 3}  # NC95_DSA_PREFILL_SELECT per arm; suffixes _mg: fused moe_grouped, _gp: fused GDP prefill, _rp: fused resid prefill rows, _sp: moe_grouped split jobs, _h3: moe_grouped HiFi3, _s<N>: prefill segment rows (N26), _fx: N32 fixed row forms (pad rows, PrefillPos; real rows scored)
 
 
 def paired(x, y, tx, ty, nb=64, iters=2000):
@@ -71,7 +71,6 @@ def main():
     from models.demos.blackhole.nc95.tt import dsa as DSA
     from models.demos.blackhole.nc95.tt import gdp as GDP
     from models.demos.blackhole.nc95.tt import model as MODEL
-    from models.demos.blackhole.nc95.tt.fused import gdp_prefill as GDPF
     from models.demos.blackhole.nc95.tt.fused import moe_grouped as MGF
     from models.demos.blackhole.nc95.tt import moe as MOE
     from models.demos.blackhole.nc95.tt.model import NC95Device
@@ -85,7 +84,6 @@ def main():
             MOE.FUSED_GROUPED = "mg" in sfx
             GDP.PREFILL_FUSED = "gp" in sfx
             MODEL.RESID_PREFILL = "rp" in sfx
-            GDPF.PRE_V2 = "p2" in sfx
             MGF.SPLIT = "sp" in sfx
             MGF.FIDELITY = ttnn.MathFidelity.HiFi3 if "h3" in sfx else ttnn.MathFidelity.HiFi4
             seg = next((int(x[1:]) for x in sfx if x[:1] == "s" and x[1:].isdigit()), a.seg)  # N26: _s<rows>

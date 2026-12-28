@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""gdp_step's C++ and Rust kernels (and copies of the Rust kernel with a deliberate error, --also NAME=step.rs) on inputs
+"""gdp_step (and copies of its kernel with a deliberate error, --also NAME=step.rs) on inputs
 that tools/gdp_capture.py took from the model: one device. Each kernel runs on from the captured state with its own
 state. Kept, for a comparison with float64 on the host: every output and, each --every steps of 3 rows, the state.
-The C++ kernel in the captured form (3 rows) has to give the model's own outputs and last state bit by bit.
+In the captured form (3 rows) the kernel has to give the model's own outputs and last state bit by bit (of a capture that was
+made with this kernel, not with the C++ one that was there before 2026-12-28).
 
-    ... gdp_rust_real.py --cap x_TEXT.pt --rows 3 1 --out y.json     # y_ROWS_ARM.pt: S [cases, kept, H, 128, 64], out
+    ... gdp_rust_real.py --cap x_TEXT.pt --rows 3 1 --out y.json     # y_ROWS_own.pt, y_3_NAME.pt: S [cases, kept, H, 128, 64], out
 """
 
 import argparse
@@ -49,11 +50,10 @@ def main():
     res = {"args": vars(a), "load_start": load_avg(), "kept": kept, "cases": {}, "files": {}, "seconds": {}, "not_the_model": []}
     try:
         b = G.Bench(mesh, a)
-        res["kernels"] = b.kernels()
         t = b.ttnn
         for rows in a.rows:
             keep = {}
-            for arm in ("cpp", "rust", *(also if rows == 3 else ())):
+            for arm in ("own", *(also if rows == 3 else ())):
                 cases = [(l, c) for l in layers for c in a.cards if arm not in also or l in a.also_layers]
                 keep[arm] = {"cases": cases, "S": torch.empty(len(cases), len(kept), a.heads, G.DK, G.DV),
                              "out": torch.empty(len(cases), steps, 3, a.heads * G.DV, dtype=torch.bfloat16)}
@@ -72,13 +72,13 @@ def main():
                         at, t0 = k["cases"].index((l, c)), time.time()
                         st = b.states([cap["S0"][l, c]], [cap["win0"][l, c]], rows, False, False)
                         for i, (P, db) in enumerate(inputs):
-                            o = b.run("cpp" if arm == "cpp" else "rust", st, P, db, rows)[0]
+                            o = b.run(st, P, db, rows)[0]
                             n, r = i * rows // 3, i * rows % 3
                             k["out"][at, n, r : r + rows] = t.to_torch(o)[0, 0]
                             t.deallocate(o)
                             if r + rows == 3 and n in kept:
                                 k["S"][at, kept.index(n)] = t.to_torch(st[0]["S"])[0]
-                        if arm == "cpp":  # the replay is the model's: all of it only if all steps ran
+                        if arm == "own" and rows == 3:  # the replay is the model's: all of it only if all steps ran
                             same = torch.equal(k["out"][at], cap["out"][:steps, l, c])
                             if steps == cap["P"].shape[0]:
                                 same &= torch.equal(k["S"][at, -1], cap["S1"][l, c])
@@ -90,7 +90,6 @@ def main():
                 torch.save(k, file)
                 res["files"][f"{rows} {arm}"] = file
             print("rows", rows, json.dumps(res["seconds"]), "cases that aren't the model's bits", res["not_the_model"], flush=True)
-        res["ran"] = rust.RAN
     finally:
         rust.SOURCE = own
         R.close_mesh(mesh)

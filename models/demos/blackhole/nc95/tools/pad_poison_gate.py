@@ -47,14 +47,13 @@ fill holds everything; what is still free must be only holes below the alignment
 every written page back on every card (readback_ok). (The first gate's fixed size ladder left a page-sized hole per
 bank and the last row of each interleaved tensor partly unwritten; pz1 21:32, the planted leak was not reached.)
 
-Planted leak (--leak 2): NC95_GDP_LEAK_TEST=2, gdp_step's reader takes its zero line (the P / z padding rows' source)
-from a fixed address of free DRAM (bank 0, the middle of the largest free block when the program is first built:
-gdp_step.leak_addr), which only the fill writes. Every DRAM fill records whether that address was free and filled,
-the first one reads it back (verdict leak_reached). Finite garbage in the padding rows does not leak (finite x 0-mask
-= 0 on the SFPU, k x 0 = 0 on the FPU); NaN does (the SFPU 0-mask gives NaN, then k^T delta carries it into the
-state). With --poison nan the gate must report a MATERIAL difference (tokens, emitted counts, ends or a state digest;
-compare.material). --leak 3: the same from free L1 (circular buffers of the programs before gdp_step, its own
-included, may overwrite it: informational). --leak 1: the zero line keeps L1 leftovers (informational).
+Planted leak (--leak 2): before each GDP step a program of this tool (class Leak, tools/kernels/planted_leak.cpp; nothing in tt/ knows of
+it) reads a fixed address of free DRAM (bank 0, the middle of the largest free block at its first call), which only the fill writes. If the
+number there isn't finite it goes into the first of the step's real rows. It is there from the open on, so its program is warmed and
+recorded as the model's are. Every DRAM fill records whether that address was free and filled, the first one reads it back (verdict
+leak_reached). With --poison nan the gate must report a MATERIAL difference (tokens, emitted counts, ends or a state digest;
+compare.material); with --poison none, or without --leak, none. --leak 3: the same from free L1 (circular buffers of the programs before it
+may overwrite it: informational).
 
 The comparison reads this run's result through JSON first, as the reference was read (a tuple is a list there).
 
@@ -209,7 +208,7 @@ class Device:
         import ttnn
 
         self.ttnn, self.mesh, self.m, self.be, self.null_block = ttnn, mesh, m, be, null_block
-        self.host = {}
+        self.host, self.planted = {}, None  # planted: the Leak
         self.cfg = {"DRAM": ttnn.DRAM_MEMORY_CONFIG, "L1": ttnn.L1_MEMORY_CONFIG}
 
     def _host(self, shape, value, layout=None, rm=False):
@@ -228,9 +227,7 @@ class Device:
         return self.ttnn.BufferType.DRAM if kind == "DRAM" else self.ttnn.BufferType.L1
 
     def free_blocks(self, kind) -> list:
-        from models.demos.blackhole.nc95.tt.fused import gdp_step
-
-        return gdp_step.free_blocks(self.mesh, self._bt(kind))
+        return free_blocks(self.mesh, self._bt(kind))
 
     def used_blocks(self, kind) -> list:
         v = self.ttnn.get_memory_view(self.mesh, self._bt(kind))
@@ -240,11 +237,8 @@ class Device:
         return int(self.ttnn.get_memory_view(self.mesh, self._bt(kind)).num_banks)
 
     def leak(self, kind):
-        """the planted leak's TABLE address in this kind of memory, if a leak build chose one (gdp_step.LEAK_ADDR)"""
-        from models.demos.blackhole.nc95.tt.fused import gdp_step
-
-        a = gdp_step.LEAK_ADDR.get("2" if kind == "DRAM" else "3")
-        return None if a is None else a - gdp_step.table_offset(self.mesh, self._bt(kind))
+        """the planted leak's TABLE address in this kind of memory, or None"""
+        return self.planted.addr if self.planted is not None and self.planted.kind == kind else None
 
     def alloc_rm(self, kind, rows, page):
         ttnn = self.ttnn
@@ -255,10 +249,8 @@ class Device:
             return None
         nb = self.banks(kind)
         h = type("Fill", (), {})()
-        from models.demos.blackhole.nc95.tt.fused import gdp_step
-
         h.t, h.shape, h.per_bank = t, (rows, page // 2), -(-rows // nb) * page
-        h.addr = int(t.buffer_address()) - gdp_step.table_offset(self.mesh, self._bt(kind))  # (table address)
+        h.addr = int(t.buffer_address()) - table_offset(self.mesh, self._bt(kind))  # (table address)
         return h
 
     def write(self, h, value):
@@ -559,6 +551,90 @@ def kv_digest(m, be) -> list:
 # --------------------------------------------------------------------------------------------- schedule
 
 
+_OFFSET = {}
+
+
+def table_offset(mesh, buffer_type) -> int:
+    """get_memory_view's block table lists bank-relative addresses, Tensor.buffer_address() absolute ones: the offset,
+    from one scratch tile's new table block (as tt/residency.table_offset; the scratch is freed again)"""
+    import ttnn
+
+    key = (id(mesh), str(buffer_type))
+    if key not in _OFFSET:
+        def used():
+            v = ttnn.get_memory_view(mesh, buffer_type)
+            return {(int(b["address"]), int(b["size"])) for b in v.block_table if b.get("allocated") == "yes"}
+
+        mc = ttnn.DRAM_MEMORY_CONFIG if buffer_type == ttnn.BufferType.DRAM else ttnn.L1_MEMORY_CONFIG
+        before = used()
+        t = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, mc)
+        new = sorted(used() - before)
+        addr = int(ttnn.get_device_tensors(t)[0].buffer_address())
+        ttnn.deallocate(t)
+        if len(new) != 1:
+            raise RuntimeError(f"table offset: {len(new)} new blocks for one scratch tile")
+        _OFFSET[key] = addr - new[0][0]
+    return _OFFSET[key]
+
+
+def free_blocks(mesh, buffer_type) -> list:
+    """the allocator's free blocks [(address, size)] (bytes per bank; TABLE addresses, see table_offset) of one buffer
+    type, ascending"""
+    import ttnn
+
+    v = ttnn.get_memory_view(mesh, buffer_type)
+    return sorted((int(b["address"]), int(b["size"])) for b in v.block_table if b.get("allocated") == "no")
+
+
+class Leak:
+    """The planted leak: in place of gdp_step.run, a program that looks at free memory, then the real step. kind: DRAM or L1"""
+
+    SOURCE = "models/demos/blackhole/nc95/tools/kernels/planted_leak.cpp"
+
+    def __init__(self, kind: str):
+        self.kind, self.addr, self.calls = kind, None, 0  # addr: a TABLE address
+        self.module = self.real = None
+
+    def install(self):
+        from models.demos.blackhole.nc95.tt.fused import gdp_step
+
+        self.module, self.real = gdp_step, gdp_step.run
+
+        def run(P, *a, **kw):
+            self.launch(P)
+            return self.real(P, *a, **kw)
+
+        gdp_step.run = run
+
+    def remove(self):
+        if self.module is not None:
+            self.module.run = self.real
+
+    def choose(self, mesh, buffer_type) -> int:
+        """once: every call and every recording reads the same address. The middle of the largest free block: tensors take DRAM from the bottom,
+        programs from the top; L1 buffers from the top, circular buffers from the bottom. Nothing is allocated there."""
+        if self.addr is None:
+            at, n = max(free_blocks(mesh, buffer_type), key=lambda b: b[1])
+            self.addr = (at + n // 2) // PAGE * PAGE
+            assert self.addr >= at and self.addr + PAGE <= at + n, (at, n, self.addr)
+            print(f"planted leak: {self.kind} bank 0 at {self.addr:#x} of the free block {at:#x} + {n}", flush=True)
+        return self.addr
+
+    def launch(self, P):
+        import ttnn
+
+        from models.demos.blackhole.nc95.tt import fused as F
+
+        assert P.dtype == ttnn.bfloat16 and P.layout == ttnn.TILE_LAYOUT, (P.dtype, P.layout)
+        mesh, bt = P.device(), ttnn.BufferType.DRAM if self.kind == "DRAM" else ttnn.BufferType.L1
+        at = self.choose(mesh, bt) + table_offset(mesh, bt)
+        work = F.grid_cores(mesh, 1)
+        crs = F.core_ranges(work, mesh)
+        k = F.reader(self.SOURCE, crs, F.accessor_args(P), [(work[0].core, [at, P.buffer_address()])], [("LEAK_DRAM", str(int(self.kind == "DRAM")))])
+        F.run([P, P], F.program([k], [F.cb(0, ttnn.bfloat16, 2048, 1, crs)]))
+        self.calls += 1
+
+
 class PoisonRun(RF.RefRun):
     """RefRun with the poison before every chunk / step"""
 
@@ -654,9 +730,9 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--poison", choices=list(POISON), default="nan")
     ap.add_argument("--ref", help="the --poison none run's json: compare against it")
-    ap.add_argument("--leak", choices=["0", "1", "2", "3"], default="0",
-                    help="planted leak NC95_GDP_LEAK_TEST: 2 / 3 = gdp_step's zero line from a fixed free DRAM / L1 "
-                         "address only the fill reaches (the gate must fail with poison on), 1 = from L1 leftovers")
+    ap.add_argument("--leak", choices=["0", "2", "3"], default="0",
+                    help="planted leak: a program before each GDP step puts what a fixed free DRAM (2) / L1 (3) address has into a real "
+                         "row if it isn't finite; only the fill reaches it (the gate must fail with poison on)")
     ap.add_argument("--dram-every", type=int, default=16, help="decode steps between DRAM + pool fills (0: never)")
     ap.add_argument("--no-scratch", action="store_true", help="do not poison stale verify scratch (snap / hist)")
     ap.add_argument("--no-kv-digest", action="store_true")
@@ -673,8 +749,7 @@ def main(argv=None) -> int:
     ap.add_argument("--parts", nargs="*", default=["replies", "append", "follow"])
     ap.add_argument("--grammar", action=argparse.BooleanOptionalAction, default=True)
     a = ap.parse_args(argv)
-    if a.leak != "0":
-        os.environ["NC95_GDP_LEAK_TEST"] = a.leak
+    leak = Leak("DRAM" if a.leak == "2" else "L1") if a.leak != "0" else None
     a.prefill_only, a.cut_trace, a.fit_check, a.max_new = False, False, True, max(n for _, _, n in RF.REPLIES)
     prompts = RF.prompts_from(a.prompts)
     missing = sorted(({i for i, _, _ in RF.REPLIES} | {"capital", "math", "ctx8k"}) - set(prompts))
@@ -688,9 +763,12 @@ def main(argv=None) -> int:
     pz = plant = None
     out["null_block"] = {}
     try:
+        if leak is not None:  # before the open, which makes and records the programs of the steps
+            leak.install()
         mesh, m, be, info = TR.open_target(a)
         out["open"] = info
         dev = Device(mesh, m, be, null_block=a.poison_null)
+        dev.planted = leak
         pz = Poisoner(dev, POISON[a.poison], dram_every=a.dram_every, scratch=not a.no_scratch)
 
         def null(phase):
@@ -747,6 +825,9 @@ def main(argv=None) -> int:
         if plant is not None:
             plant.remove()
             out["pad_plant"] = plant.stats
+        if leak is not None:
+            leak.remove()
+            out["leak"] = {"address": leak.addr, "calls": leak.calls}
         out["load_end"] = load_avg()
         out["wall_s"] = round(time.time() - t0, 1)
         if mesh is not None:

@@ -1,13 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run another tool with two proofs for the Rust experts_idx kernels (NC95_XIDX_RUST), in one process:
-
-- every kernel file of ``models/`` that a program names resolves inside this workspace (tt-metal looks in the working
-  directory first, then under TT_METAL_HOME, where the same file of another revision may be); anything else stops the run
-- how many experts_idx calls took the Rust and the C++ program, and why the last one stayed with C++
-
-Both go to the json file RS_RUN_OUT, written at exit; "ok" is false after an exception or an exit status other than 0.
+"""Run another tool with a proof that its kernels are this workspace's: every kernel file of ``models/`` that a program names has to resolve
+inside this workspace (tt-metal looks in the working directory first, then under TT_METAL_HOME, where the same file of another revision may be);
+anything else stops the run. The files go to the json file RS_RUN_OUT, written at exit; "ok" is false after an exception or an exit
+status other than 0.
 
     RS_RUN_OUT=proof.json python models/demos/blackhole/nc95/tools/rs_run.py models/demos/blackhole/nc95/tools/x.py args...
 """
@@ -71,9 +68,7 @@ def main() -> int:
     except SystemExit as e:
         status = e.code if isinstance(e.code, int) else int(e.code is not None)
     finally:
-        xidx = sys.modules.get("models.demos.blackhole.nc95.tt.fused.experts_idx.rust")
         proof = {"ok": status == 0, "status": status, "tool": tool, "args": sys.argv[1:], "root": str(ROOT),
-                 "rust_switch": os.environ.get("NC95_XIDX_RUST", "0"), "ran": xidx and xidx.RAN,
                  "kernels": sorted(s for s in SEEN if "models/" in s)}
         if out := os.environ.get("RS_RUN_OUT"):
             json.dump(proof, open(out, "w"), indent=1)

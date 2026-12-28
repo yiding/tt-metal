@@ -3,9 +3,9 @@
 
 """nc95_vllm_serve.sh and the GDP step in Rust (user 2026-12-26: the server's default): on with the toolchain's folder
 last on PYTHONPATH; NC95_GDP_STEP_RUST=0 is the launch as it was; a toolchain that isn't there stops the launch. All with
-the router tail, the experts, the norms, the GDP, the page rows and the MoE of prompts and the sampler in C++ and the DSA's
+the router tail, the experts, the norms, the GDP, the page rows, the MoE of prompts, the sampler and the small kernels in C++ and the DSA's
 selection by the ops (OTHERS_0), which share the toolchain: test_{route,xidx,norm,gdp_prefill,moe_grouped,dsa_select,
-page_rows_sampler}_rust_launch_no_device.py have those.
+page_rows_sampler,small}_rust_launch_no_device.py have those.
 
     PYTHONPATH=$PWD python -m pytest models/demos/blackhole/nc95/tests/test_gdp_rust_launch_no_device.py
 """
@@ -19,7 +19,7 @@ import pytest
 SERVE = Path(__file__).resolve().parents[1] / "tools" / "nc95_vllm_serve.sh"
 CHECKPOINT = os.environ.get("NC95_CHECKPOINT", "/data/models/NemoChonk-Nano-95B-A7B-Preview")
 VENV = os.environ.get("NC95_VLLM_VENV", "/data/venvs/vllm-q38fn")
-OTHERS_0 = {f"NC95_{s}_RUST": "0" for s in ("ROUTE", "DSA_SELECT", "XIDX", "LN", "RESID", "RESID_ROWS", "GDP_PREFILL", "PAGE_ROWS", "SAMPLER", "MOE_GROUPED")}
+OTHERS_0 = {f"NC95_{s}_RUST": "0" for s in ("ROUTE", "DSA_SELECT", "XIDX", "LN", "RESID", "RESID_ROWS", "GDP_PREFILL", "PAGE_ROWS", "SAMPLER", "SMALL", "MOE_GROUPED")}
 OWNED = ("NC95_GDP_STEP_RUST", *OTHERS_0, "TT_METAL_RUST_TOOLCHAIN")
 
 

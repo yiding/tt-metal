@@ -81,7 +81,7 @@ def main(argv=None) -> int:
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
-    ap.add_argument("--rest", type=int, default=0, help="experts_idx.rust.REST: 1, 2 zero the rows that no product reads, + 4 a planted read of them: with --rest 4 a case has to be different if NaN or inf was in L1, else the same")
+    ap.add_argument("--rest", type=int, default=0, help="experts_idx.rust.REST: 1, 2 zero the rows that no product reads, + 4 a planted read of them: with --rest 4 a case has to be different if NaN or inf was in L1 and its first and last row aren't equal, else the same")
     ap.add_argument("--today", action="store_true", help="compare with the same call with REST 0, and not with the records, which don't have all forms")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--bound", type=float, default=3e-3, help="the largest error against float64, relative to the largest number")
@@ -203,8 +203,10 @@ def main(argv=None) -> int:
                          "err": float((live - want).abs().max() / want.abs().max().clamp(min=1e-30)),
                          "cache_miss": not first_call and missed}
                     first_call = False
+                    ends = want.reshape(len(ws), T, L)
+                    seen = T == 1 or bool((ends[:, 0] != ends[:, -1]).any())  # the planted read puts row 0 in the place of the last one
                     r["ok"] = not r["padding_not_0"] and not r["cache_miss"] and (
-                        r["same"] == math.isfinite(old) if a.rest == 4
+                        r["same"] != (not math.isfinite(old) and seen) if a.rest == 4
                         else r["same"] != bool((ws != 0).any()) if a.expect_diff
                         else r["same"] and r["finite"] and r["err"] <= a.bound)
                     res["cases"].append(r)

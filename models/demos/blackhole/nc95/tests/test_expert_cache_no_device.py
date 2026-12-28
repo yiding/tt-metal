@@ -5,7 +5,7 @@
 ``tests/test_expert_cache_no_device.py`` (M5 C2-C5): the slot tables and the remap rule, the policy against q38fn's
 step-0 simulator (``dynsim.run_global``), frozen and reset modes, an invalidated expert routed in the next pass, the
 configuration (default off), the launch allowlist, per-layer counters, the repo warm set; plus nc95's own: the probe
-table equals today's routing rule, the config / dims agreement and the warm-fit counting."""
+table equals the routing without a cache, the config / dims agreement and the warm-fit counting."""
 
 import importlib.util
 import subprocess
@@ -29,15 +29,6 @@ def _dynsim():
         return module
     finally:
         sys.path.remove(str(Q38_TOOLS))
-
-
-def _today_route(card, ids, weights, tp=2):
-    """Today's moe_route slot glue on card ``card``: local id = gid - card offset when on this card, else 0 / weight 0."""
-
-    E = ec.experts_per_card(tp)
-    loc = np.asarray(ids, np.int64) - card * E
-    valid = (loc >= 0) & (loc < E)
-    return np.where(valid, loc, 0).astype(np.uint16), np.where(valid, weights, 0.0).astype(np.float32)
 
 
 @pytest.mark.parametrize("slots", [1, 85, 128, 255, 256])
@@ -67,21 +58,19 @@ def test_not_cached_is_never_a_slot(slots):
         ec.card_rows({0: 256}, tp)
 
 
-def test_probe_table_is_todays_routing():
-    """K = 256 identity contents: the remap gives exactly today's moe_route ids and weights on both cards (the S2
-    probe's bitwise argument), and nothing is ever a miss."""
+def test_probe_table_is_the_routing_without_a_cache():
+    """K = 256: every expert is in the slot of its number, so the remap gives the router's own experts and weights (the probe's
+    bitwise argument), and nothing is ever a miss."""
 
-    tp = 2
-    policy = ec.policy_from_config(ec.config_from_env({ec.CACHE_ENV: "on", ec.PROBE_ENV: "1"}), tp)
-    assert policy.mode == "frozen" and policy.slots == 256
+    policy = ec.policy_from_config(ec.config_from_env({ec.CACHE_ENV: "on", ec.PROBE_ENV: "1"}))
+    assert policy.mode == "frozen" and policy.slots == 512 and policy.tp_size == 1
     table = policy.table()
     rng = np.random.default_rng(0)
     ids = rng.integers(0, 512, size=(16, 10))
     w = rng.random((16, 10)).astype(np.float32)
     for i, layer in enumerate(policy.order):
-        for d in range(tp):
-            a, b = ec.remap_reference(table[:, i], d, ids, w), _today_route(d, ids, w, tp)
-            assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+        got_ids, got_w = ec.remap_reference(table[:, i], 0, ids, w)
+        assert np.array_equal(got_ids, ids) and np.array_equal(got_w, w)
         assert not ec.miss_mask(table[:, i], ids).any()
         policy.observe(layer, ids)
     assert policy.end_pass() == []
@@ -226,7 +215,8 @@ def test_config_default_off():
     assert config.cached == (9, 10, 11, 12, 13, 15, 17, 20, 21, 22, 23, 24, 25, 26)
     assert config.warm == ec.WARM_FILE and not config.probe and config.staged == 8
     assert config == ec.ExpertCacheConfig(warm=ec.WARM_FILE)  # the dataclass default is the same configuration
-    assert abs(config.budget_experts - 8.0 / 3.538944) < 1e-9
+    # the memory and the upload budget of a card in whole experts; it has halves, so twice as many
+    assert config.half_slots == 256 and abs(config.budget_experts - 8.0 / (3.538944 / 2)) < 1e-9
     # K85 keeps N36's 8 + 20 (the approved stage-0 shape) as its default
     k85 = ec.config_from_env({ec.CACHE_ENV: "85"})
     assert k85.slots == 85 and k85.resident == (0, 1, 2, 3, 4, 5, 8, 27) and k85.cached == (6, 7) + tuple(range(9, 27))
@@ -292,7 +282,7 @@ def test_per_layer_counters_add_up():
 
 def test_warm_default_is_the_repo_file():
     """The repo warm set: 28 MoE ordinals, 512 ranked experts each; an explicit file wins; the warm contents fill the
-    first slots of each card with its hottest home experts."""
+    slots with the hottest experts, wherever the files have them."""
 
     import json
 
@@ -302,12 +292,13 @@ def test_warm_default_is_the_repo_file():
     assert sorted(map(int, ranks)) == list(range(28)) and all(sorted(v) == list(range(512)) for v in ranks.values())
     per_card = ec.warm_ranks(ec.WARM_FILE, 9, 2)
     assert [len(c) for c in per_card] == [256, 256] and per_card[1][0] >= 256
-    policy = ec.policy_from_config(ec.config_from_env({ec.CACHE_ENV: "on"}), 2)
+    assert ec.warm_ranks(ec.WARM_FILE, 9, 1) == [ranks["9"]]
+    policy = ec.policy_from_config(ec.config_from_env({ec.CACHE_ENV: "on"}))
     assert policy.order == ec.config_from_env({ec.CACHE_ENV: "on"}).cached
     for l in policy.order:
-        state = policy.layers[l]
-        for d in range(2):
-            assert state.expert_in[d] == ec.warm_ranks(ec.WARM_FILE, l, 2)[d][: policy.slots]
+        assert policy.layers[l].expert_in == [ranks[str(l)][:256]]
+    table = policy.table()
+    assert table.shape == (1, 14, 512) and ((table != ec.NOT_CACHED).sum(-1) == 256).all()
 
 
 def test_dims_agree_with_the_config():

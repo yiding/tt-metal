@@ -403,11 +403,11 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
         ds_out=lambda x, w: x,
     )
     moe = MO.MoELayer.__new__(MO.MoELayer)
-    moe.ops, moe.k, moe.E, moe.scale, moe.banked = ops, 10, 256, 3.16, True
+    moe.ops, moe.k, moe.scale = ops, 10, 3.16
     moe.gate, moe.down, moe.up, moe.sw1, moe.sw2 = "gate", "down", "up", "sw1", "sw2"
-    moe.bias_rep, moe.card_off_u, moe.lnorm_rep = "bias", "off", "lnorm"
-    moe.d = SimpleNamespace(relu2_clamp=16.0)
-    moe._route_fused = SimpleNamespace(run=lambda logits, b, o, k, e_local, scale, remap=None: (
+    moe.bias_rep, moe.no_offset, moe.lnorm_rep = "bias", "off", "lnorm"
+    moe.d = SimpleNamespace(relu2_clamp=16.0, n_experts=512)
+    monkeypatch.setattr(MO.moe_route, "run", lambda logits, b, o, k, e_local, scale, remap=None: (
         log.op(f"route:{logits.name}:remap={remap}"), "ids", "w")[1:])
     moe.experts_slots = lambda lat, ids, w, rows=False, weights=None: log.op(
         f"experts:{lat.name}:rows={rows}" + ("" if weights is None else f":weights={weights}"),
@@ -513,9 +513,8 @@ def test_rows_form_matches_the_form_experts_slots_hands_back(monkeypatch, T) -> 
     from models.demos.blackhole.nc95.tt.fused import experts_idx
 
     assert experts_idx.MAX_ROWS == 12
-    for flag in ("AR_FOLD", "SMALL_FUSED", "EXPERTS_FUSED"):
+    for flag in ("AR_FOLD", "SMALL_FUSED"):
         monkeypatch.setattr(MOE, flag, True)
-    monkeypatch.setattr(MOE, "_sparse_cfg", lambda *a: None)
     tile = SimpleNamespace(rows=False, gathered=False)
     monkeypatch.setattr(experts_idx, "run", lambda *a, rows_out=False, gather=False, **kw: SimpleNamespace(
         rows=rows_out, gathered=gather))
@@ -523,7 +522,7 @@ def test_rows_form_matches_the_form_experts_slots_hands_back(monkeypatch, T) -> 
     monkeypatch.setattr(ttnn, "concat", lambda ts, dim: tile, raising=False)
     monkeypatch.setattr(ttnn, "deallocate", lambda t: None, raising=False)
     layer = MOE.MoELayer.__new__(MOE.MoELayer)
-    layer.ops, layer.k, layer.cfg, layer.banked = SimpleNamespace(tp=2), 10, {}, True
+    layer.ops, layer.k = SimpleNamespace(tp=2), 10
     layer.w1 = layer.w2 = None
     layer.d = SimpleNamespace(expert_hidden=1856, latent=768, relu2_clamp=None)
     lat = SimpleNamespace(shape=(1, 1, T, 768))
@@ -578,18 +577,15 @@ def test_record_words_and_unpack_roundtrip() -> None:
 
 
 def test_probe_table_rows_reproduce_the_default_route_ids() -> None:
-    """The probe table (identity contents) maps every card's experts to their local ids and the rest to NOT_CACHED,
-    so the remap build's ids / ws are the default build's (gid - off on the card, else 0)."""
+    """The probe's table maps every expert to its own number, so the remap build's ids and weights are the default build's."""
     cfg = EC.config_from_env({"NC95_EXPERT_CACHE": "on", "NC95_EXPERT_CACHE_PROBE": "1"})
-    table = EC.policy_from_config(cfg, 2).table()
-    assert table.shape == (2, 14, 512)  # the default configuration's cached layers (K128: 14)
+    table = EC.policy_from_config(cfg).table()
+    assert table.shape == (1, 14, 512)  # one for all cards; the default configuration's cached layers (K128: 14)
     assert EC.config_from_env({"NC95_EXPERT_CACHE": "85", "NC95_EXPERT_CACHE_PROBE": "1"}).cached == \
         EC.config_from_env({"NC95_EXPERT_CACHE": "85"}).cached  # a probe cuts the probed K's layers
     ids = np.arange(512)
-    for card in range(2):
-        r, w = EC.remap_reference(table[:, 3], card, ids, np.ones(512))
-        valid = (ids >= card * 256) & (ids < (card + 1) * 256)
-        assert np.array_equal(r, np.where(valid, ids - card * 256, 0)) and np.array_equal(w, valid.astype(np.float32))
+    r, w = EC.remap_reference(table[:, 3], 0, ids, np.ones(512))
+    assert np.array_equal(r, ids) and np.array_equal(w, np.ones(512, np.float32))
 
 
 def test_eager_cut_is_serviced_at_once_and_a_captured_cut_splits(fake_ttnn, monkeypatch) -> None:

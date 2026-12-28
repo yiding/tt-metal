@@ -60,7 +60,7 @@ class _Inline:
 
 def make_manager(CM, EC, cfg, cpu):
     """A CacheManager without the device parts (slots, stager, table tensor): real policy, masks, decisions."""
-    policy = EC.policy_from_config(cfg, 2)
+    policy = EC.policy_from_config(cfg)
     m = CM.CacheManager.__new__(CM.CacheManager)
     m.config, m.policy, m.tp, m.cpu, m.images = cfg, policy, 2, cpu, None
     m.layers = tuple(sorted(policy.order))
@@ -184,7 +184,7 @@ def main():
 
     os.environ[CP.CPU_THREADS_ENV] = str(a.threads)
     cfg = EC.config_from_env({"NC95_EXPERT_CACHE": str(a.slots), "NC95_EXPERT_CACHE_LAYERS": str(a.layers)})
-    order = EC.policy_from_config(cfg, 2).order
+    order = EC.policy_from_config(cfg).order
     d = C.load_dims()
     blocks = EC.moe_blocks(d.blocks)
     names = {o: f"L{d.blocks[blocks[o]]['mixer_idx']}.moe" for o in order}

@@ -28,7 +28,7 @@ from models.demos.blackhole.nc95.tt import expert_cache as EC  # noqa: E402
 
 
 def _traffic(passes, layers, rows, seed):
-    """q38fn's traffic: per pass per layer ``rows`` x 10 global ids (5 per card, Zipf-like, a drifting hot set)."""
+    """q38fn's traffic: per pass per layer ``rows`` x 10 global ids (5 of each file, Zipf-like, a drifting hot set)."""
     rng = np.random.default_rng(seed)
     weights = 1.0 / np.arange(1, 257) ** 1.1
     weights /= weights.sum()
@@ -50,21 +50,17 @@ def _traffic(passes, layers, rows, seed):
 
 class _FakeStager:
     def __init__(self, log, tp, staged=8):
-        self.log, self.tp, self.staged = log, tp, staged
+        self.log, self.tp, self.staged, self.room = log, tp, staged, 2 * staged
 
     def stage(self, items):
-        pairs = [[] for _ in range(self.tp)]
-        for layer, expert, slot in items:
-            d = EC.home_card(expert, self.tp)
-            pairs[d].append((len(pairs[d]), int(layer), int(slot)))
         self.log.append(("stage", tuple(items)))
-        return pairs
+        return [(j, int(layer), int(slot)) for j, (layer, _, slot) in enumerate(items)]
 
     def write(self, count, cq_id=0):
         self.log.append(("write", count, cq_id))
 
     def copy(self, slots, pairs):
-        self.log.append(("copy", tuple(tuple(p) for p in pairs)))
+        self.log.append(("copy", tuple(pairs)))
 
 
 class _FakeCpu:
@@ -113,14 +109,16 @@ def fake_events(monkeypatch):
 
 
 def _warm(layers):
-    return {l: [list(range(0, 256)), list(range(256, 512))] for l in layers}
+    """The first of one file, then the first of the other, and so on"""
+    return {l: [[e for pair in zip(range(256), range(256, 512)) for e in pair]] for l in layers}
 
 
 def _fake_cache(log, *, stage, tail_cq, mode="lru", layers=(3, 7), slots=8, staged=8, budget=6.0):
     tp = 2
     cache = CM.CacheManager.__new__(CM.CacheManager)
     cache.config = EC.ExpertCacheConfig(slots=slots, mode=mode, window=0, budget_mb=budget * EC.EXPERT_MB, stage=stage)
-    cache.policy = EC.ExpertCachePolicy(layers, slots, tp, budget=budget, window=0, mode=mode, warm=_warm(layers))
+    cache.policy = EC.ExpertCachePolicy(layers, cache.config.half_slots, 1, budget=2 * budget, window=0, mode=mode,
+                                        warm=_warm(layers))
     cache.tp, cache.layers, cache.stage, cache.tail_cq = tp, tuple(layers), stage, tail_cq
     cache.row = {o: i for i, o in enumerate(cache.policy.order)}
     cache.mesh, cache._last_layer = None, max(layers)
@@ -247,7 +245,7 @@ def test_observations_after_the_last_cut_are_the_next_pass(fake_events):
         cache.pass_tail()
         assert isinstance(cache._plan, CM._Plan) and set(cache.policy._seen) == {3}
         results.append((cache._plan.admissions, cache.policy.current.hits, cache.policy.current.misses))
-    reference = EC.ExpertCachePolicy(layers, 8, 2, budget=6.0, window=0, warm=_warm(layers))
+    reference = EC.ExpertCachePolicy(layers, 16, 1, budget=12.0, window=0, warm=_warm(layers))
     for l in layers:
         reference.observe(l, data["ids"][0][l])
     admissions = reference.end_pass()
@@ -325,7 +323,7 @@ def test_stage_default_is_tail():
 # ---------------------------------------------------------------- nc95
 
 
-def test_batches_split_per_card_and_skip_superseded_admissions():
+def test_batches_fill_the_staging_room_and_skip_superseded_admissions():
     cache = _fake_cache([], stage="boundary", tail_cq=None, staged=2)
     A = EC.Admission
     p = cache.policy
@@ -334,8 +332,9 @@ def test_batches_split_per_card_and_skip_superseded_admissions():
         p.layers[l].slot_of[e] = s
     adm = [A(3, 300, 1, None), A(3, 301, 2, None), A(3, 302, 3, None), A(7, 5, 0, None), A(7, 6, 1, None)]
     batches = cache._batches(adm)  # (7, 6) is not in the policy's contents (admitted then evicted): skipped
-    assert batches == [[(7, 5, 0), (3, 300, 1), (3, 301, 2)], [(3, 302, 3)]]
-    assert all(sum(EC.home_card(e, 2) == d for _, e, _ in b) <= 2 for b in batches for d in (0, 1))
+    assert batches == [[(3, 300, 1), (3, 301, 2), (3, 302, 3), (7, 5, 0)]]
+    cache.stager.room = 3
+    assert cache._batches(adm) == [[(3, 300, 1), (3, 301, 2), (3, 302, 3)], [(7, 5, 0)]]
 
 
 def test_table_rebuild_equals_the_policy_table_and_masks_follow():
@@ -350,7 +349,7 @@ def test_table_rebuild_equals_the_policy_table_and_masks_follow():
         assert np.array_equal(cache._table_np, cache.policy.table())
         for l in (3, 7):
             rows = cache._table_np[:, cache.row[l]]
-            cached = {e for e in range(512) if rows[e // 256, e] != EC.NOT_CACHED}
+            cached = {e for e in range(512) if rows[0, e] != EC.NOT_CACHED}
             assert cached == set(cache._masks[l]) == set(cache.policy.cached(l))
             ids = arr[l]
             want = np.array([[e not in cached for e in r] for r in ids])
@@ -365,50 +364,96 @@ def test_images_refuse_missing_files_with_the_build_command(tmp_path):
     assert CM.Images.__new__(CM.Images) is not None and lay.image_bytes == 8 * lay.bank_bytes
 
 
-def test_images_read_expert_runs_from_a_small_image(tmp_path, monkeypatch):
-    """read_expert = banked_host.expert_bytes of the file's image (per-bank runs at the bank offsets)."""
-    small = {"w1": BH.Layout(4, 24, 8, 1, 1, 0), "w2": BH.Layout(4, 8, 24, 1, 4, 0)}  # U 8 / 24: one run per bank
-    rng = np.random.default_rng(1)
-    imgs = {}
-    for k, lay in small.items():
-        for d in range(2):
-            img = rng.integers(0, 256, size=(8, lay.bank_bytes), dtype=np.uint8)
-            img.tofile(BH.image_path(tmp_path, f"L18.moe.{k}", d))
-            imgs[(k, d)] = img
-    monkeypatch.setattr(BH, "matrix_layout", lambda kind, E=256: small[kind].with_experts(E if E != 256 else 4))
+@pytest.fixture
+def small_images(tmp_path, monkeypatch):
+    """Images of one layer with 4 experts per file, and what each card must have of every expert: {kind: [card][expert] uint8 [8, run]}"""
+    monkeypatch.setattr(BH, "matrix_layout", lambda kind, E=4, real=BH.matrix_layout: real(kind, E))
+    rng, want = np.random.default_rng(1), {}
+    for k in CM.KINDS:
+        lay = BH.matrix_layout(k)
+        tiles = [rng.integers(0, 256, size=lay.E * lay.KT * lay.NT * BH.TB, dtype=np.uint8) for _ in range(2)]
+        for d, t in enumerate(tiles):
+            BH.banked_image(t, lay).tofile(BH.image_path(tmp_path, f"L18.moe.{k}", d))
+        halves = np.split(np.concatenate(tiles).reshape(8, lay.KT, lay.NT, BH.TB), 2, axis=2 if k == "w1" else 1)
+        images = [BH.banked_image(h.reshape(-1), BH.half_layout(k, 8)) for h in halves]
+        want[k] = [[BH.expert_bytes(i, BH.half_layout(k, 8), e) for e in range(8)] for i in images]
     im = CM.Images(tmp_path, {6: "L18.moe"}, 2)
-    for k, lay in small.items():
-        for d in range(2):
-            for e in range(4):
-                assert np.array_equal(im.expert_bytes(6, k, d, e), BH.expert_bytes(imgs[(k, d)], lay, e))
+    yield im, want
     im.close()
 
 
+def test_images_give_each_card_its_half_of_an_expert(small_images):
+    im, want = small_images
+    for k in CM.KINDS:
+        for e in range(8):
+            assert all(np.array_equal(a, b[e]) for a, b in zip(im.expert_bytes(6, k, e), want[k]))
+
+
+def test_warm_fill_and_staging_put_the_halves_in_their_places(small_images, monkeypatch):
+    """fill_slots: slot j of both cards has the halves of the j-th expert, an empty slot zeros. ExpertStager.stage: the j-th expert of a
+    batch is at place j % 2 of position j // 2."""
+    from models.demos.blackhole.nc95.tt.fused import xcache as XC
+
+    im, want = small_images
+    twins = []
+
+    def twin(mesh, tp, lay):
+        t = SimpleNamespace(layout=lay, views=[np.zeros(8 * lay.bank_units * lay.unit_tiles * BH.TB, np.uint8) for _ in range(tp)],
+                            write=lambda cq_id=0: None)
+        t.banked = t
+        twins.append(t)
+        return t
+
+    monkeypatch.setattr(XC, "banked_twin", twin)
+    monkeypatch.setattr(XC, "SlotCopier", lambda mesh, tp, run, capacity: SimpleNamespace(run=run, capacity=capacity))
+
+    def at(t, card, place):
+        return t.views[card].reshape(8, t.layout.E, -1)[:, place]
+
+    got = CM.fill_slots(None, 2, im, 6, [5, -1, 0])
+    for k in CM.KINDS:
+        assert got[k].layout.E == 3
+        for card in range(2):
+            assert np.array_equal(at(got[k], card, 0), want[k][card][5]) and np.array_equal(at(got[k], card, 2), want[k][card][0])
+            assert not at(got[k], card, 1).any()
+    st = CM.ExpertStager(None, 2, im, staged=2)
+    assert (st.room, st.copier.capacity, st.run) == (4, 8, 110592)
+    assert st.stage([(6, 7, 9), (6, 2, 1), (6, 4, 3)]) == [(0, 6, 9), (1, 6, 1), (2, 6, 3)]
+    for j, e in enumerate((7, 2, 4)):
+        for k in CM.KINDS:
+            assert all(np.array_equal(at(st.positions[j // 2][k], card, j % 2), want[k][card][e]) for card in range(2))
+    st._pool.shutdown()
+
+
 def test_stager_positions_and_copy_items():
-    """Card d's j-th item of a batch goes to position j; the copy moves both matrices of each staged expert into the
-    layer's slot pair, in one copier call; more than ``staged`` per card is refused."""
+    """The copy moves both matrices of each staged expert from its place into the layer's slot pair, in one copier call; a write covers
+    the positions that the batch has filled; more experts than there is room for are refused."""
     calls = []
     st = CM.ExpertStager.__new__(CM.ExpertStager)
-    st.tp, st.staged, st._pool = 2, 2, None
-    st._read = lambda d, j, layer, expert: calls.append(("read", d, j, layer, expert))
-    st.positions = [{k: SimpleNamespace(banked=f"pos{j}.{k}") for k in CM.KINDS} for j in range(2)]
-    st.copier = SimpleNamespace(copy=lambda per_card: calls.append(("copy", per_card)))
+    st.tp, st.staged, st.room, st._pool = 2, 2, 4, None
+    st._read = lambda j, layer, expert: calls.append(("read", j, layer, expert))
+    st.positions = [{k: SimpleNamespace(banked=f"pos{j}.{k}", write=lambda cq, n=f"pos{j}.{k}": calls.append(("write", n, cq)))
+                     for k in CM.KINDS} for j in range(2)]
+    st.copier = SimpleNamespace(copy=lambda items: calls.append(("copy", items)))
     pairs = st.stage([(6, 10, 4), (6, 300, 0), (9, 11, 7)])
-    assert pairs == [[(0, 6, 4), (1, 9, 7)], [(0, 6, 0)]]
-    assert calls == [("read", 0, 0, 6, 10), ("read", 1, 0, 6, 300), ("read", 0, 1, 9, 11)]
+    assert pairs == [(0, 6, 4), (1, 6, 0), (2, 9, 7)]
+    assert calls == [("read", 0, 6, 10), ("read", 1, 6, 300), ("read", 2, 9, 11)]
     slots = {6: {"w1": "s6.w1", "w2": "s6.w2"}, 9: {"w1": "s9.w1", "w2": "s9.w2"}}
     st.copy(slots, pairs)
-    assert calls[-1] == ("copy", [[("pos0.w1", 0, "s6.w1", 4), ("pos0.w2", 0, "s6.w2", 4),
-                                   ("pos1.w1", 0, "s9.w1", 7), ("pos1.w2", 0, "s9.w2", 7)],
-                                  [("pos0.w1", 0, "s6.w1", 0), ("pos0.w2", 0, "s6.w2", 0)]])
-    with pytest.raises(ValueError, match="more than 2"):
-        st.stage([(6, 1, 0), (6, 2, 1), (6, 3, 2)])
+    assert calls[-1] == ("copy", [("pos0.w1", 0, "s6.w1", 4), ("pos0.w2", 0, "s6.w2", 4), ("pos0.w1", 1, "s6.w1", 0),
+                                  ("pos0.w2", 1, "s6.w2", 0), ("pos1.w1", 0, "s9.w1", 7), ("pos1.w2", 0, "s9.w2", 7)])
+    for count, written in ((0, 0), (1, 1), (2, 1), (3, 2), (4, 2)):
+        calls.clear()
+        st.write(count, 1)
+        assert calls == [("write", f"pos{j}.{k}", 1) for j in range(written) for k in CM.KINDS]
+    with pytest.raises(ValueError, match="more than 4"):
+        st.stage([(6, e, e) for e in range(5)])
 
 
 def test_slot_copier_work_list_layout(monkeypatch):
     """Items are (bank, source, target) for the 8 banks, each a tensor's number and the expert, spread over the cores' rows (count first);
     a run size of another layout, an expert outside its tensor or a doubly written slot is refused; no items: no
-    program."""
+    program. Every card has the same list."""
     from models.demos.blackhole.nc95.tt.fused import xcache as XC
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
@@ -417,9 +462,9 @@ def test_slot_copier_work_list_layout(monkeypatch):
     monkeypatch.setattr(XC.F, "run", lambda io, desc: runs.append(("run",)))
     cp = XC.SlotCopier.__new__(XC.SlotCopier)
     cp.tp, cp.cores, cp.capacity, cp.copies = 2, 4, 4, 0
-    lay_s, lay_k = XL.Layout(1, 24, 128, 1, 1, 0), XL.Layout(5, 24, 128, 1, 1, 0)
+    lay_s, lay_k = CM.device_layout("w1", 2), CM.device_layout("w1", 5)
     cp.run = XC.expert_run(lay_s)
-    assert cp.run == 221184 and XC.expert_run(XL.Layout(1, 128, 24, 1, 4, 0)) == cp.run
+    assert cp.run == 110592 and XC.expert_run(CM.device_layout("w2", 5)) == cp.run
     per = -(-cp.capacity * 8 // cp.cores)
     cp.row_words = 1 + 3 * per + (-(1 + 3 * per)) % 16
     cp.views = [np.zeros((cp.cores, cp.row_words), np.uint32) for _ in range(2)]
@@ -429,23 +474,25 @@ def test_slot_copier_work_list_layout(monkeypatch):
         return SimpleNamespace(buffer_address=lambda: addr, layout=lay)
 
     src, dst = banked(1000, lay_s), banked(5000000, lay_k)
-    assert cp.copy([[], []]) == 0 and runs == []
+    assert cp.copy([]) == 0 and runs == []
     with pytest.raises(ValueError, match="know"):
-        cp.copy([[(src, 0, dst, 3)], []])
+        cp.copy([(src, 0, dst, 3)])
     cp.rust = SimpleNamespace(place=lambda t, e: {1000: 0, 5000000: 1}[t.buffer_address()] << 16 | e, descriptor="d")
-    assert cp.copy([[(src, 0, dst, 3)], []]) == 1
+    assert cp.copy([(src, 1, dst, 3)]) == 1
     assert runs == [("list", 0), ("run",)]
     v = cp.views[0]
     assert list(v[:, 0]) == [2, 2, 2, 2]
     got = [tuple(int(x) for x in v[i, 1 + 3 * j : 4 + 3 * j]) for i in range(4) for j in range(2)]
-    assert got == [(b, 0, 1 << 16 | 3) for b in range(8)]
-    assert not cp.views[1].any()
+    assert got == [(b, 1, 1 << 16 | 3) for b in range(8)]
+    assert np.array_equal(cp.views[0], cp.views[1])
     with pytest.raises(ValueError, match="outside"):
-        cp.copy([[(src, 0, dst, 5)], []])
+        cp.copy([(src, 0, dst, 5)])
     with pytest.raises(ValueError, match="twice"):
-        cp.copy([[(src, 0, dst, 1), (src, 0, dst, 1)], []])
+        cp.copy([(src, 0, dst, 1), (src, 1, dst, 1)])
+    with pytest.raises(ValueError, match="exceed"):
+        cp.copy([(src, 0, dst, s) for s in range(5)])
     with pytest.raises(ValueError, match="run"):
-        cp.copy([[(banked(0, XL.Layout(1, 24, 64, 1, 1, 0)), 0, dst, 0)], []])
+        cp.copy([(banked(0, XL.Layout(1, 24, 128, 1, 1, 0)), 0, dst, 0)])
 
 
 def _path_with_manager(monkeypatch, log, last=9):
@@ -600,23 +647,22 @@ def test_s3_files_import_without_a_device():
 
 def test_forced_ranks_put_every_routed_expert_first():
     """--dump-warm: the routed experts (by count, then id) lead each cached layer's rank, the rest keep the warm order;
-    a frozen policy warmed from it holds every routed expert when each card's count fits K (no misses)."""
-    cache = _fake_cache([], stage="tail", tail_cq=None, layers=(3, 7), slots=4)
+    a frozen policy warmed from it holds every routed expert when they fit the slots (no misses)."""
+    cache = _fake_cache([], stage="tail", tail_cq=None, layers=(3, 7), slots=2)
     cache.observe(3, np.array([[5, 300, 5], [1, 300, 300]]))
     cache.observe(7, np.array([2]))
     ranks = cache.forced_ranks()
     assert ranks[3][:3] == [300, 5, 1] and ranks[7][0] == 2
     assert all(sorted(r) == list(range(512)) for r in ranks.values())
-    assert cache.forced_fit() == {3: [2, 1], 7: [1, 0]}
-    warm = {l: [[e for e in r if EC.home_card(e, 2) == d] for d in range(2)] for l, r in ranks.items()}
-    frozen = EC.ExpertCachePolicy((3, 7), 4, 2, budget=1.0, mode="frozen", warm=warm)
+    assert cache.forced_fit() == {3: 3, 7: 1}
+    frozen = EC.ExpertCachePolicy((3, 7), 4, 1, budget=1.0, mode="frozen", warm={l: [r] for l, r in ranks.items()})
     for l, used in ((3, (5, 300, 1)), (7, (2,))):
         assert all(e in frozen.layers[l].slot_of for e in used)
 
 
 def test_probe_counts_routed_experts_for_the_forced_dump():
     """S3 job 1: a probe run with count_routed() counts each serviced cut's routed experts (not inside suspend()) and
-    dumps the manager's forced rank form: routed first (count desc, id), then the warm order; forced_fit per card."""
+    dumps the manager's forced rank form: routed first (count desc, id), then the warm order; forced_fit: how many."""
     from models.demos.blackhole.nc95.tt import cache_path as CP
     from models.demos.blackhole.nc95.tt import segments as SG
     from models.demos.blackhole.nc95.tt.fused import moe_route
@@ -624,7 +670,7 @@ def test_probe_counts_routed_experts_for_the_forced_dump():
     cfg = EC.config_from_env({"NC95_EXPERT_CACHE": "on", "NC95_EXPERT_CACHE_PROBE": "1"})
     path = CP.CachePath.__new__(CP.CachePath)
     path.config, path.manager, path.observing, path.k, path.latent, path.tp = cfg, None, True, 10, 768, 2
-    path.policy = EC.policy_from_config(cfg, 2)
+    path.policy = EC.policy_from_config(cfg)
     path.order = path.policy.order
     path.count_routed()
     o = path.order[0]
@@ -638,7 +684,7 @@ def test_probe_counts_routed_experts_for_the_forced_dump():
     assert int(path.used[o][5]) == 2 and int(path.used[o][300]) == 1 and int(path.used[o].sum()) == 10
     rank = path.forced_ranks()[o]
     assert rank[:3] == [5, 7, 8] and set(rank[:9]) == set(ids.reshape(-1).tolist()) and sorted(rank) == list(range(512))
-    assert path.forced_fit()[o] == [8, 1]
+    assert path.forced_fit()[o] == 9
 
 
 # ---------------------------------------------------------------- cut host work (q38fn D43 / D13 / W32 ports)
@@ -1045,7 +1091,7 @@ def test_table_write_blocking_flag_and_copy_path_bound(monkeypatch):
     calls = []
     cache = CM.CacheManager.__new__(CM.CacheManager)
     cache.tp = 2
-    cache._table_np = np.zeros((2, 14, 512), np.int64)
+    cache._table_np = np.arange(14 * 512).reshape(1, 14, 512)
     cache._table_views = [np.zeros(14 * 512, np.uint16) for _ in range(2)]
     cache._table_host = "host"
     cache.path = SimpleNamespace(table="dev")
@@ -1054,6 +1100,7 @@ def test_table_write_blocking_flag_and_copy_path_bound(monkeypatch):
     cache._write_table(blocking=False)
     cache._write_table()
     assert calls == [("host", "dev", 0, False), ("host", "dev", 0, True)]
+    assert all(np.array_equal(v, np.arange(14 * 512)) for v in cache._table_views)  # every card has the table
     monkeypatch.setattr(CM, "PIN_WRITE_THRESHOLD", 1024)
     with pytest.raises(AssertionError):
         cache._write_table(blocking=False)

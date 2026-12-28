@@ -239,7 +239,7 @@ def release_failed_pass(e: BaseException, masks=None) -> None:
 
 class NC95Device:
     def __init__(self, mesh, max_ctx: int = 8192, blocks: list[int] | None = None, load_mtp: bool = True,
-                 expert_ck: str = "hifi4", cache: str | None = None, load_head: bool | None = None,
+                 cache: str | None = None, load_head: bool | None = None,
                  lanes: int | None = None, paged_shared_blocks: int | None = None):
         """blocks: subset of block indices to build (None = all); used by the per-block tests. lanes: concurrent
         sequences (None = NC95_LANES, default 1); above 1 each lane's context is at most LANE_MAX_CTX (131072).
@@ -261,6 +261,10 @@ class NC95Device:
         self.ck = ck = Checkpoint(C.CHECKPOINT_DIR)
         self.max_ctx = max_ctx
         sel = set(range(len(d.blocks))) if blocks is None else set(blocks)
+        experts = [bi for bi in sorted(sel) if d.blocks[bi]["ffn"] == "moe"]
+        if self.tp != 2 and (experts or load_mtp):
+            raise ValueError(f"nc95 needs two cards: each has half of every expert, and this mesh has {self.tp}. On one card only blocks "
+                             f"without experts can be built, and no MTP block (asked: blocks {experts} with experts, load_mtp={load_mtp})")
         names = []
         for bi, b in enumerate(d.blocks):
             if bi not in sel:
@@ -326,7 +330,7 @@ class NC95Device:
                 L["short_read"] = ops.factors(L["short_read_h"])
                 L["short_norm"] = self._vec(pre + "shortcut_moe_pre_norm.weight")
                 L["short_norm_r"] = self._vec_r(pre + "shortcut_moe_pre_norm.weight")
-                L["ffn_mod"] = MoELayer(ops, W, f"L{mi}.moe", ck, pre, d, expert_ck, streamed=bi in streamed)
+                L["ffn_mod"] = MoELayer(ops, W, f"L{mi}.moe", ck, pre, d, streamed=bi in streamed)
             self.layers[bi] = L
         self.readout_h = torch.sigmoid(ck.f32("wide_residual_readout.read_logit")).tolist()
         self.readout = ops.factors(self.readout_h)
@@ -342,7 +346,7 @@ class NC95Device:
                 "norm": self._vec("mtp_norm.weight"), "attn_norm": self._vec(p + "attention_norm.weight"),
                 "short_norm": self._vec(p + "shortcut_moe_pre_norm.weight"), "ffn_norm": self._vec(p + "ffn_norm.weight"),
                 "dsa": DSALayer(ops, W, "mtp.dsa", ck, p + "attention.", d, max_ctx),
-                "moe": MoELayer(ops, W, "mtp.moe", ck, p, d, expert_ck),
+                "moe": MoELayer(ops, W, "mtp.moe", ck, p, d),
             }
             if MTP_NORM_FUSED:  # N11: the norm weights replicated on the 32 rows of a tile row (tt/fused/resid)
                 for k, name in (("norm_e", "mtp_norm_e.weight"), ("norm_h", "mtp_norm_h.weight"), ("norm", "mtp_norm.weight"),

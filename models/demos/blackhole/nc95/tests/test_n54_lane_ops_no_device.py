@@ -105,7 +105,6 @@ def test_moe_runs_twelve_rows_in_one_program(monkeypatch):
 
     calls = []
     monkeypatch.setattr(experts_idx, "run", lambda lat, ids, w, *a, **kw: calls.append((lat.rows, kw)) or "out")
-    monkeypatch.setattr(moe, "_sparse_cfg", lambda *a, **kw: None)
     monkeypatch.setattr(moe.ttnn, "slice", lambda t, a, b: _T(b[2] - a[2]) if hasattr(t, "rows") else t)
     monkeypatch.setattr(moe.ttnn, "deallocate", lambda t: None)
     monkeypatch.setattr(moe.ttnn, "concat", lambda ts, dim: "cat")
@@ -122,7 +121,7 @@ def test_moe_runs_twelve_rows_in_one_program(monkeypatch):
         tp = 2
 
     m = object.__new__(moe.MoELayer)
-    m.ops, m.d, m.k, m.cfg, m.banked, m.w1, m.w2 = Ops(), D(), 10, {}, True, None, None
+    m.ops, m.d, m.k, m.w1, m.w2 = Ops(), D(), 10, None, None
     for c in (1, 8, 9, 12):
         calls.clear()
         assert m.experts_slots(_T(c), None, None, rows=True) == "out"

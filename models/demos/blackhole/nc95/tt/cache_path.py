@@ -3,11 +3,11 @@
 
 """nc95 expert cache, device path (N38 S2): the cut of a cached MoE layer and the segmented decode traces.
 
-Per cached MoE layer (tt/expert_cache: K slots per card, ``ExpertCacheConfig.cached``), an indexed call (T <= 16 rows)
+Per cached MoE layer (tt/expert_cache: slots of half experts, ``ExpertCacheConfig.cached``), an indexed call (T <= 16 rows)
 runs (tt/moe.MoELayer._call_cached):
 
     lat = xs @ down; logits = xs @ gate                         (down first: the route reads lat)
-    moe_route ROUTE_REMAP: ids / ws from this card's table row (a miss: weight 0), the record (ids, weights, lat)
+    moe_route ROUTE_REMAP: ids / ws from the layer's table row (a miss: weight 0), the record (ids, weights, lat)
     -- expert cut: the host reads the record (cq 1 behind an event when the mesh has 2 CQs) and sums the misses
     experts_idx over the cached slots; the shared expert (sw1, relu^2, sw2, its all-gather)
     -- resume cut: the host's miss sum is written to host_lat [T] (card 0: the sum, card 1: zeros), cq 0
@@ -26,7 +26,7 @@ cached call takes (``ROW_COUNTS``; < 2 MB per card): nothing is created on first
 free region a long prefill measured.
 
 Modes:
-- probe (NC95_EXPERT_CACHE_PROBE=1: K = 256, identity table, the resident weights, no host work: the misses are none,
+- probe (NC95_EXPERT_CACHE_PROBE=1: all experts, expert e in slot e, the resident weights, no host work: the misses are none,
   host_lat stays zero): the bitwise gate of the segmentation (S2);
 - the cache (S3, tt/cache_manager.CacheManager): K-slot weights per cached layer, the LRU policy, uploads at the pass
   boundary (the replayer's pass hook; an eager pass's at its first cached layer), the decision at the pass tail
@@ -53,7 +53,7 @@ from models.demos.blackhole.nc95.tt import segments as SG
 from models.demos.blackhole.nc95.tt.ops import DRAM
 
 SPEC_DEPTH = 2
-ROW_COUNTS = tuple(range(1, 17))  # the cached call's row counts (MoELayer: ROUTE_FUSED and T <= 16), all made at open
+ROW_COUNTS = tuple(range(1, 17))  # the cached call's row counts (moe.FUSED_ROWS), all made at open
 
 
 def decode_rows(lanes: int, depth: int = SPEC_DEPTH) -> tuple[int, ...]:
@@ -68,7 +68,7 @@ def decode_rows(lanes: int, depth: int = SPEC_DEPTH) -> tuple[int, ...]:
 def rows_form(tp: int, T: int) -> bool:
     """The cached call's experts output (and so host_lat) is N39's row-major live rows: MoELayer._call_cached asks for
     them when the latent all-reduce folds (AR_FOLD, SMALL_FUSED, TP > 1, ar_rows.admit) and experts_slots gives them
-    on its one-program path (EXPERTS_FUSED: a cached layer is banked; T <= experts_idx.MAX_ROWS = 12 since N54 S3b; 13..16 rows: TILE pieces)."""
+    on its one-program path (T <= experts_idx.MAX_ROWS = 12 since N54 S3b; 13..16 rows: TILE pieces)."""
     from models.demos.blackhole.nc95.tt import moe as MOE
     from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx
 
@@ -77,7 +77,6 @@ def rows_form(tp: int, T: int) -> bool:
         and MOE.SMALL_FUSED
         and tp > 1
         and ar_rows.admit(T, tp)
-        and MOE.EXPERTS_FUSED
         and T <= experts_idx.MAX_ROWS
     )
 
@@ -295,7 +294,7 @@ class CachePath:
         if why is not None:
             raise ValueError(why)
         self.m, self.config, self.mesh, self.tp = m, config, m.mesh, m.tp
-        self.policy = EC.policy_from_config(config, m.tp)
+        self.policy = EC.policy_from_config(config)
         blocks = EC.moe_blocks(m.d.blocks)
         self.order = self.policy.order  # table row i = cached MoE ordinal order[i]
         self.layers = {}
@@ -304,8 +303,6 @@ class CachePath:
             if L is None:  # a block subset (tests): that layer is not built
                 continue
             moe = L["ffn_mod"]
-            if not config.probe and not moe.banked:
-                raise ValueError("the expert cache's slots are banked (N16), which needs the fused MoE programs (NC95_MOE_FUSED, NC95_MOE_ROUTE_FUSED, NC95_MOE_EXPERTS_FUSED)")
             moe.cache, moe.cache_row, moe.cache_layer = self, row, ordinal
             self.layers[ordinal] = moe
         self.k, self.latent = m.d.topk_experts, m.d.latent
@@ -389,7 +386,7 @@ class CachePath:
 
     def count_routed(self) -> None:
         """Count the routed experts of every serviced cut (outside suspend()) for a forced warm dump (``forced_ranks``):
-        a K-slot frozen rerun from it has no misses while ``forced_fit`` <= K. Probe (S3 job 1): the path counts them;
+        a frozen rerun from it has no misses while ``forced_fit`` is at most the slots. Probe (S3 job 1): the path counts them;
         the cache: the manager's counts (off by default since the cut host work). No device work; the bits are
         unchanged."""
         self._counting = True
@@ -403,14 +400,14 @@ class CachePath:
 
         if self.manager is not None:
             return self.manager.forced_ranks()
-        return CM.forced_ranks(self.used, self.policy, self.tp)
+        return CM.forced_ranks(self.used, self.policy)
 
     def forced_fit(self) -> dict:
         from models.demos.blackhole.nc95.tt import cache_manager as CM
 
         if self.manager is not None:
             return self.manager.forced_fit()
-        return CM.forced_fit(self.used, self.policy, self.tp)
+        return CM.forced_fit(self.used, self.policy)
 
     # ------------------------------------------------------------------------------------------- passes
     def _replay_boundary(self, trace) -> None:
@@ -443,8 +440,8 @@ class CachePath:
 
     # ------------------------------------------------------------------------------------------- buffers
     def _upload_table(self, table: np.ndarray):
-        """[tp, n, 512] uint16 -> per card [1, n, 512] row-major (page = one layer's row)."""
-        t = torch.as_tensor(table.astype(np.int32)).reshape(self.tp, max(1, table.shape[1]), EC.ROUTED_EXPERTS)
+        """[1, n, 512] uint16 -> the same on every card, row-major (page = one layer's row)."""
+        t = torch.as_tensor(table.astype(np.int32)).expand(self.tp, -1, -1).contiguous()
         return ttnn.from_torch(t, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
                                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0) if self.tp > 1 else None,
                                memory_config=DRAM)
@@ -611,7 +608,7 @@ class CachePath:
         self.replayer.counters.deferred_ns = 0
 
     def summary(self) -> dict:
-        return {"probe": self.config.probe, "slots": self.config.slots, "cached": list(self.order),
+        return {"probe": self.config.probe, "slots": self.config.slots, "half_slots": self.config.half_slots, "cached": list(self.order),
                 "built": sorted(self.layers), "cqs": mesh_cqs(self.mesh), "overlap": self.recorder.overlap,
                 "rows": sorted(self.rows), "bytes_per_card": self.bytes_per_card(), "eager_cuts": self.eager_cuts,
                 "cut_host": sorted(self.cut_host), "cut_parts": self.cut_parts(), "staged_fallback": self.staged_fallback,

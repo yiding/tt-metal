@@ -4,15 +4,15 @@
 """nc95 N38 expert cache device helpers: banked slot tensors, their host twins and the slot copy program.
 
 Port of q38fn ``ttnn/fused/expert_cache`` (``SlotCopier``: a fixed program reading its items from a device work list)
-to the N16 banked layout (tt/fused/xlayout): an expert of a banked matrix with ``U % 8 == 0`` (nc95 w1 U = 128, w2
-U = 96) is one contiguous run in each of the 8 DRAM banks at the same bank offset, ``e * run`` from the buffer's bank
-address (``run`` = 221,184 B for both nc95 matrices). So a copy item is ``(bank, source, destination)``, each a tensor's
+to the N16 banked layout (tt/fused/xlayout): a half expert of a banked matrix with ``U % 8 == 0`` (nc95 w1 U = 64, w2
+U = 48) is one contiguous run in each of the 8 DRAM banks at the same bank offset, ``e * run`` from the buffer's bank
+address (``run`` = 110,592 B for both nc95 matrices). So a copy item is ``(bank, source, destination)``, each a tensor's
 number in the program and an expert in it (rust.py), and one program serves all tensors of the same run size (staging
 position -> slot, and slot -> staging for the assert-mode read-back). q38fn's remap kernel has no counterpart: the
 remap is in the fused ``moe_route`` (ROUTE_REMAP).
 
-ttnn has no partial DRAM write, so an upload is a whole-tensor write of a one-expert staging tensor (``BankedTwin``)
-followed by the copy into the slot.
+ttnn has no partial DRAM write, so an upload is a whole-tensor write of a small staging tensor (``BankedTwin``)
+followed by the copy into the slot. All cards make the same copies, each of its half of the experts.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from models.demos.blackhole.nc95.tt.fused.xcache import rust
 
 BANKS = XL.BANKS
 CORES = 16  # copy cores (column-major prefix of the grid)
-CHUNK = 27648  # bytes (48 bf4 tiles; 221,184 = 8 of them); a core copies in quarters of it, see rust.py
+CHUNK = 27648  # bytes (48 bf4 tiles; 110,592 = 4 of them); a core copies in quarters of it, see rust.py
 
 
 def expert_run(lay) -> int:
@@ -86,9 +86,9 @@ def banked_twin(mesh, tp: int, lay) -> BankedTwin:
 
 class SlotCopier:
     """Per-bank run copies between banked tensors of one run size, one fixed program (work list on the device: a
-    ``[CORES, row_words]`` uint32 row-major list per card, row ``i`` = core ``i``'s items). Per copy the host writes the
+    ``[CORES, row_words]`` uint32 row-major list, the same for all cards, row ``i`` = core ``i``'s items). Per copy the host writes the
     list (one mesh write on queue 0) and runs the cached program on queue 0; the program and its runtime args never
-    change. ``capacity``: experts per card per copy (each is 8 bank items). Before the first copy :meth:`know` names all tensors."""
+    change. ``capacity``: experts per copy (each is 8 bank items). Before the first copy :meth:`know` names all tensors."""
 
     rust = None  # rust.Program: the program, and the numbers of its tensors
 
@@ -128,37 +128,32 @@ class SlotCopier:
             out += [(bank, a, b) for bank in range(BANKS)]
         return out
 
-    def copy(self, per_card) -> int:
-        """``per_card[d]``: card ``d``'s copies ``(src Banked, src expert, dst Banked, dst expert)`` (at most
-        ``capacity``); one list write and one program on queue 0. Returns the copies made (0: nothing enqueued)."""
-        if len(per_card) != self.tp:
-            raise ValueError(f"xcache: {len(per_card)} item lists for {self.tp} cards")
-        total = 0
-        for d, items in enumerate(per_card):
-            if len(items) > self.capacity:
-                raise ValueError(f"xcache: {len(items)} copies on card {d} exceed the capacity {self.capacity}")
-            dsts = [(dst.buffer_address(), s) for _src, _e, dst, s in items]
-            if len(set(dsts)) != len(dsts):
-                raise ValueError(f"xcache: a destination expert is written twice on card {d}")
-            words = self.words(items)
-            view = self.views[d]
-            view[:] = 0
-            q, r = divmod(len(words), self.cores)
-            at = 0
-            for i in range(self.cores):
-                n = q + (1 if i < r else 0)
-                view[i, 0] = n
-                for j, item in enumerate(words[at : at + n]):
-                    view[i, 1 + 3 * j : 4 + 3 * j] = item
-                at += n
-            total += len(items)
-        if not total:
+    def copy(self, items) -> int:
+        """``items``: every card's copies ``(src Banked, src expert, dst Banked, dst expert)`` (at most ``capacity``); one
+        list write and one program on queue 0. Returns the copies made (0: nothing enqueued)."""
+        if len(items) > self.capacity:
+            raise ValueError(f"xcache: {len(items)} copies exceed the capacity {self.capacity}")
+        dsts = [(dst.buffer_address(), s) for _src, _e, dst, s in items]
+        if len(set(dsts)) != len(dsts):
+            raise ValueError("xcache: a destination expert is written twice")
+        words = self.words(items)
+        if not words:
             return 0
+        rows = np.zeros((self.cores, self.row_words), np.uint32)
+        q, r = divmod(len(words), self.cores)
+        at = 0
+        for i in range(self.cores):
+            n = q + (1 if i < r else 0)
+            rows[i, 0] = n
+            rows[i, 1 : 1 + 3 * n] = [x for item in words[at : at + n] for x in item]
+            at += n
+        for view in self.views:
+            view[:] = rows
         ttnn.copy_host_to_device_tensor(self.list_host, self.list, cq_id=0)
         # generic_op: at least an input and an output
         F.run([self.list, self.list], self.rust.descriptor)
         self.copies += 1
-        return total
+        return len(items)
 
     def close(self) -> None:
         ttnn.deallocate(self.list)

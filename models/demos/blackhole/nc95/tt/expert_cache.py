@@ -3,17 +3,19 @@
 
 """nc95 N38: the decode expert cache, host side (port of qwen38_flash_next ``ttnn/expert_cache.py``, M5 C2-C6).
 
-Some MoE layers (the *cached* layers) keep only ``K`` of each card's 256 routed experts in device DRAM, in a banked
-slot tensor of ``K`` experts (``tt/fused/xlayout`` layout with ``E = K``). The device computes the routed experts that
-hit; the host CPU (``nc95/cpu``, N37) computes the misses at a host cut (``tt/segments.py``) and the device adds their
-latent sum before the latent all-reduce.
+Every card has half of the hidden columns of every expert (``tt/banked_host.half_layout``), so all cards have the same experts in the
+same slots: there is one policy and one table (the policy's ``tp_size`` is 1: one group of cards that share experts).
 
-Remap (differs from q38fn's virtual ids, see the N38 note): a per-card ``uint16`` table row per cached layer maps a
-global expert id to its slot on this card, or ``NOT_CACHED`` (an expert of the other card, or not cached). The fused
-router (``tt/fused/moe_route`` remap variant) writes ``ids = slot`` / ``ws = weight`` for a cached expert and
-``ids = 0`` / ``ws = 0`` otherwise; ``experts_idx`` reads nothing for a weight-0 slot, so it runs unchanged on the
-K-slot tensor. :func:`remap_reference` is the host reference of that rule. The host keeps the global ids (the cut's
-record), so the CPU path is independent of the table.
+Some MoE layers (the *cached* layers) keep only some of the 512 routed experts in device DRAM, in a banked slot tensor. Its size is
+given in whole experts (``K``, ``NC95_EXPERT_CACHE``): a card's memory for K of them, which is ``2 * K`` slots of half experts. The
+device computes the routed experts that hit; the host CPU (``nc95/cpu``, N37) computes the misses at a host cut (``tt/segments.py``)
+and the device adds their latent sum before the latent all-reduce.
+
+Remap (differs from q38fn's virtual ids, see the N38 note): a ``uint16`` table row per cached layer maps an expert to its slot, or to
+``NOT_CACHED``. The fused router (``tt/fused/moe_route`` remap variant) writes ``ids = slot`` / ``ws = weight`` for a cached expert
+and ``ids = 0`` / ``ws = 0`` otherwise; ``experts_idx`` reads nothing for a weight-0 slot, so it runs unchanged on the slot tensor.
+:func:`remap_reference` is the host reference of that rule. The host keeps the expert ids (the cut's record), so the CPU path is
+independent of the table.
 
 Layers are **MoE ordinals** (0..27, the order of the MoE blocks; :func:`moe_blocks` maps them to block indices).
 
@@ -35,9 +37,10 @@ import numpy as np
 ROUTED_EXPERTS = 512
 TOP_K = 10
 MOE_LAYERS = 28  # trunk MoE layers (config.NC95Dims.n_moe; a no-device test keeps them equal)
-NOT_CACHED = 0xFFFF  # table entry: the expert is not in this card's slots
-MAX_SLOTS = 256  # a card's home experts (K = 256: every expert cached, the probe form)
-# one expert's w1 + w2 on its card, bfp4_b: 2 x 768 x 4096 values at 0.5 + 1/16 bytes
+NOT_CACHED = 0xFFFF  # table entry: the expert is not in the slots
+HALVES = 2  # cards that share an expert
+MAX_SLOTS = ROUTED_EXPERTS // HALVES  # whole experts that a card has memory for in a full layer (K = 256: all are cached, the probe form)
+# one whole expert's w1 + w2, bfp4_b: 2 x 768 x 4096 values at 0.5 + 1/16 bytes; a card has half of them
 EXPERT_BYTES = 2 * 768 * 4096 // 1024 * 576
 EXPERT_MB = EXPERT_BYTES / 1e6  # 3.538944
 HALF_LIFE = 64.0  # passes: the decayed miss frequency that ranks candidates across layers (q38fn / dynsim)
@@ -74,7 +77,7 @@ def card_rows(slot_of: dict[int, int], tp_size: int) -> np.ndarray:
 
     rows = uncached_rows(tp_size)
     for expert, slot in slot_of.items():
-        if not 0 <= int(slot) < min(MAX_SLOTS, experts_per_card(tp_size)):
+        if not 0 <= int(slot) < experts_per_card(tp_size):
             raise ValueError(f"slot {slot} outside [0, {experts_per_card(tp_size)})")
         rows[home_card(expert, tp_size), int(expert)] = int(slot)
     return rows
@@ -120,7 +123,7 @@ def miss_mask(rows: np.ndarray, ids) -> np.ndarray:
 
 # ---------------------------------------------------------------- configuration
 
-CACHE_ENV = "NC95_EXPERT_CACHE"  # off (default) | on (K = DEFAULT_SLOTS) | K (slots per card per cached layer, 1..256)
+CACHE_ENV = "NC95_EXPERT_CACHE"  # off (default) | on (K = DEFAULT_SLOTS) | K (memory per card per cached layer, in whole experts, 1..256: 2 K slots of halves)
 RESIDENT_ENV = "NC95_EXPERT_CACHE_RESIDENT"  # fully resident MoE ordinals ("0-5,8,27" form; overrides LAYERS_ENV)
 LAYERS_ENV = "NC95_EXPERT_CACHE_LAYERS"  # cached MoE layers (1..28; default DEFAULT_CACHED_LAYERS[K]); the rest resident
 MODE_ENV = "NC95_EXPERT_CACHE_MODE"  # lru (default) | frozen | reset
@@ -128,8 +131,8 @@ BUDGET_ENV = "NC95_EXPERT_CACHE_BUDGET_MB"  # upload budget per card per pass (d
 WINDOW_ENV = "NC95_EXPERT_CACHE_WINDOW"  # doorkeeper window in passes (default 8; 0 = admit every miss)
 WARM_ENV = "NC95_EXPERT_CACHE_SETS"  # warm ranking JSON (default: tt/expert_cache_warm.json)
 ASSERT_ENV = "NC95_EXPERT_CACHE_ASSERT"  # 1: per pass, compare the host's hit/miss view with the device's
-STAGED_ENV = "NC95_EXPERT_CACHE_STAGED"  # staging positions (experts per card per upload batch, default 8)
-PROBE_ENV = "NC95_EXPERT_CACHE_PROBE"  # 1: K = 256 identity contents, no CPU work (the segmentation bitwise gate)
+STAGED_ENV = "NC95_EXPERT_CACHE_STAGED"  # staging positions (of two half experts each) per upload batch, default 8
+PROBE_ENV = "NC95_EXPERT_CACHE_PROBE"  # 1: K = 256, expert e in slot e, no CPU work (the segmentation bitwise gate)
 STAGE_ENV = "NC95_EXPERT_CACHE_STAGE"  # tail (default) | early | boundary (q38fn M5 C6: where a pass is decided)
 STREAM_ENV = "NC95_EXPERT_CACHE_STREAM"  # 1 (default): cached layers' full weights not loaded, streamed for prefill (S5)
 NO_CPU_ENV = "NC95_EXPERT_CACHE_NO_CPU"  # 1 (S3 mechanics checks only): misses are dropped (no CPU MoE before S4)
@@ -233,7 +236,7 @@ def fit_cached_layers(slots: int, need_gb: float, **kw) -> int | None:
 
 @dataclass(frozen=True)
 class ExpertCacheConfig:
-    slots: int = DEFAULT_SLOTS
+    slots: int = DEFAULT_SLOTS  # in whole experts; the slot tensors have half_slots
     resident: tuple[int, ...] = resident_for(DEFAULT_SLOTS, DEFAULT_CACHED_LAYERS[DEFAULT_SLOTS])
     mode: str = "lru"
     budget_mb: float = 8.0
@@ -253,10 +256,16 @@ class ExpertCacheConfig:
         return tuple(l for l in range(MOE_LAYERS) if l not in set(self.resident))
 
     @property
-    def budget_experts(self) -> float:
-        """Upload credit per card per pass (experts)."""
+    def half_slots(self) -> int:
+        """Slots of a cached layer, each with half an expert on every card."""
 
-        return self.budget_mb / EXPERT_MB
+        return HALVES * self.slots
+
+    @property
+    def budget_experts(self) -> float:
+        """Upload credit per pass (experts, half of each to a card)."""
+
+        return HALVES * self.budget_mb / EXPERT_MB
 
 
 def config_from_env(environ=None) -> ExpertCacheConfig | None:
@@ -285,7 +294,7 @@ def config_from_env(environ=None) -> ExpertCacheConfig | None:
             raise ValueError(f"{LAYERS_ENV} must be a count 0..{MOE_LAYERS}, got {text_layers!r}")
         cached_layers = int(text_layers) if text_layers else default_cached_layers(slots)
         resident = resident_for(slots, cached_layers)
-    if probe:  # the configured K's cached layers, every home expert in its slot (K = 256 identity contents)
+    if probe:  # the configured K's cached layers, every expert in the slot of its number
         slots, mode = MAX_SLOTS, "frozen"  # identity contents never change
     staged = int(environ.get(STAGED_ENV) or 8)
     if staged < 1:
@@ -447,8 +456,8 @@ class ExpertCachePolicy:
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-        if not 1 <= slots <= min(MAX_SLOTS, experts_per_card(tp_size)):
-            raise ValueError(f"{slots} slots per card: 1..{min(MAX_SLOTS, experts_per_card(tp_size))}")
+        if not 1 <= slots <= experts_per_card(tp_size):
+            raise ValueError(f"{slots} slots per card: 1..{experts_per_card(tp_size)}")
         self.slots, self.tp_size, self.mode = int(slots), int(tp_size), mode
         self.budget, self.window = float(budget), int(window)
         self.order = tuple(sorted(int(l) for l in layers))  # table row i = cached layer order[i]
@@ -569,16 +578,16 @@ class ExpertCachePolicy:
         return stats
 
 
-def policy_from_config(config: ExpertCacheConfig, tp_size: int) -> ExpertCachePolicy:
-    """The policy of a configuration: warm ranks from its file (probe: identity contents)."""
+def policy_from_config(config: ExpertCacheConfig) -> ExpertCachePolicy:
+    """The policy of a configuration, one for all cards: warm ranks from its file (probe: expert e in slot e)."""
 
     layers = config.cached
     if config.probe:
-        warm = {l: identity_ranks(tp_size) for l in layers}
+        warm = {l: identity_ranks(1) for l in layers}
     elif config.warm:
-        warm = {l: warm_ranks(config.warm, l, tp_size) for l in layers}
+        warm = {l: warm_ranks(config.warm, l, 1) for l in layers}
     else:
         warm = None
     return ExpertCachePolicy(
-        layers, config.slots, tp_size, budget=config.budget_experts, window=config.window, mode=config.mode, warm=warm
+        layers, config.half_slots, 1, budget=config.budget_experts, window=config.window, mode=config.mode, warm=warm
     )

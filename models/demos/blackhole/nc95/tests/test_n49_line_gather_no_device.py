@@ -167,14 +167,12 @@ def test_moe_asks_xidx_gather(monkeypatch, xidx, rows, T, want):
 
     monkeypatch.setattr(LG, "ENABLED", True)
     monkeypatch.setattr(LG, "XIDX", xidx)
-    monkeypatch.setattr(M, "EXPERTS_FUSED", True)
     calls = []
     monkeypatch.setattr(experts_idx, "run", lambda *a, rows_out=False, gather=False, **k: calls.append((rows_out, gather)) or "o")
     m = M.MoELayer.__new__(M.MoELayer)
     m.ops = types.SimpleNamespace(tp=2)
-    m.k, m.w1, m.w2, m.banked = 10, object(), object(), True
+    m.k, m.w1, m.w2 = 10, object(), object()
     m.d = types.SimpleNamespace(expert_hidden=4096, latent=768, relu2_clamp=16.0)
-    m.cfg = {("idx", T, M.IDX_BW): (None, None)}
     lat = types.SimpleNamespace(shape=(1, 1, T, 768))
     assert m.experts_slots(lat, object(), object(), rows=rows) == "o"
     assert calls == [(rows, want)]
@@ -189,7 +187,6 @@ def test_moe_banked_rows_stay_ungathered(monkeypatch, T):
 
     monkeypatch.setattr(LG, "ENABLED", True)
     monkeypatch.setattr(LG, "XIDX", True)
-    monkeypatch.setattr(M, "EXPERTS_FUSED", True)
     calls = []
     monkeypatch.setattr(experts_idx, "run", lambda *a, rows_out=False, gather=False, **k: calls.append((rows_out, gather)) or "piece")
     monkeypatch.setattr(ttnn, "slice", lambda t, *a, **k: "s")
@@ -198,9 +195,8 @@ def test_moe_banked_rows_stay_ungathered(monkeypatch, T):
     monkeypatch.setattr(ttnn, "concat", lambda ts, dim: tile)
     m = M.MoELayer.__new__(M.MoELayer)
     m.ops = types.SimpleNamespace(tp=2)
-    m.k, m.w1, m.w2, m.banked = 10, object(), object(), True
+    m.k, m.w1, m.w2 = 10, object(), object()
     m.d = types.SimpleNamespace(expert_hidden=4096, latent=768, relu2_clamp=16.0)
-    m.cfg = {("idx", T, M.IDX_BW): (None, None)}
     out = m.experts_slots(types.SimpleNamespace(shape=(1, 1, T, 768)), object(), object(), rows=True)
     assert out is tile and calls == [(False, False)] * ((T + 7) // 8)
     o = O.Ops.__new__(O.Ops)

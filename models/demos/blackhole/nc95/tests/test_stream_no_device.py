@@ -92,7 +92,7 @@ def test_streamed_blocks_follow_the_config():
 def test_buffer_bytes_match_the_ledger():
     from models.demos.blackhole.nc95.tt import banked_host as BH
 
-    per_card = ST.STREAM_BUFFERS * sum(BH.matrix_layout(k).image_bytes for k in ST.KINDS)
+    per_card = ST.STREAM_BUFFERS * sum(BH.half_layout(k).image_bytes for k in ST.KINDS)
     assert ST.STREAM_BUFFERS == EC.STREAM_BUFFERS
     assert per_card / 1e9 == pytest.approx(EC.STREAM_BUFFERS * EC.LAYER_GB, rel=1e-3)
 
@@ -193,12 +193,13 @@ def test_summary_sizes_the_device_layouts_the_streamer_holds():
     Per card: two buffer pairs of one layer's w1 + w2 = 2 x 0.906 GB; host: 14 layers x 2 cards."""
     pytest.importorskip("ttnn")
     from models.demos.blackhole.nc95.tt import banked_host as BH
+    from models.demos.blackhole.nc95.tt import cache_manager as CM
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     s = ST.Streamer.__new__(ST.Streamer)
     s.tp, s.cq, s.plan = 2, 1, ST.Plan(list(range(14)))
-    s.lay = {k: XL.Layout(*(getattr(BH.matrix_layout(k), f) for f in ("E", "KT", "NT", "BW", "KS", "order")))
-             for k in ST.KINDS}
+    s.lay = {k: CM.device_layout(k, BH.ALL_EXPERTS) for k in ST.KINDS}
+    assert all(isinstance(v, XL.Layout) for v in s.lay.values())
     s._init_state(False)
     one = sum(BH.matrix_layout(k).image_bytes for k in ST.KINDS)
     assert one == 905_969_664

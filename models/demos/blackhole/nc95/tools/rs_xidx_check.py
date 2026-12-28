@@ -10,6 +10,7 @@ every launch the free L1 and the inputs' padding hold NaN, inf or 3e38, another 
 The calls of one form after the first have other slots and come from the program cache: a miss there is a failure.
 --trace: each form also as a trace, replayed with other inputs.
 --half: each card has half of the hidden columns of every expert, and all slots. Judged by the reference, as nothing is recorded (--unrecorded), and with --alone.
+Rows 13 to 16 are the layer's call (MoELayer.experts_slots: pieces of 8 rows, tiles, no gather), not recorded.
 --alone: each case once more with every second row changed, which must not change a bit of the others.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so TT_METAL_DISABLE_SFPLOADMACRO=1 \\
@@ -28,6 +29,7 @@ import os
 import random
 import time
 import zlib
+from types import SimpleNamespace
 
 import torch
 
@@ -99,6 +101,7 @@ def main(argv=None) -> int:
 
     from models.demos.blackhole.nc95.tt.fused import experts_idx
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+    from models.demos.blackhole.nc95.tt.moe import MoELayer
 
     records = Records("experts_idx", a.record, a.unrecorded)
     g = torch.Generator().manual_seed(a.seed)
@@ -141,8 +144,13 @@ def main(argv=None) -> int:
             ws, ttnn.Shape([1, 1, T * K, 1]), ttnn.Shape(tuple(ws.padded_shape)))
 
     def bits(o):
-        """all of the output, with padding, of every card"""
-        return [x.cpu().to_torch_with_padded_shape().contiguous().view(torch.int32) for x in ttnn.get_device_tensors(o)]
+        """all of the output, with padding, of every card. Without a gather a card has its part alone: put together as a gather does, the
+        padding after the rows"""
+        out = [x.cpu().to_torch_with_padded_shape().contiguous().view(torch.int32) for x in ttnn.get_device_tensors(o)]
+        if a.tp == 1 or tuple(o.shape)[0] == a.tp:
+            return out
+        T, out = int(tuple(o.shape)[2]), [x.reshape(-1, L) for x in out]
+        return [torch.cat([x[:T] for x in out] + [x[T:] for x in out])]
 
     try:
         def weights(*shape, high):  # by the host, so that they are the same on the simulator and on the cards
@@ -164,10 +172,17 @@ def main(argv=None) -> int:
         ttnn.deallocate(w2)
         print(f"weights {time.time() - t0:.0f} s", flush=True)
 
+        layer = MoELayer.__new__(MoELayer)
+        layer.ops, layer.k, layer.w1, layer.w2 = SimpleNamespace(tp=a.tp), K, w1b, w2b
+        layer.d = SimpleNamespace(latent=L, relu2_clamp=16.0)
+
         def launch(dev, form):
             """the output, and whether the program was built for it"""
             entries = mesh.num_program_cache_entries()
-            o = experts_idx.run(*dev, w1b, w2b, K, 16.0, rows_out=form != "tile", gather=a.tp == 2)
+            if int(tuple(dev[0].shape)[2]) > experts_idx.MAX_ROWS:
+                o = layer.experts_slots(*dev, rows=form != "tile")
+            else:
+                o = experts_idx.run(*dev, w1b, w2b, K, 16.0, rows_out=form != "tile", gather=a.tp == 2)
             missed = mesh.num_program_cache_entries() != entries
             if os.environ.get("TT_METAL_DEVICE_PROFILER") == "1":
                 for _ in range(300 if os.environ.get("TT_METAL_SIMULATOR") else 0):  # its clock runs while the host talks to it

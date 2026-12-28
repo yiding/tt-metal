@@ -164,5 +164,5 @@ def test_model_passes_streamed_only_for_the_streamed_blocks():
 
     src = inspect.getsource(M.NC95Device.__init__)
     assert "streamed = expert_cache.streamed_blocks(self._xcfg, d.blocks)" in src
-    assert 'MoELayer(ops, W, f"L{mi}.moe", ck, pre, d, expert_ck, streamed=bi in streamed)' in src
-    assert 'MoELayer(ops, W, "mtp.moe", ck, p, d, expert_ck)' in src  # the drafter's MoE is never streamed
+    assert 'MoELayer(ops, W, f"L{mi}.moe", ck, pre, d, streamed=bi in streamed)' in src
+    assert 'MoELayer(ops, W, "mtp.moe", ck, p, d)' in src  # the drafter's MoE is never streamed

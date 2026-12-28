@@ -7,9 +7,9 @@ With the expert cache on (not the probe), a cached layer holds only its K slots 
 (``(w1, w2)``, 0.906 GB per card) are not loaded. A prefill pass (rows > 16: the grouped experts) needs every expert of
 every layer, so the cached layers' full weights stream through two full-layer bank buffers per card:
 
-- **open**: the two buffer pairs are allocated with the resident layers' banked layout (``xlayout.bank_buffer``, E =
-  256), and one host tensor per cached layer and matrix holds the layer's banked image (``tt/banked_host``: the same
-  bytes, read once from the image files; host memory 1.81 GB per layer for both cards). Nothing is allocated later.
+- **open**: the two buffer pairs are allocated with the resident layers' banked layout (``xlayout.bank_buffer``, each card's
+  half of all 512 experts), and one host tensor per cached layer and matrix holds the layer's banked image (``tt/banked_host``: read
+  once from the image files, every byte to the card that has it; host memory 1.81 GB per layer for both cards). Nothing is allocated later.
 - **a pass**: ``begin()`` (the model's forward of > 16 rows) enqueues the uploads of the first two cached layers on the
   upload queue (cq 1 with two CQs); at cached layer j, ``weights()`` makes queue 0 wait for layer j's upload and hands
   buffer j % 2 to the grouped experts; ``done()`` records queue 0's event after them and enqueues layer j + 2's upload
@@ -205,12 +205,13 @@ class Streamer:
 
     def __init__(self, mesh, tp: int, images, order, upload_cq: int, threads: int = 8, *, nonblocking=None,
                  prepin: bool = True) -> None:
+        from models.demos.blackhole.nc95.tt import banked_host as BH
+        from models.demos.blackhole.nc95.tt import cache_manager as CM
         from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
         self.mesh, self.tp, self.images, self.cq = mesh, int(tp), images, int(upload_cq)
         self.plan = Plan(order)
-        self.lay = {k: XL.Layout(*(getattr(images.lay[k], f) for f in ("E", "KT", "NT", "BW", "KS", "order")))
-                    for k in KINDS}
+        self.lay = {k: CM.device_layout(k, BH.ALL_EXPERTS) for k in KINDS}
         # device: the two buffer pairs, allocated now (the open), never again
         self.buffers = [{k: XL.Banked(XL.bank_buffer(self.lay[k], mesh), self.lay[k]) for k in KINDS}
                         for _ in range(STREAM_BUFFERS)]
@@ -222,8 +223,7 @@ class Streamer:
             for k in KINDS:
                 host, views = host_image(self.tp, self.lay[k])
                 self.host[o][k] = host
-                for d in range(self.tp):
-                    jobs.append((o, k, d, views[d]))
+                jobs += [(o, k, file, [memoryview(v) for v in views]) for file in range(self.tp)]
         with ThreadPoolExecutor(threads) as pool:
             list(pool.map(self._read, jobs))
         self._init_state(nonblocking)
@@ -277,18 +277,11 @@ class Streamer:
         self.upload_host_ns, self._pass_ns = 0, 0
 
     def _read(self, job) -> None:
-        o, k, d, view = job
-        n = view.size
-        fd = os.open(self.images.path(o, k, d), os.O_RDONLY)
-        try:
-            mv, done = memoryview(view), 0
-            while done < n:
-                got = os.preadv(fd, [mv[done:]], done)
-                if got <= 0:
-                    raise OSError(f"stream: short read of {self.images.path(o, k, d)} at {done} of {n}")
-                done += got
-        finally:
-            os.close(fd)
+        """All experts of one of the layer's files, half of each to a card"""
+        from models.demos.blackhole.nc95.tt import banked_host as BH
+
+        o, k, file, views = job
+        BH.read_halves(self.images.fd(o, k, file), k, 0, BH.CARD_EXPERTS, views, file * BH.CARD_EXPERTS, BH.ALL_EXPERTS)
 
     def _image_bytes(self) -> int:
         """one layer's w1 + w2 banked images per card (self.lay holds xlayout.Layout, which has no image_bytes: the

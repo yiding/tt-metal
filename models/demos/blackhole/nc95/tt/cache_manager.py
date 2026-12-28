@@ -5,19 +5,19 @@
 ``ExpertStager`` and ``Qwen38ExpertCache``, M5 C2-C6).
 
 Device state per cached MoE layer (an ordinal of ``ExpertCacheConfig.cached`` whose block is built): a banked
-``(w1, w2)`` pair of ``K`` slots per card (``tt/fused/xlayout`` layout with ``E = K``), read by ``experts_idx`` through
-the remapped ids of the fused router; plus the per-card slot table ``[1, n_cached, 512]`` uint16 (``CachePath.table``).
-Host state: the policy (``expert_cache.ExpertCachePolicy``) and the hit masks (S4: the CPU MoE's masks).
+``(w1, w2)`` pair of ``half_slots`` half experts (``banked_host.half_layout``), the same experts in the same slots on every card, read
+by ``experts_idx`` through the remapped ids of the fused router; plus the slot table ``[1, n_cached, 512]`` uint16
+(``CachePath.table``), the same on every card. Host state: the policy (``expert_cache.ExpertCachePolicy``) and the hit masks (S4: the CPU MoE's masks).
 
 Sources: the banked host images (``tt/banked_host``: one file per layer, card and matrix, bank-major; the stream's and
-the CPU's source too). An expert is one contiguous run per bank (221,184 B for w1 and w2), so the warm fill and the
-uploads read ``8`` runs per expert and matrix with ``preadv``.
+the CPU's source too), with whole experts: the warm fill and the uploads read an expert's ``8`` runs per matrix with ``preadv``,
+each byte straight to the card that has it (``banked_host.read_halves``).
 
 Pass protocol (q38fn's; the replayer's ``pass_hooks`` call :meth:`boundary` before a decode pass with cuts is replayed,
 ``CachePath`` before an eager pass's first cached layer):
 1. the previous pass's observations go to the policy, which returns admissions (LRU victims included);
-2. on queue 0, behind the previous pass: each batch of at most ``staged`` experts per card is staged (host twins),
-   written (whole one-expert staging tensors) and copied into its slots (``fused.xcache.SlotCopier``), then the new
+2. on queue 0, behind the previous pass: each batch of at most ``2 * staged`` experts is staged (host twins),
+   written (whole staging tensors, each with two half experts) and copied into its slots (``fused.xcache.SlotCopier``), then the new
    table is written;
 3. in the same host step the masks of the changed layers switch.
 M5 C6 (``stage``): the decision and the first batch's staging and staging write move to the pass tail (``pass_tail``,
@@ -27,7 +27,7 @@ boundary. So every pass reads one table version and the host uses the same versi
 read while it is written (queue order); a staging position is rewritten only after the last copy out of it (events).
 
 Differences from q38fn (N38 note §10): banked per-bank runs instead of ring runs (one copy program for both matrices:
-the same run size); a per-card slot table instead of virtual ids (no remap / mapping / owner tensors); the table rows
+the same run size); a slot table instead of virtual ids (no remap / mapping / owner tensors); the table rows
 of the changed layers are rebuilt from the policy (q38fn: incremental, asserted equal); prefill never reads the table
 (no prefill boundary; ``note_prompt`` comes from the model's prefill); S3 has no CPU MoE (misses dropped behind
 ``NC95_EXPERT_CACHE_NO_CPU=1``, mechanics checks only).
@@ -74,7 +74,6 @@ class Images:
     def __init__(self, root, names: dict[int, str], tp: int) -> None:
         self.root, self.names, self.tp = Path(root), dict(names), int(tp)
         self.lay = {k: BH.matrix_layout(k) for k in KINDS}
-        self.run = {k: BH.expert_runs(self.lay[k], 0)[0][2] for k in KINDS}
         missing = sorted({n.split(".")[0] for o, n in self.names.items() for k in KINDS for d in range(self.tp)
                           if not self._ok(self.path(o, k, d), k)})
         if missing:
@@ -96,19 +95,17 @@ class Images:
             fd = self._fds[key] = os.open(self.path(ordinal, kind, card), os.O_RDONLY)
         return fd
 
-    def read_expert(self, ordinal: int, kind: str, card: int, local: int, view, base: int, stride: int) -> None:
-        """Expert ``local`` (of the card's 256)'s 8 bank runs into ``view`` (uint8 memoryview) at ``base + b * stride``."""
-        lay, fd = self.lay[kind], self.fd(ordinal, kind, card)
-        for b, off, size in BH.expert_runs(lay, local):
-            at = base + b * stride
-            got = os.preadv(fd, [view[at : at + size]], b * lay.bank_bytes + off)
-            if got != size:
-                raise OSError(f"expert cache: short read of layer {ordinal} {kind} card {card} expert {local}")
+    def read_expert(self, ordinal: int, kind: str, expert: int, views, slot: int, slots: int) -> None:
+        """``expert``'s (0..511) halves into ``slot`` of each card's tensor of ``slots`` half experts (``views``: a uint8 memoryview
+        per card, bank after bank)."""
+        file, local = divmod(expert, self.lay[kind].E)
+        BH.read_halves(self.fd(ordinal, kind, file), kind, local, 1, views, slot, slots)
 
-    def expert_bytes(self, ordinal: int, kind: str, card: int, local: int) -> np.ndarray:
-        """uint8 [8, run] (assert-mode checks)."""
-        out = np.zeros((BH.BANKS, self.run[kind]), dtype=np.uint8)
-        self.read_expert(ordinal, kind, card, local, memoryview(out.reshape(-1)), 0, self.run[kind])
+    def expert_bytes(self, ordinal: int, kind: str, expert: int) -> list:
+        """each card's half, uint8 [8, run] (assert-mode checks)."""
+        lay = BH.half_layout(kind, 1)
+        out = [np.zeros((BH.BANKS, lay.bank_bytes), dtype=np.uint8) for _ in range(self.tp)]
+        self.read_expert(ordinal, kind, expert, [memoryview(x.reshape(-1)) for x in out], 0, 1)
         return out
 
     def close(self) -> None:
@@ -132,21 +129,20 @@ def image_root(m) -> Path:
     return BH.default_dir(C.cache_dir(m.tp))
 
 
-def forced_ranks(used: dict, policy, tp: int) -> dict[int, list[int]]:
+def forced_ranks(used: dict, policy) -> dict[int, list[int]]:
     """``used[o]``: routed counts [512] of cached layer o. Per layer the routed experts first (count desc, then id),
     then the layer's warm order (``CacheManager.forced_ranks``; also the probe's, ``CachePath.count_routed``)."""
     out = {}
     for o in policy.order:
         u = used[o]
         hot = sorted(np.flatnonzero(u).tolist(), key=lambda e: (-int(u[e]), e))
-        warm = policy.layers[o].warm or EC.identity_ranks(tp)
-        out[o] = hot + [e for d in range(tp) for e in warm[d] if not u[e]]
+        warm = policy.layers[o].warm or EC.identity_ranks(1)
+        out[o] = hot + [e for e in warm[0] if not u[e]]
     return out
 
 
-def forced_fit(used: dict, policy, tp: int) -> dict[int, list[int]]:
-    return {o: [int(sum(1 for e in np.flatnonzero(used[o]) if EC.home_card(int(e), tp) == d)) for d in range(tp)]
-            for o in policy.order}
+def forced_fit(used: dict, policy) -> dict[int, int]:
+    return {o: int(np.count_nonzero(used[o])) for o in policy.order}
 
 
 # ---------------------------------------------------------------- the stager
@@ -154,79 +150,70 @@ def forced_fit(used: dict, policy, tp: int) -> dict[int, list[int]]:
 
 class ExpertStager:
     """Single-expert uploads into the cache slots (q38fn ``ExpertStager``): ``staged`` staging positions, each a pair of
-    one-expert banked tensors (w1, w2) with host twins. :meth:`stage` reads the experts' bank runs into the twins
-    (card ``d``'s ``j``-th item at position ``j``), :meth:`write` writes the first ``count`` positions whole on
+    banked tensors (w1, w2) for ``PAIR`` half experts with host twins, so ``room`` experts in all. :meth:`stage` reads the experts into
+    the twins of both cards (the ``j``-th at place ``j``), :meth:`write` writes the positions of the first ``count`` places whole on
     ``cq_id`` (a mesh write covers every card), :meth:`copy` moves each staged expert into its slot (one SlotCopier
     program on queue 0)."""
 
+    PAIR = 2  # half experts of a position: as many bytes and writes per upload as with whole experts on one card
+
     def __init__(self, mesh, tp: int, images: Images, *, staged: int = 8, threads: int = STAGE_THREADS) -> None:
         from models.demos.blackhole.nc95.tt.fused import xcache as XC
-        from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
         self.mesh, self.tp, self.images, self.staged = mesh, int(tp), images, int(staged)
+        self.room = self.PAIR * self.staged
         self.positions = []
         for _ in range(self.staged):
             pos = {}
             for k in KINDS:
-                b = images.lay[k]
-                pos[k] = XC.banked_twin(mesh, self.tp, XL.Layout(1, b.KT, b.NT, b.BW, b.KS, b.order))
+                pos[k] = XC.banked_twin(mesh, self.tp, device_layout(k, self.PAIR))
             self.positions.append(pos)
         self._mv = [{k: [memoryview(v) for v in pos[k].views] for k in KINDS} for pos in self.positions]
         run = {XC.expert_run(pos[k].layout) for pos in self.positions for k in KINDS}
         assert len(run) == 1, run  # w1 and w2 runs are equal: one copy program
         self.run = run.pop()
-        self.copier = XC.SlotCopier(mesh, self.tp, self.run, capacity=2 * self.staged)
+        self.copier = XC.SlotCopier(mesh, self.tp, self.run, capacity=len(KINDS) * self.room)
         self._pool = ThreadPoolExecutor(threads, thread_name_prefix="nc95-expert-stage") if threads > 1 else None
 
-    def _read(self, d: int, j: int, layer: int, expert: int) -> None:
-        local = expert - d * EC.experts_per_card(self.tp)
+    def _read(self, j: int, layer: int, expert: int) -> None:
+        position, place = divmod(j, self.PAIR)
         for k in KINDS:
-            self.images.read_expert(layer, k, d, local, self._mv[j][k][d], 0, self.run)
+            self.images.read_expert(layer, k, expert, self._mv[position][k], place, self.PAIR)
 
-    def stage(self, items: Sequence[tuple[int, int, int]]) -> list[list[tuple[int, int, int]]]:
-        """``items``: ``(layer, expert, slot)``; returns per card ``(position, layer, slot)``."""
-        pairs: list[list[tuple[int, int, int]]] = [[] for _ in range(self.tp)]
-        jobs = []
-        for layer, expert, slot in items:
-            d = EC.home_card(expert, self.tp)
-            j = len(pairs[d])
-            if j >= self.staged:
-                raise ValueError(f"card {d}: more than {self.staged} experts staged")
-            pairs[d].append((j, int(layer), int(slot)))
-            jobs.append((d, j, int(layer), int(expert)))
+    def stage(self, items: Sequence[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
+        """``items``: ``(layer, expert, slot)``; returns ``(place, layer, slot)`` for each."""
+        if len(items) > self.room:
+            raise ValueError(f"{len(items)} experts to stage, more than {self.room}")
+        jobs = [(j, int(layer), int(expert)) for j, (layer, expert, _) in enumerate(items)]
         if self._pool is None or len(jobs) < 2:
             for job in jobs:
                 self._read(*job)
         else:
             list(self._pool.map(lambda job: self._read(*job), jobs))
-        return pairs
+        return [(j, int(layer), int(slot)) for j, (layer, _, slot) in enumerate(items)]
 
     def write(self, count: int, cq_id: int = 0) -> None:
-        for pos in self.positions[:count]:
+        for pos in self.positions[: -(-count // self.PAIR)]:
             for k in KINDS:
                 pos[k].write(cq_id)
 
-    def copy(self, slots: dict, pairs_by_card) -> None:
-        """Position ``j`` -> slot ``s`` of layer ``l``'s slot pair (``slots[l][kind]``: ``xlayout.Banked``) for each
-        card's ``(j, l, s)``; one program on queue 0."""
-        per_card = [[(self.positions[j][k].banked, 0, slots[l][k], s) for j, l, s in pairs for k in KINDS]
-                    for pairs in pairs_by_card]
-        self.copier.copy(per_card)
+    def copy(self, slots: dict, pairs) -> None:
+        """Place ``j`` -> slot ``s`` of layer ``l``'s slot pair (``slots[l][kind]``: ``xlayout.Banked``) for each
+        ``(j, l, s)``, on every card; one program on queue 0."""
+        self.copier.copy([(self.positions[j // self.PAIR][k].banked, j % self.PAIR, slots[l][k], s) for j, l, s in pairs for k in KINDS])
 
-    def read_back(self, slots: dict, layer: int, card: int, slot: int) -> dict:
-        """Assert mode: slot ``slot`` of ``layer`` on ``card`` copied into position 0 and read to the host (uint8
-        ``[8, run]`` per kind). Position 0 is free (called after the batch's copy, before the next staging)."""
+    def read_back(self, slots: dict, layer: int, slot: int) -> dict:
+        """Assert mode: slot ``slot`` of ``layer`` copied into place 0 and read to the host (per kind each card's uint8
+        ``[8, run]``). Place 0 is free (called after the batch's copy, before the next staging)."""
         import ttnn
 
         from models.demos.blackhole.nc95.tt.fused import xcache as XC
 
-        per_card = [[] for _ in range(self.tp)]
-        per_card[card] = [(slots[layer][k], slot, self.positions[0][k].banked, 0) for k in KINDS]
-        self.copier.copy(per_card)
+        self.copier.copy([(slots[layer][k], slot, self.positions[0][k].banked, 0) for k in KINDS])
         out = {}
         for k in KINDS:
             host = ttnn.from_device(self.positions[0][k].banked.t)
-            out[k] = XC._writable(host, card).reshape(BH.BANKS, self.run).copy()
+            out[k] = [XC._writable(host, d).reshape(BH.BANKS, -1)[:, : self.run].copy() for d in range(self.tp)]
         return out
 
     def close(self) -> None:
@@ -240,29 +227,28 @@ class ExpertStager:
             self._pool = None
 
 
-def fill_slots(mesh, tp: int, images: Images, layer: int, per_card: Sequence[Sequence[int]], slots: int, pool=None):
-    """The warm fill of one cached layer: per kind a K-slot banked tensor with slot ``j`` of card ``d`` holding
-    ``per_card[d][j]`` (global ids; -1 = empty, zero bytes), read from the images (``preadv``) into a host twin and
-    written whole on queue 0; returns ``{kind: xlayout.Banked}``."""
-    from models.demos.blackhole.nc95.tt.fused import xcache as XC
+def device_layout(kind: str, experts: int):
+    """The ``xlayout.Layout`` of a tensor of so many half experts"""
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
-    out = {}
-    E = EC.experts_per_card(tp)
-    for k in KINDS:
-        b = images.lay[k].with_experts(slots)
-        twin = XC.banked_twin(mesh, tp, XL.Layout(b.E, b.KT, b.NT, b.BW, b.KS, b.order))
-        run = images.run[k]
-        jobs = []
-        for d in range(tp):
-            mv = memoryview(twin.views[d])
-            for j, e in enumerate(per_card[d]):
-                if e >= 0:
-                    jobs.append((mv, d, int(e) - d * E, j))
+    b = BH.half_layout(kind, experts)
+    return XL.Layout(b.E, b.KT, b.NT, b.BW, b.KS, b.order)
 
-        def read(job, k=k, b=b, run=run):
-            mv, d, local, j = job
-            images.read_expert(layer, k, d, local, mv, j * run, b.bank_bytes)
+
+def fill_slots(mesh, tp: int, images: Images, layer: int, experts: Sequence[int], pool=None):
+    """The warm fill of one cached layer: per kind a banked tensor with each card's half of ``experts[j]`` in slot ``j``
+    (-1 = empty, zero bytes), read from the images (``preadv``) into a host twin and written whole on queue 0; returns
+    ``{kind: xlayout.Banked}``."""
+    from models.demos.blackhole.nc95.tt.fused import xcache as XC
+
+    out = {}
+    for k in KINDS:
+        twin = XC.banked_twin(mesh, tp, device_layout(k, len(experts)))
+        views = [memoryview(v) for v in twin.views]
+        jobs = [(j, int(e)) for j, e in enumerate(experts) if e >= 0]
+
+        def read(job, k=k, views=views):
+            images.read_expert(layer, k, job[1], views, job[0], len(experts))
 
         if pool is None:
             for job in jobs:
@@ -271,7 +257,7 @@ def fill_slots(mesh, tp: int, images: Images, layer: int, per_card: Sequence[Seq
             list(pool.map(read, jobs))
         twin.write(cq_id=0)
         out[k] = twin.banked
-        del twin  # the host twin (K experts per card) is released; the device tensor stays
+        del twin, views  # the host twin is released; the device tensor stays
     return out
 
 
@@ -337,8 +323,7 @@ class CacheManager:
         try:
             for o in self.layers:
                 state = self.policy.layers[o]
-                per_card = [list(state.expert_in[d]) for d in range(self.tp)]
-                self.slots[o] = fill_slots(self.mesh, self.tp, images, o, per_card, self.config.slots, pool)
+                self.slots[o] = fill_slots(self.mesh, self.tp, images, o, state.expert_in[0], pool)
         finally:
             pool.shutdown()
         self._table_np = self.policy.table()
@@ -372,7 +357,7 @@ class CacheManager:
         import torch
         import ttnn
 
-        t = torch.as_tensor(self._table_np.astype(np.int32)).reshape(self.tp, len(self.policy.order), EC.ROUTED_EXPERTS)
+        t = torch.as_tensor(self._table_np.astype(np.int32)).expand(self.tp, -1, -1).contiguous()
         host = ttnn.from_torch(t, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT,
                                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0) if self.tp > 1 else None)
         from models.demos.blackhole.nc95.tt.fused import xcache as XC
@@ -381,18 +366,16 @@ class CacheManager:
         return host
 
     def _warm_copy_program(self) -> None:
-        """Compile the slot copy program now (program-cache misses are forbidden after the serving open): each card's
-        slot 0 of the first layer copied out to position 0 and back (bitwise a no-op)."""
+        """Compile the slot copy program now (program-cache misses are forbidden after the serving open): slot 0 of the first
+        layer copied out to place 0 and back (bitwise a no-op)."""
         import ttnn
 
         if not self.layers:
             return
         self.stager.copier.know([pos[k].banked for pos in self.stager.positions for k in KINDS], [self.slots[o][k] for o in self.layers for k in KINDS])
         o = self.layers[0]
-        per_card = [[(self.slots[o][k], 0, self.stager.positions[0][k].banked, 0) for k in KINDS] for _ in range(self.tp)]
-        self.stager.copier.copy(per_card)
-        per_card = [[(self.stager.positions[0][k].banked, 0, self.slots[o][k], 0) for k in KINDS] for _ in range(self.tp)]
-        self.stager.copier.copy(per_card)
+        self.stager.copier.copy([(self.slots[o][k], 0, self.stager.positions[0][k].banked, 0) for k in KINDS])
+        self.stager.copier.copy([(self.stager.positions[0][k].banked, 0, self.slots[o][k], 0) for k in KINDS])
         ttnn.synchronize_device(self.mesh)
 
     # -- what CachePath asks
@@ -487,24 +470,18 @@ class CacheManager:
                 plan.pairs = self.stager.stage(plan.batches[0])
             if self._copied is not None:
                 ttnn.wait_for_event(self.tail_cq, self._copied)
-            self.stager.write(max(len(p) for p in plan.pairs), cq_id=self.tail_cq)
+            self.stager.write(len(plan.pairs), cq_id=self.tail_cq)
             plan.written = ttnn.record_event(self.mesh, cq_id=self.tail_cq)
         self._parts_ms["tail"] += (time.perf_counter() - started) * 1e3
 
     def _batches(self, admissions) -> list[list[tuple[int, int, int]]]:
-        """Upload items ``(layer, expert, slot)`` in batches of at most ``staged`` per card (q38fn: the last admission
-        of a (layer, card, slot) wins; an expert admitted then evicted in the same decision is skipped)."""
-        final: dict[tuple[int, int, int], int] = {}
-        for a in admissions:
-            final[(a.layer, EC.home_card(a.expert, self.tp), a.slot)] = a.expert
-        items = [(layer, expert, slot) for (layer, _, slot), expert in final.items()
+        """Upload items ``(layer, expert, slot)`` in batches of at most the stager's ``room`` (q38fn: the last admission
+        of a (layer, slot) wins; an expert admitted then evicted in the same decision is skipped)."""
+        final = {(a.layer, a.slot): a.expert for a in admissions}
+        items = [(layer, expert, slot) for (layer, slot), expert in final.items()
                  if self.policy.layers[layer].slot_of.get(expert) == slot]
-        staged = self.stager.staged
-        by_card: list[list[tuple[int, int, int]]] = [[] for _ in range(self.tp)]
-        for item in items:
-            by_card[EC.home_card(item[1], self.tp)].append(item)
-        count = max((len(b) + staged - 1) // staged for b in by_card) if items else 0
-        return [[item for b in by_card for item in b[i * staged : (i + 1) * staged]] for i in range(count)]
+        room = self.stager.room
+        return [items[i : i + room] for i in range(0, len(items), room)]
 
     def boundary(self, trace=None) -> None:
         """Before a decode pass is enqueued (no cut outstanding)."""
@@ -548,7 +525,7 @@ class CacheManager:
             pairs = staged if i == 0 and staged is not None else self.stager.stage(chunk)
             t1 = clock()
             if not (i == 0 and staged is not None and written is not None):
-                self.stager.write(max(len(p) for p in pairs), cq_id=0)
+                self.stager.write(len(pairs), cq_id=0)
             t2 = clock()
             self.stager.copy(self.slots, pairs)
             t3 = clock()
@@ -609,41 +586,33 @@ class CacheManager:
         if not blocking:
             assert self._table_np.size * 2 <= PIN_WRITE_THRESHOLD, (self._table_np.shape, PIN_WRITE_THRESHOLD)
         for d in range(self.tp):
-            self._table_views[d][:] = self._table_np[d].astype(np.uint16).reshape(-1)
+            self._table_views[d][:] = self._table_np.astype(np.uint16).reshape(-1)
         ttnn.copy_host_to_device_tensor(self._table_host, self.path.table, cq_id=0, blocking=blocking)
 
     # -- assert mode
 
     def _check_pass(self) -> None:
-        """The pass just run: the device table equals the host's (read back), every card's table row equals the
-        host masks of the layer (a slot exactly for the cached experts homed on the card), and the observed ids'
-        hits under the masks equal the table's (slot != NOT_CACHED on the home card)."""
+        """The pass just run: every card's table equals the host's (read back), and a layer's row has a slot exactly for the
+        experts of the host's mask."""
         import ttnn
 
         dev = [ttnn.to_torch(t).numpy().astype(np.int64).reshape(len(self.policy.order), EC.ROUTED_EXPERTS)
                for t in ttnn.get_device_tensors(self.path.table)]
         for d in range(self.tp):
-            if not np.array_equal(dev[d], self._table_np[d].astype(np.int64)):
+            if not np.array_equal(dev[d], self._table_np[0].astype(np.int64)):
                 raise RuntimeError(f"expert cache assert: pass {self.passes}: card {d}'s device table differs from the host's")
-        E = EC.experts_per_card(self.tp)
-        for o, ids in self._pass_rows.items():
-            row = self._table_np[:, self.row[o]].astype(np.int64)
-            cached = {e for e in range(EC.ROUTED_EXPERTS) if row[e // E, e] != EC.NOT_CACHED}
-            if cached != set(self._masks[o]):
+        for o in self._pass_rows:
+            if set(EC.cached_from_rows(self._table_np[:, self.row[o]], 1)) != set(self._masks[o]):
                 raise RuntimeError(f"expert cache assert: layer {o}: the table's cached set differs from the host mask")
-            if any(row[1 - (e // E), e] != EC.NOT_CACHED for e in range(EC.ROUTED_EXPERTS)) and self.tp == 2:
-                raise RuntimeError(f"expert cache assert: layer {o}: an expert has a slot on its other card")
             self.assert_checks += 1
         self._pass_rows = {}
 
     def _check_uploads(self, chunk) -> None:
-        """One uploaded slot per batch read back (slot -> position 0 -> host) == the image's bytes of the expert."""
+        """One uploaded slot per batch read back (slot -> place 0 -> host) == each card's half of the expert in the image."""
         layer, expert, slot = chunk[self.upload_checks % len(chunk)]
-        d = EC.home_card(expert, self.tp)
-        got = self.stager.read_back(self.slots, layer, d, slot)
-        local = expert - d * EC.experts_per_card(self.tp)
+        got = self.stager.read_back(self.slots, layer, slot)
         for k in KINDS:
-            if not np.array_equal(got[k], self.images.expert_bytes(layer, k, d, local)):
+            if not np.array_equal(got[k], self.images.expert_bytes(layer, k, expert)):
                 raise RuntimeError(f"expert cache assert: layer {layer} expert {expert} slot {slot} {k}: upload differs")
         self.upload_checks += 1
 
@@ -666,17 +635,17 @@ class CacheManager:
     def forced_ranks(self) -> dict[int, list[int]]:
         """Per cached layer, a warm rank (global ids, hottest first) that puts every expert routed so far first (by
         count, then id), then the layer's current warm order: a ``frozen`` run of the same requests from this rank has
-        no misses as long as each card's routed experts fit its K slots (``forced_fit``)."""
-        return forced_ranks(self.used, self.policy, self.tp)
+        no misses as long as the routed experts fit the slots (``forced_fit``)."""
+        return forced_ranks(self.used, self.policy)
 
-    def forced_fit(self) -> dict[int, list[int]]:
-        """Per cached layer, the distinct routed experts per card so far (each must be <= K for a miss-free rerun)."""
-        return forced_fit(self.used, self.policy, self.tp)
+    def forced_fit(self) -> dict[int, int]:
+        """Per cached layer, the distinct routed experts so far (at most ``half_slots`` for a miss-free rerun)."""
+        return forced_fit(self.used, self.policy)
 
     def summary(self) -> dict:
         t = self.policy.total
         seen = max(1, t.hits + t.misses)
-        return {"slots": self.config.slots, "mode": self.config.mode, "stage": self.stage,
+        return {"slots": self.config.slots, "half_slots": self.config.half_slots, "mode": self.config.mode, "stage": self.stage,
                 "budget_mb": self.config.budget_mb, "window": self.config.window, "passes": self.passes,
                 "policy_ms": round(self.policy_ms, 3), "hits": t.hits, "misses": t.misses,
                 "hit_rate": round(t.hits / seen, 4), "admissions": t.admissions, "evictions": t.evictions,

@@ -121,11 +121,10 @@ def test_moe_owner_made_once(monkeypatch):
     mod = object.__new__(MOE.MoELayer)
     mod.ops = SimpleNamespace(tp=2, mesh=None)
     mod.d = SimpleNamespace(n_experts=8)
-    mod.E = 4
-    monkeypatch.setattr(MOE.ttnn, "ShardTensorToMesh", lambda mesh, dim: None)
+    monkeypatch.setattr(MOE.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
     assert mod.owner() == "owner" and mod.owner() == "owner" and len(made) == 1
-    assert made[0].tolist() == [[1, 1, 1, 1, 0, 0, 0, 0], [0, 0, 0, 0, 1, 1, 1, 1]]
-    assert "self.owner()" in inspect.getsource(MOE.MoELayer.experts_fused)
+    assert made[0].tolist() == [[1] * 8]  # every card has half of all experts
+    assert "self.owner()" in inspect.getsource(MOE.MoELayer.experts_grouped)
 
 
 def test_open_serving_makes_constants_first():

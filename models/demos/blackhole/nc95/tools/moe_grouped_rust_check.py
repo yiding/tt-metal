@@ -25,7 +25,7 @@ filled with a pattern:
   few       the same with only as many cores as there are chunks
   trace     (--trace) calls of all sizes recorded, then replayed with other ids
 
---limit: of a job's tile rows, 1 to 4, or 0 (default, as served): map.rs chooses it by the tile rows of a round.
+--limit: of a job's tile rows, 1 to 5, or 0 (default, as served): map.rs chooses it by the tile rows of a round.
 
 --bytes: of an id, 4 (default, what the model's router gives) or 2.
 
@@ -110,9 +110,9 @@ def job_pages(count, first, columns, job, numbers):
 
 def model(ids, owned, geo, limit, numbers, wrong=False):
     """{name: (pages, which of them are written)}. limit: of a job's tile rows, or 0: 1 if the round
-    has no more tile rows than there are columns, 2 up to twice as many, else 3 (map.rs). wrong: with the errors of --wrong: the first pair of all has
+    has no more tile rows than there are columns, 2 up to twice as many, and so on up to 3, or 5 if all experts are here (map.rs). wrong: with the errors of --wrong: the first pair of all has
     the next expert if it is in the first chunk (count.rs), and the first two columns have each other's jobs (map.rs)"""
-    E, number = geo.local_experts, np.full(1 << 16, -1)
+    E, number, most = geo.local_experts, np.full(1 << 16, -1), 5 if geo.local_experts == 512 else 3
     number[owned] = np.arange(len(owned))
     e = number[ids[: geo.tokens]]
     token, slot = np.nonzero(e >= 0)
@@ -144,7 +144,7 @@ def model(ids, owned, geo, limit, numbers, wrong=False):
         rows[token[order], slot[order]] = at
         tokens[p * geo.cap_tiles + at // 32, at % 32] = token[order]
         used[p * geo.cap_tiles : p * geo.cap_tiles + tiles.sum()] = True
-        jobs[p * geo.columns : (p + 1) * geo.columns] = job_pages(count, first, geo.columns, limit or (1 if tiles.sum() <= geo.columns else 2 if tiles.sum() <= 2 * geo.columns else 3), numbers)
+        jobs[p * geo.columns : (p + 1) * geo.columns] = job_pages(count, first, geo.columns, limit or next((n for n in (1, 2, 3, 4) if tiles.sum() <= n * geo.columns and n < most), most), numbers)
         if wrong:
             jobs[[p * geo.columns, p * geo.columns + 1]] = jobs[[p * geo.columns + 1, p * geo.columns]]
         rounds[p, :2] = a * geo.chunk, min(b * geo.chunk, geo.rows)
@@ -232,7 +232,7 @@ def main():
     ap.add_argument("--bytes", type=int, default=4, choices=[2, 4], help="of an id; the model's have 4")
     ap.add_argument("--capacity", type=float, default=0, help="rows of the sorted buffer for each token (default: the module's, 6)")
     ap.add_argument("--arms", nargs="*", default=["plain", "poison", "few"], choices=["plain", "poison", "few"])
-    ap.add_argument("--limit", type=int, default=0, choices=range(5), help="of a job's tile rows, 0: map.rs chooses")
+    ap.add_argument("--limit", type=int, default=0, choices=range(6), help="of a job's tile rows, 0: map.rs chooses")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
     ap.add_argument("--seed", type=int, default=0)

@@ -4,7 +4,7 @@
 //!
 //!     h = bf16(relu(LIMIT tanh(bf16(latent * w1[e]) / LIMIT))^2),   its sorted row = weight[token, e] * (h * w2[e])
 //!
-//! All tile rows of a job go through the two products together: each tile of the weights is unpacked once and multiplied with a tile of each row. The sums go over the hidden columns in their order, which
+//! All tile rows of a job go through the two products together: each tile of the weights is read once. It is unpacked once for up to GROUP rows and multiplied with a tile of each. The sums go over the hidden columns in their order, which
 //! settles the bits. A card has either some of the experts, or of each one half of the hidden columns (WIDE); then its rows are this half's part of the sum. The reader reads one column of the weights at a time: with several on the way it wasn't faster on the cards, as all cores read from the same eight banks (note
 //! "2026-12-27 - nc95 moe_grouped in rust").
 //!
@@ -17,8 +17,10 @@ use relu_square::*;
 const LATENT: u32 = 24;
 /// The hidden tiles that the card has of each expert: all 128, or half of them
 const HIDDEN: u32 = WIDE;
-/// The most tile rows of a job, as in rust.py: with a place for the routing weights Dst has no room for more
-const JOB: u32 = 3;
+/// The most tile rows that are computed together: with a place for the routing weights Dst has no room for more
+const GROUP: u32 = 3;
+/// The most tile rows of a job, as in rust.py: h of all of them is in L1, so half of the hidden columns allows more
+const JOB: u32 = if HIDDEN == 64 { 5 } else { 3 };
 /// Banks of DRAM, over which each expert's columns go. w1 has a column in one piece, w2 in pieces of `PIECE` tiles.
 const BANKS: u32 = 8;
 const PIECE: u32 = 32;
@@ -50,7 +52,7 @@ kernel! {
         x:       X       = 6,  Bf16,       Compute => Compute, push LATENT, pop LATENT * JOB, depth LATENT * JOB;
         w1:      W1      = 7,  Bfp4,       Reader  => Compute, push LATENT, pop LATENT, depth 3 * LATENT;
         w2:      W2      = 8,  Bfp4,       Reader  => Compute, push HIDDEN * COLUMNS, pop HIDDEN, depth 2 * HIDDEN * COLUMNS;
-        product: Product = 9,  Bf16,       Compute => Compute, push 1, pop JOB, depth 2 * JOB;
+        product: Product = 9,  Bf16,       Compute => Compute, push 1, pop GROUP, depth 2 * GROUP;
         // The columns in the order in which they are computed, the job's tile rows of each
         h:       H       = 10, Bf16,       Compute => Compute, push 1, pop HIDDEN * JOB, depth HIDDEN * JOB;
         // Row i has the weight of token i in all columns. The tiles of tile rows that a job doesn't have have no data.
@@ -126,12 +128,12 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         for job in 0..plan.number_at(&c.on, 0) {
             let tiles = plan.number_at(&c.on, 2 + 2 * job).div_ceil(32);
             let x = xs.fill(c, |c, p| for _ in 0..tiles { let lines = b.lines.rx.wait(&c.on); p.add(|to| c.tilize(&lines, to)) });
-            // For a job of N tile rows, a hidden column of all of them
-            macro_rules! hidden { ($n:literal: $($tile:literal)*) => { hs.fill(c, |c, p| for _ in 0..HIDDEN {
-                let w = b.w1.rx.wait(&c.on);
+            // A hidden column of N tile rows of the job, from the at-th on
+            macro_rules! hidden { ($c:ident $p:ident $w:ident $at:ident $n:literal: $($tile:literal)*) => { {
+                let (c, p, w) = (&mut *$c, &mut *$p, &$w);
                 let product = products.fill(c, |c, p| c.dst.section(|y: [Slot; $n]| {
                     let (mut matmul, mut sums) = (c.unpack.matmul_column::<X, W1, $n>(LATENT), y.map(FpuSum::from));
-                    for n in 0..LATENT { sums = matmul.add(sums, &x, n, &w, n).map(FpuSum::from) }
+                    for n in 0..LATENT { sums = matmul.add(sums, &x, $at * LATENT + n, w, n).map(FpuSum::from) }
                     sums.map(FpuSum::value).into()
                 }, |y| for y in y { p.add(|to| c.pack.tile(y, to)) }));
                 c.dst.section(|y: [Slot; $n]| {
@@ -141,25 +143,30 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                         $(squares!(l, k, $tile: 0 4 8 12 16 20 24 28);)*
                     }).into()
                 }, |y| for y in y { p.add(|to| c.pack.tile(y, to)) });
-            }) } }
-            let h = match tiles { 1 => hidden!(1: 0), 2 => hidden!(2: 0 1), _ => hidden!(3: 0 1 2) };
+            } } }
+            let h = hs.fill(c, |c, p| for _ in 0..HIDDEN {
+                let w = b.w1.rx.wait(&c.on);
+                for at in (0..tiles).step_by(GROUP as usize) { match tiles - at { 1 => hidden!(c p w at 1: 0), 2 => hidden!(c p w at 2: 0 1), _ => hidden!(c p w at 3: 0 1 2) } }
+            });
             drop(x);
             let weights = b.weights.rx.wait(&c.on);
             // The same for a column of the result
-            macro_rules! column { ($n:literal, $places:literal: $($y:ident $tile:literal)*) => { for _ in 0..LATENT {
-                let w = b.w2.rx.wait(&c.on);
+            macro_rules! column { ($w:ident $at:ident $n:literal, $places:literal: $($y:ident $tile:literal)*) => { {
                 c.dst.section(|places: [Slot; $places]| {
                     let (y, [free]) = split::<$n, 1, _>(places);
                     let (mut matmul, mut sums) = (c.unpack.matmul_column::<H, W2, $n>(1), y.map(FpuSum::from));
-                    for n in 0..HIDDEN { sums = matmul.add(sums, &h, place(n) * $n, &w, n).map(FpuSum::from) }
+                    for n in 0..HIDDEN { sums = matmul.add(sums, &h, place(n) * tiles + $at, &$w, n).map(FpuSum::from) }
                     let [$($y),*] = sums;
                     let (mut copy, mut mul, free) = (c.unpack.copy(), c.sfpu.mul(), Spent::from(free));
-                    $(let factor = copy.tile(free, &weights, $tile); let $y = mul.apply($y.value(), &factor); let free = factor.spent();)*
+                    $(let factor = copy.tile(free, &weights, $at + $tile); let $y = mul.apply($y.value(), &factor); let free = factor.spent();)*
                     let _ = free;
                     [$($y),*].into()
                 }, |y| for y in y { c.pack.tile(y, b.out.tx.reserve(&c.on)).push() });
             } } }
-            match tiles { 1 => column!(1, 2: y0 0), 2 => column!(2, 3: y0 0 y1 1), _ => column!(3, 4: y0 0 y1 1 y2 2) }
+            for _ in 0..LATENT {
+                let w = b.w2.rx.wait(&c.on);
+                for at in (0..tiles).step_by(GROUP as usize) { match tiles - at { 1 => column!(w at 1, 2: y0 0), 2 => column!(w at 2, 3: y0 0 y1 1), _ => column!(w at 3, 4: y0 0 y1 1 y2 2) } }
+            }
         }
     });
 

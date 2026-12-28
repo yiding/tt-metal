@@ -82,7 +82,7 @@ def main():
     ap.add_argument("--sizes", type=int, nargs="*", default=[8192, 1024, 256, 32])
     ap.add_argument("--routes", default="mixed", choices=ROUTES)
     ap.add_argument("--experts", type=int, default=256)
-    ap.add_argument("--limits", type=int, nargs="*", default=[], choices=[1, 2, 3], help="also with jobs of at most this many tile rows")
+    ap.add_argument("--limits", type=int, nargs="*", default=[], choices=[1, 2, 3, 4, 5], help="also with jobs of at most this many tile rows")
     ap.add_argument("--expect-diff", action="store_true", help="for TT_METAL_RUST_FLAGS=--wrong")
     ap.add_argument("--half", action="store_true")
     recorded.arguments(ap)
@@ -125,7 +125,7 @@ def main():
                     bad[name] = y
                 b.free([s, d.row_map, d.sorted_tokens, d.schedule, d.passes])
             b.free([x, lat, rl])
-            r = {"rows": rows, "tile rows": tiles, "limit": rust.chosen(tiles, geo.columns), "bad": bad, "numbers": int((tokens != NONE).sum()) * 768, "last row": tiles * 32 - 1}
+            r = {"rows": rows, "tile rows": tiles, "limit": rust.chosen(tiles, geo.columns, b.E), "bad": bad, "numbers": int((tokens != NONE).sum()) * 768, "last row": tiles * 32 - 1}
             res["runs"].append(r)
             print("GEMM", json.dumps(r), flush=True)
         res["plans"] = rust.STATS

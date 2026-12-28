@@ -13,6 +13,8 @@ pub const fn most_tiles(local: u32) -> u32 { if local == EXPERTS { 4096 } else {
 pub const CHUNK_TILES: usize = 3;
 /// Rows of the largest chunk
 pub const CHUNK: usize = 32 * CHUNK_TILES;
+/// The most tile rows of a job of the product: with halves h of a tile row needs half the room.
+pub const fn most_of_a_job(local: u32) -> u32 { if local == EXPERTS { 5 } else { 3 } }
 /// `lists`: one page for a chunk, its pairs on this card, expert after expert: row in the chunk * 16 + slot.
 pub const LIST: u32 = CHUNK as u32 * SLOTS;
 pub const CHUNKS: usize = 110;

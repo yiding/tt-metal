@@ -9,12 +9,12 @@ use super::*;
 #[inline(always)]
 pub fn tiles_of(n: u32) -> u32 { n.div_ceil(32) }
 
-/// The most tile rows of a job, 1 to 4, and 2^16 / limit, one more than its whole part: the division for each expert is a product, as it isn't by a constant.
+/// The most tile rows of a job, 1 to 5, and 2^16 / limit, one more than its whole part: the division for each expert is a product, as it isn't by a constant.
 #[derive(Clone, Copy)]
 pub struct Limit { pub tiles: u32, part: u32 }
 impl Limit {
     #[inline(always)]
-    pub fn new(tiles: u32) -> Limit { assert!(tiles > 0 && tiles <= 4); Limit { tiles, part: (1 << 16) / tiles + 1 } }
+    pub fn new(tiles: u32) -> Limit { assert!(tiles > 0 && tiles <= 5); Limit { tiles, part: (1 << 16) / tiles + 1 } }
     /// How many full jobs this many tile rows are, and what is left. Exact below 2^14.
     #[inline(always)]
     fn split(self, tiles: u32) -> (u32, u32) { let full = tiles * self.part >> 16; (full, tiles - full * self.tiles) }
@@ -29,11 +29,11 @@ struct Group { end: u16, load: u16 }
 pub fn jobs(count: &[u16], limit: Limit, column: u32, columns: u32, mut job: impl FnMut(u32, u32, u32)) {
     assert!(columns <= CHUNKS as u32);
     // The full ones go round by round. How many rests there are of each size is counted on the way.
-    let (mut next, mut before, mut left, mut first) = (column, 0, [0u16; 4], 0);
+    let (mut next, mut before, mut left, mut first) = (column, 0, [0u16; 8], 0);
     for (e, &n) in count.iter().enumerate() {
         let tiles = tiles_of(n as u32);
         let (full, rest) = limit.split(tiles);
-        left[rest as usize & 3] += 1;
+        left[rest as usize & 7] += 1;
         while next < before + full {
             let at = (next - before) * limit.tiles;
             job(e as u32, first + at, Ord::min(n as u32 - at * 32, limit.tiles * 32));
@@ -43,7 +43,7 @@ pub fn jobs(count: &[u16], limit: Limit, column: u32, columns: u32, mut job: imp
         first += tiles;
     }
     // What the columns have more than the one with the least: at first two groups of neighbours. The last level of each size of rests can end inside a group, which makes two of it.
-    let mut groups = [Group { end: columns as u16, load: 0 }; 5];
+    let mut groups = [Group { end: columns as u16, load: 0 }; 6];
     groups[0] = Group { end: (before % columns) as u16, load: limit.tiles as u16 + 3 };
     let mut used = 2;
     for rest in (1..limit.tiles).rev() {

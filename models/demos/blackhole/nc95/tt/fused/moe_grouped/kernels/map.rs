@@ -49,7 +49,7 @@ kernel! {
         map: Line<U32, 16>, sorted: Line<U32, 32>, jobs: Line<U32, { JOBS_PAGE }>, rounds: Line<U32, 16>
     }
     // chunk: rows of a chunk. capacity: tile rows of a round.
-    // limit: the most tile rows of a job, or 0: as few as give each tile row of the round a core, or each two, 3 at most (gemm.rs)
+    // limit: the most tile rows of a job, or 0: as few as give each core at most one job if all were full, and at most what gemm.rs can have
     args { core: u32 }
     shared { cores: u32, chunks: u32, chunk: u32, rows: u32, capacity: u32, rounds: u32, columns: u32, limit: u32 }
 }
@@ -206,7 +206,7 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 e += a.cores;
             }
 
-            let limit = Limit::new(if a.limit > 0 { a.limit } else { 1 + (all > a.columns) as u32 + (all > 2 * a.columns) as u32 });
+            let limit = Limit::new(if a.limit > 0 { a.limit } else { (1..most_of_a_job(LOCAL)).map(|n| (all > n * a.columns) as u32).sum::<u32>() + 1 });
             let mut column = a.core;
             while column < a.columns {
                 let (mut n, mut tiles, mut of) = (0, 0, [(0u16, 0u16, 0u16); MOST]);

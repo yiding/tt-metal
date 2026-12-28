@@ -26,7 +26,7 @@ STATS = {"built": 0, "used_again": 0, "checked": 0}
 # kernels/pages.rs and map.rs
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST = 10, 512, 960, 110, 96, 112, 784, 64
 LATENT = 768  # combine.rs, gemm.rs
-JOB, LIMIT = 3, 16.0  # gemm.rs: tile rows of a job at most, and relu_square.rs
+LIMIT = 16.0  # relu_square.rs
 IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (ttnn.topk) gives uint32
 
 
@@ -95,10 +95,15 @@ def grid(mesh, cores: int | None = None) -> Cores:
 # ---------------------------------------------------------------- dispatch
 
 
-def chosen(tiles: int, columns: int) -> int:
+def job(local_experts: int) -> int:
+    """gemm.rs and pages.rs, most_of_a_job: tile rows of a job at most. Halves of all experts allow more"""
+    return 5 if local_experts == EXPERTS else 3
+
+
+def chosen(tiles: int, columns: int, local_experts: int = 256) -> int:
     """As map.rs with limit 0: the most tile rows of a job in a round with this many tile rows. Up to `columns` each can have a core of its own,
     up to twice as many each two; measured from 32 to 8192 rows (note 2026-12-27 - nc95 moe_grouped in rust)"""
-    return 1 + (tiles > columns) + (tiles > 2 * columns)
+    return min(max(-(-tiles // columns), 1), job(local_experts))
 
 
 def capacity(local_experts: int) -> int:
@@ -108,15 +113,16 @@ def capacity(local_experts: int) -> int:
 
 def most_jobs(geo, limit: int) -> int:
     """No column has more jobs than this, whatever the tokens are. limit: as for `dispatch`"""
-    ends = {limit: geo.cap_tiles} if limit else {1: min(geo.columns, geo.cap_tiles), 2: min(2 * geo.columns, geo.cap_tiles), JOB: geo.cap_tiles}
-    return max(tiles // job for job, tiles in ends.items()) // geo.columns + geo.local_experts // geo.columns + 3
+    most = job(geo.local_experts)
+    ends = {limit: geo.cap_tiles} if limit else {n: geo.cap_tiles if n == most else min(n * geo.columns, geo.cap_tiles) for n in range(1, most + 1)}
+    return max(tiles // n for n, tiles in ends.items()) // geo.columns + geo.local_experts // geo.columns + 3
 
 
 def unsupported_dispatch(idx, geo, limit: int, cores: int) -> str | None:
     """What there is no kernel for, or None. cores: of the grid"""
     if idx.layout != ttnn.TILE_LAYOUT or idx.dtype not in IDS:
         return f"ids in {idx.dtype}, {idx.layout}"
-    if not 0 <= limit <= 4 or geo.columns > CHUNKS:
+    if not 0 <= limit <= 5 or geo.columns > CHUNKS:
         return f"jobs of {limit} tile rows for {geo.columns} columns"
     if geo.local_experts % 16 or not (0 < geo.local_experts <= 256 or geo.local_experts == EXPERTS):
         return f"{geo.local_experts} experts"

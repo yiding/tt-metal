@@ -36,7 +36,7 @@ def test_forms():
     assert len(check.FORMS) == 21 and not any(why(geometry(n)) or why(geometry(n), limit=0) for n in check.FORMS)
     assert why(geometry(1024), SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint16)) is None
     ok = geometry(1024)
-    for kw in (dict(limit=-1), dict(limit=5), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
+    for kw in (dict(limit=-1), dict(limit=6), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
                dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.int32)), dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16))):
         assert why(ok, **kw), kw
     assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=384)) and why(geometry(16384)) and why(geometry(8192, columns=10))
@@ -123,26 +123,27 @@ def test_a_prompts_pieces_have_a_kernel(monkeypatch):
 
 
 def test_the_limit_that_map_chooses():
-    assert [rust.chosen(n, 110) for n in (0, 1, 110, 111, 220, 221, 2047)] == [1, 1, 1, 2, 2, 3, 3] and rust.chosen(21, 10) == rust.JOB
+    assert [rust.chosen(n, 110) for n in (0, 1, 110, 111, 220, 221, 2047)] == [1, 1, 1, 2, 2, 3, 3] and rust.chosen(21, 10) == rust.job(256) == 3
+    assert [rust.chosen(n, 110, 512) for n in (0, 110, 111, 220, 330, 331, 440, 441, 3056)] == [1, 1, 2, 2, 3, 4, 4, 5, 5] and rust.job(512) == 5
     text = open(os.path.join(rust.KDIR, "map.rs")).read()
-    assert "if a.limit > 0 { a.limit } else { 1 + (all > a.columns) as u32 + (all > 2 * a.columns) as u32 }" in text
-    ids, owned, _ = case()
-    for real, columns in ((64, 110), (64, 30), (64, 9)):  # the model of the check tool has it from another form of the rule
-        geo = geometry(real, columns=columns)
+    assert "if a.limit > 0 { a.limit } else { (1..most_of_a_job(LOCAL)).map(|n| (all > n * a.columns) as u32).sum::<u32>() + 1 }" in text
+    for real, columns, experts in ((64, 110, 256), (64, 30, 256), (64, 9, 256), (64, 110, 512), (64, 90, 512), (64, 60, 512)):  # the model of the check tool has it from another form of the rule
+        ids, owned, _ = case(experts=experts)
+        geo = geometry(real, columns=columns, local_experts=experts)
         page = check.model(ids, owned, geo, 0, rust.JOBS_PAGE)["jobs"][0]
         n = int(page[:, 1].sum())
-        assert (page == check.model(ids, owned, geo, rust.chosen(n, columns), rust.JOBS_PAGE)["jobs"][0]).all()
+        assert (page == check.model(ids, owned, geo, rust.chosen(n, columns, experts), rust.JOBS_PAGE)["jobs"][0]).all()
 
 
 def test_no_column_has_more_jobs_than_most_jobs():
     """rust.py refuses a form by this number, so that the kernel never has more than it can deal: against deals, many of them with just as many tile rows as a limit goes up to"""
     rng = np.random.default_rng(3)
     for i in range(200):
-        columns, experts, limit = int(rng.integers(1, 111)), int(rng.integers(1, 17)) * 16, int(rng.integers(0, 4))
+        columns, experts, limit = int(rng.integers(1, 111)), int(rng.choice([*range(1, 17), 32])) * 16, int(rng.integers(0, 6))
         geo = SimpleNamespace(cap_tiles=int(rng.integers(1, 600)), columns=columns, local_experts=experts)
         n = min(int(rng.choice([columns, 2 * columns, geo.cap_tiles])), geo.cap_tiles)
         tiles = np.bincount(rng.integers(0, experts, n), minlength=experts)
-        jobs = check.deal((tiles * 32).tolist(), [0] * experts, columns, limit or rust.chosen(n, columns))
+        jobs = check.deal((tiles * 32).tolist(), [0] * experts, columns, limit or rust.chosen(n, columns, experts))
         assert max(map(len, jobs)) <= rust.most_jobs(geo, limit), i
 
 
@@ -312,7 +313,7 @@ def test_the_division_by_the_limit():
     """deal.rs has a product in its place: exact for all tile rows that a round can have"""
     text = open(os.path.join(rust.KDIR, "deal.rs")).read()
     assert "part: (1 << 16) / tiles + 1 }" in text and "tiles * self.part >> 16" in text
-    for job in (1, 2, 3, 4):
+    for job in (1, 2, 3, 4, 5):
         assert all(n * ((1 << 16) // job + 1) >> 16 == n // job for n in range(rust.capacity(512)))
 
 
@@ -324,7 +325,9 @@ def test_the_kernels_constants():
     c = constants("combine.rs")
     assert [int(c[n]) for n in ("K", "LATENT")] == [rust.SLOTS, rust.LATENT] == [MG.TOP_K, MG.LATENT] and c["NONE"] == "u32::MAX"
     g, r = constants("gemm.rs"), constants("relu_square.rs")
-    assert [int(g[n]) for n in ("LATENT", "JOB", "JOBS_PAGE", "MOST")] == [MG.LATENT // 32, rust.JOB, rust.JOBS_PAGE, rust.MOST] and g["HIDDEN"] == "WIDE" and int(g["PIECE"]) == 32 and float(r["LIMIT"]) == rust.LIMIT
+    assert g["JOB"] == f"if HIDDEN == 64 {{ {rust.job(512)} }} else {{ {rust.job(256)} }}" and int(g["GROUP"]) == 3
+    assert f"if local == EXPERTS {{ {rust.job(512)} }} else {{ {rust.job(256)} }}" in open(os.path.join(rust.KDIR, "pages.rs")).read()
+    assert [int(g[n]) for n in ("LATENT", "JOBS_PAGE", "MOST")] == [MG.LATENT // 32, rust.JOBS_PAGE, rust.MOST] and g["HIDDEN"] == "WIDE" and int(g["PIECE"]) == 32 and float(r["LIMIT"]) == rust.LIMIT
     text = open(os.path.join(rust.KDIR, "pages.rs")).read()
     assert f"if local == EXPERTS {{ {rust.capacity(512)} }} else {{ {rust.capacity(256)} }}" in text and "a.capacity < most_tiles(LOCAL)" in open(os.path.join(rust.KDIR, "map.rs")).read()
     # A row's number + 1 has 16 bits, or 17 for a card with a part of every expert
@@ -359,7 +362,7 @@ def closed_form(count, first, column, columns, job):
                 if load == level:
                     if end - start > left - i:
                         groups.insert(g, [start + left - i, load])
-                        assert len(groups) <= 5  # what the kernel has room for
+                        assert len(groups) <= 6  # what the kernel has room for
                     if start <= column < groups[g][0]:
                         mine.append(i + column - start)
                     groups[g][1] += rest + 3
@@ -374,7 +377,7 @@ def test_the_deal_said_for_each_column_alone():
     """is the deal that gives each job to the column with the least work"""
     rng = np.random.default_rng(0)
     for i in range(300):
-        columns, job, experts = int(rng.integers(1, 111)), int(rng.integers(1, 5)), int(rng.integers(1, 17)) * 16
+        columns, job, experts = int(rng.integers(1, 111)), int(rng.integers(1, 6)), int(rng.integers(1, 17)) * 16
         count = (rng.exponential(rng.choice([5, 40, 300]), experts) * (rng.random(experts) < rng.choice([0.1, 0.6, 1.0]))).astype(int).tolist()
         first = (np.cumsum(check.tiles_of(np.array(count))) - check.tiles_of(np.array(count))).tolist()
         assert [closed_form(count, first, c, columns, job) for c in range(columns)] == check.deal(count, first, columns, job), i

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's head_sample in safe Rust, the form `residual` in place of reader.cpp and writer.cpp, with the same tile: for each lane with a rejected draft a token of this card, drawn by what is left of the weights of the draft's
+//! nc95's head_sample in safe Rust, the form `residual`: for each lane with a rejected draft a token of this card, drawn by what is left of the weights of the draft's
 //! row, max(0, p - q), where q is the law that drew the draft. A draft without a law only loses its own weight.
 //!
 //! The lanes come one after the other. Of each only the row of the rejected draft is read, and the draft's law only if there is one: else its row in `laws` holds nothing.

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""xlayout's relayout in safe Rust (kernels/relayout.rs), with `layout` in NC95_SMALL_RUST (small_rust.py): the same bytes."""
+"""The program of xlayout's relayout (kernels/relayout.rs, safe Rust)."""
 
 from __future__ import annotations
 

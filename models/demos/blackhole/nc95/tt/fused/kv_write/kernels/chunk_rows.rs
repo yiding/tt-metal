@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! kv_write's chunk_rows in safe Rust, in place of chunk_rm.cpp and with the same bytes: the rows of a prompt's part, v and k as tiles, to a packed row-major cache, through a page table or not. Only rows `lo` to `end - 1` are written.
+//! kv_write's chunk_rows in safe Rust: the rows of a prompt's part, v and k as tiles, to a packed row-major cache, through a page table or not. Only rows `lo` to `end - 1` are written.
 //!
 //! Only data movement, by both data movement cores of all tiles, each with rows of tiles of its own. No number goes through the RISC-V cores: each half row of a tile is written straight to its place.
 #![forbid(unsafe_code)]

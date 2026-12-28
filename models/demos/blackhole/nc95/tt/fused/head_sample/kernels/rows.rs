@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's head_sample in safe Rust, the form `rows` in place of reader.cpp and writer.cpp, with the same tile: for each row of the logits a token of this card, drawn by the weights of its lane's sampling parameters, with the
+//! nc95's head_sample in safe Rust, the form `rows`: for each row of the logits a token of this card, drawn by the weights of its lane's sampling parameters, with the
 //! sum of the row's weights, the token's weight and that of the row's draft. A draft's row can be kept in `laws`, for residual.rs.
 //!
 //! Each core goes through its share of the tiles and draws one of its tokens, then one core draws one of the cores. **The random numbers belong to the shares, so another number of cores draws other tokens.**

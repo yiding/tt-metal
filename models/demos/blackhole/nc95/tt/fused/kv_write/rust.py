@@ -1,18 +1,16 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""kv_write in safe Rust, with `kv` (the rows of a step, kernels/rows.rs) and `chunk_rows`, `tile_rows`, `keep_front` (the rows of
-a prompt) in NC95_SMALL_RUST (small_rust.py): the same bytes in the caches.
+"""kv_write's programs in safe Rust: the rows of a step (kernels/rows.rs) and those of a prompt (chunk_rows.rs; tile_rows.rs and
+keep_front.rs, which run with `tile_rows` and `keep_front` in NC95_SMALL_RUST, small_rust.py).
 
-A step's rows: one program for each number of lanes, for any number of rows, with all lanes in it. C++ needs a program for each number of
-rows, and two of them for four lanes. A prompt's: one program for each tensor width and each number of cores, as in C++.
+A step's rows: one program for each number of lanes, for any number of rows, with all lanes in it. A prompt's: one program for each tensor
+width and each number of cores.
 """
 
 from __future__ import annotations
 
 import os
-
-import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import resid, small_rust
 
@@ -81,7 +79,7 @@ def program(form):
     args = lambda: [((c.x, c.y), {"core": i}) for i, c in enumerate(resid.cores_for(mesh, cores))]  # noqa: E731
     constants = dict(TABLE=16 if table is None else int(tuple(table.shape)[-1]))
     made = small_rust.program(KERNEL, constants, tensors, shared, cores, args, mesh)
-    # As in C++ the last one is the last cache of the last lane: generic_op gives it the topology of the first one
+    # The last one is the last cache of the last lane: generic_op gives it the topology of the first one
     order = [*tensors["inputs"], *tensors["position"], table, *tensors["caches"], *tensors["packed"]]
     return [t for i, t in enumerate(order) if t is not None and all(t is not x for x in order[:i])], made
 

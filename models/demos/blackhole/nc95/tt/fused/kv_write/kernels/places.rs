@@ -6,7 +6,7 @@ use crate::safe::*;
 /// A lane's row of the page table: TABLE blocks of the pool, of `1 << shift` rows. None for a cache that is only the lane's own.
 pub struct Places<'t, const TABLE: u32> { pub blocks: Option<Numbers<'t, I32, TABLE>>, pub shift: u32 }
 impl<const TABLE: u32> Places<'_, TABLE> {
-    /// Where the lane's row `row` is. None behind the table's end: nothing is written there, where C++ would take what is in memory for a block.
+    /// Where the lane's row `row` is. None behind the table's end: nothing is written there.
     #[inline(always)]
     pub fn row(&self, row: u32) -> Option<u32> {
         let Some(blocks) = &self.blocks else { return Some(row) };

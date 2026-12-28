@@ -1,27 +1,23 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The switch for the small data-movement kernels in safe Rust: NC95_SMALL_RUST, 0 (default, the C++ kernels), 1 (all that there are) or
-a list of PARTS. Each part's kernel takes the place of its C++ kernels alone, with the same bytes in the tensors.
+"""What the small data-movement kernels in safe Rust share: one kernel on several cores, one kept program (`program`).
 
-It needs tt-metal's Rust toolchain, round 6 of its library or later: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
+Three of them have a C++ kernel beside them, which is the default, as Rust brought nothing there or isn't decided: PARTS. NC95_SMALL_RUST
+is their switch: 0 (default, C++), 1 (all three) or a list of them, with the same bytes in the tensors. All others are in Rust only.
 """
 
 from __future__ import annotations
 
 import os
 
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 SWITCH = "NC95_SMALL_RUST"
-# attend: sparse_attend's q_rows and o_rows with their _lanes. kv: kv_write's rows and rows_rm, the rows of a step. slots: xcache's
-# copies of experts; decided when the copier gets its tensors (SlotCopier.know), so the switch has to stay the same from then on
-# chunk_rows, tile_rows, keep_front: kv_write's, the rows of a prompt. pick: row_pick
-# commit: gdp_commit. prefix: kv_rows, for the prefix cache. layout: xlayout's relayout, when the experts are loaded
-PARTS = ("attend", "kv", "slots", "chunk_rows", "tile_rows", "keep_front", "pick", "commit", "prefix", "layout")
-# How many calls of each part each path launched (or recorded into a trace) in this process, and why the C++ path ran with the switch
-# on: a job reads it to prove which kernel its numbers belong to.
-RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in PARTS}
+# slots: xcache's copies of experts; decided when the copier gets its tensors (SlotCopier.know), so the switch has to stay the same from
+# then on. tile_rows, keep_front: kv_write's, the rows of a prompt
+PARTS = ("slots", "tile_rows", "keep_front")
 
 PLANS = fp.MeshCache()  # for each key a list of programs that the library keeps (ttnn_rust.kept)
 PLANS_MAX = 256
@@ -37,29 +33,11 @@ def wanted() -> tuple:
     return names
 
 
-def select(part: str, why: str | None = None) -> bool:
-    """Whether this call of the part runs the Rust kernel; counts it in RAN. why: what the form has that the kernel doesn't."""
-    ran, on = RAN[part], part in wanted()
-    if on and not why:
-        ran["rust"] += 1
-        return True
-    ran["cpp"] += 1
-    if on:
-        ran["cpp_because"][why] = ran["cpp_because"].get(why, 0) + 1
-    return False
-
-
-def helper():
-    """The module ttnn_rust of the toolchain. Imported only here, so with the switch off nothing needs it."""
-    root = os.environ.get("TT_METAL_RUST_TOOLCHAIN")
-    if not root or not os.path.isfile(os.path.join(root, "bin", "tt-rust-kernel")):
-        raise RuntimeError(f"{SWITCH} needs TT_METAL_RUST_TOOLCHAIN to be tt-metal's toolchain for Rust kernels (a folder with "
-                           f"bin/tt-rust-kernel), it is {root!r}")
-    try:
-        import ttnn_rust
-    except ImportError as e:
-        raise RuntimeError(f"{SWITCH} needs the toolchain's Python module ttnn_rust: put {root}/python into PYTHONPATH ({e})") from e
-    return ttnn_rust
+def select(part: str) -> bool:
+    """Whether calls of the part run the Rust kernel"""
+    if part not in PARTS:
+        raise ValueError(f"{part} is not one of {', '.join(PARTS)}, which {SWITCH} is for")
+    return part in wanted()
 
 
 def program(source, constants: dict, tensors: dict, shared: dict | None, cores, args, mesh):

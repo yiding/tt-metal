@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! row_pick in safe Rust, in place of pick.cpp and with the same bytes: one row of a tensor as a tensor of one row. The other rows of its tiles are 0.
+//! row_pick in safe Rust: one row of a tensor as a tensor of one row. The other rows of its tiles are 0.
 //! The writer reads the tiles that have the row and writes it to its place, the reader writes the zeros. They write different bytes, so neither waits for the other.
 #![forbid(unsafe_code)]
 use crate::safe::*;

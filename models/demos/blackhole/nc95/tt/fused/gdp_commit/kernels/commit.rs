@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! gdp_commit in safe Rust, in place of copy.cpp and with the same bytes: each GDP state goes back to where it was after an accepted row. S gets the row's snapshot, and the rows of the convolution's window those that the history has behind it.
+//! gdp_commit in safe Rust: each GDP state goes back to where it was after an accepted row. S gets the row's snapshot, and the rows of the convolution's window those that the history has behind it.
 //!
 //! A state has two cores. Of each the reader copies half of S, the writer half of the window's tiles. Only the window's three rows are written, its tiles aren't read.
 #![forbid(unsafe_code)]

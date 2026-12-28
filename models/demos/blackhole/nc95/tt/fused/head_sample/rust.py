@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""head_sample in safe Rust (kernels/rows.rs, kernels/residual.rs), with `sample` in NC95_SAMPLER_RUST (sampler_rust.py): the same output tile.
+"""head_sample's programs (kernels/rows.rs, kernels/residual.rs, safe Rust).
 
-One program for each shape and number of cores, as in C++. It is kept and used again: from call to call only the tensors' addresses change.
+One program for each shape and number of cores. It is kept and used again: from call to call only the tensors' addresses change.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 
 from models.demos.blackhole.nc95.tt.fused import resid, rust_kept, sampler_rust
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
 
 KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 ROWS, RESIDUAL = (os.path.join(KERNELS, f"{n}.rs") for n in ("rows", "residual"))
@@ -23,7 +24,7 @@ def _sizes(lg, pair, lanes: int, rows: int, cores: int) -> dict:
 
 def _program(source, constants: dict, tensors: dict, shared: dict, cores: int, mesh):
     """(all tensors, the ProgramDescriptor). The first core merges, too."""
-    rust = sampler_rust.helper()
+    rust = helper()
     k = rust.kernel(source, **constants)
 
     def of_cores():

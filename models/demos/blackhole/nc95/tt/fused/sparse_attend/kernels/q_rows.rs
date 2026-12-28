@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! sparse_attend's q_rows in safe Rust, in place of q_rows.cpp and q_rows_lanes.cpp and with the same bytes: the queries of a step, one row of tiles, as the row-major queries of up to four attention calls. Each has the next `rows` rows.
+//! sparse_attend's q_rows in safe Rust: the queries of a step, one row of tiles, as the row-major queries of up to four attention calls. Each has the next `rows` rows.
 //! A row of head h is a page of 512 numbers: 256 zeros, then the query. sparse_sdpa wants 32 heads, those that the model doesn't have are 0.
 //!
 //! Only data movement, and no number goes through the RISC-V cores: the writer reads a head's tiles and writes each half row of them to its place, the reader writes the zeros. They write different bytes, so neither waits for the other.

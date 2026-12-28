@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's head_argmax in safe Rust, in place of reader.cpp and writer.cpp and with the same tile: for each of the ROWS first rows of the logits the largest one, and its token.
+//! nc95's head_argmax in safe Rust: for each of the ROWS first rows of the logits the largest one, and its token.
 //!
 //! Each core looks through its share of the tiles for the first of the largest logits, and sends what it found to the core that merges: the shares are in the order of the tokens, so the first of the
 //! largest there is the first of all. That core's reader has nothing to read by then. It makes the tile of zeros and reads the card's first token before the others are done.

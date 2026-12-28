@@ -18,8 +18,6 @@ Stage 2 (emb: the device embedding, `DevEmbedding`): the programs also write the
 lookups (idx_d: the draft rows = tgt; idx_c: the next chain row; idx_v: the next verify rows [tgt[a], d1..dk]) and
 advance() writes the next verify positions, so a whole speculative step is one trace and the next step's inputs are
 already on the device.
-
-With `ctl` in NC95_SAMPLER_RUST the kernel is kernels/ctl.rs (rust.py), with the same numbers in all tensors.
 """
 
 from __future__ import annotations
@@ -27,12 +25,11 @@ from __future__ import annotations
 import torch
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid, sampler_rust
+from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused.spec_ctl import rust
 from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-KDIR = "models/demos/blackhole/nc95/tt/fused/spec_ctl/kernels"
-CTL = f"{KDIR}/ctl.cpp"
 REC_WORDS = 64
 
 
@@ -42,7 +39,7 @@ def _u32(mesh, n):
 
 
 def fits(lanes: int, R: int, k: int) -> bool:
-    """N54 S3b: the kernel's (kernels/ctl.cpp) real limits, not a lane count: the pair rows and the one-hot row of
+    """N54 S3b: the kernel's (kernels/ctl.rs) real limits, not a lane count: the pair rows and the one-hot row of
     every lane in face 0 of their tiles (lanes * R <= 16), idx_d / idx_v one 64-byte page (lanes * R <= 16), the
     record's picks at words 48 + l*k + n (lanes * k <= 16) and the drafts below the pick counter in word 31. Holds for
     4 lanes at depth 2 (12 rows, 8 picks); 2 lanes at depth 3 (8, 6) as before; not 4 lanes at depth 4 (20 rows)."""
@@ -104,27 +101,7 @@ class Ctl:
         return [rec[48 + l * self.k : 48 + l * self.k + n].tolist() for l in range(self.B)]
 
     def _run(self, mode, pair, bump=0):
-        tp = int(tuple(pair.shape)[0])
-        if sampler_rust.select("ctl"):
-            from models.demos.blackhole.nc95.tt.fused.spec_ctl import rust
-
-            fp.run_program(*rust.program(self, mode, pair, bump))
-            return
-        crs = ttnn.CoreRangeSet([ttnn.CoreRange(self.core, self.core)])
-        rt = [mode, pair.buffer_address(), self.drafts.buffer_address(), self.abuf.buffer_address(),
-              self.rec.buffer_address(), bump]
-        for l in range(self.B):
-            rt += [self.p_i[l].buffer_address(), self.onehot[l].buffer_address(), self.cpos_f[l].buffer_address(),
-                   self.cpos_i[l].buffer_address()]
-        io = [pair, *self.p_i, self.drafts, self.rec, self.abuf, *self.onehot, *self.cpos_f, *self.cpos_i]
-        if self.emb:
-            rt += [self.idx_d.buffer_address(), self.idx_c.buffer_address(), self.idx_v.buffer_address()]
-            for l in range(self.B):
-                rt += [self.vpos_f[l].buffer_address()] + [t.buffer_address() for t in self.vpos_i[l]]
-            io += [self.idx_d, self.idx_c, self.idx_v, *self.vpos_f, *[t for v in self.vpos_i for t in v]]
-        k = fp.reader_kernel(CTL, crs, [self.B, self.R, self.k, tp, int(self.emb)], [(self.core, rt)])
-        cbs = [fp.cb_descriptor(0, ttnn.float32, 8192, 1, crs)]
-        fp.run_program(io, fp.program_descriptor([k], cbs))
+        fp.run_program(*rust.program(self, mode, pair, bump))
 
     def advance(self, pair):
         """(stage 2) the next verify positions p_l + a_l + 1 + r. pair: any [tp, 1, *, 2] tensor (not read; keeps

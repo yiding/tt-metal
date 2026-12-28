@@ -21,8 +21,6 @@ base `qbase` = L * K, passed to head_sample / samp_ctl as a runtime arg). The ho
 drafts the slots hold laws for (`note`: the drafts, their params and the verify position they are for); a decoder
 taking over a lane (`fresh`) keeps the laws when they match exactly (`keep`), else clears that lane's slots only
 (`invalidate(lanes)`: point-mass accept, as before). Without `laws` a SampCtl owns its buffers at qbase 0 (unchanged).
-
-With `ctl` in NC95_SAMPLER_RUST the kernel is kernels/ctl.rs (rust.py), with the same numbers in all tensors.
 """
 
 from __future__ import annotations
@@ -30,12 +28,10 @@ from __future__ import annotations
 import torch
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid, sampler_rust
+from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.nc95.tt.fused.samp_ctl import rust
 from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
-
-KDIR = "models/demos/blackhole/nc95/tt/fused/samp_ctl/kernels"
-CTL = f"{KDIR}/ctl.cpp"
 
 
 def _u32(mesh, n):
@@ -157,31 +153,8 @@ class SampCtl:
         return ttnn.to_torch(ttnn.get_device_tensors(self.qbuf)[0]).reshape(-1).long() & 0xFFFFFFFF
 
     # ------------------------------------------------------------------------------------------- programs
-    def _run(self, mode, stats, pair=None, res=None):
-        c = self.ctl
-        if sampler_rust.select("ctl"):
-            from models.demos.blackhole.nc95.tt.fused.samp_ctl import rust
-
-            fp.run_program(*rust.program(self, mode, stats, pair if pair is not None else res))
-            return
-        crs = ttnn.CoreRangeSet([ttnn.CoreRange(self.core, self.core)])
-        rt = [mode, stats.buffer_address(), (pair if pair is not None else stats).buffer_address(),
-              (res if res is not None else stats).buffer_address(), self.sp.buffer_address(),
-              self.qbuf.buffer_address(), c.drafts.buffer_address(), c.abuf.buffer_address(), c.rec.buffer_address()]
-        for l in range(self.B):
-            rt += [c.p_i[l].buffer_address(), c.onehot[l].buffer_address(), c.cpos_f[l].buffer_address(),
-                   c.cpos_i[l].buffer_address()]
-        io = [stats, self.sp, self.qbuf, c.drafts, c.abuf, c.rec, *c.p_i, *c.onehot, *c.cpos_f, *c.cpos_i]
-        for t in (pair, res):
-            if t is not None:
-                io.append(t)
-        if c.emb:
-            rt += [c.idx_d.buffer_address(), c.idx_c.buffer_address(), c.idx_v.buffer_address()]
-            io += [c.idx_d, c.idx_c, c.idx_v]
-        rt.append(self.qbase)  # N45b
-        k = fp.reader_kernel(CTL, crs, [self.B, self.R, self.k, self.tp, int(c.emb)], [(self.core, rt)])
-        cbs = [fp.cb_descriptor(0, ttnn.float32, 8192 + 3 * self.tp * 1024, 1, crs)]
-        fp.run_program(io, fp.program_descriptor([k], cbs))
+    def _run(self, mode, stats, more=None):
+        fp.run_program(*rust.program(self, mode, stats, more))
 
     def accept(self, stats):
         """after spec_ctl.accept: stats = the verify's gathered head_sample rows [tp, 1, B*R, 16]"""
@@ -189,8 +162,8 @@ class SampCtl:
 
     def pick(self, stats, pair):
         """after spec_ctl.pick: stats / pair = the draft head's gathered head_sample rows / greedy pairs [tp, 1, B, *]"""
-        self._run(1, stats, pair=pair)
+        self._run(1, stats, pair)
 
     def final(self, stats, res):
         """after head_sample.residual: res = its gathered rows [tp, 1, B, 16]"""
-        self._run(2, stats, res=res)
+        self._run(2, stats, res)

@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""row_pick in safe Rust (kernels/pick.rs), with `pick` in NC95_SMALL_RUST (small_rust.py): the same bytes. As in C++ one program for each
-width and format, for any row."""
+"""row_pick's program (kernels/pick.rs, safe Rust): one for each width and format, for any row."""
 
 from __future__ import annotations
 

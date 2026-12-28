@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's samp_ctl in safe Rust, in place of ctl.cpp and with the same numbers in all tensors: what sampled lanes do in place of spec_ctl's decisions, right after each of them, on one core. Greedy lanes keep those.
+//! nc95's samp_ctl in safe Rust: what sampled lanes do in place of spec_ctl's decisions, right after each of them, on one core. Greedy lanes keep those.
 //! `step` says which of the three it is. The law is in samp.rs.
 //!
 //! ACCEPT: how many of a lane's drafts are accepted, and where it goes on.

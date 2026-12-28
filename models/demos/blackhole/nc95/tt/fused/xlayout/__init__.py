@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""nc95 N16 banked expert layout (kernels/xlayout.h): expert matrices relaid on the device at load so that each read
+"""nc95 N16 banked expert layout (kernels/relayout.rs): expert matrices relaid on the device at load so that each read
 unit of the expert kernels is one contiguous run in one DRAM bank (the interleaved layout puts every 576 B tile page in
 the next bank, so a kernel issues one NoC read per tile).
 
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
-from models.demos.blackhole.nc95.tt.fused import small_rust
+from models.demos.blackhole.nc95.tt.fused.xlayout import rust
 
 BANKS = 8
 TB = 576  # bfp4_b tile bytes
@@ -45,9 +45,6 @@ class Layout:
     @property
     def bank_units(self) -> int:
         return -(-self.E * self.U // BANKS)
-
-    def named(self) -> dict:
-        return {"kt": self.KT, "nt": self.NT, "bw": self.BW, "ks": self.KS, "order": self.order, "tile_bytes": TB}
 
     def unit(self, e: int, j: int, p: int) -> tuple[int, int]:
         """(bank, byte offset) of unit (e, j, p)."""
@@ -101,14 +98,5 @@ def relayout(w, bw: int, ks: int = 1, order: int = 0, cores: int = 64):
     total = E * lay.U
     work = F.grid_cores(mesh, cores)
     per = -(-total // len(work))
-    if small_rust.select("layout"):
-        from models.demos.blackhole.nc95.tt.fused.xlayout import rust
-
-        F.run([w, out], rust.program(w, out, lay, work, per, total))
-        return out, lay
-    crs = F.core_ranges(work, mesh)
-    rt = [(c.core, [w.buffer_address(), out.buffer_address(), min(c.index * per, total), min((c.index + 1) * per, total)])
-          for c in work]
-    k = F.reader(F.kernel_source("xlayout", "relayout.cpp"), crs, F.accessor_args(w), rt, named=lay.named())
-    F.run([w, out], F.program([k], [F.cb(0, ttnn.bfloat4_b, TB, 2 * lay.unit_tiles, crs)]))
+    F.run([w, out], rust.program(w, out, lay, work, per, total))
     return out, lay

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's logit_mask in safe Rust, in place of mask.cpp and with the same logits: -inf in the columns that a row's set doesn't permit, in place. A row without a set isn't touched.
+//! nc95's logit_mask in safe Rust: -inf in the columns that a row's set doesn't permit, in place. A row without a set isn't touched.
 //!
 //! Each core has TILES tiles of each row, and each of its two data movement cores half of them, with sets, lists and room of its own: they never change the same tile, and nobody waits for the other.
 //! Of half a row of a tile, 16 columns, nothing is done if all are permitted; it is written if none is, and else read, changed and written back, BATCH at a time.

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! kv_write's rows of a step in safe Rust, in place of rows.cpp and rows_rm.cpp and with the same bytes: the new rows of up to four lanes to their places in the caches, from the position on that each lane's tensor says.
+//! kv_write's rows of a step in safe Rust: the new rows of up to four lanes to their places in the caches, from the position on that each lane's tensor says.
 //!
 //! An input tile holds rows of all lanes. A data movement core has one tile of one lane, and writes the lane's rows of it to the tiles of a cache, to the packed cache, or to both. Only these bytes are written, so the caches aren't read, and what is beside the rows can't change.
 //! With a page table a cache is a pool of blocks that the lanes share, but the small caches of the first rows have none.

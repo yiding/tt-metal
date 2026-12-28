@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""sparse_attend's q_rows and o_rows in safe Rust (kernels/q_rows.rs, o_rows.rs), with `attend` in NC95_SMALL_RUST (small_rust.py): the same
-bytes. One program each for one stream and for several, and for any number of rows: those of the calls are run-time arguments.
+"""The programs of sparse_attend's q_rows and o_rows (kernels/q_rows.rs, o_rows.rs, safe Rust): one each for one stream and for several,
+and for any number of rows: those of the calls are run-time arguments.
 """
 
 from __future__ import annotations

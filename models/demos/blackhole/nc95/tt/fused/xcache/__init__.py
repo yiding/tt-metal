@@ -118,7 +118,7 @@ class SlotCopier:
 
     def know(self, staging, slots) -> None:
         """All tensors that copies will have as source or target, before the first copy: for the kernel in Rust."""
-        if "slots" in small_rust.wanted():
+        if small_rust.select("slots"):
             from models.demos.blackhole.nc95.tt.fused.xcache import rust
 
             self.rust = rust.Program(self, staging, slots, CHUNK)
@@ -165,8 +165,9 @@ class SlotCopier:
             total += len(items)
         if not total:
             return 0
+        if small_rust.select("slots") and self.rust is None:
+            raise ValueError("xcache: the copier in Rust doesn't know its tensors (know)")
         ttnn.copy_host_to_device_tensor(self.list_host, self.list, cq_id=0)
-        small_rust.select("slots", None if self.rust is not None else "tensors that the copier doesn't know")
         # generic_op: at least an input and an output
         F.run([self.list, self.list], self.descriptor if self.rust is None else self.rust.descriptor)
         self.copies += 1

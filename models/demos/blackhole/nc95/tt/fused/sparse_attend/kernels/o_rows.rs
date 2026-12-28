@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! sparse_attend's o_rows in safe Rust, in place of o_rows.cpp and o_rows_lanes.cpp and with the same bytes: the row-major outputs of up to four attention calls, a page of 256 numbers for each head and row, as one row of tiles with the rows of all calls one after the other. The tiles' other rows are 0.
+//! sparse_attend's o_rows in safe Rust: the row-major outputs of up to four attention calls, a page of 256 numbers for each head and row, as one row of tiles with the rows of all calls one after the other. The tiles' other rows are 0.
 //!
 //! Only data movement, and no number goes through the RISC-V cores: each half row of the output is written from its place in the page. Both data movement cores do this, each for every other row, and the reader writes the zeros first.
 #![forbid(unsafe_code)]

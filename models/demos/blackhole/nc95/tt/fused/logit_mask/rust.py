@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""logit_mask in safe Rust (kernels/mask.rs), with `mask` in NC95_SAMPLER_RUST (sampler_rust.py): the same logits.
+"""logit_mask's programs (kernels/mask.rs, store.rs, safe Rust).
 
-All sets lie one after the other in one tensor, and the index has a set's number instead of its address, NONE for a row without one:
-a kernel in safe Rust can't use an address from memory. store() puts a new set there. Which layout there is tt/grammar.MaskTable decides
-when it is made.
+All sets lie one after the other in one tensor, and the index has a set's number, NONE for a row without one: a kernel in safe Rust can't
+use an address from memory. store() puts a new set there.
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ from __future__ import annotations
 import os
 
 from models.demos.blackhole.nc95.tt.fused import resid, rust_kept, sampler_rust
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
 
 KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 MASK, STORE = (os.path.join(KERNELS, f"{n}.rs") for n in ("mask", "store"))
@@ -21,7 +21,7 @@ PROGRAMS = rust_kept.Programs()
 
 
 def program(lg, idx, sets, cores: int):
-    rust, mesh = sampler_rust.helper(), lg.device()
+    rust, mesh = helper(), lg.device()
     rows, columns = (int(v) for v in tuple(lg.shape)[-2:])
     k = rust.kernel(MASK, ROWS=rows, CORES=cores, TILES=columns // 32 // cores)
     tensors = dict(logits=lg, index=idx, sets=sets)

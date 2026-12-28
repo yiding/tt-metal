@@ -17,19 +17,14 @@ from typing import Any, Sequence
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import small_rust
+from models.demos.blackhole.nc95.tt.fused.kv_rows import rust
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-KDIR = "models/demos/blackhole/nc95/tt/fused/kv_rows/kernels"
-COPY = f"{KDIR}/copy_rows.cpp"
 GRID_X, GRID_Y = 8, 8
 CORES = GRID_X * GRID_Y
-MAX_JOBS = 40  # 4 + 7 * 40 = 284 runtime args per core
+MAX_JOBS = 40  # as in the kernel
 GROUP = 32
 IK_WIDTH = 128
-IK_TILES = IK_WIDTH // 32
-TILE_BYTES = 2048
-SLACK = 128
 
 
 @dataclass(frozen=True)
@@ -98,41 +93,8 @@ def check_jobs(jobs: Sequence[Job]) -> int:
     return rb
 
 
-def _cores(count: int) -> ttnn.CoreRangeSet:
-    rows = -(-count // GRID_X)
-    ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(GRID_X - 1, rows - 2))] if rows > 1 else []
-    last = count - (rows - 1) * GRID_X
-    ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, rows - 1), ttnn.CoreCoord(last - 1, rows - 1)))
-    return ttnn.CoreRangeSet(ranges)
-
-
 def _coords(cores: int) -> list:
     return [ttnn.CoreCoord(j % GRID_X, j // GRID_X) for j in range(cores)]
-
-
-def _in_rust(batch, cores: int):
-    """The launch's program in Rust, or None if it stays with C++"""
-    if "prefix" not in small_rust.wanted():
-        small_rust.select("prefix")
-        return None
-    from models.demos.blackhole.nc95.tt.fused.kv_rows import rust
-
-    return rust.program(batch, cores, _coords, GROUP) if small_rust.select("prefix", rust.unsupported(batch)) else None
-
-
-def _in_cpp(batch, cores: int, rb: int):
-    core_set, coords = _cores(cores), _coords(cores)
-    flat = []
-    for j in batch:
-        flat += [j.src.kv.buffer_address(), j.src.ik.buffer_address(), int(j.src_row),
-                 j.dst.kv.buffer_address(), j.dst.ik.buffer_address(), int(j.dst_row), int(j.rows) // GROUP]
-    flat += [0] * (7 * MAX_JOBS - len(flat))
-    kernel = fp.reader_kernel(
-        COPY, core_set, [*fp.accessor_args(batch[0].src.kv), *fp.accessor_args(batch[0].src.ik)],
-        [(c, [len(batch), i, len(coords), rb, *flat]) for i, c in enumerate(coords)],
-    )
-    unit = GROUP * rb + IK_TILES * TILE_BYTES
-    return fp.program_descriptor([kernel], cbs=[fp.cb_descriptor(0, ttnn.uint32, 2 * unit + SLACK, 1, core_set)])
 
 
 def run(jobs: Sequence[Job], *, cores: int = CORES) -> None:
@@ -141,10 +103,10 @@ def run(jobs: Sequence[Job], *, cores: int = CORES) -> None:
     jobs = list(jobs)
     if not jobs:
         return
-    rb = check_jobs(jobs)
+    check_jobs(jobs)
     for first in range(0, len(jobs), MAX_JOBS):
         batch = jobs[first : first + MAX_JOBS]
-        desc = _in_rust(batch, cores) or _in_cpp(batch, cores, rb)
+        desc = rust.program(batch, cores, _coords, GROUP)
         io = [batch[0].src.kv, batch[-1].dst.kv]
         topo = [(t, t.tensor_topology()) for t in io]
         fp.run_program(io, desc, meta=None)

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's head_unshard in safe Rust, in place of unshard.cpp and with the same rows: the outputs of the head's matmuls, one for each chunk of columns, from the shards of the cores that have them to their columns of the logits.
+//! nc95's head_unshard in safe Rust: the outputs of the head's matmuls, one for each chunk of columns, from the shards of the cores that have them to their columns of the logits.
 //! Both data movement cores write half of each shard. The rows from ROWS on stay as they are.
 #![forbid(unsafe_code)]
 use crate::safe::*;

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! kv_rows in safe Rust, in place of copy_rows.cpp and with the same bytes: rows of the attention's caches, packed keys and values and the index keys, between the caches and a staging place, 32 rows at a time.
+//! kv_rows in safe Rust: rows of the attention's caches, packed keys and values and the index keys, between the caches and a staging place, 32 rows at a time.
 //! The reader reads such a group while the writer writes the one before.
 #![forbid(unsafe_code)]
 use crate::safe::*;

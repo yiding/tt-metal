@@ -23,9 +23,8 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
-from models.demos.blackhole.nc95.tt.fused import small_rust
+from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
 
-NAME = "sparse_attend"
 HD = 256
 HEADS = 32  # sparse_sdpa query heads (key-split programs: a multiple of 32)
 # Key splits for every row count (N24 rule). ROWS_MAX x SPLITS must fit the grid (110 cores): 6 x 16 = 96.
@@ -49,10 +48,6 @@ def splits_for(R: int, cores: int) -> int:
     return SPLITS
 
 
-def _cores(n):
-    return [ttnn.CoreCoord(i, 0) for i in range(n)]
-
-
 def q_rows(q, hq: int):
     mesh = q.device()
     sh = tuple(q.padded_shape)
@@ -60,18 +55,7 @@ def q_rows(q, hq: int):
     assert q.dtype == ttnn.bfloat16 and q.layout == ttnn.TILE_LAYOUT and sh[:3] == (1, 1, 32) and sh[3] == hq * HD, sh
     assert 1 <= R <= 16 and HEADS % hq == 0
     out = F.allocate((1, HEADS, R, 2 * HD), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
-    if small_rust.select("attend"):
-        from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
-
-        F.run([q, out], rust.q_rows(q, [out], [R], hq))
-        return out
-    cores = _cores(hq)
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
-    named = {"rows": R, "heads": HEADS, "hq": hq, "nt": hq * 8, "cb": 0}
-    wr = F.writer(F.kernel_source(NAME, "q_rows.cpp"), crs, F.accessor_args(q) + F.accessor_args(out),
-                  [(c, [q.buffer_address(), out.buffer_address(), h]) for h, c in enumerate(cores)], named=named)
-    nbytes = 8 * 2048 + 1024 + R * 1024 + 64
-    F.run([q, out], F.program([wr], [F.cb(0, ttnn.bfloat16, nbytes, 1, crs)]))
+    F.run([q, out], rust.q_rows(q, [out], [R], hq))
     return out
 
 
@@ -82,18 +66,7 @@ def o_rows(o, hq: int):
     assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.ROW_MAJOR_LAYOUT and sh[1] >= hq and sh[3] == HD, sh
     assert 1 <= R <= 16
     out = F.allocate((1, 1, R, hq * HD), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
-    if small_rust.select("attend"):
-        from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
-
-        F.run([o, out], rust.o_rows([o], out, [R], hq))
-        return out
-    cores = _cores(hq)
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
-    wr = F.writer(F.kernel_source(NAME, "o_rows.cpp"), crs, F.accessor_args(o) + F.accessor_args(out),
-                  [(c, [o.buffer_address(), out.buffer_address(), h]) for h, c in enumerate(cores)],
-                  named={"rows": R, "cb": 0})
-    nbytes = 8 * 2048 + R * 512 + 64
-    F.run([o, out], F.program([wr], [F.cb(0, ttnn.bfloat16, nbytes, 1, crs)]))
+    F.run([o, out], rust.o_rows([o], out, [R], hq))
     return out
 
 
@@ -119,9 +92,7 @@ def attend(q, idx, kvp, hq: int):
 # o unpack program for every call of the step, instead of per-lane slices of q, a q pack / o unpack per lane and the
 # concat. Per call the same bytes as q_rows / o_rows on a slice (bitwise; tests: tools/dsl_lanes_check).
 LANE_ROWS = os.environ.get("NC95_DSA_LANE_ROWS", "1") != "0"
-# Runtime-arg slots for calls: always MAX_CALLS (unused slots zero), so every program of one compile has the same
-# per-core arg count (generic_op's program hash does not see arg counts: inventory A13).
-MAX_CALLS = 4
+MAX_CALLS = 4  # as in the kernels
 # DSL2: lanes share sparse_sdpa calls of up to lanes_per_call(R) lanes (q38fn DQ2-A, 86280c03): every row keeps SPLITS
 # key splits (the B=1 tree), so a call holds at most ROWS_MAX rows (ROWS_MAX x SPLITS fits the grid). The ids of a
 # shared call are the lanes' pool rows (one pool), translated straight into the call's id tensor.
@@ -146,11 +117,6 @@ def _check_calls(calls, T: int):
     assert r == T <= 16 and 1 <= len(calls) <= MAX_CALLS, (calls, T)
 
 
-def _call_args(tensors, calls):
-    args = [v for t, (row0, rows) in zip(tensors, calls) for v in (t.buffer_address(), row0, rows)]
-    return args + [0] * (3 * (MAX_CALLS - len(calls)))
-
-
 def q_rows_lanes(q, hq: int, calls):
     """q bf16 TILE [1, 1, T, hq * 256] (lane-major step rows); calls = [(row0, rows)] covering rows 0..T-1 in order.
     Returns one sparse_sdpa query per call: bf16 ROW_MAJOR [1, HEADS, rows, 2 * HD] (q_rows of that row range)."""
@@ -161,20 +127,7 @@ def q_rows_lanes(q, hq: int, calls):
     assert HEADS % hq == 0
     _check_calls(calls, T)
     outs = [F.allocate((1, HEADS, rows, 2 * HD), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh) for _, rows in calls]
-    if small_rust.select("attend"):
-        from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
-
-        F.run([q] + outs, rust.q_rows(q, outs, [rows for _, rows in calls], hq))
-        return outs
-    cores = _cores(hq)
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
-    mr = max(rows for _, rows in calls)
-    per_call = _call_args(outs, calls)
-    wr = F.writer(F.kernel_source(NAME, "q_rows_lanes.cpp"), crs, F.accessor_args(q),
-                  [(c, [q.buffer_address(), h, len(calls)] + per_call) for h, c in enumerate(cores)],
-                  named={"heads": HEADS, "hq": hq, "max_rows": mr, "cb": 0})
-    nbytes = 8 * 2048 + 1024 + mr * 1024 + 64
-    F.run([q] + outs, F.program([wr], [F.cb(0, ttnn.bfloat16, nbytes, 1, crs)]))
+    F.run([q] + outs, rust.q_rows(q, outs, [rows for _, rows in calls], hq))
     return outs
 
 
@@ -189,19 +142,7 @@ def o_rows_lanes(os_, hq: int, calls):
         assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.ROW_MAJOR_LAYOUT and sh[1] >= hq and sh[2] == rows and sh[3] == HD, sh
         assert o.memory_config().buffer_type == ttnn.BufferType.DRAM and not o.is_sharded(), o.memory_config()
     out = F.allocate((1, 1, T, hq * HD), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
-    if small_rust.select("attend"):
-        from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
-
-        F.run(list(os_) + [out], rust.o_rows(os_, out, [rows for _, rows in calls], hq))
-        return out
-    cores = _cores(hq)
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
-    per_call = _call_args(os_, calls)
-    wr = F.writer(F.kernel_source(NAME, "o_rows_lanes.cpp"), crs, F.accessor_args(out),
-                  [(c, [out.buffer_address(), h, len(calls)] + per_call) for h, c in enumerate(cores)],
-                  named={"total_rows": T, "cb": 0})
-    nbytes = 8 * 2048 + T * 512 + 64
-    F.run(list(os_) + [out], F.program([wr], [F.cb(0, ttnn.bfloat16, nbytes, 1, crs)]))
+    F.run(list(os_) + [out], rust.o_rows(os_, out, [rows for _, rows in calls], hq))
     return out
 
 

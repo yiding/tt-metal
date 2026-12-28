@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's spec_ctl in safe Rust, in place of ctl.cpp and with the same numbers in all tensors: what happens between the parts of a speculative step, on one core. `step` says which of the three it is.
+//! nc95's spec_ctl in safe Rust: what happens between the parts of a speculative step, on one core. `step` says which of the three it is.
 //!
 //! ACCEPT, after the verify's head: each row's token, how many of a lane's drafts are equal to them, and where the lane goes on.
 //! PICK, after a draft's head: the draft, which goes to where the next accept and the embeddings look for it.

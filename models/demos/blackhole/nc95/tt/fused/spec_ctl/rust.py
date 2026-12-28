@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""spec_ctl in safe Rust (kernels/ctl.rs), with `ctl` in NC95_SAMPLER_RUST (sampler_rust.py): the same numbers in all tensors.
+"""spec_ctl's program (kernels/ctl.rs, safe Rust).
 
-One program for accept, pick and advance, as in C++. The three are numbers of the call.
+One program for accept, pick and advance. The three are numbers of the call.
 """
 
 from __future__ import annotations

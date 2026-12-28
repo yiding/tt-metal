@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! Where a lane's rows are in a cache that the lanes share, as kernels/paged.h.
+//! Where a lane's rows are in a cache that the lanes share (tt/paged.py).
 use crate::safe::*;
 
 /// A lane's row of the page table: TABLE blocks of the pool, of `1 << shift` rows. None for a cache that is only the lane's own.

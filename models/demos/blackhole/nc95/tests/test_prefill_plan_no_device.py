@@ -42,8 +42,9 @@ class FakeModel:
     def __init__(self, max_ctx: int, kvp: bool = True):
         self.max_ctx = max_ctx
         self.layers = {3: {"kind": "dsa", "mixer": SimpleNamespace(topk=TOPK, smax=DSA.DSALayer.smax)}}
-        # tt/dsa.DSALayer.new_state: with the packed cache (N30, NC95_DSA_KVP=1) the K / V tile caches have
-        # min(max_ctx, topk) rows and the index-key cache (and kvp) max_ctx; without it all three have max_ctx rows.
+        # tt/dsa.DSALayer.new_state: with the packed cache (N30) the K / V tile caches have
+        # min(max_ctx, topk) rows and the index-key cache (and kvp) max_ctx; without it (no such state
+        # since NC95_DSA_KVP went) all three have max_ctx rows.
         # The cache length is the index-key cache's (DSALayer.smax).
         small = min(max_ctx, TOPK) if kvp else max_ctx
         self.state = {"layers": {3: {"k": SimpleNamespace(shape=(1, 1, small, 256)),

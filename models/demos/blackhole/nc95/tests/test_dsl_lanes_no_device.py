@@ -2,11 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """No-device checks of DSL (the lanes step's DSA select path on the shared pool without row slices): when the new form
-applies, the call plans of the q pack / o unpack, and the score reader's row-offset argument.
+applies, and the call plans of the q pack / o unpack.
 The kernels run on the simulator and the cards (tools/dsl_lanes_check.py)."""
 
-import re
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +13,6 @@ pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tt import dsa as D  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import sparse_attend as SA  # noqa: E402
-
-FUSED = Path(SA.__file__).resolve().parent.parent
 
 
 def _lp(B, R=3, Sp=4096):
@@ -51,9 +47,6 @@ def test_not_applied_elsewhere(monkeypatch):
     assert not D.lane_rows_applies(_sts(2), lp, 2048)
     monkeypatch.setattr(SA, "LANE_ROWS", False)
     assert not D.lane_rows_applies(_sts(2), _lp(2), 2048)
-    monkeypatch.setattr(SA, "LANE_ROWS", True)
-    monkeypatch.setattr(D, "FUSED_ATTN", False)
-    assert not D.lane_rows_applies(_sts(2), _lp(2), 2048)
 
 
 def test_call_plan_checks():
@@ -62,15 +55,6 @@ def test_call_plan_checks():
     for bad, T in (([(0, 3), (4, 3)], 7), ([(0, 7)], 7), ([(0, 3)], 6), ([(0, 1)] * 5, 5), ([(0, 6), (6, 6), (12, 6)], 18)):
         with pytest.raises(AssertionError):
             SA._check_calls(bad, T)
-
-
-def test_score_row0_is_the_last_reader_arg():
-    src = (FUSED / "dsa_select" / "kernels" / "score_reader.cpp").read_text()
-    vals = [int(v) for v in re.findall(r"constexpr uint32_t row0_arg = (\d+);", src)]
-    assert vals == [11, 10, 7, 6]  # 6 base args (+1 SCORE_RT) (+4 paged.h table args)
-    assert "ww[(row0 + r) * 16 + h]" in src
-    py = (FUSED / "dsa_select" / "__init__.py").read_text()
-    assert "w.index, n] + extra + [int(row0)]" in py
 
 
 def test_call_plan_pairs(monkeypatch):

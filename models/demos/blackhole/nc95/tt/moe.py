@@ -32,10 +32,6 @@ FUSED_ROWS = 16
 AR_FOLD = os.environ.get("NC95_MOE_AR_FOLD", "1") != "0"
 
 
-# N26 item 2: prefill rows (> 16) of the shared expert / dense FFN relu^2 through the fused program too (rows mode:
-# the same per-element SFPU sequence, bitwise); 0 = the composed ops for prefill
-RELU2_ROWS = os.environ.get("NC95_RELU2_ROWS", "1") != "0"
-
 # N38 window order (q38fn M5 C1: "the hit compute sits after the shared expert"): in a cached layer's device window
 # the shared expert (and its gather) runs first, so the experts op's launch is dispatched while the shared expert
 # runs instead of right after the expert cut's drain (profile p6: a 69 us gap before it). Independent programs,
@@ -63,7 +59,7 @@ def _relu2_bf16(ops, x, clamp, w_next=None):
             if cfg is not None and all(v == 1 for v in tuple(x.padded_shape)[:-2]) and tuple(x.padded_shape)[-2] == 32:
                 return ops.ds_out(relu2.run(x, clamp, shard=cfg), w_next)
             return relu2.run(x, clamp)
-        if RELU2_ROWS and rows > FUSED_ROWS and all(v == 1 for v in tuple(x.shape)[:-2]):
+        if rows > FUSED_ROWS and all(v == 1 for v in tuple(x.shape)[:-2]):
             from models.demos.blackhole.nc95.tt.fused import relu2
 
             return relu2.run_rows(x, clamp)

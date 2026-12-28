@@ -3,7 +3,7 @@
 
 """N34 check (simulator or card): one DSA layer's prefill cache write + attention for a continuation pass with front
 rows (PrefillPos front f: rows < f are history already in the cache), bitwise against the same pass with those rows
-real (front 0, rows < f = the history's own k / v / ik rows), NC95_DSA_KVP on and off:
+real (front 0, rows < f = the history's own k / v / ik rows):
 
   ref    cache rows [0, a) written; then one pass at a: rows 0..f+n-1 real (k / v / ik of the history rows a..a+f-1
          and of the n new tokens), attention of rows f..f+n-1
@@ -32,7 +32,6 @@ def main():
     ap.add_argument("--smax", type=int, default=4096)
     ap.add_argument("--cases", nargs="+", default=["0:5:20:64", "96:17:100:128", "2016:31:30:64", "2048:3:40:64"],
                     help="a:f:n:F (pass start, front rows, new tokens, form rows)")
-    ap.add_argument("--kvp", type=int, nargs="+", default=[1, 0])
     ap.add_argument("--hq", type=int, default=8)
     ap.add_argument("--out", required=True)
     ap.add_argument("--select", type=int, default=2, help="dsa.PREFILL_SELECT (1: dense first segment, debug)")
@@ -100,43 +99,40 @@ def main():
 
     try:
         D.PREFILL_SELECT = a.select
-        for kvp in a.kvp:
-            D.KVP = bool(kvp)
-            for case in a.cases:
-                p0, f, n, F = (int(x) for x in case.split(":"))
-                assert p0 % 32 == 0 and 0 < f < 32 and f + n <= F and p0 + F <= S
-                gran = 8192
-                hist = torch.randn(1, 1, p0 + f, 64, generator=g).bfloat16()  # the history rows' inputs
-                new = torch.randn(1, 1, n, 64, generator=g).bfloat16()
-                junk = torch.randn(1, 1, f, 64, generator=g).bfloat16() * 3
-                padr = torch.zeros(1, 1, F - f - n, 64).bfloat16()
-                sts = []
-                for arm in ("ref", "front"):
-                    st = lay.new_state()
-                    for c0 in range(0, p0, 512):  # the history before the pass's tile row (whole passes)
-                        T = min(512, p0 - c0)
-                        write(st, hist[:, :, c0 : c0 + T], D.PrefillPos(c0, T, gran))
-                    if arm == "ref":
-                        x = torch.cat([hist[:, :, p0:], new, padr], 2)
-                        pos = D.PrefillPos(p0, f + n, gran, rowmask(F, 0, f + n))
-                    else:  # the earlier turn wrote rows a..a+f-1 (a pass of f real rows), then the continuation
-                        x0 = torch.cat([hist[:, :, p0:], torch.zeros(1, 1, F - f, 64).bfloat16()], 2)
-                        write(st, x0, D.PrefillPos(p0, f, gran, rowmask(F, 0, f)))
-                        x = torch.cat([junk, new, padr], 2)
-                        pos = D.PrefillPos(p0, f + n, gran, rowmask(F, f, f + n), f)
-                    write(st, x, pos)
-                    o = attend(st, x, pos, F)
-                    sts.append((st, bits(o)[0, 0, f : f + n]))
-                (sr, orf), (sf, ofr) = sts
-                end = p0 + f + n
-                kw = {"kvp": kvp, "case": case}
-                small = int(tuple(sr["k"].shape)[-2])
-                check("k", bits(sf["k"], min(end, small)), bits(sr["k"], min(end, small)), **kw)
-                check("v", bits(sf["v"], min(end, small)), bits(sr["v"], min(end, small)), **kw)
-                check("ik", bits(sf["ik"], end), bits(sr["ik"], end), **kw)
-                if "kvp" in sr:
-                    check("kvp", bits(sf["kvp"], end), bits(sr["kvp"], end), **kw)
-                check("attention rows", ofr, orf, **kw)
+        for case in a.cases:
+            p0, f, n, F = (int(x) for x in case.split(":"))
+            assert p0 % 32 == 0 and 0 < f < 32 and f + n <= F and p0 + F <= S
+            gran = 8192
+            hist = torch.randn(1, 1, p0 + f, 64, generator=g).bfloat16()  # the history rows' inputs
+            new = torch.randn(1, 1, n, 64, generator=g).bfloat16()
+            junk = torch.randn(1, 1, f, 64, generator=g).bfloat16() * 3
+            padr = torch.zeros(1, 1, F - f - n, 64).bfloat16()
+            sts = []
+            for arm in ("ref", "front"):
+                st = lay.new_state()
+                for c0 in range(0, p0, 512):  # the history before the pass's tile row (whole passes)
+                    T = min(512, p0 - c0)
+                    write(st, hist[:, :, c0 : c0 + T], D.PrefillPos(c0, T, gran))
+                if arm == "ref":
+                    x = torch.cat([hist[:, :, p0:], new, padr], 2)
+                    pos = D.PrefillPos(p0, f + n, gran, rowmask(F, 0, f + n))
+                else:  # the earlier turn wrote rows a..a+f-1 (a pass of f real rows), then the continuation
+                    x0 = torch.cat([hist[:, :, p0:], torch.zeros(1, 1, F - f, 64).bfloat16()], 2)
+                    write(st, x0, D.PrefillPos(p0, f, gran, rowmask(F, 0, f)))
+                    x = torch.cat([junk, new, padr], 2)
+                    pos = D.PrefillPos(p0, f + n, gran, rowmask(F, f, f + n), f)
+                write(st, x, pos)
+                o = attend(st, x, pos, F)
+                sts.append((st, bits(o)[0, 0, f : f + n]))
+            (sr, orf), (sf, ofr) = sts
+            end = p0 + f + n
+            kw = {"case": case}
+            small = int(tuple(sr["k"].shape)[-2])
+            check("k", bits(sf["k"], min(end, small)), bits(sr["k"], min(end, small)), **kw)
+            check("v", bits(sf["v"], min(end, small)), bits(sr["v"], min(end, small)), **kw)
+            check("ik", bits(sf["ik"], end), bits(sr["ik"], end), **kw)
+            check("kvp", bits(sf["kvp"], end), bits(sr["kvp"], end), **kw)
+            check("attention rows", ofr, orf, **kw)
     finally:
         res["all_bitwise"] = ok
         print("all_bitwise", ok, flush=True)

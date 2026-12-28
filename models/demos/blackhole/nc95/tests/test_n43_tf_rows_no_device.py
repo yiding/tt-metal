@@ -48,9 +48,9 @@ def test_score_oracle_and_noise(tmp_path):
 
 def test_switch_checks_catch_a_dead_switch_and_a_leak():
     x, y = torch.randn(4, 8), torch.randn(4, 8)
-    st = {"chain": {"fused_calls": 0, "chain_calls": 2, "new_programs": 9, "replays": 2},
-          "fused": {"fused_calls": 2, "chain_calls": 0, "new_programs": 3, "replays": 2},
-          "again": {"fused_calls": 0, "chain_calls": 2, "new_programs": 0, "replays": 2}}
+    st = {"chain": {"fused_calls": 0, "new_programs": 9, "replays": 2},
+          "fused": {"fused_calls": 2, "new_programs": 3, "replays": 2},
+          "again": {"fused_calls": 0, "new_programs": 0, "replays": 2}}
     pos = [0, 1, 2, 3]
     runs = lambda f, g: {("1:s", "chain"): (pos, x), ("1:s", "fused"): (pos, f), ("1:s", "again"): (pos, g)}  # noqa: E731
     assert T.switch_checks(runs(y, x.clone()), st, ["1:s"])["ok"]
@@ -62,5 +62,5 @@ def test_switch_checks_catch_a_dead_switch_and_a_leak():
     leak = x.clone()
     leak[3, 1] += 1e-6 + abs(float(x[3, 1])) * 1e-3
     assert not T.switch_checks(runs(y, leak), st, ["1:s"])["again_bitwise"]
-    for arm, key, v in (("fused", "chain_calls", 1), ("again", "new_programs", 1), ("fused", "replays", 0)):
+    for arm, key, v in (("chain", "fused_calls", 1), ("again", "fused_calls", 1), ("fused", "fused_calls", 0), ("again", "new_programs", 1), ("fused", "replays", 0)):
         assert not T.switch_checks(runs(y, x.clone()), {**st, arm: {**st[arm], key: v}}, ["1:s"])["ok"]

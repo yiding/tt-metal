@@ -11,8 +11,8 @@ packed row's V half: those products are exact zeros), the R live rows, SPLITS ke
 tree for a position whatever the pass's row count: the N24 rule), k_chunk 32, scale 1/16, HiFi4 fp32 DEST.
 `o_rows`: the RM output [1, 32, R, 256] heads < hq -> bf16 TILE [1, 1, R, hq * 256] (tile rows >= R zero).
 
-Not bitwise the composed chain (dsa.attend_selected): sparse_sdpa's softmax uses the approximate exp and bf16 score /
-running-state tiles (~2% relative output error vs fp64 on the simulator, the chain ~0.25%; tools/n43_sdpa_probe).
+Not bitwise a composed fp32 chain (matmul, softmax, matmul; N43): sparse_sdpa's softmax uses the approximate exp and bf16
+score / running-state tiles (~2% relative output error vs fp64 on the simulator, the chain ~0.25%).
 This is the op nc95's prefill select path and q38fn's decode already run.
 """
 

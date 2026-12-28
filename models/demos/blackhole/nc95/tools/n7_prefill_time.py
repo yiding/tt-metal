@@ -4,7 +4,7 @@
 """N7 prefill timing (card): one model load, then per arm (NC95_DSA_PREFILL_SELECT value) and prompt `--reps` full
 prefills from position 0 (the first includes the arm's compiles), greedy next token recorded. Host load logged.
 
-    run_py.sh n7_prefill_time --ids ctx1k ctx8k ctx32k --arms 0 1 3 --out pt1.json
+    run_py.sh n7_prefill_time --ids ctx1k ctx8k ctx32k --arms 0 1 2 --out pt1.json
 """
 
 import argparse

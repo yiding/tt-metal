@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""What the small data-movement kernels in safe Rust share: one kernel on several cores, one kept program (`program`)."""
+"""What the small kernels in safe Rust share: one kernel on several cores, one kept program (`program`)."""
 
 from __future__ import annotations
 
@@ -14,15 +14,16 @@ PLANS = fp.MeshCache()  # for each key a list of programs that the library keeps
 PLANS_MAX = 256
 
 
-def program(source, constants: dict, tensors: dict, shared: dict | None, cores, args, mesh):
+def program(source, constants: dict, tensors: dict, shared: dict | None, cores, args, mesh, compute=None):
     """The ProgramDescriptor of one kernel on several cores. args(): [((x, y), the core's arguments)], called only when the program is built;
     cores: all numbers that they follow from, besides the constants. One program is kept for each, and for each layout of the tensors. Their
     addresses and numbers of pages and `shared` (None if the kernel has none) change from call to call. Don't keep what this returns after
-    the launch: the library changes it for the next one. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or check (each call's
+    the launch: the library changes it for the next one. compute: the ComputeConfigDescriptor of a kernel that computes; it has to follow from the
+    source and the constants. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or check (each call's
     program is compared with a new one)."""
     rust = helper()
     k, mode = kernel_of(rust, source, **constants), fp.plans_mode()
-    part = lambda args: [k.part(tensors, args, shared=shared)]  # noqa: E731
+    part = lambda args: [k.part(tensors, args, compute=compute, shared=shared)]  # noqa: E731
     if mode == "off":
         return rust.fused(part(args()))
     # Which tensors aren't there belongs to the key: the library's short way only takes a call with the same ones as the kept program's first

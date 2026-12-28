@@ -13,9 +13,6 @@ Non-live places, per case:
   route   moe_route: logits tile padding rows, free L1
   attend  sparse_attend (the default fused decode attention): q tile padding rows, every kvp row that no live index
           selects (rows past each row's keys, pool row 0 = the null block), free L1; idx rows end in sentinels
-  chain   the composed attention (dsa_select.gather_packed in its three modes, or dsa_select.gather on tile caches, + fp32
-          scores / softmax / p V; used when the fused form does not apply): as attend. Sentinel rows used to read cache
-          row 0 (the null block in the pool): fixed 12-25, the gathers write zero rows
   score   dsa_select.score: qi / wts tile padding rows, index-key cache rows past every row's position, free L1
   argmax  head_argmax: logit tile padding rows, free L1
   mask    logit_mask through grammar.MaskTable (row 1 unmasked): logit tile padding rows, free L1
@@ -29,7 +26,7 @@ control). This closes the union hole: a place live for one reader is never plant
 one lane's (or row's) data into another's needs these.
   xidx_iso   experts_idx rows (tile / rows form) at 2 and 4 lanes x 3 rows: the victim lane's lat rows and slot weights
   attend_iso fused sparse_attend at 3 and 6 rows (6 = 2 lanes x 3): the victim row's q row and every kvp row no other row
-             selects (its own keys included); chain_iso: the composed gathers at 3 rows, the same planting
+             selects (its own keys included)
   score_iso  dsa_select.score at 3 rows: the victim row's qi / wts rows and every ik row past the other rows' positions
   paged_iso  the paged pool at 4 lanes (steps of 1-4 lanes): the victim lane's prompt and decode inputs (all its rows,
              so its pool rows hold the plant); the other lanes' prefill / decode outputs and top-k ids are compared
@@ -41,7 +38,7 @@ one lane's (or row's) data into another's needs these.
           every decode output, and the top-k ids of every call (a planted score must not take a place). Lane prompts
           --lens (default 1, 45, 700, 2100: the first token, a length off the tile grid, many sentinels, > 2048 keys).
           On the simulator the top-k is a host torch top-k (ttsim lacks the op's SFPCONFIG mode; a NaN score would be
-          chosen first there, so a leak cannot hide). --fused-attn 0 / --prefill-select 3: the composed fallbacks.
+          chosen first there, so a leak cannot hide).
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so TT_METAL_DISABLE_SFPLOADMACRO=1 \\
         python models/demos/blackhole/nc95/tools/pad_audit_xi.py --cases xidx route --out x.json
@@ -56,8 +53,8 @@ from models.demos.blackhole.nc95.tools.common import banked_experts
 from models.demos.blackhole.nc95.tt import runtime as R
 
 PLANTS = {"nan": float("nan"), "inf": float("inf"), "big": 3e38}
-CASES = ("xidx", "route", "attend", "chain", "score", "argmax", "mask", "pick", "paged", "xidx_iso", "attend_iso",
-         "chain_iso", "score_iso", "paged_iso")
+CASES = ("xidx", "route", "attend", "score", "argmax", "mask", "pick", "paged", "xidx_iso", "attend_iso",
+         "score_iso", "paged_iso")
 TOPK, HD, HQ, SENT = 2048, 256, 8, 0xFFFFFFFF
 
 
@@ -89,7 +86,6 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--pick-old", action="store_true", help="pick: the former fp32 product")
     ap.add_argument("--lens", type=int, nargs="*", default=[1, 45, 700, 2100], help="paged: lane prompt lengths (1-4)")
-    ap.add_argument("--fused-attn", type=int, default=None, help="paged: dsa.FUSED_ATTN (default: as set)")
     ap.add_argument("--prefill-select", type=int, default=None, help="paged: dsa.PREFILL_SELECT (default: as set)")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -243,7 +239,7 @@ def main():
                     return [host(ids).reshape(-1).to(torch.int32), host(ws).reshape(-1).float()]
                 check("route", run, 3, {"rows": T})
 
-        if any(c in a.cases for c in ("attend", "chain", "attend_iso", "chain_iso")):
+        if any(c in a.cases for c in ("attend", "attend_iso")):
             from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
             from models.demos.blackhole.nc95.tt.fused import sparse_attend as SA
 
@@ -263,7 +259,7 @@ def main():
                 dead = torch.tensor(sorted(set(range(a.smax)) - live))
                 ctl_row = int(idx[0, 0])
 
-                def run(v, control, chain=None, Rr=Rr, q_h=q_h, idx=idx, dead=dead, ctl_row=ctl_row):
+                def run(v, control, Rr=Rr, q_h=q_h, idx=idx, dead=dead, ctl_row=ctl_row):
                     kv = kv_h.clone()
                     if v is not None and not control:
                         kv[dead] = v
@@ -275,21 +271,8 @@ def main():
                     if v is not None and not control:
                         pad_fill(qt, v)
                     dirty_l1(0.0 if v is None or control else v)
-                    if not chain:
-                        return [host(SA.attend(qt, it, kvp, HQ)).reshape(Rr, HQ * HD)]
-                    if chain == "tiles":  # the tile-layout K / V caches (dsa_select.gather)
-                        kt = ttnn.from_torch(kv[:, HD:].reshape(1, 1, a.smax, HD), dtype=ttnn.bfloat16, **kw)
-                        vt = ttnn.from_torch(kv[:, :HD].reshape(1, 1, a.smax, HD), dtype=ttnn.bfloat16, **kw)
-                        kg, vg, km = DS.gather(it, kt, vt)
-                    else:
-                        kg, vg, km = DS.gather_packed(it, kvp, mode=chain)
-                    sc = ttnn.matmul(ttnn.reshape(qt, (1, Rr, HQ, HD)), kg, transpose_b=True, dtype=ttnn.float32,
-                                     memory_config=DR, compute_kernel_config=ck)
-                    p = ttnn.softmax(ttnn.add(ttnn.multiply(sc, HD**-0.5), km), dim=-1, numeric_stable=True,
-                                     compute_kernel_config=ck)
-                    o = ttnn.matmul(p, vg, dtype=ttnn.float32, memory_config=DR, compute_kernel_config=ck)
-                    return [host(o).reshape(Rr, HQ * HD).float()]
-                def run_iso(v, vic, chain=None, Rr=Rr, q_h=q_h, idx=idx):
+                    return [host(SA.attend(qt, it, kvp, HQ)).reshape(Rr, HQ * HD)]
+                def run_iso(v, vic, Rr=Rr, q_h=q_h, idx=idx):
                     kv, qh = kv_h.clone(), q_h.clone()
                     if vic is not None:  # every kvp row no other row selects (the victim's own keys included)
                         others = set()
@@ -301,33 +284,12 @@ def main():
                     kvp = rm(kv.view(1, 1, a.smax, 2 * HD))
                     it = rm((idx & 0xFFFFFFFF).view(1, 1, Rr, TOPK), ttnn.uint32)
                     qt = ttnn.from_torch(qh.view(1, 1, Rr, HQ * HD), dtype=ttnn.bfloat16, **kw)
-                    if not chain:
-                        o = host(SA.attend(qt, it, kvp, HQ)).reshape(Rr, HQ * HD).float()
-                    else:
-                        if chain == "tiles":
-                            kt = ttnn.from_torch(kv[:, HD:].reshape(1, 1, a.smax, HD), dtype=ttnn.bfloat16, **kw)
-                            vt = ttnn.from_torch(kv[:, :HD].reshape(1, 1, a.smax, HD), dtype=ttnn.bfloat16, **kw)
-                            kg, vg, km = DS.gather(it, kt, vt)
-                        else:
-                            kg, vg, km = DS.gather_packed(it, kvp, mode=chain)
-                        sc = ttnn.matmul(ttnn.reshape(qt, (1, Rr, HQ, HD)), kg, transpose_b=True, dtype=ttnn.float32,
-                                         memory_config=DR, compute_kernel_config=ck)
-                        p = ttnn.softmax(ttnn.add(ttnn.multiply(sc, HD**-0.5), km), dim=-1, numeric_stable=True,
-                                         compute_kernel_config=ck)
-                        o = host(ttnn.matmul(p, vg, dtype=ttnn.float32, memory_config=DR,
-                                             compute_kernel_config=ck)).reshape(Rr, HQ * HD).float()
+                    o = host(SA.attend(qt, it, kvp, HQ)).reshape(Rr, HQ * HD).float()
                     return [(r, o[r].contiguous()) for r in range(Rr)]
                 if "attend_iso" in a.cases and Rr >= 3:
                     check_iso("attend_iso", run_iso, list(range(Rr)), {"rows": Rr})
-                if "chain_iso" in a.cases and Rr == 3:
-                    for mode in ("split", "copy", "tilize", "tiles"):
-                        check_iso("chain_iso", lambda v, c, run_iso=run_iso, mode=mode: run_iso(v, c, chain=mode),
-                                  list(range(Rr)), {"rows": Rr, "gather": mode})
                 if "attend" in a.cases:
                     check("attend", run, 3, {"rows": Rr})
-                if "chain" in a.cases and Rr <= 3:
-                    for mode in ("split", "copy", "tilize", "tiles"):
-                        check("chain", lambda v, c, run=run, mode=mode: run(v, c, chain=mode), 3, {"rows": Rr, "gather": mode})
 
         if "score" in a.cases or "score_iso" in a.cases:
             from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
@@ -477,8 +439,6 @@ def main():
             from models.demos.blackhole.nc95.tt import paged as P
             from models.demos.blackhole.nc95.tt.ops import Ops
 
-            if a.fused_attn is not None:
-                D.FUSED_ATTN = bool(a.fused_attn)
             if a.prefill_select is not None:
                 D.PREFILL_SELECT = a.prefill_select
             real_tk = ttnn.experimental.topk_large_indices
@@ -619,7 +579,7 @@ def main():
                 return out + [(l, i.reshape(-1)) for l, i in zip(ids_tag, ids_log)]
 
             try:
-                cfg = {"lens": lens, "fused_attn": D.FUSED_ATTN, "prefill_select": D.PREFILL_SELECT}
+                cfg = {"lens": lens, "prefill_select": D.PREFILL_SELECT}
                 if "paged" in a.cases:
                     check("paged", lambda v, c: [t for _, t in run_t(v, c)], 3, cfg)
                 if "paged_iso" in a.cases:

@@ -12,7 +12,7 @@ rows >= the pass's real rows. On the simulator topk_large_indices is a host top-
 (the N34 docstring this file started from follows)
 N34 check (simulator or card): one DSA layer's prefill cache write + attention for a continuation pass with front
 rows (PrefillPos front f: rows < f are history already in the cache), bitwise against the same pass with those rows
-real (front 0, rows < f = the history's own k / v / ik rows), NC95_DSA_KVP on and off:
+real (front 0, rows < f = the history's own k / v / ik rows):
 
   ref    cache rows [0, a) written; then one pass at a: rows 0..f+n-1 real (k / v / ik of the history rows a..a+f-1
          and of the n new tokens), attention of rows f..f+n-1
@@ -41,7 +41,6 @@ def main():
     ap.add_argument("--smax", type=int, default=4096)
     ap.add_argument("--n", type=int, default=200)
     ap.add_argument("--splits", type=int, nargs="+", default=[32, 64, 96, 128])
-    ap.add_argument("--kvp", type=int, nargs="+", default=[1, 0])
     ap.add_argument("--hq", type=int, default=8)
     ap.add_argument("--out", required=True)
     ap.add_argument("--select", type=int, default=2, help="dsa.PREFILL_SELECT (1: dense first segment, debug)")
@@ -109,41 +108,39 @@ def main():
 
     try:
         D.PREFILL_SELECT = a.select
-        for kvp in a.kvp:
-            D.KVP = bool(kvp)
-            N, gran = a.n, 8192
-            xs = torch.randn(1, 1, N, 64, generator=g).bfloat16()
+        N, gran = a.n, 8192
+        xs = torch.randn(1, 1, N, 64, generator=g).bfloat16()
 
-            def pad_to(x, F):
-                return torch.cat([x, torch.zeros(1, 1, F - x.shape[2], 64).bfloat16()], 2)
+        def pad_to(x, F):
+            return torch.cat([x, torch.zeros(1, 1, F - x.shape[2], 64).bfloat16()], 2)
 
-            def form(rows):
-                return max(32, 1 << (rows - 1).bit_length())
+        def form(rows):
+            return max(32, 1 << (rows - 1).bit_length())
 
+        st = lay.new_state()
+        F0 = form(N)
+        pos = D.PrefillPos(0, N, gran, rowmask(F0, 0, N))
+        write(st, pad_to(xs, F0), pos)
+        cold = bits(attend(st, pad_to(xs, F0), pos, F0))[0, 0, :N]
+        cold_st = st
+        for sp in a.splits:
             st = lay.new_state()
-            F0 = form(N)
-            pos = D.PrefillPos(0, N, gran, rowmask(F0, 0, N))
-            write(st, pad_to(xs, F0), pos)
-            cold = bits(attend(st, pad_to(xs, F0), pos, F0))[0, 0, :N]
-            cold_st = st
-            for sp in a.splits:
-                st = lay.new_state()
-                F1 = form(sp)
-                p1 = D.PrefillPos(0, sp, gran, rowmask(F1, 0, sp))
-                write(st, pad_to(xs[:, :, :sp], F1), p1)
-                o1 = bits(attend(st, pad_to(xs[:, :, :sp], F1), p1, F1))[0, 0, :sp]
-                F2 = form(N - sp)
-                p2 = D.PrefillPos(sp, N - sp, gran, rowmask(F2, 0, N - sp))
-                write(st, pad_to(xs[:, :, sp:], F2), p2)
-                o2 = bits(attend(st, pad_to(xs[:, :, sp:], F2), p2, F2))[0, 0, : N - sp]
-                kw = {"kvp": kvp, "split": sp, "mod64": sp % 64, "F": [F0, F1, F2]}
-                check("first pass rows", o1, cold[:sp], **kw)
-                d = (o2 != cold[sp:]).any(-1).nonzero().flatten()
-                check("continuation rows", o2, cold[sp:], first_diff_row=(sp + int(d[0])) if d.numel() else None,
-                      rows_differ=int(d.numel()), **kw)
-                small = min(N, int(tuple(st["k"].shape)[-2]))
-                check("k", bits(st["k"], small), bits(cold_st["k"], small), **kw)
-                check("ik", bits(st["ik"], N), bits(cold_st["ik"], N), **kw)
+            F1 = form(sp)
+            p1 = D.PrefillPos(0, sp, gran, rowmask(F1, 0, sp))
+            write(st, pad_to(xs[:, :, :sp], F1), p1)
+            o1 = bits(attend(st, pad_to(xs[:, :, :sp], F1), p1, F1))[0, 0, :sp]
+            F2 = form(N - sp)
+            p2 = D.PrefillPos(sp, N - sp, gran, rowmask(F2, 0, N - sp))
+            write(st, pad_to(xs[:, :, sp:], F2), p2)
+            o2 = bits(attend(st, pad_to(xs[:, :, sp:], F2), p2, F2))[0, 0, : N - sp]
+            kw = {"split": sp, "mod64": sp % 64, "F": [F0, F1, F2]}
+            check("first pass rows", o1, cold[:sp], **kw)
+            d = (o2 != cold[sp:]).any(-1).nonzero().flatten()
+            check("continuation rows", o2, cold[sp:], first_diff_row=(sp + int(d[0])) if d.numel() else None,
+                  rows_differ=int(d.numel()), **kw)
+            small = min(N, int(tuple(st["k"].shape)[-2]))
+            check("k", bits(st["k"], small), bits(cold_st["k"], small), **kw)
+            check("ik", bits(st["ik"], N), bits(cold_st["ik"], N), **kw)
     finally:
         res["all_bitwise"] = ok
         print("all_bitwise", ok, flush=True)

@@ -112,7 +112,7 @@ def main():
             from models.demos.blackhole.nc95.tt import dsa as DSA
             from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
 
-            orig_score, orig_topk, orig_gather = DS.score, DS.topk, DS.gather
+            orig_score, orig_topk = DS.score, DS.topk
             orig_attend = DSA.DSALayer.attend_selected
 
             def host(t):
@@ -133,20 +133,13 @@ def main():
                 rec("idx", i_)
                 return i_
 
-            def p_gather(*args_, **kw):
-                kg_, vg_, km_ = orig_gather(*args_, **kw)
-                rec("kg", kg_)
-                rec("vg", vg_)
-                rec("kmask", km_)
-                return kg_, vg_, km_
-
             def p_attend(self_, *args_, **kw):
                 o_ = orig_attend(self_, *args_, **kw)
                 rec("o", o_)
                 probe["on"] = False  # the first DSA layer of the pass only
                 return o_
 
-            DS.score, DS.topk, DS.gather = p_score, p_topk, p_gather
+            DS.score, DS.topk = p_score, p_topk
             DSA.DSALayer.attend_selected = p_attend
         res = {}
         for arm in a.arms:

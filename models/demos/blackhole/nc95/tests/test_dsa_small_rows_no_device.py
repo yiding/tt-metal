@@ -279,5 +279,5 @@ def test_small_rows_warm_once_per_width_and_not_without_packed_rows(monkeypatch)
     SV, m, st, L, programs = _open_warm(monkeypatch, 2048, 16384, True, True)
     programs()
     assert SV.warm_small_rows(m, st, True) == [256] and programs() == {("tile_rows", 256, False)}
-    flat = {k: v for k, v in st["layers"][1].items() if k in ("k", "v", "ik")}  # NC95_DSA_KVP=0
+    flat = {k: v for k, v in st["layers"][1].items() if k in ("k", "v", "ik")}  # no such state since NC95_DSA_KVP went
     assert SV.warm_small_rows(m, {"layers": {1: flat}, "mtp": flat}, True) == [] and programs() == set()

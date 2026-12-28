@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""N43 accuracy on ASSISTANT rows past 2048 keys, scored against the CPU oracle (tools/n43_oracle.py's corpus and
-hiddens): teacher-forced traced decode with the DSA attention arms `chain` (NC95_DSA_FUSED_ATTN=0) and `fused` (1).
-N52 (--switch rt): the arms are instead NC95_DSA_RT_WIDTH 0 (`chain`: the dense path at <= 2048 keys) and 2 (`fused`:
-the select path at every length), for reply rows below 2048 keys (an oracle dir whose corpus rows end below 2048).
+"""Accuracy on ASSISTANT rows, scored against the CPU oracle (tools/n43_oracle.py's corpus and hiddens): teacher-forced
+traced decode with the arms NC95_DSA_RT_WIDTH 0 (`chain`: the dense path at <= 2048 keys) and 2 (`fused`: the select path
+at every length), for reply rows below 2048 keys (N52: an oracle dir whose corpus rows end below 2048). Made for N43, whose
+arms were two forms of the attention past 2048 keys; one of them is gone.
 
 A pass is R:seq[@n]: every assistant span of the sequence (only its last n rows with @n) decoded R teacher tokens per
 step (1 = the plain step's programs, 3 = the depth-2 verify's). The tokens before a span are prefilled (the user turns
@@ -15,7 +15,7 @@ Scores (on the host, after the cards are released), per pass, per R and by depth
 fused / chain with a 95% block-bootstrap CI (blocks of 32 consecutive rows, never across sequences), reply NLL, top-1
 agreement with the oracle, KL(chain || fused).
 
-    run_py.sh n43_tf_rows --dir <val>/oracle --passes 3:long 3:ifb93@3456 1:long --out x.json --logits x_logits.pt
+    run_py.sh n43_tf_rows --dir <val>/oracle --passes 3:ifb195 3:ifb93@456 1:ifb204 --out x.json --logits x_logits.pt
     python n43_tf_rows.py --score --dir <val>/oracle --out x.json --logits x_logits.pt      # after it, no cards
 """
 
@@ -112,19 +112,14 @@ def summary(parts):
     return out
 
 
-def switch_checks(runs, stats, again, switch="fused"):
+def switch_checks(runs, stats, again):
     """Did the arm switch do what it says? runs {(pass, arm): (pos, logits)}, arms chain, fused and `again` (the chain
-    after the fused arm, passes `again`); stats {arm: {"fused_calls", "chain_calls", "new_programs", "replays"}}.
-    - only the chain's gather runs in the chain arms, only the fused attention in the fused arm, each arm replays traces;
+    after the fused arm, passes `again`); stats {arm: {"fused_calls", "new_programs", "replays"}}.
+    - the select path's attention runs in the fused arm only, each arm replays traces;
     - the fused arm compiles new programs, the repeated chain none;
     - no row of the fused arm is bitwise the chain's; every row of the repeated chain is."""
     c, f = stats["chain"], stats["fused"]
-    if switch == "rt":  # N52: arm chain = RT_WIDTH 0 (dense only below 2048 keys), fused = RT_WIDTH 2 (the select path)
-        out = {"chain_dense_only": c["chain_calls"] == 0 and c["fused_calls"] == 0,
-               "fused_select": f["fused_calls"] > 0 or f["chain_calls"] > 0}
-    else:
-        out = {"chain_only_chain": c["chain_calls"] > 0 and c["fused_calls"] == 0,
-               "fused_only_fused": f["fused_calls"] > 0 and f["chain_calls"] == 0}
+    out = {"chain_dense_only": c["fused_calls"] == 0, "fused_select": f["fused_calls"] > 0}
     out.update({
            "fused_new_programs": f["new_programs"] > 0,
            "replayed": all(v["replays"] > 0 for v in stats.values())})
@@ -132,7 +127,7 @@ def switch_checks(runs, stats, again, switch="fused"):
     out["fused_differs"] = not any(same.values())
     if again:
         g = stats["again"]
-        out["again_only_chain"] = (g["chain_calls"] == 0 if switch == "rt" else g["chain_calls"] > 0) and g["fused_calls"] == 0
+        out["again_dense_only"] = g["fused_calls"] == 0
         out["again_no_new_programs"] = g["new_programs"] == 0
         out["again_bitwise"] = all(runs[(p, "again")][0] == runs[(p, "chain")][0]
                                    and torch.equal(runs[(p, "again")][1], runs[(p, "chain")][1]) for p in again)
@@ -201,8 +196,6 @@ def main():
     ap.add_argument("--passes", nargs="+", default=[])
     ap.add_argument("--again", nargs="*", default=[], help="passes repeated on the chain after the fused arm (bitwise)")
     ap.add_argument("--max-ctx", type=int, default=0)
-    ap.add_argument("--switch", choices=["fused", "rt"], default="fused",
-                    help="the arms: NC95_DSA_FUSED_ATTN 0 / 1 (N43), or NC95_DSA_RT_WIDTH 0 / 2 (N52, rows < 2048 keys)")
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--blocks", type=int, nargs="*", help="block subset (simulator check of the tool only)")
     ap.add_argument("--out", required=True)
@@ -246,7 +239,7 @@ def main():
             return super().step(tokens, pos0, params)
 
     HOST = SamplingParams(temperature=1.0, top_p=0.5, seed=0)  # top_p < 1: kind "h"
-    n = {"fused_calls": 0, "chain_calls": 0, "replays": 0}
+    n = {"fused_calls": 0, "replays": 0}
 
     def count(mod, name, key):
         fn = getattr(mod, name)
@@ -258,7 +251,6 @@ def main():
         setattr(mod, name, f)
 
     count(sparse_attend, "attend", "fused_calls")
-    count(dsa_select, "gather_packed", "chain_calls")
     stats = {}
     runs = {}
     try:
@@ -277,10 +269,7 @@ def main():
             set_pos[0] = sim_topk(ttnn, RT, mesh, dsa_select, dec)
         for arm in (*ARMS, "again") if a.again else ARMS:
             m.release_traces()
-            if a.switch == "rt":
-                D.RT_WIDTH = 2 if arm == "fused" else 0
-            else:
-                D.FUSED_ATTN = arm == "fused"
+            D.RT_WIDTH = 2 if arm == "fused" else 0
             n.update(dict.fromkeys(n, 0))
             e0 = int(mesh.num_program_cache_entries())
             for ps, (r, seq, tail) in zip(a.passes, P):
@@ -309,7 +298,7 @@ def main():
     out["card_s"] = round(time.time() - t_all, 1)
     out["load_cards_end"] = load_avg()
     torch.save(runs, a.logits)
-    out["arms"], out["switch"] = stats, switch_checks(runs, stats, a.again, a.switch)
+    out["arms"], out["switch"] = stats, switch_checks(runs, stats, a.again)
     out["ok"] = out["switch"]["ok"]
     print("switch", json.dumps(out["switch"]), flush=True)
     json.dump(out, open(a.out, "w"), indent=1)

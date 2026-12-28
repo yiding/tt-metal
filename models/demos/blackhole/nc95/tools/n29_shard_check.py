@@ -74,9 +74,9 @@ def main():
                         if form == "relu2":
                             from models.demos.blackhole.nc95.tt.fused import relu2
 
-                            xin = dev(S1_h, ttnn.bfloat16)
-                            base = [relu2.run(xin, 0.7)]
-                            o = relu2.run(xin, 0.7, shard=cfg)
+                            xin = dev(S1_h * 8, ttnn.bfloat16)  # numbers on both sides of the clamp
+                            base = [relu2.run(xin, 16.0)]
+                            o = relu2.run(xin, 16.0, shard=cfg)
                         else:
                             from models.demos.blackhole.nc95.tt.fused import ln
 

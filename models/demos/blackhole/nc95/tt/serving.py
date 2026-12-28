@@ -838,8 +838,8 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             # N52 (12-25, T1): on a shared pool the recording runs as the warm does (warm_blocks: every lane's table row
             # on the same lane_rows of blocks, kv_grow a no-op), not on handed-out blocks (each lane at its deepest
             # class would hold a full lane until the reset: 4 x 262k on a 524k pool ran dry at the third lane). The
-            # captured units read the table by address at every dispatch (paged.h: kv_write, dsa_select, page_rows take
-            # PageView.args(), the address of paged.Pools.table, rewritten in place by TableMirror), so the traces
+            # captured units read the table by address at every dispatch (kv_write, dsa_select, page_rows take
+            # paged.Pools.table, rewritten in place by TableMirror), so the traces
             # follow the served table after warm_blocks restores it.
             with warm_blocks(m, states, rec_blocks):
                 with (cp.suspend() if cp is not None else contextlib.nullcontext()):  # N38: not traffic either

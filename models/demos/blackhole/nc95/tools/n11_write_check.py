@@ -32,9 +32,13 @@ def main():
     mesh = R.open_mesh(1, trace_region_size=(64 << 20) if a.time else 0)
     import ttnn
 
-    from models.demos.blackhole.nc95.tt.dsa import _row_shard
     from models.demos.blackhole.nc95.tt.fused import gdp_commit, kv_write
     from models.demos.blackhole.nc95.tt.gdp import GDPLayer
+
+    def row_shard(w):
+        """a row of tiles on one core: what paged_update_cache takes"""
+        return ttnn.create_sharded_memory_config((32, w), ttnn.CoreGrid(y=1, x=1), ttnn.ShardStrategy.HEIGHT,
+                                                 ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)
 
     g = torch.Generator().manual_seed(11)
     DR = ttnn.DRAM_MEMORY_CONFIG
@@ -76,7 +80,7 @@ def main():
                         w = int(tuple(x.shape)[-1])
                         for r in range(T):
                             xr = x if T == 1 else ttnn.slice(x, [0, 0, r, 0], [1, 1, r + 1, w])
-                            s = ttnn.to_memory_config(xr, _row_shard(w))
+                            s = ttnn.to_memory_config(xr, row_shard(w))
                             ttnn.experimental.paged_update_cache(c, s, update_idxs_tensor=pi[r])
                             ttnn.deallocate(s)
 

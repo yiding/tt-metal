@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """N43 (CPU only, run once): a natural-text token sequence of N tokens for teacher-forced decode at depth (262k TF:
-no oracle hidden exists there, tools/n43_tf_decode compares the attention arms). BOS + tt-metal tech_reports /
+no oracle hidden exists there). BOS + tt-metal tech_reports /
 docs markdown and model sources (sorted, deterministic), cut at N.
 
     /data/venvs/nc95-cpu/bin/python -I models/demos/blackhole/nc95/tools/n43_long_tokens.py --n 262144 --out t.json

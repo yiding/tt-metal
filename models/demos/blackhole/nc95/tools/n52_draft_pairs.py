@@ -34,7 +34,7 @@ execute_trace(blocking=False) and release_trace on cq 0, as before; with NC95_EX
 whose cuts the cache path services: N38's paired off / on acceptance check, one process per arm, scored on the host
 by joining the two --laws files).
 
-Arm proof (card part, exit 1): per arm and unit, the select path ran (sparse_attend.attend / dsa_select.gather_packed
+Arm proof (card part, exit 1): per arm and unit, the select path ran (sparse_attend.attend
 calls at eager / capture) iff that unit's width is 2, and the unit's key class is smax (rt2) or a dense bucket (rt0).
 
     run_py.sh n52_draft_pairs --dir <val>/oracle_short --seqs ifb195 ifb93 ifb204 --max-ctx 4096 --out x.json --laws x.pt
@@ -226,7 +226,6 @@ def main():
         setattr(mod, name, f)
 
     count(sparse_attend, "attend")
-    count(dsa_select, "gather_packed")
     raw, proof = {}, {}
     try:
         m = NC95Device(mesh, max_ctx=a.max_ctx, load_mtp=True, blocks=a.blocks, load_head=True)

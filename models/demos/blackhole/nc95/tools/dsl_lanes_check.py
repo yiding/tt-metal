@@ -48,7 +48,7 @@ CASES = {  # lane rows > 2048 (the select path needs a run-time width above the 
     "e4": (1, [(8192, 2047), (8192, 5000), (8192, 10), (8192, 2049)]),
     "slong": (3, [(262144, 249000), (262144, 1000)]),
     "slong4": (3, [(262144, 8400), (262144, 33000), (262144, 122900), (262144, 249900)]),
-    # DS3 A (live-row score compute): more rows per lane (every live SFPU vector pair of faces 0 and 1)
+    # more rows of a lane than the SFPU takes together
     "r5": (5, [(8192, 100), (8192, 7000), (8192, 2500)]),
     "r6": (6, [(8192, 3000), (8192, 6100)]),
 }
@@ -62,10 +62,8 @@ def main():
     ap.add_argument("--seed", type=int, default=95)
     ap.add_argument("--pairs", type=int, default=None, help="force DSL2 lane pairs on (1) / off (0); default: as set")
     ap.add_argument("--fake-topk", action="store_true", help="host ids instead of topk_large_indices (simulator)")
-    ap.add_argument("--old-live", type=int, default=None,
-                    help="DS3 A: the old (per-lane) form's score compute: 0 = the full-tile path (NC95_DSA_SCORE_LIVE=0), "
-                         "so the new form (as set) is checked against it; also zeroes 1/16 of the index keys and a head "
-                         "of some query rows (exact +-0 raw products through relu)")
+    ap.add_argument("--zeros", action="store_true", help="zeroes 1/16 of the index keys and a head of some query rows (exact +-0 raw products "
+                    "through relu)")
     a = ap.parse_args()
     out = {"args": vars(a), "load_start": load_avg(), "cases": []}
     mesh = RT.open_mesh(2)
@@ -155,7 +153,7 @@ def main():
             kvp = up(torch.randn(1, 1, NBr, 2 * HD, generator=g).bfloat16(), lay=ttnn.ROW_MAJOR_LAYOUT)
             ik_h = torch.randn(1, 1, NBr, IHD, generator=g)
             qi_h = torch.randn(1, 1, B * R, 512, generator=g)
-            if a.old_live is not None:  # exact zeros: zero keys and a zero head (raw +-0 through relu, mul and the sum)
+            if a.zeros:  # exact zeros: zero keys and a zero head (raw +-0 through relu, mul and the sum)
                 ik_h[0, 0, torch.randperm(NBr, generator=g)[: NBr // 16]] = 0.0
                 ik_h[0, 0, torch.randperm(NBr, generator=g)[: NBr // 64]] = -0.0
                 qi_h[0, 0, ::2, 128:256] = 0.0
@@ -188,15 +186,10 @@ def main():
             sc_new, rec["scores"], rec["k"] = rec["scores"], [], 0
             lanes_calls = rec["lanes_calls"]
             outs = []
-            live_new = DS.SCORE_LIVE if hasattr(DS, "SCORE_LIVE") else None
-            if a.old_live is not None:
-                DS.SCORE_LIVE = bool(a.old_live)
             for l, (s, dp) in enumerate(zip(sts, lp.lanes)):
                 sl = lambda t: ttnn.slice(t, [0, 0, l * R, 0], [1, 1, (l + 1) * R, int(tuple(t.shape)[-1])])  # noqa: E731
                 outs.append(layer.attend_selected(sl(q), sl(qi), sl(wts), s, dp))
             old = ttnn.concat(outs, dim=2)
-            if live_new is not None:
-                DS.SCORE_LIVE = live_new
             sc_old = rec["scores"]
             scores_equal = len(sc_new) == len(sc_old) == B and all(
                 torch.equal(x, y) for a_, b_ in zip(sc_new, sc_old) for x, y in zip(a_, b_))
@@ -215,7 +208,7 @@ def main():
                 neg_differs = not all(torch.equal(x, y) for x, y in zip(cards(neg, B * R), n_c))
             c = {"case": name, "lanes": B, "rows": R, "contexts": lanes, "applies": applies, "equal": eq,
                  "per_lane": per_lane, "scores_equal": scores_equal, "score_lanes": one_score,
-                 "score_lanes_calls": lanes_calls, "fake_topk": a.fake_topk, "live": [live_new, a.old_live], "lanes_distinct": distinct, "swapped_differs": neg_differs,
+                 "score_lanes_calls": lanes_calls, "fake_topk": a.fake_topk, "lanes_distinct": distinct, "swapped_differs": neg_differs,
                  "s": round(time.time() - ts, 1)}
             c["ok"] = (applies and all(eq) and scores_equal and distinct and neg_differs is not False
                        and lanes_calls == (1 if one_score else 0) and (one_score or not name.startswith(("s", "e", "r"))))

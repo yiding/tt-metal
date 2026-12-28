@@ -3,7 +3,7 @@
 
 """No-device checks of N52's run-time key width (NC95_DSA_RT_WIDTH): the trace-key classes, the warm list, the DevPos
 run-time base (a chain unit reads the verify base), the kernel's bucket rule against decode.bucket, the top-k split
-counts at full width against the per-bucket width, and the kernel sources' run-time branches. Imports ttnn, opens no
+counts at full width against the per-bucket width. Imports ttnn, opens no
 device."""
 
 from pathlib import Path
@@ -166,7 +166,7 @@ def test_every_chain_unit_reads_the_verify_base():
 
 # ------------------------------------------------------------------------------------------- the kernel's rule
 def kernel_bucket(base, wadd, smax, min_bucket=Dc.MIN_BUCKET):
-    """score_reader.cpp SCORE_RT, transcribed: (cap, search length)"""
+    """score.rs, transcribed: (cap, search length)"""
     need, sp = base + wadd, min_bucket
     while sp < need:
         sp *= 2
@@ -181,7 +181,7 @@ def test_kernel_bucket_is_decode_bucket(smax):
             cap, wl = kernel_bucket(p, R, smax)
             Sp = Dc.bucket(p + R, smax)
             assert cap == Sp
-            if Sp > TOPK:  # mode 1's select bucket: today's FIXED_W search length and score cap
+            if Sp > TOPK:  # mode 1's select bucket: the top-k's search length at this bucket and score cap
                 assert wl == -(-Sp // TOPK) * TOPK
             else:  # mode 2 at <= topk keys: one top-k chunk
                 assert wl == TOPK
@@ -209,15 +209,12 @@ def test_topk_active_splits_full_width(smax):
 
 
 # ------------------------------------------------------------------------------------------- kernel sources
-def test_kernel_sources_runtime_branch():
-    rd = (KERN / "score_reader.cpp").read_text()
-    wr = (KERN / "score_writer.cpp").read_text()
-    assert "#ifdef SCORE_RT" in rd and "mw[3 + rows_max] = wlen;" in rd
-    assert "bound = bound > cap ? cap : bound;" in rd
-    assert "const uint32_t wend = mw[3 + rows_max] / 32;" in wr and "bw[0] = w_tiles ? wend * 32 : bound;" in wr
-    assert "nt = wend - t0" in wr
-    # the mailbox holds 3 + rows_max + 1 words
-    assert 4 * (3 + 16 + 1) <= 128
+def test_the_kernel_has_this_rule():
+    """score.rs, line by line as `kernel_bucket`; `least` is decode.MIN_BUCKET, `add` and `most` are DevPos.rt's"""
+    src = " ".join((KERN / "score.rs").read_text().split())
+    assert "while bucket < need { bucket *= 2 } bucket.min(a.most)" in src and "view(s, 0).get(0, 0).value() as u32 + a.add;" in src
+    assert "of.search = bucket.max(CHUNK).next_multiple_of(CHUNK);" in src and f"const CHUNK: u32 = {TOPK};" in src
+    assert "least=MIN_BUCKET, most=most" in Path(DS.__file__).read_text()
 
 
 def test_score_signature_and_cost():
@@ -254,17 +251,16 @@ def test_tf_rows_rt_switch_checks():
     from models.demos.blackhole.nc95.tools import n43_tf_rows as T
 
     x, y = torch.randn(4, 8), torch.randn(4, 8)
-    st = {"chain": {"fused_calls": 0, "chain_calls": 0, "new_programs": 9, "replays": 2},
-          "fused": {"fused_calls": 2, "chain_calls": 0, "new_programs": 3, "replays": 2},
-          "again": {"fused_calls": 0, "chain_calls": 0, "new_programs": 0, "replays": 2}}
+    st = {"chain": {"fused_calls": 0, "new_programs": 9, "replays": 2},
+          "fused": {"fused_calls": 2, "new_programs": 3, "replays": 2},
+          "again": {"fused_calls": 0, "new_programs": 0, "replays": 2}}
     pos = [0, 1, 2, 3]
     runs = lambda f, g: {("1:s", "chain"): (pos, x), ("1:s", "fused"): (pos, f), ("1:s", "again"): (pos, g)}  # noqa: E731
-    assert T.switch_checks(runs(y, x.clone()), st, ["1:s"], "rt")["ok"]
-    assert not T.switch_checks(runs(y, x.clone()), st, ["1:s"])["ok"]  # the N43 checks: no gather in the chain arm
+    assert T.switch_checks(runs(y, x.clone()), st, ["1:s"])["ok"]
     # a dead switch: the mode 0 arm ran the select path, or the mode 2 arm none
     for arm, key, v in (("chain", "fused_calls", 1), ("fused", "fused_calls", 0), ("again", "fused_calls", 1)):
-        assert not T.switch_checks(runs(y, x.clone()), {**st, arm: {**st[arm], key: v}}, ["1:s"], "rt")["ok"]
-    assert not T.switch_checks(runs(x.clone(), x.clone()), st, ["1:s"], "rt")["ok"]
+        assert not T.switch_checks(runs(y, x.clone()), {**st, arm: {**st[arm], key: v}}, ["1:s"])["ok"]
+    assert not T.switch_checks(runs(x.clone(), x.clone()), st, ["1:s"])["ok"]
 
 
 def test_short_oracle_rows_stay_below_the_top_k():

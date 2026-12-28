@@ -115,12 +115,10 @@ def test_open_serving_makes_constants_first():
 # holds device buffers that outlive a call).
 LAZY = {
     # module-level
-    ("tt/dsa.py", "_SHARDS"): "host memory configs only",
     ("tt/gdp.py", "_FOLDING"): "host bookkeeping (state id -> buffers owned by the state)",
-    ("tt/fused/dsa_select/__init__.py", "_DEBUG"): "tests only",
     ("tt/fused/sparse_attend/__init__.py", "_CK"): "host compute-kernel config",
     ("tt/fused/rust_toolchain.py", "_kernels"): "descriptions of the kernels, no buffers",
-    ("tt/fused/resid/__init__.py", "_NOC"): "host NoC map (the probe tensor is deallocated)",
+    ("tt/fused/resid/__init__.py", "_NOC"): "host NoC map",
     ("tt/fused/resid/__init__.py", "_BF16_NW"): "NC95Device.make_constants (serving open)",
     # attributes
     ("tt/moe.py", "_xsh"): "read only (set by the DS setup at load)",

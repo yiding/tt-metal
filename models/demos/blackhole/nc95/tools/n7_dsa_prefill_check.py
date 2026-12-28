@@ -84,7 +84,6 @@ def main():
     ap.add_argument("--hq", type=int, default=8)
     ap.add_argument("--cases", nargs="+", default=["512:64"], help="pos:T")
     ap.add_argument("--no-composed", action="store_true")
-    ap.add_argument("--mode", type=int, default=1, help="NC95_DSA_PREFILL_SELECT form: 1 sparse_sdpa, 3 gather + fp32")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -102,7 +101,7 @@ def main():
         return out
 
     ttnn.experimental.topk_large_indices = rec_topk
-    D.PREFILL_SELECT = a.mode
+    D.PREFILL_SELECT = 1
     hd, S = 256, a.smax
     lay = D.DSALayer.__new__(D.DSALayer)
     lay.ops, lay.Hq, lay.hd, lay.ihd, lay.ih, lay.topk = Ops(mesh), a.hq, hd, 128, 4, a.topk

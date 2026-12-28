@@ -241,7 +241,7 @@ def _keyed_ttnn(progs):
 
 
 def _real_layer(progs, pool):
-    """DSALayer with nc95's per-card dims; prefill_select is the real one, project / _sparse_inputs are keyed fakes"""
+    """DSALayer with nc95's per-card dims; prefill_select is the real one, project is a keyed fake"""
     L = DS.DSALayer.__new__(DS.DSALayer)
     L.Hq, L.hd, L.ihd, L.ih, L.topk = 8, 256, 128, 4, 2048
     L.ops = SimpleNamespace(bf16=lambda t: t, mesh=SimpleNamespace(
@@ -254,11 +254,6 @@ def _real_layer(progs, pool):
         return (_T((1, 1, F, 8 * 256)), _T((1, 1, F, 256)), _T((1, 1, F, 256)), _T((1, 1, F, 512)),
                 _T((1, 1, F, 128)), _T((1, 1, F, 4)))
 
-    def sparse_inputs(q, st, W, Tp):
-        progs.add(("kv_pack", None if "kvp" in st else W))  # the persistent packed cache when kvp (no W)
-        progs.add(("q_pack", Tp))
-        return _T((1, 1, W, 512), "RM"), _T((1, 16, Tp, 512), "RM")
-
     def call(x, st, pos, masks, parts=False):  # the int-position select path of DSALayer.__call__ (PREFILL_SELECT 2)
         q, k, v, qi, ki, wts = project(x)
         progs.add(("write_cache", x.shape[-2]))
@@ -266,7 +261,7 @@ def _real_layer(progs, pool):
         progs.add(("wo", x.shape[-2]))
         return o
 
-    L.project, L._sparse_inputs = project, sparse_inputs
+    L.project = project
     return L, call
 
 
@@ -281,8 +276,8 @@ def _program_set(monkeypatch, max_ctx, pool, full):
                                                    bfloat16="bf16", TILE_LAYOUT="TILE",
                                                    ReplicateTensorToMesh=fk.ReplicateTensorToMesh))
     monkeypatch.setattr(DS, "PREFILL_SELECT", 2)
-    monkeypatch.setattr(DS, "GLUE", True)
     monkeypatch.setattr(FU, "allocate", lambda shape, dtype, layout, mesh: _T(shape, "TILE"))
+    monkeypatch.setattr(dsa_glue, "q_pack", lambda q, hq: progs.add(("q_pack", q.shape)) or _T((1, 16, q.shape[-2], 512), "RM"))
     monkeypatch.setattr(dsa_glue, "o_unpack", lambda o, out, r0, hq: progs.add(("o_unpack", o.shape, hq)))  # r0: rt arg
     monkeypatch.setattr(page_rows, "translate", lambda idx, pv: progs.add(("translate", idx.shape)) or idx)
     L, call = _real_layer(progs, pool)

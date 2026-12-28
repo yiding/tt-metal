@@ -3,6 +3,9 @@
 //! What count.rs, expert.rs and map.rs write for each other, and how many pages may be under way. The formats are the same for all sizes of a prompt: a core
 //! gets a chunk of 32, 64 or 96 rows, and there are up to 110 chunks.
 use crate::safe::*;
+#[path = "../../kernels/on_the_way.rs"]
+mod on_the_way;
+pub use on_the_way::*;
 
 /// Experts of a token
 pub const SLOTS: u32 = 10;
@@ -32,15 +35,3 @@ pub fn pair(upper: u32, lower: u32) -> Element<U32> { assert!(upper < 1 << 16 &&
 pub fn upper(x: Element<U32>) -> u32 { x.value() >> 16 }
 #[inline(always)]
 pub fn lower(x: Element<U32>) -> u32 { x.value() & 0xffff }
-
-/// Writes that are under way, at most N. The buffer needs room for one more, as the next block is filled before the oldest one is waited for.
-pub struct OnTheWay<'scope, R, const N: usize> { under_way: [Option<Started<'scope, R>>; N], next: usize }
-impl<'scope, R: Arrive, const N: usize> OnTheWay<'scope, R, N> {
-    pub fn new() -> Self { OnTheWay { under_way: [const { None }; N], next: 0 } }
-    /// What the oldest one wrote goes back to its buffer.
-    #[inline(always)]
-    pub fn add(&mut self, x: Started<'scope, R>) {
-        if let Some(oldest) = self.under_way[self.next].replace(x) { oldest.wait(); }
-        self.next = if self.next + 1 == N { 0 } else { self.next + 1 };
-    }
-}

@@ -1,15 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""nc95 DSA prefill glue (N26): the layout changes around ttnn.transformer.sparse_sdpa as single programs (exact
-bf16 copies; the composed chains are 4-7 programs each, ~1.6-2.1 ms per prefill_select call):
+"""The layouts around sparse_sdpa for the rows of a prompt (N26), each as one program in safe Rust. One program serves all sizes, which are
+run-time arguments.
 
-    q_pack(q, hq)        q bf16 TILE [1, 1, Tp, hq * 256] -> [0 | q_h] row-major [1, 16, Tp, 512] (heads >= hq zero)
-                         (reshape, permute, zeros_like, concat, pad, to_layout)
-    kv_pack(k, v, W)     cache rows < W of v / k bf16 TILE [1, 1, smax, 256] -> [V | K] row-major [1, 1, W, 512]
-                         (2 slices, concat, to_layout)
-    o_unpack(o, out, r0) sparse_sdpa's o row-major [1, 16, n, 256] heads < hq -> rows r0.. of out bf16 TILE
-                         [1, 1, Tp, hq * 256] (slice, to_layout, permute, reshape)
+    q_pack(q, hq)            q bf16 in tiles [1, 1, rows, hq * 256] -> [0 | q_h] row-major [1, 16, rows, 512], heads from hq on are 0
+    o_unpack(o, out, r0, hq) sparse_sdpa's output, row-major [1, 16, n, 256], heads < hq -> rows r0 to r0 + n - 1 of out, bf16 in tiles
+                             [1, 1, rows, hq * 256]
 """
 
 from __future__ import annotations
@@ -19,87 +16,36 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
+from models.demos.blackhole.nc95.tt.fused import small_rust
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import refuse
 
-NAME = "dsa_glue"
-HEADS = 16
-CORES = int(os.environ.get("NC95_DSA_GLUE_CORES", "110"))
-BF16 = ttnn.bfloat16
+KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
+Q_PACK, O_UNPACK = (os.path.join(KDIR, f"{n}.rs") for n in ("q_pack", "o_unpack"))
+HEADS, HEAD, CORES = 16, 256, 110  # the kernels: heads of sparse_sdpa, numbers of a head
 
 
-def _deal(units, mesh, cores=None):
-    work = F.grid_cores(mesh, min(cores or CORES, max(units, 1)))
-    per, extra = divmod(units, len(work))
-    out, u0 = [], 0
-    for w in work:
-        nu = per + (1 if w.index < extra else 0)
-        out.append((w, u0, nu))
-        u0 += nu
+def _launch(kernel, io, tensors, numbers, units, mesh):
+    grid = mesh.compute_with_storage_grid_size()
+    n, rows = min(CORES, units, int(grid.x) * int(grid.y)), int(grid.y)
+    args = lambda: [((i // rows, i % rows), dict(core=i)) for i in range(n)]  # noqa: E731
+    F.run(io, small_rust.program(kernel, {}, tensors, dict(cores=n, **numbers), (n, rows), args, mesh, ttnn.ComputeConfigDescriptor()))
+
+
+def q_pack(q, hq: int):
+    shape = tuple(q.padded_shape)
+    if q.dtype != ttnn.bfloat16 or q.layout != ttnn.TILE_LAYOUT or shape[:2] != (1, 1) or shape[3] != hq * HEAD or not 1 <= hq <= HEADS:
+        refuse("q_pack", f"{q.dtype}, {q.layout}, {shape} with {hq} heads")
+    out = F.allocate((1, HEADS, shape[2], 2 * HEAD), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, q.device())
+    _launch(Q_PACK, [q, out], dict(q=q, out=out), dict(heads=hq, rows=shape[2]), shape[2] // 32 * hq, q.device())
+    out.update_tensor_topology(q.tensor_topology())
     return out
 
 
-def _compute_groups(src, deal, real_fn, named, mesh):
-    """one compute kernel per distinct real-unit count (compile-time arg)"""
-    groups = {}
-    for w, u0, nu in deal:
-        groups.setdefault(real_fn(u0, nu), []).append(w)
-    return [F.compute(src, ttnn.CoreRangeSet([ttnn.CoreRange(w.core, w.core) for w in ws]), [n], named=named,
-                      fp32_dest=False) for n, ws in groups.items()]
-
-
-def _pack(mode, s0, s1, out, rows, hq, nt, real, units, mesh, cores=None):
-    deal = _deal(units, mesh, cores)
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(w.core, w.core) for w, _, _ in deal])
-    named = {"mode": mode, "hq": hq, "nt": nt, "real_units": real, "rows": rows}
-    rd = F.reader(F.kernel_source(NAME, "pack_reader.cpp"), crs, F.accessor_args(s0) + F.accessor_args(s1),
-                  [(w.core, [s0.buffer_address(), s1.buffer_address(), u0, nu]) for w, u0, nu in deal], named=named)
-    wr = F.writer(F.kernel_source(NAME, "pack_writer.cpp"), crs, F.accessor_args(out),
-                  [(w.core, [out.buffer_address(), u0, nu]) for w, u0, nu in deal], named=named)
-    real_fn = lambda u0, nu: max(0, min(u0 + nu, real) - u0)  # noqa: E731
-    cps = _compute_groups(F.kernel_source(NAME, "pack_compute.cpp"), deal, real_fn, named, mesh)
-    cbs = [F.cb(0, BF16, 2048, 16, crs), F.cb(2, BF16, 2048, 8, crs), F.cb(3, BF16, 1024, 1, crs),
-           F.cb(16, BF16, 2048, 32, crs)]
-    F.run([s0, s1, out], F.program([rd, wr, *cps], cbs))
-    out.update_tensor_topology(s0.tensor_topology())
-    return out
-
-
-def q_pack(q, hq, *, cores=None):
-    mesh = q.device()
-    sh = tuple(q.padded_shape)
-    assert q.dtype == BF16 and q.layout == ttnn.TILE_LAYOUT and sh[:2] == (1, 1) and sh[3] == hq * 256, sh
-    Tp = sh[2]
-    RT = Tp // 32
-    out = F.allocate((1, HEADS, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
-    real = RT * hq
-    return _pack(0, q, q, out, Tp, hq, hq * 8, real, RT * HEADS, mesh, cores)
-
-
-def kv_pack(k, v, W, *, cores=None):
-    mesh = k.device()
-    for t in (k, v):
-        assert t.dtype == BF16 and t.layout == ttnn.TILE_LAYOUT and tuple(t.padded_shape)[-1] == 256, (t.dtype, t.padded_shape)
-    assert W % 32 == 0 and W <= tuple(k.padded_shape)[-2]
-    out = F.allocate((1, 1, W, 512), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
-    RT = W // 32
-    return _pack(1, v, k, out, W, 1, 8, RT, RT, mesh, cores)
-
-
-def o_unpack(o, out, r0, hq, *, cores=None):
-    """o: row-major [1, 16, n, 256] bf16 (n % 32 == 0); writes rows r0 .. r0 + n - 1 of out [1, 1, Tp, hq * 256]."""
-    mesh = o.device()
-    sh = tuple(o.padded_shape)
-    assert o.dtype == BF16 and o.layout == ttnn.ROW_MAJOR_LAYOUT and sh[1] >= hq and sh[3] == 256 and sh[2] % 32 == 0, sh
-    assert r0 % 32 == 0
-    n = sh[2]
-    units = (n // 32) * hq
-    deal = _deal(units, mesh, cores)
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(w.core, w.core) for w, _, _ in deal])
-    named = {"hq": hq, "n": n}
-    rd = F.reader(F.kernel_source(NAME, "unpack_reader.cpp"), crs, F.accessor_args(o),
-                  [(w.core, [o.buffer_address(), u0, nu]) for w, u0, nu in deal], named=named)
-    wr = F.writer(F.kernel_source(NAME, "unpack_writer.cpp"), crs, F.accessor_args(out),
-                  [(w.core, [out.buffer_address(), u0, nu, r0 // 32]) for w, u0, nu in deal], named=named)
-    cps = _compute_groups(F.kernel_source(NAME, "unpack_compute.cpp"), deal, lambda u0, nu: nu, named, mesh)
-    cbs = [F.cb(0, BF16, 2048, 16, crs), F.cb(16, BF16, 2048, 16, crs)]
-    F.run([o, out], F.program([rd, wr, *cps], cbs))
+def o_unpack(o, out, r0: int, hq: int):
+    shape, to = tuple(o.padded_shape), tuple(out.padded_shape)
+    if o.dtype != ttnn.bfloat16 or o.layout != ttnn.ROW_MAJOR_LAYOUT or shape[0] != 1 or shape[1] < hq or shape[3] != HEAD or shape[2] % 32 or r0 % 32:
+        refuse("o_unpack", f"{o.dtype}, {o.layout}, {shape} with {hq} heads, to row {r0}")
+    if out.dtype != ttnn.bfloat16 or out.layout != ttnn.TILE_LAYOUT or to[:2] != (1, 1) or to[3] != hq * HEAD or r0 + shape[2] > to[2]:
+        refuse("o_unpack", f"{shape[2]} rows from {r0} on of {out.dtype}, {out.layout}, {to}")
+    _launch(O_UNPACK, [o, out], dict(o=o, out=out), dict(heads=hq, rows=shape[2], start=r0 // 32), shape[2] // 32 * hq, o.device())
     return out

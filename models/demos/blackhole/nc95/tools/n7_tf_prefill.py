@@ -7,8 +7,7 @@ bootstrap (64-position blocks). The N1-corpus gate only reaches the DSA prefill 
 scores many more selected rows (ctx8k: 6144..8175, every row has > 2048 causal keys).
 
 Arms set module switches before each full prefill: `composed` (NC95_DSA_PREFILL_SELECT 0: masked-dense chunks + sort),
-`select` (N7 prefill select, sparse_sdpa), `gather` (N7 selection + the decode-form gather / fp32 attention).
-With three arms, every arm is paired against the first.
+`select` (N7 prefill select, sparse_sdpa). Every arm is paired against the first.
 
     run_py.sh n7_tf_prefill --seq ctx8k --tokens .../nc95-n4/bench_prompts.json --oracle-h .../nc95-n5b/ctx8k_h.pt \
         --start 6144 --out tfp_8k.json
@@ -27,7 +26,7 @@ CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
 ORACLE_H = "/data/q38fn-ws/validation/nc95-n0/n1/oracle_h"
 
 
-ARMS = {"composed": 0, "select": 1, "gather": 3}  # NC95_DSA_PREFILL_SELECT per arm; suffixes _gp: fused GDP prefill, _rp: fused resid prefill rows, _s<N>: prefill segment rows (N26), _fx: N32 fixed row forms (pad rows, PrefillPos; real rows scored)
+ARMS = {"composed": 0, "select": 1}  # NC95_DSA_PREFILL_SELECT per arm; suffixes _gp: fused GDP prefill, _rp: fused resid prefill rows, _s<N>: prefill segment rows (N26), _fx: N32 fixed row forms (pad rows, PrefillPos; real rows scored)
 
 
 def paired(x, y, tx, ty, nb=64, iters=2000):

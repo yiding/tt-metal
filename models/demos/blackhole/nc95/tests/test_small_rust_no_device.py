@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of the small kernels in Rust (tt/fused/small_rust.py): the switch of the three that exist in C++ too, what each call gives the kernels, which
+"""No-device checks of the small kernels in Rust (tt/fused/small_rust.py): the switch of the one that exists in C++ too, what each call gives the kernels, which
 forms they don't have, and when a program is used again. The kernels themselves: tools/small_rust_check.py, on the simulator or a card."""
 
 from types import SimpleNamespace
@@ -37,17 +37,14 @@ def small(library, monkeypatch):  # noqa: F811
 
 
 def test_the_switch(monkeypatch):
-    assert small_rust.wanted() == () and not small_rust.select("slots")
-    for v, parts in (("", ()), ("0", ()), ("1", small_rust.PARTS), ("slots", ("slots",)), ("keep_front,slots", ("keep_front", "slots"))):
+    assert not small_rust.keep_front()
+    for v in ("", "0", "1"):
         monkeypatch.setenv(small_rust.SWITCH, v)
-        assert small_rust.wanted() == parts and small_rust.select("slots") == bool(parts) and small_rust.select("tile_rows") == (v == "1")
-    for v in ("yes", "slots,", "slots tile_rows", "kv", "prompt"):
+        assert small_rust.keep_front() == (v == "1")
+    for v in ("yes", "keep_front", "slots", "0,1"):
         monkeypatch.setenv(small_rust.SWITCH, v)
         with pytest.raises(ValueError, match=small_rust.SWITCH):
-            small_rust.select("slots")
-    monkeypatch.setenv(small_rust.SWITCH, "1")
-    with pytest.raises(ValueError, match="kv is not one of slots, tile_rows, keep_front"):
-        small_rust.select("kv")
+            small_rust.keep_front()
 
 
 def test_attend_is_one_program_for_any_calls(small):

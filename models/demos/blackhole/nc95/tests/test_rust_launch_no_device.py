@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """nc95_vllm_serve.sh and the kernels in Rust: they have no other version, so each launch needs a toolchain that has what they
-use. NC95_SMALL_RUST chooses the language of the three kernels that exist in both, and changes nothing else.
+use. NC95_SMALL_RUST chooses the language of the one kernel that exists in both, and changes nothing else.
 
     PYTHONPATH=$PWD python -m pytest models/demos/blackhole/nc95/tests/test_rust_launch_no_device.py
 """
@@ -96,18 +96,17 @@ def test_without_the_paged_pool_the_launch_line_says_the_ops(toolchain):
     assert p.returncode == 0 and "DSA selection by the ops (NC95_KV_PAGED=0" in summary, p.stderr[-2000:]
 
 
-@pytest.mark.parametrize("value", ["", "0", "1", "all parts", *small_rust.PARTS, "keep_front,slots", "2", "slots,", "kv", "slots,nothing"])
+@pytest.mark.parametrize("value", ["", "0", "1", "2", "keep_front", "slots", "0,1"])
 def test_the_launcher_and_the_model_take_the_same_values(toolchain, monkeypatch, value):
-    value = ",".join(small_rust.PARTS) if value == "all parts" else value
     monkeypatch.setenv(SMALL, value)
     p, summary, env, serve = _launch(TT_METAL_RUST_TOOLCHAIN=toolchain, **{SMALL: value})
     try:
-        parts = small_rust.wanted()
+        rust = small_rust.keep_front()
     except ValueError:
-        assert p.returncode == 2 and f"{SMALL} must be 0, 1 or a list of {','.join(small_rust.PARTS)}, got '{value}'" in p.stderr
+        assert p.returncode == 2 and f"{SMALL} must be 0 or 1, got '{value}'" in p.stderr
         return
     assert p.returncode == 0, p.stderr[-2000:]
-    note = "" if not parts else f", slots, tile_rows and keep_front too ({SMALL}=1)" if value == "1" else f", {value} too ({SMALL})"
-    assert f"; kernels in Rust (toolchain {toolchain}){note};" in summary and env.get(SMALL) == (value if parts else None)
+    note = f", keep_front too ({SMALL}=1)" if rust else ""
+    assert f"; kernels in Rust (toolchain {toolchain}){note};" in summary and env.get(SMALL) == (value if rust else None)
     p, line, plain, serve0 = _launch(TT_METAL_RUST_TOOLCHAIN=toolchain)
     assert serve == serve0 and line == summary.replace(note, "") and plain == {k: v for k, v in env.items() if k != SMALL}

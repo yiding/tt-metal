@@ -77,7 +77,7 @@ def keep_front(x, cache, pos: int, front: int, pv=None):
     assert int(tuple(cache.padded_shape)[-1]) == W and W % 32 == 0, (x.shape, cache.shape)
     rows = pv.rows if pv is not None else int(tuple(cache.padded_shape)[-2])
     assert pos % 32 == 0 and 0 < front < 32 and pos + 32 <= rows, (pos, front)
-    if small_rust.select("keep_front"):
+    if small_rust.keep_front():
         return rust.keep_front(x, cache, pos, front, pv)
     mesh = x.device()
     work = F.grid_cores(mesh, W // 32)
@@ -90,7 +90,6 @@ def keep_front(x, cache, pos: int, front: int, pv=None):
     return F.run([x] + ([pv.table] if pa else []) + [cache], F.program([k0], cbs))
 
 
-TILE_ROWS = f"{KDIR}/tile_rows.cpp"
 TILE_ROWS_CORES = 16
 
 
@@ -101,8 +100,6 @@ def tile_rows(x, cache, pos: int, rows: int, pv=None):
     programs depend on rows (= S - pos for the small K / V caches), one per continuation start, never warmed (fronts,
     post2 g_gate262 2026-12-22). A RISC copy (exact) on TILE_ROWS_CORES cores; pos and rows are runtime args, so the
     program depends on the widths only."""
-    from models.demos.blackhole.nc95.tt import fused as F
-
     W = int(tuple(x.padded_shape)[-1])
     for t in (x, cache):
         assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
@@ -111,15 +108,4 @@ def tile_rows(x, cache, pos: int, rows: int, pv=None):
     S, Tp = (pv.rows if pv is not None else int(tuple(cache.padded_shape)[-2])), int(tuple(x.padded_shape)[-2])
     if not (pos % 32 == 0 and rows % 32 == 0 and 0 < rows <= Tp and pos + rows <= S):
         raise ValueError(f"kv_write.tile_rows: pos {pos}, rows {rows}, x rows {Tp}, cache rows {S}")
-    if small_rust.select("tile_rows"):
-        return rust.tile_rows(x, cache, pos, rows, pv, TILE_ROWS_CORES)
-    mesh = x.device()
-    work = F.grid_cores(mesh, TILE_ROWS_CORES)
-    crs = F.core_ranges(work, mesh)
-    n = len(work)
-    ct = F.accessor_args(x) + F.accessor_args(cache)
-    pa, defs = (pv.args(), [("PAGED", "1")]) if pv is not None else ([], [])  # N54: cache = the lane's pool view
-    k0 = F.reader(TILE_ROWS, crs, ct, [(w.core, [x.buffer_address(), cache.buffer_address(), w.index, n, W // 32,
-                                                 pos // 32, rows // 32] + pa) for w in work], defs)
-    cbs = [F.cb(0, ttnn.bfloat16, 2048, 2, crs)] + ([F.cb(1, ttnn.uint32, pv.page_bytes, 1, crs)] if pa else [])
-    return F.run([x] + ([pv.table] if pa else []) + [cache], F.program([k0], cbs))
+    return rust.tile_rows(x, cache, pos, rows, pv, TILE_ROWS_CORES)

@@ -3,8 +3,8 @@
 
 """What the small data-movement kernels in safe Rust share: one kernel on several cores, one kept program (`program`).
 
-Three of them have a C++ kernel beside them, which is the default, as Rust brought nothing there or isn't decided: PARTS. NC95_SMALL_RUST
-is their switch: 0 (default, C++), 1 (all three) or a list of them, with the same bytes in the tensors. All others are in Rust only.
+One of them has a C++ kernel beside it, which is the default, as it isn't decided yet: keep_front (kv_write), the first rows of a prompt's
+part. NC95_SMALL_RUST is its switch: 0 (default, C++) or 1, with the same bytes in the tensors. All others are in Rust only.
 """
 
 from __future__ import annotations
@@ -15,29 +15,17 @@ from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 SWITCH = "NC95_SMALL_RUST"
-# slots: xcache's copies of experts; decided when the copier gets its tensors (SlotCopier.know), so the switch has to stay the same from
-# then on. tile_rows, keep_front: kv_write's, the rows of a prompt
-PARTS = ("slots", "tile_rows", "keep_front")
 
 PLANS = fp.MeshCache()  # for each key a list of programs that the library keeps (ttnn_rust.kept)
 PLANS_MAX = 256
 
 
-def wanted() -> tuple:
+def keep_front() -> bool:
+    """Whether kv_write.keep_front runs the Rust kernel"""
     v = os.environ.get(SWITCH) or "0"
-    if v in ("0", "1"):
-        return PARTS if v == "1" else ()
-    names = tuple(v.split(","))
-    if set(names) - set(PARTS):
-        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(PARTS)}")
-    return names
-
-
-def select(part: str) -> bool:
-    """Whether calls of the part run the Rust kernel"""
-    if part not in PARTS:
-        raise ValueError(f"{part} is not one of {', '.join(PARTS)}, which {SWITCH} is for")
-    return part in wanted()
+    if v not in ("0", "1"):
+        raise ValueError(f"{SWITCH}={v!r}: 0 (default, keep_front in C++) or 1 (in Rust)")
+    return v == "1"
 
 
 def program(source, constants: dict, tensors: dict, shared: dict | None, cores, args, mesh):

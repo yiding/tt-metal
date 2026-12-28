@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! kv_write's tile_rows in safe Rust, in place of tile_rows.cpp and with the same bytes: whole rows of tiles of a prompt's part to a cache, through a page table or not.
+//! kv_write's tile_rows in safe Rust: whole rows of tiles of a prompt's part to a cache, through a page table or not.
 //!
 //! Only data movement, by both data movement cores of all tiles, each with tiles of its own. The next tile is read while the last one is written.
 #![forbid(unsafe_code)]

@@ -60,6 +60,7 @@ def main():
                 t.views[0][:] = rng.integers(0, 256, size=t.views[0].size, dtype=np.uint8)
                 t.write()
                 stage.append(t)
+            copier.know([t.banked for t in stage], [slots.banked])
             # copy 1: positions 0..staged-1 -> slots 1, 3, 0 ...; copy 2: position 0 -> the last slot
             targets = [(2 * j + 1) % a.slots for j in range(a.staged)]
             n1 = copier.copy([[(stage[j].banked, 0, slots.banked, targets[j]) for j in range(a.staged)]])

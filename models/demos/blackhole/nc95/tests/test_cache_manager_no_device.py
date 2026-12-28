@@ -406,7 +406,7 @@ def test_stager_positions_and_copy_items():
 
 
 def test_slot_copier_work_list_layout(monkeypatch):
-    """Items are (bank, src + e * run, dst + s * run) for the 8 banks, spread over the cores' rows (count first);
+    """Items are (bank, source, target) for the 8 banks, each a tensor's number and the expert, spread over the cores' rows (count first);
     a run size of another layout, an expert outside its tensor or a doubly written slot is refused; no items: no
     program."""
     from models.demos.blackhole.nc95.tt.fused import xcache as XC
@@ -423,19 +423,22 @@ def test_slot_copier_work_list_layout(monkeypatch):
     per = -(-cp.capacity * 8 // cp.cores)
     cp.row_words = 1 + 3 * per + (-(1 + 3 * per)) % 16
     cp.views = [np.zeros((cp.cores, cp.row_words), np.uint32) for _ in range(2)]
-    cp.list = cp.list_host = cp.descriptor = None
+    cp.list = cp.list_host = None
 
     def banked(addr, lay):
         return SimpleNamespace(buffer_address=lambda: addr, layout=lay)
 
     src, dst = banked(1000, lay_s), banked(5000000, lay_k)
     assert cp.copy([[], []]) == 0 and runs == []
+    with pytest.raises(ValueError, match="know"):
+        cp.copy([[(src, 0, dst, 3)], []])
+    cp.rust = SimpleNamespace(place=lambda t, e: {1000: 0, 5000000: 1}[t.buffer_address()] << 16 | e, descriptor="d")
     assert cp.copy([[(src, 0, dst, 3)], []]) == 1
     assert runs == [("list", 0), ("run",)]
     v = cp.views[0]
     assert list(v[:, 0]) == [2, 2, 2, 2]
     got = [tuple(int(x) for x in v[i, 1 + 3 * j : 4 + 3 * j]) for i in range(4) for j in range(2)]
-    assert got == [(b, 1000, 5000000 + 3 * cp.run) for b in range(8)]
+    assert got == [(b, 0, 1 << 16 | 3) for b in range(8)]
     assert not cp.views[1].any()
     with pytest.raises(ValueError, match="outside"):
         cp.copy([[(src, 0, dst, 5)], []])

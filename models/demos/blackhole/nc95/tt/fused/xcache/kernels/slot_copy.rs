@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! The expert cache's copies in safe Rust, in place of slot_copy.cpp and with the same bytes: experts from their staging places to slots of the cached layers, and back for a check. An expert is one run of tiles in each bank of DRAM.
+//! The expert cache's copies in safe Rust: experts from their staging places to slots of the cached layers, and back for a check. An expert is one run of tiles in each bank of DRAM.
 //!
-//! What to copy comes from a list on the device, as in C++, so the program never changes. But safe Rust can't use an address from memory: instead of two addresses an item has the number of a tensor and of an expert in it, for source and target. The program has all tensors that there are.
+//! What to copy comes from a list on the device, so the program never changes. Safe Rust can't use an address from memory: an item has the number of a tensor and of an expert in it, for source and target. The program has all tensors that there are.
 #![forbid(unsafe_code)]
 use crate::safe::*;
 

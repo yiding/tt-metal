@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The small data-movement kernels against the host, one device, simulator or card. The three that have a C++ kernel beside the Rust one
-(NC95_SMALL_RUST, tt/fused/small_rust.py) run with both.
+"""The small data-movement kernels against the host, one device, simulator or card. keep_front, which has a C++ kernel beside the Rust one
+(NC95_SMALL_RUST, tt/fused/small_rust.py), runs with both.
 
 Made up tensors of any bits, NaN too. Each case has what it should give, made on the host, and what the kernel gives is compared with that, all of
 it: what a kernel changes, and what it has to leave.
@@ -11,7 +11,7 @@ it: what a kernel changes, and what it has to leave.
   caches, the packed cache, and the pools behind a page table, with blocks that no lane has. All rows of all caches are compared.
 
 - slots: copies from staging tensors to slots of the cached layers, and back. All bytes of all tensors are compared: the slots that are
-  not a target, of all layers, and the staging places. --wrong-item gives the Rust kernel a list with one wrong tensor number: then this
+  not a target, of all layers, and the staging places. --wrong-item gives the kernel a list with one wrong tensor number: then this
   has to fail, too.
 - prompt: chunk_rows, tile_rows and keep_front, with parts that begin and end inside a tile, for a lane's own caches and for pools behind a
   page table. All rows of both tensors are compared.
@@ -73,14 +73,14 @@ def main():
     res, t0 = {"args": vars(a), "ok": False, "results": []}, time.time()
     g = np.random.default_rng(a.seed)
     bits = lambda *shape: g.integers(0, 1 << 16, shape, np.uint16)  # noqa: E731
-    made, real = [0], small_rust.helper().kernel  # how often a program was put together from a Rust kernel
+    made, real = [0], small_rust.program  # how often one of the kernels in Rust was launched
     ran_as_said = True
 
     def counted(*x, **kw):
         made[0] += 1
         return real(*x, **kw)
 
-    small_rust.helper().kernel = counted
+    small_rust.program = counted
     TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 
     def up(x, layout=TILE):
@@ -97,14 +97,15 @@ def main():
         return x.view(torch.int16).numpy().view(np.uint16) if t.dtype == ttnn.bfloat16 else x.view(torch.int32).numpy().view(np.uint32)
 
     def arms(part, run):
-        """run(old bits of the memory) for the Rust kernel, and for the C++ one of a part that has it: what it returns, by name"""
+        """run(old bits of the memory) for the Rust kernel, and for the C++ one of keep_front: what it returns, by name"""
         nonlocal ran_as_said
         got = {}
-        for who, switch, old in ([("cpp", "0", 0x1234)] if part in small_rust.PARTS else []) + [("rust", part if part in small_rust.PARTS else "0", 0xABCD)]:
+        both = part == "keep_front"
+        for who, switch, old in ([("cpp", "0", 0x1234)] if both else []) + [("rust", str(int(both)), 0xABCD)]:
             os.environ[small_rust.SWITCH] = switch
             before = made[0]
             got[who] = bool(run(old))
-            ran_as_said &= (made[0] > before) == (who == "rust")
+            ran_as_said &= not both or (made[0] > before) == (who == "rust")
         return got
 
     def used(shapes, old):
@@ -253,7 +254,7 @@ def main():
             want, same = {p: x.copy() for p, x in first.items()}, []
             copier = XC.SlotCopier(mesh, 1, run, capacity=2 * a.staged)
             copier.know(*([twins[p].banked for p in places if p[0] == part] for part in ("staging", "slots")))
-            if a.wrong_item and copier.rust is not None:
+            if a.wrong_item:
                 real, count = copier.rust.place, iter(range(1 << 30))
                 copier.rust.place = lambda b, e: real(b, e) + ((1 << 16) if next(count) == 1 else 0)
             for turn in turns:

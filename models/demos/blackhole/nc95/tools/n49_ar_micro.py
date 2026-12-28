@@ -17,6 +17,10 @@ resid, with the producer's own slowdown (the staging write + semaphore inc) insi
 Bitwise: every one of the n calls' gathered parts, S' and resid read (kept, read back after the trace) must equal the
 sep arm's (today's path), both cards must hold the same gathered parts, and the two parts must differ.
 
+L1: each round of --rows must leave as much allocated as it found. resid keeps one page in L1 from its first call on
+(resid/rust.py, sums_page), so one resid.norm of the same width runs before the first round, and has to add exactly
+that page. --leak keeps one page more per round: the run must then end in MISMATCH.
+
     python models/demos/blackhole/nc95/tools/n49_ar_micro.py --rows 1 3 6 --out micro.json
 """
 
@@ -47,6 +51,7 @@ def main():
     ap.add_argument("--inputs", type=int, default=4)
     ap.add_argument("--reps", type=int, default=7)
     ap.add_argument("--seed", type=int, default=49)
+    ap.add_argument("--leak", action="store_true", help="keep one page in L1 per round: the check has to fail")
     ap.add_argument("--out")
     a = ap.parse_args()
     res = {"args": vars(a), "load_start": load_avg(), "us": {}, "bitwise": {}}
@@ -57,6 +62,7 @@ def main():
     from models.demos.blackhole.nc95.tt.fused import experts_idx
     from models.demos.blackhole.nc95.tt.fused import line_gather as LG
     from models.demos.blackhole.nc95.tt.fused import resid
+    from models.demos.blackhole.nc95.tt.fused.resid.rust import PAGE
 
     DR = ttnn.DRAM_MEMORY_CONFIG
     FP32 = ttnn.float32
@@ -101,6 +107,22 @@ def main():
         def l1():
             return int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank)
 
+        def l1_page():
+            """one page of the size of resid's, on one core"""
+            c = ttnn.CoreCoord(0, 0)
+            spec = ttnn.ShardSpec(ttnn.CoreRangeSet([ttnn.CoreRange(c, c)]), [1, PAGE], ttnn.ShardOrientation.ROW_MAJOR)
+            mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+            return ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, PAGE]), FP32, ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
+
+        before = l1()
+        x = ttnn.from_torch(torch.ones(1, 1, 1, L if a.form == "xidx" else a.N), dtype=FP32, layout=ttnn.TILE_LAYOUT,
+                            device=mesh, mesh_mapper=rep, memory_config=DR)
+        for t in (resid.norm(x, nwl if a.form == "xidx" else nw), x):
+            ttnn.deallocate(t)
+        res["l1_resid_page"] = l1() - before
+        print("L1 per bank that resid's first call keeps:", res["l1_resid_page"], flush=True)
+        ok_all &= res["l1_resid_page"] == 4 * PAGE
+        leaked = []
         for T in a.rows:
             l1_base = l1()
             xh = [torch.randn(2, 1, T, a.K, generator=g) for _ in range(a.inputs)]  # card c's T live rows
@@ -188,6 +210,8 @@ def main():
                 for u in (x if isinstance(x, tuple) else (x,)):
                     ttnn.deallocate(u)
             ttnn.deallocate(S)
+            if a.leak:
+                leaked.append(l1_page())
             res.setdefault("l1_per_bank", []).append({"R": T, "base": l1_base, "end": l1()})
             print(f"R{T} L1 per bank {l1_base} -> {l1()} after the arms", flush=True)
             ok_all &= l1() == l1_base

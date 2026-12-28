@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import os
 
-from models.demos.blackhole.nc95.tt.fused import resid, sampler_rust
-from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
+from models.demos.blackhole.nc95.tt.fused import resid, rust_kept, sampler_rust
 
 KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "argmax.rs")
+PROGRAMS = rust_kept.Programs()
 
 
 def program(lg, vocab_ar, out, cores: int):
@@ -22,11 +22,10 @@ def program(lg, vocab_ar, out, cores: int):
     k = rust.kernel(KERNEL, ROWS=rows, CORES=cores)
     tensors = dict(logits=lg, tokens=vocab_ar, out=out)
 
-    def build():
+    def of_cores():
         at = resid.cores_for(mesh, cores)
         c = mesh.worker_core_from_logical_core(at[0])
         merger = [(c.x, c.y)]
-        return rust.fused([k.part(tensors, [((c.x, c.y), k.Args(core=i, to=[(0, 1, i, merger)], merges=i == 0)) for i, c in enumerate(at)])])
+        return ([((c.x, c.y), k.Args(core=i, to=[(0, 1, i, merger)], merges=i == 0)) for i, c in enumerate(at)],)
 
-    compiled, common = rust.safe_program.tensor_args(k.KERNEL, tensors)  # the library's checks of the tensors, in each call
-    return planned(build, (KERNEL, *k.constants.values(), *compiled), [common], mesh)
+    return PROGRAMS.program(rust, mesh, (KERNEL, *k.constants.values()), lambda of=None: [k.part(tensors, of)], of_cores)

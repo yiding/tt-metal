@@ -14,8 +14,7 @@ import struct
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid
-from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
+from models.demos.blackhole.nc95.tt.fused import resid, rust_kept
 
 SWITCH = "NC95_XIDX_RUST"
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "experts_idx.rs")
@@ -48,6 +47,7 @@ CORE_ORDER = (36, 74, 24, 75, 23, 65, 66, 83, 16, 41, 58, 9, 0, 43, 3, 61, 70, 3
 # How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
 # switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {"rust": 0, "cpp": 0, "cpp_because": {}}
+PROGRAMS = rust_kept.Programs()
 
 
 def enabled() -> bool:
@@ -141,21 +141,18 @@ def core_args(kernel, noc, *, rows: int, rank: int = 0, links=()) -> list:
 
 def program(tensors: dict, cs, form: int, clamp: float, *, rank: int = 0, links=(), ready_sem=None):
     """The ProgramDescriptor. cs: the cores of parts 0 to 95. rank, links and ready_sem: of the gather form (line_gather)."""
-    from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
-
     mesh = tensors["latent"].device()
     rows = int(tuple(tensors["latent"].shape)[-2])
     k = helper().kernel(SOURCE, ROWS=rows, FORM=form, CLAMP=struct.unpack("<I", struct.pack("<f", clamp))[0])
     at = [(int(c.x), int(c.y)) for c in cs]
     ends = [(int(c.x), int(c.y)) for c in links]
 
-    def build():
+    def cores():
         noc = resid.noc_coords(mesh)
-        args = core_args(k, [tuple(noc[c][:2]) for c in at], rows=rows, rank=rank, links=[tuple(noc[c][:2]) for c in ends])
-        compute = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True)
-        return k.program(tensors, list(zip(at, args)), compute, semaphores={ready_sem: at + ends} if ends else {})
+        return (list(zip(at, core_args(k, [tuple(noc[c][:2]) for c in at], rows=rows, rank=rank, links=[tuple(noc[c][:2]) for c in ends]))),)
 
-    # The library's checks of the tensors, in each call, and all that the program takes from them.
-    compile_time, addresses = helper().safe_program.tensor_args(k.KERNEL, tensors)
-    key = (SOURCE, *k.constants.values(), rank, *(x for c in at + ends for x in c), *compile_time)
-    return planned(build, key, [addresses], mesh)
+    def parts(of=None):
+        return [k.part(tensors, of, ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True))]
+
+    key = (SOURCE, *k.constants.values(), rank, *(x for c in at + ends for x in c))
+    return PROGRAMS.program(helper(), mesh, key, parts, cores, {ready_sem: at + ends} if ends else {})

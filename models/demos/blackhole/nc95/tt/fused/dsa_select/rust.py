@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 
+from models.demos.blackhole.nc95.tt.fused import rust_kept
 from models.demos.blackhole.nc95.tt.fused.dsa_select import deal
 
 SWITCH = "NC95_DSA_SELECT_RUST"
@@ -18,6 +19,7 @@ KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 # How many selections of a call's lanes each path launched (or recorded into a trace) in this process, and why the C++ path
 # ran with the switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {"rust": 0, "cpp": 0, "cpp_because": {}}
+PROGRAMS = rust_kept.Programs()
 
 
 def enabled() -> bool:
@@ -40,11 +42,13 @@ def helper():
     return ttnn_rust
 
 
-def dealer(positions, cores, *, rows: int, chunks: int, mesh):
+def dealer(positions, cores, *, rows: int, chunks: int, mesh, args: bool = True):
     """The part of the program in which the last of `cores` reads the lanes' positions (int32 [1] of each one's first row),
-    deals out the others, and tells them (kernels/dealer.rs)."""
+    deals out the others, and tells them (kernels/dealer.rs). args: False leaves out the core's arguments, for a kept program."""
     rust, n = helper(), len(cores) - 1
     k = rust.kernel(os.path.join(KDIR, "dealer.rs"), LANES=len(positions), ROWS=rows, CORES=n, CHUNKS=chunks)
+    if not args:
+        return k.part({"positions": lane_list(positions)})
     to = [(c.x, c.y) for c in map(mesh.worker_core_from_logical_core, cores[:-1])]
     rects = [(*a, *b, (b[0] - a[0] + 1) * (b[1] - a[1] + 1)) for a, b in rust.safe_program.rectangles(to)]
     return k.part({"positions": lane_list(positions)}, [((cores[-1].x, cores[-1].y), k.Args(to=(to, rects)))])
@@ -81,7 +85,6 @@ def program(lanes, *, mesh, cores=None, defines=()):
     import ttnn
 
     from models.demos.blackhole.nc95.tt.fused import resid
-    from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
 
     rust = helper()
     scores, positions, views, outs, first = (list(x) for x in zip(*lanes))
@@ -92,22 +95,19 @@ def program(lanes, *, mesh, cores=None, defines=()):
     form = dict(LANES=len(lanes), ROWS=rows, CHUNKS=width // deal.K)
     k = rust.kernel(os.path.join(KDIR, "select.rs"), **form, WIDTH=width, TABLE=views[0].width)
     tensors = {"scores": lane_list(scores), "table": views[0].table, **lane_tensors("o", outs)}
-    told = {"positions": lane_list(positions)}
     if cores is None:
         cores = resid.cores_for(mesh, cores_of(mesh))
 
-    def build():
+    def of_cores():
         noc = [(c.x, c.y) for c in map(mesh.worker_core_from_logical_core, cores[:-1])]
+        return (list(zip([(c.x, c.y) for c in cores[:-1]], core_args(k, noc, pages=pages, first=first))),)
+
+    def parts(of=None):
         # Runs need all of Dst, and 32 bits for a score with its place.
         compute = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
-        at = [(c.x, c.y) for c in cores[:-1]]
-        return rust.fused([k.part(tensors, list(zip(at, core_args(k, noc, pages=pages, first=first))), compute=compute, defines=list(defines)),
-                           dealer(positions, cores, rows=rows, chunks=width // deal.K, mesh=mesh)])
+        return [k.part(tensors, of, compute=compute, defines=list(defines)), dealer(positions, cores, rows=rows, chunks=width // deal.K, mesh=mesh, args=of is not None)]
 
-    d = rust.kernel(os.path.join(KDIR, "dealer.rs"), LANES=len(lanes), ROWS=rows, CORES=len(cores) - 1, CHUNKS=width // deal.K)
-    args = [rust.safe_program.tensor_args(x.KERNEL, t) for x, t in ((k, tensors), (d, told))]
-    key = (os.path.join(KDIR, "select.rs"), len(cores), *k.constants.values(), *pages, *first, *defines, *(w for compile_time, _ in args for w in compile_time))
-    return planned(build, key, [addresses for _, addresses in args], mesh)
+    return PROGRAMS.program(rust, mesh, (k.source, len(cores), *k.constants.values(), *pages, *first, *defines), parts, of_cores)
 
 
 def run(lanes, *, mesh, cores=None, defines=()):

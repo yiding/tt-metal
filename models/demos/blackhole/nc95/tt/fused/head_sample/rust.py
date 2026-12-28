@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import os
 
-from models.demos.blackhole.nc95.tt.fused import resid, sampler_rust
-from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
+from models.demos.blackhole.nc95.tt.fused import resid, rust_kept, sampler_rust
 
 KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 ROWS, RESIDUAL = (os.path.join(KERNELS, f"{n}.rs") for n in ("rows", "residual"))
+PROGRAMS = rust_kept.Programs()
 
 
 def _sizes(lg, pair, lanes: int, rows: int, cores: int) -> dict:
@@ -26,14 +26,14 @@ def _program(source, constants: dict, tensors: dict, shared: dict, cores: int, m
     rust = sampler_rust.helper()
     k = rust.kernel(source, **constants)
 
-    def build():
+    def of_cores():
         at = resid.cores_for(mesh, cores)
         c = mesh.worker_core_from_logical_core(at[0])
         merger = [(c.x, c.y)]
-        return rust.fused([k.part(tensors, [((c.x, c.y), k.Args(core=i, to=[(0, 1, i, merger)], merges=i == 0)) for i, c in enumerate(at)], shared=shared)])
+        return ([((c.x, c.y), k.Args(core=i, to=[(0, 1, i, merger)], merges=i == 0)) for i, c in enumerate(at)],)
 
-    compiled, common = rust.safe_program.tensor_args(k.KERNEL, tensors, shared)  # the library's checks of the tensors, in each call
-    return sampler_rust.flat(tensors), planned(build, (source, *k.constants.values(), *compiled), [common], mesh)
+    parts = lambda of=None: [k.part(tensors, of, shared=shared)]  # noqa: E731
+    return sampler_rust.flat(tensors), PROGRAMS.program(rust, mesh, (source, *k.constants.values()), parts, of_cores)
 
 
 def rows(lg, pair, sp, drafts, vocab_ar, pos, out, *, B, R, K, chains: bool, probe: bool, qc, cores: int, qbase: int):

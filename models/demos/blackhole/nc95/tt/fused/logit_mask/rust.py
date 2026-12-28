@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import os
 
-from models.demos.blackhole.nc95.tt.fused import resid, sampler_rust
-from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
+from models.demos.blackhole.nc95.tt.fused import resid, rust_kept, sampler_rust
 
 KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 MASK, STORE = (os.path.join(KERNELS, f"{n}.rs") for n in ("mask", "store"))
 NONE = 0xFFFFFFFF
+PROGRAMS = rust_kept.Programs()
 
 
 def program(lg, idx, sets, cores: int):
@@ -25,9 +25,8 @@ def program(lg, idx, sets, cores: int):
     rows, columns = (int(v) for v in tuple(lg.shape)[-2:])
     k = rust.kernel(MASK, ROWS=rows, CORES=cores, TILES=columns // 32 // cores)
     tensors = dict(logits=lg, index=idx, sets=sets)
-    compiled, common = rust.safe_program.tensor_args(k.KERNEL, tensors)  # the library's checks of the tensors, in each call
-    build = lambda: rust.fused([k.part(tensors, [((c.x, c.y), k.Args(core=i)) for i, c in enumerate(resid.cores_for(mesh, cores))])])  # noqa: E731
-    return planned(build, (MASK, *k.constants.values(), *compiled), [common], mesh)
+    of_cores = lambda: ([((c.x, c.y), k.Args(core=i)) for i, c in enumerate(resid.cores_for(mesh, cores))],)  # noqa: E731
+    return PROGRAMS.program(rust, mesh, (MASK, *k.constants.values()), lambda of=None: [k.part(tensors, of)], of_cores)
 
 
 def store(new, sets, slot: int, pages: int):

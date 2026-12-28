@@ -16,10 +16,10 @@ import pytest
 
 ttnn = pytest.importorskip("ttnn")
 
+from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
 from models.demos.blackhole.nc95.tools import argmax_rust_check as check  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import head_argmax, resid, sampler_rust  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import head_argmax, resid, rust_kept, sampler_rust  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.head_argmax import rust  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused.moe_route import rust as route  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -85,34 +85,15 @@ class Tensor:
         self.topology = x
 
 
-class Library:
-    """ttnn_rust: a program with its words. A tensor's are its address and its pages"""
-
-    def __init__(self):
-        words = lambda t: ([2] * len(t), [w for x in t.values() for w in (x.buffer_address(), x.shape[-1] // 32)])  # noqa: E731
-        self.built, self.safe_program = [], SimpleNamespace(tensor_args=lambda _, t: words(t))
-
-    def kernel(self, source, **constants):
-        assert source == rust.KERNEL
-        return SimpleNamespace(KERNEL={}, constants=constants, Args=lambda **kw: kw, part=lambda tensors, cores: (constants, tensors, cores))
-
-    def fused(self, parts):
-        ((constants, tensors, cores),) = parts
-        self.built.append((constants, cores))
-        common = self.safe_program.tensor_args(None, tensors)[1]
-        return SimpleNamespace(kernels=[SimpleNamespace(common_runtime_args=list(common)) for _ in range(3)], cbs=[], semaphores=[], custom_program_hash=5)
-
-
 @pytest.fixture
 def library(monkeypatch):
     lib, ran, address = Library(), [], iter(range(1000, 2000, 8))
     monkeypatch.setenv(sampler_rust.SWITCH, "argmax")
     monkeypatch.setattr(sampler_rust, "helper", lambda: lib)
-    monkeypatch.setattr(route, "PLANS", route.fp.MeshCache())
-    monkeypatch.setattr(route.fp, "plans_mode", lambda: "on")
-    monkeypatch.setattr(route.fp, "allocate", lambda shape, *a: Tensor(tuple(shape), next(address)))
-    monkeypatch.setattr(route.fp, "run_program", lambda io, d: ran.append((io, [list(k.common_runtime_args) for k in d.kernels])))
-    monkeypatch.setattr(ttnn, "ProgramDescriptor", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(rust, "PROGRAMS", rust_kept.Programs())
+    monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: "on")
+    monkeypatch.setattr(rust_kept.fp, "allocate", lambda shape, *a: Tensor(tuple(shape), next(address)))
+    monkeypatch.setattr(rust_kept.fp, "run_program", lambda io, d: ran.append((io, lib.words(d))))
     monkeypatch.setattr(resid, "cores_for", lambda mesh, n: [ttnn.CoreCoord(i % 11, i // 11) for i in range(n)])
     lib.ran = ran
     return lib
@@ -121,22 +102,22 @@ def library(monkeypatch):
 def test_the_program(library):
     lg, tokens = Tensor((1, 1, 3, 131072), 8), Tensor((1, 1, 1, 131072), 16)
     out = head_argmax.run(lg, tokens)
-    ((constants, cores),) = library.built
+    ((_, constants, _, cores, _),) = library.built
     n = head_argmax.RUST_CORES
     assert constants == dict(ROWS=3, CORES=n) and [c for c, _ in cores] == [(i % 11, i // 11) for i in range(n)]
     assert [a["core"] for _, a in cores] == list(range(n)) and [a["merges"] for _, a in cores] == [True] + [False] * (n - 1)
     assert all(a["to"] == [(0, 1, i, [(1, 2)])] for i, (_, a) in enumerate(cores))  # its line to place i of the first core, by the NoC's coordinates
     (io, words), = library.ran
-    assert io == [lg, tokens, out] and words == [[8, 4096, 16, 4096, out.address, 0]] * 3
+    assert io == [lg, tokens, out] and words == [8, 16, out.address]
     assert out.shape == (1, 1, 3, 2) and out.topology == lg.topology and sampler_rust.RAN["argmax"]["rust"] == 1
     # The same form with other tensors: the kept program with their addresses. Another number of rows or cores: another program
     again = head_argmax.run(Tensor((1, 1, 3, 131072), 24), tokens)
-    assert len(library.built) == 1 and library.ran[-1][1] == [[24, 4096, 16, 4096, again.address, 0]] * 3
+    assert len(library.built) == 1 and library.ran[-1][1] == [24, 16, again.address]
     head_argmax.run(Tensor((1, 1, 4, 131072), 24), tokens)
     head_argmax.run(lg, tokens, cores=5)
-    assert [c for c, _ in library.built[1:]] == [dict(ROWS=4, CORES=n), dict(ROWS=3, CORES=5)]
+    assert [b.constants for b in library.built[1:]] == [dict(ROWS=4, CORES=n), dict(ROWS=3, CORES=5)]
     head_argmax.run(Tensor((1, 1, 1, 160), 24), tokens)  # never a core without a tile
-    assert library.built[-1][0] == dict(ROWS=1, CORES=5)
+    assert library.built[-1].constants == dict(ROWS=1, CORES=5)
 
 
 def test_the_law_is_that_of_samp_rs():

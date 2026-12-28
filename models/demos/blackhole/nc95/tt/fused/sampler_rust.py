@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 
+from models.demos.blackhole.nc95.tt.fused import rust_kept
+
 SWITCH = "NC95_SAMPLER_RUST"
 # argmax: head_argmax. ctl: spec_ctl and samp_ctl, which work on the same tensors. sample: head_sample. unshard: head_unshard.
 # mask: logit_mask, with one tensor for all sets (tt/grammar.py): so it has to stay the same from open_masks on
@@ -18,6 +20,7 @@ PARTS = ("argmax", "ctl", "sample", "unshard", "mask")
 # How many calls of each part each path launched (or recorded into a trace) in this process, and why the C++ path ran with the switch
 # on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in PARTS}
+PROGRAMS = rust_kept.Programs()  # one_core's
 
 
 def wanted() -> tuple:
@@ -58,13 +61,9 @@ def helper():
 def one_core(source, constants: dict, tensors: dict, shared: dict, core, mesh):
     """The ProgramDescriptor of a kernel on one core without arguments of its own. The tensors' addresses and `shared` change from call
     to call; one program is kept for all else."""
-    from models.demos.blackhole.nc95.tt.fused.moe_route.rust import planned
-
     rust = helper()
     k = rust.kernel(source, **constants)
-    compiled, common = rust.safe_program.tensor_args(k.KERNEL, tensors, shared)  # the library's checks, in each call
-    build = lambda: k.program(tensors, [((core.x, core.y), {})], shared=shared)  # noqa: E731
-    return planned(build, (source, *k.constants.values(), core.x, core.y, *compiled), [common], mesh)
+    return PROGRAMS.program(rust, mesh, (source, *k.constants.values(), core.x, core.y), lambda of=None: [k.part(tensors, of, shared=shared)], lambda: ([((core.x, core.y), {})],))
 
 
 def flat(tensors: dict) -> list:

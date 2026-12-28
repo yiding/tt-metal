@@ -13,31 +13,13 @@ import pytest
 
 ttnn = pytest.importorskip("ttnn")
 
+from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
 from models.demos.blackhole.nc95.tools import ctl_rust_check as check  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import samp_ctl, sampler_rust, spec_ctl  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused.moe_route import rust as route  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import rust_kept, samp_ctl, sampler_rust, spec_ctl  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.samp_ctl import rust as samp  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.spec_ctl import rust as spec  # noqa: E402
 
 MESH, CORE = SimpleNamespace(id=lambda: 0), ttnn.CoreCoord(3, 4)
-
-
-class Library:
-    """ttnn_rust: a program with its words, those of the tensors and then the shared ones"""
-
-    def __init__(self):
-        flat = lambda t: [x for v in t.values() for x in (v if isinstance(v, list) else [v])]  # noqa: E731
-        self.built, self.given = [], []
-        self.words = lambda _, t, shared: (self.given.append((t, shared)), ([2] * len(flat(t)), [*(0 if x is None else x.address for x in flat(t)), *map(int, shared.values())]))[1]
-        self.safe_program = SimpleNamespace(tensor_args=self.words)
-
-    def kernel(self, source, **constants):
-        def program(tensors, cores, shared):
-            self.built.append((source, constants, cores))
-            common = self.words(None, tensors, shared)[1]
-            return SimpleNamespace(kernels=[SimpleNamespace(common_runtime_args=list(common)) for _ in range(3)], cbs=[], semaphores=[], custom_program_hash=len(self.built))
-
-        return SimpleNamespace(KERNEL={}, constants=constants, program=program)
 
 
 class Tensor:
@@ -54,10 +36,9 @@ def library(monkeypatch):
     monkeypatch.setattr(sampler_rust, "RAN", {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in sampler_rust.PARTS})
     monkeypatch.setenv(sampler_rust.SWITCH, "ctl")
     monkeypatch.setattr(sampler_rust, "helper", lambda: lib)
-    monkeypatch.setattr(route, "PLANS", route.fp.MeshCache())
-    monkeypatch.setattr(route.fp, "plans_mode", lambda: "on")
-    monkeypatch.setattr(route.fp, "run_program", lambda io, d: lib.ran.append((io, [list(k.common_runtime_args) for k in d.kernels])))
-    monkeypatch.setattr(ttnn, "ProgramDescriptor", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(sampler_rust, "PROGRAMS", rust_kept.Programs())
+    monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: "on")
+    monkeypatch.setattr(rust_kept.fp, "run_program", lambda io, d: lib.ran.append((io, lib.words(d))))
     return lib
 
 
@@ -81,7 +62,7 @@ def test_spec_ctl(library, address):
     c, _ = decoder(address)
     pair = Tensor(8)
     c.accept(pair)
-    ((source, constants, cores),) = library.built
+    ((source, constants, _, cores, _),) = library.built
     assert source == spec.KERNEL and constants == dict(LANES=4, ROWS=3, CARDS=2, EMBEDS=1) and cores == [((3, 4), {})]
     tensors, shared = library.given[-1]
     assert shared == dict(step=0, moves=False)
@@ -94,9 +75,9 @@ def test_spec_ctl(library, address):
     c.pick(pair, bump=False)
     c.pick(pair, bump=True)
     c.advance(pair)
-    assert len(library.built) == 1 and [words[0][-2:] for _, words in library.ran] == [[0, 0], [1, 0], [1, 1], [2, 0]]
+    assert len(library.built) == 1 and [words[-2:] for _, words in library.ran] == [[0, 0], [1, 0], [1, 1], [2, 0]]
     io, words = library.ran[0]
-    assert {t.address for t in io} == set(words[0][:-2]) and words[0] == words[1] == words[2] and sampler_rust.RAN["ctl"] == {"rust": 4, "cpp": 0, "cpp_because": {}}
+    assert {t.address for t in io} == set(words[:-2]) and sampler_rust.RAN["ctl"] == {"rust": 4, "cpp": 0, "cpp_because": {}}
 
 
 def test_samp_ctl(library, address):
@@ -105,9 +86,11 @@ def test_samp_ctl(library, address):
     s.accept(drawn)
     s.pick(drawn, more)
     s.final(drawn, more)
-    ((source, constants, cores),) = library.built
+    # accept has no second tensor: a kept program of its own, but the same program for ttnn, as its constants and layouts are
+    (source, constants, _, cores, _), other = library.built
+    assert other[:2] == (source, constants)
     assert source == samp.KERNEL and constants == dict(LANES=4, ROWS=3, CARDS=2, EMBEDS=1) and cores == [((3, 4), {})]
-    assert [words[0][-2:] for _, words in library.ran] == [[0, 6], [1, 6], [2, 6]] and [words[0][:2] for _, words in library.ran] == [[8, 0], [8, 16], [8, 16]]
+    assert [words[-2:] for _, words in library.ran] == [[0, 6], [1, 6], [2, 6]] and [words[:2] for _, words in library.ran] == [[8, 0], [8, 16], [8, 16]]
     assert more not in library.ran[0][0] and more in library.ran[1][0]
     tensors, _ = library.given[-1]
     assert (tensors["params"], tensors["laws"], tensors["drafts"], tensors["accepted"], tensors["record"]) == (s.sp, s.qbuf, c.drafts, c.abuf, c.rec)

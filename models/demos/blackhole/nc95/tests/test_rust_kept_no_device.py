@@ -19,9 +19,10 @@ import pytest
 
 ttnn = pytest.importorskip("ttnn")
 
-from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import Tensor  # noqa: E402
+from models.demos.blackhole.nc95.tests import rust_library  # noqa: E402
+from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import MESH, Tensor  # noqa: E402
 from models.demos.blackhole.nc95.tt import fused as F  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import kv_rows, small_rust  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import kv_rows, rust_kept, small_rust  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.kv_write import rust as kv  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.moe_grouped import rust  # noqa: E402
 
@@ -147,3 +148,71 @@ def test_ttnn_copies_a_descriptor():
         k.common_runtime_args = [7, 8]
     assert list(d.kernels[0].common_runtime_args) == [7, 8], "a program can be changed in place"
     assert [list(x.kernels[0].common_runtime_args) for x in (copy, mesh[at])] == [[1, 2]] * 2
+
+
+# ---------------------------------------------------------------- tt/fused/rust_kept.py
+
+
+@pytest.fixture
+def programs(monkeypatch):
+    """(a call, the made-up library, the programs)"""
+    lib, kept = rust_library.Library(), rust_kept.Programs(limit=3)
+    monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: lib.mode)
+    monkeypatch.setattr(rust_kept.fp, "describe", lib.describe)
+    k, lib.mode = lib.kernel("a.rs", N=1), "on"
+
+    def call(address, key=("a",), other=None, layout=None, own=0, mesh=MESH, semaphores=None):
+        x = Tensor((1,), address)
+        x.format = layout
+        parts = lambda a=None, b=None: [k.part(dict(x=x, y=[other, None]), a, shared=dict(n=address + 1)), k.part(dict(x=x), b)]  # noqa: E731
+        d = kept.program(lib, mesh, key, parts, lambda: ([((0, i), dict(core=i, own=own)) for i in range(2)], [((1, 0), dict(core=2))]), semaphores)
+        assert lib.words(d, 0) == [address, 0 if other is None else other.address, 0, address + 1] and lib.words(d, 1) == [address]
+        return d
+
+    return call, lib, kept
+
+
+def test_programs_are_built_once_for_each_key(programs):
+    call, lib, kept = programs
+    y = Tensor((1,), 99)
+    for i, (more, built) in enumerate([({}, 1), ({}, 1), (dict(other=y), 2), (dict(layout="sharded"), 3), ({}, 3), (dict(layout="sharded"), 3), (dict(other=y), 3),
+                                       (dict(key=("b",)), 4), (dict(key=("b",)), 4)]):
+        call(8 * i, **more)
+        assert len(lib.built) == built, more
+    assert kept.stats == dict(built=4, used_again=5, checked=0) and len(kept) == 3  # another layout is under the same key
+    call(0, key=("c",))  # one key too many: all are dropped
+    call(0)
+    assert len(lib.built) == 6 and len(kept) == 2
+    call(0, mesh=SimpleNamespace(id=lambda: 0))
+    call(0, semaphores={1: [(0, 0)]})  # not in the key: refused by the library, so no wrong program
+    assert len(lib.built) == 8
+
+
+def test_programs_with_check_and_off(programs):
+    call, lib, kept = programs
+    lib.mode = "check"
+    call(0), call(8)
+    assert kept.stats == dict(built=1, used_again=1, checked=2)
+    with pytest.raises(RuntimeError, match="not the one that a new build gives"):
+        call(8, own=1)  # an argument that the key forgot
+    lib.mode = "off"
+    n = len(lib.built)
+    call(8, own=1), call(8)
+    assert len(lib.built) == n + 2 and kept.stats["built"] == 1
+
+
+def test_check_notices_a_renewal_that_does_nothing(programs):
+    call, lib, _ = programs
+    call(0)
+    lib.mode, lib.forgets = "check", True
+    with pytest.raises(RuntimeError, match="not the one that a new build gives"):
+        call(8)
+
+
+def test_programs_keeps_no_reference(programs):
+    call, lib, _ = programs
+    for i in range(4):
+        call(8 * i)
+    assert lib.kepts[0].copies == 0
+    held = [call(8 * i) for i in range(3)]
+    assert lib.kepts[0].copies == 2 and [lib.words(d)[0] for d in held] == [0, 8, 16]

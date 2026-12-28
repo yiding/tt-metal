@@ -13,7 +13,7 @@ import pytest
 
 ttnn = pytest.importorskip("ttnn")
 
-from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import Library, Tensor, library  # noqa: E402,F401
+from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import Tensor, library  # noqa: E402,F401
 from models.demos.blackhole.nc95.tt import grammar as GR  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import head_unshard, logit_mask, sampler_rust  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.head_unshard import rust as unshard  # noqa: E402
@@ -39,10 +39,10 @@ def test_unshard(library, monkeypatch):  # noqa: F811
     assert source == unshard.KERNEL and constants == dict(ROWS=3, CHUNKS=4) and tensors == dict(ys=ys, logits=lg)
     # Each core has its own shard, in the order of the shards; the last one is the one that isn't full
     assert at == [((c.x, c.y), dict(shard=i)) for i, c in enumerate(cores)] and shared == dict(start=[0, 1024, 2048, 3072])
-    assert library.ran[0] == ([*ys, lg], [[0, 8, 16, 24, 100, 0, 1024, 2048, 3072]] * 3)
+    assert library.ran[0] == ([*ys, lg], [0, 8, 16, 24, 100, 0, 1024, 2048, 3072])
     # Other tensors and other places: the same program. Another number of rows or chunks: another
     head_unshard.run([typed((1, 1, 3, 32768), 200 + 8 * i) for i in range(4)], [4, 5, 6, 7], lg)
-    assert len(library.built) == 1 and library.ran[1][1][0] == [200, 208, 216, 224, 100, 4, 5, 6, 7]
+    assert len(library.built) == 1 and library.ran[1][1] == [200, 208, 216, 224, 100, 4, 5, 6, 7]
     head_unshard.run(ys[:1], [0], lg)
     head_unshard.run(ys, [0, 1024, 2048, 3072], typed((1, 1, 12, 131072), 100))
     assert [b[1] for b in library.built[1:]] == [dict(ROWS=3, CHUNKS=1), dict(ROWS=12, CHUNKS=4)]
@@ -80,7 +80,7 @@ def cards(library, monkeypatch):  # noqa: F811
     monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", copy)
     monkeypatch.setattr(ttnn, "ShardTensorToMesh", lambda mesh, dim: ("shard", dim))
     monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda mesh: "all")
-    monkeypatch.setattr(ttnn, "generic_op", lambda io, d: log.append(("run", io, [list(k.common_runtime_args) for k in d.kernels][0])))
+    monkeypatch.setattr(ttnn, "generic_op", lambda io, d: log.append(("run", io, library.words(d))))
     library.log = log
     return library
 

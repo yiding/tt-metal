@@ -12,9 +12,12 @@ import pytest
 
 ttnn = pytest.importorskip("ttnn")
 
-from models.demos.blackhole.nc95.tt.fused import head_sample, resid, sampler_rust  # noqa: E402
+from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import head_sample, resid, rust_kept, sampler_rust  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused.head_argmax import rust as argmax  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.head_sample import rust  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused.moe_route import rust as route  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused.head_unshard import rust as unshard  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused.logit_mask import rust as mask  # noqa: E402
 
 MESH = SimpleNamespace(id=lambda: 0, compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10),
                        worker_core_from_logical_core=lambda c: SimpleNamespace(x=c.x + 1, y=c.y + 2))
@@ -37,23 +40,10 @@ class Tensor:
         self.topology = x
 
 
-class Library:
-    """ttnn_rust: a program with its words, the tensors' addresses and then the shared numbers"""
-
-    def __init__(self):
-        flat = lambda t: [x for v in t.values() for x in (v if isinstance(v, list) else [v]) if x is not None]  # noqa: E731
-        self.built = []
-        self.safe_program = SimpleNamespace(tensor_args=lambda _, t, shared=None: ([2] * len(flat(t)), [*(x.address for x in flat(t)), *flat(shared or {})]))
-
-    def kernel(self, source, **constants):
-        part = lambda tensors, cores, shared=None: (source, constants, tensors, cores, shared)  # noqa: E731
-        return SimpleNamespace(KERNEL={}, constants=constants, Args=lambda **kw: kw, part=part, program=lambda *a, **kw: self.fused([part(*a, **kw)]))
-
-    def fused(self, parts):
-        ((source, constants, tensors, cores, shared),) = parts
-        self.built.append((source, constants, tensors, cores, shared))
-        common = self.safe_program.tensor_args(None, tensors, shared)[1]
-        return SimpleNamespace(kernels=[SimpleNamespace(common_runtime_args=list(common)) for _ in range(3)], cbs=[], semaphores=[], custom_program_hash=5)
+def fresh_programs(monkeypatch):
+    """no program of an earlier test is kept"""
+    for m in (rust, sampler_rust, unshard, mask, argmax):
+        monkeypatch.setattr(m, "PROGRAMS", rust_kept.Programs())
 
 
 @pytest.fixture
@@ -62,11 +52,10 @@ def library(monkeypatch):
     monkeypatch.setattr(sampler_rust, "RAN", {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in sampler_rust.PARTS})
     monkeypatch.setenv(sampler_rust.SWITCH, "sample")
     monkeypatch.setattr(sampler_rust, "helper", lambda: lib)
-    monkeypatch.setattr(route, "PLANS", route.fp.MeshCache())
-    monkeypatch.setattr(route.fp, "plans_mode", lambda: "on")
-    monkeypatch.setattr(route.fp, "allocate", lambda shape, *a: Tensor(tuple(shape), next(address)))
-    monkeypatch.setattr(route.fp, "run_program", lambda io, d: lib.ran.append((io, [list(k.common_runtime_args) for k in d.kernels])))
-    monkeypatch.setattr(ttnn, "ProgramDescriptor", lambda **kw: SimpleNamespace(**kw))
+    fresh_programs(monkeypatch)
+    monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: "on")
+    monkeypatch.setattr(rust_kept.fp, "allocate", lambda shape, *a: Tensor(tuple(shape), next(address)))
+    monkeypatch.setattr(rust_kept.fp, "run_program", lambda io, d: lib.ran.append((io, lib.words(d))))
     monkeypatch.setattr(resid, "cores_for", lambda mesh, n: [ttnn.CoreCoord(i % 11, i // 11) for i in range(n)])
     return lib
 
@@ -86,11 +75,11 @@ def test_rows(library):
     assert [a["core"] for _, a in cores] == list(range(64)) and [a["merges"] for _, a in cores] == [True] + [False] * 63
     assert all(a["to"] == [(0, 1, i, [(1, 2)])] for i, (_, a) in enumerate(cores))
     ((io, words),) = library.ran
-    assert io == [*x[:5], *x[5], out] and words[0] == [*(t.address for t in io), 0] and out.shape == (1, 1, 12, 16) and out.topology == x[0].topology
+    assert io == [*x[:5], *x[5], out] and words == [*(t.address for t in io), 0, 0] and out.shape == (1, 1, 12, 16) and out.topology == x[0].topology
     # Other tensors: the kept program with their addresses. Another form: another program
     y = given(4, 3, 1000)
     head_sample.rows(*y, B=4, R=3, K=2, probe=True)
-    assert len(library.built) == 1 and library.ran[-1][1][0][:5] == [1000, 1008, 1016, 1024, 1032]
+    assert len(library.built) == 1 and library.ran[-1][1][:5] == [1000, 1008, 1016, 1024, 1032]
     head_sample.rows(*y, B=4, R=3, K=2)
     head_sample.rows(*given(4, 3, columns=160), B=4, R=3, K=2)  # never a core without a tile
     assert [(b[1]["PROBES"], b[1]["CORES"]) for b in library.built[1:]] == [(0, 64), (0, 5)] and sampler_rust.RAN["sample"] == {"rust": 4, "cpp": 0, "cpp_because": {}}
@@ -105,7 +94,7 @@ def test_residual(library):
     assert [tensors[n] for n in ("laws", "accepted", "slots", "stats", "out")] == [qc, abuf, qbuf, stats, out] and out.shape == (1, 1, 2, 16)
     # Another lane's place among the laws is only another number
     head_sample.residual(*x, **more, qbase=2)
-    assert len(library.built) == 1 and [w[0][-1] for _, w in library.ran] == [4, 2]
+    assert len(library.built) == 1 and [w[-1] for _, w in library.ran] == [4, 2]
     with pytest.raises(AssertionError):
         head_sample.residual(*x, **more, qbase=5)  # behind the last of the 8 laws
 
@@ -122,7 +111,7 @@ def test_drafts_are_kept(library):
     one = given(1, 1)
     for qbase in (2, 6):
         head_sample.rows(*one, B=1, R=1, K=2, draft=True, qc=law, qbase=qbase)
-    assert len(library.built) == 2 and [w[0][-1] for _, w in library.ran] == [0, 2, 6]
+    assert len(library.built) == 2 and [w[-1] for _, w in library.ran] == [0, 2, 6]
     head_sample.rows(*x, B=4, R=1, K=2, draft=True)
     assert library.built[-1][1]["KEEPS"] == 0 and library.built[-1][2]["laws"] == [None]
     assert sampler_rust.RAN["sample"] == {"rust": 4, "cpp": 0, "cpp_because": {}}

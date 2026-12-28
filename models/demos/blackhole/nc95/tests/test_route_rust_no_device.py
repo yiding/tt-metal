@@ -79,11 +79,16 @@ def test_switch_off_needs_no_toolchain():
     subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
+def _kernel():
+    """stands for ttnn_rust's kernel: its classes for arguments"""
+    return SimpleNamespace(Args=lambda **k: SimpleNamespace(**k), From=SimpleNamespace(Readers=lambda: "readers", Writers=lambda: "writers"))
+
+
 @pytest.mark.parametrize("rows", range(1, 17))
 def test_who_sends_what(rows):
     """each row's core gets the list of each tile once, all from readers or all from writers as its argument says, and
     no processor sends more lines than its buffer has"""
-    kernel = SimpleNamespace(Args=lambda **k: SimpleNamespace(**k), From=SimpleNamespace(Readers=lambda: "readers", Writers=lambda: "writers"))
+    kernel = _kernel()
     noc = [(100 + r, 7) for r in range(rows)]
     tiles, to_rows = rust.tile_args(kernel, noc, rows=rows), rust.row_args(kernel, rows=rows, entry=2)
     lines, got, cores = -(-rows // 4), {}, 1 if rows <= 2 else 2
@@ -99,36 +104,31 @@ def test_who_sends_what(rows):
     assert got == {(a.row, a.from_): list(range(16)) for a in to_rows}
 
 
-def _descriptor(addresses, entry=0):
-    core = lambda i: ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(i, 0), ttnn.CoreCoord(i, 0))])  # noqa: E731
-    kernels = [ttnn.KernelDescriptor(kernel_source=f"{name}.rs", core_ranges=core(i), compile_time_args=[1], common_runtime_args=addresses[i],
-                                     runtime_args=[(ttnn.CoreCoord(i, 0), [i, entry])], config=config)
-               for i, name in enumerate(("tiles", "rows")) for config in (ttnn.ReaderConfigDescriptor(), ttnn.ComputeConfigDescriptor(), ttnn.WriterConfigDescriptor())]
-    desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[])
-    desc.custom_program_hash = 5
-    return desc
+def test_a_kept_program_for_each_form(monkeypatch):
+    """later calls write their tensors into the program of the first; the remap's entry is in the cores' arguments, so another one is another program"""
+    from models.demos.blackhole.nc95.tests.rust_library import Library
+    from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import MESH, Tensor
+    from models.demos.blackhole.nc95.tt.fused import resid, rust_kept
 
+    lib = Library()
+    lib.classes = vars(_kernel())
+    monkeypatch.setattr(rust, "helper", lambda: lib)
+    monkeypatch.setattr(rust, "PROGRAMS", rust_kept.Programs())
+    monkeypatch.setattr(rust.fp, "plans_mode", lambda: "on")
+    monkeypatch.setattr(resid, "cores_for", lambda mesh, n: [ttnn.CoreCoord(i % 11, i // 11) for i in range(n)])
 
-def test_plans(monkeypatch):
-    """a planned program is the built one with this call's addresses, and `check` sees what the key forgot"""
-    monkeypatch.setattr(rust, "PLANS", rust.fp.MeshCache())
-    monkeypatch.delenv(rust.fp.PLANS_ENV, raising=False)
-    mesh, built = object(), []
-    ask = lambda addresses, key=("k",), m=mesh, **k: rust.planned(lambda: built.append(1) or _descriptor(addresses, **k), key, addresses, m)  # noqa: E731
-    first, second = ask([[1, 2], [3, 4]]), ask([[5, 6], [7, 8]])
-    assert len(built) == 1 and second.custom_program_hash == 5
-    assert rust.fp.describe(second) == rust.fp.describe(_descriptor([[5, 6], [7, 8]]))
-    assert rust.fp.describe(first) == rust.fp.describe(_descriptor([[1, 2], [3, 4]]))
-    ask([[1, 2], [3, 4]], key=("other",))
-    ask([[1, 2], [3, 4]], m=object())
-    assert len(built) == 3
-    monkeypatch.setenv(rust.fp.PLANS_ENV, "check")
-    ask([[9, 9], [7, 8]])
-    with pytest.raises(RuntimeError, match="not the one"):
-        ask([[9, 9], [7, 8]], entry=1)
-    monkeypatch.setenv(rust.fp.PLANS_ENV, "off")
-    ask([[9, 9], [7, 8]])
-    assert len(built) == 6
+    def call(at, entry=0, remap=True, rows=3):
+        t = [Tensor((1, 1, rows, 512), at + 8 * i) for i in range(8)]
+        r = SimpleNamespace(table=t[5], lat=t[6], record=t[7], row=entry) if remap else None
+        d = rust.program(*t[:5], e_local=16, scale=1.0, remap=r, mesh=MESH)
+        a = [x.address for x in t]
+        first, table, lat, record = (0, *a[5:]) if remap else (a[2], 0, 0, 0)
+        assert lib.words(d, 0) == a[:2] and lib.words(d, 1) == [first, table, lat, a[3], a[4], record]
+        assert len(lib.own(d, 0)) == 16 * len(rust.shares(rows)) and [x.entry for x in lib.own(d, 1).values()] == [entry] * rows
+        return len(lib.built)
+
+    assert [call(0), call(100), call(200, entry=1), call(300), call(400, entry=1)] == [1, 1, 2, 2, 2]
+    assert [call(0, remap=False), call(0, rows=1), call(8, remap=False)] == [3, 4, 4]
 
 
 def test_the_checks_expected_outputs():

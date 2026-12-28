@@ -11,6 +11,9 @@ queued, or in a recording, then as it was when it was made? On the simulator or 
 
 Each launch is spoiled as soon as it has returned: rubbish in all common arguments of the Python object, which is more than `renew` does. So a launch
 that looks at the object later has rubbish addresses. --control changes the program before the second launch of `twice`: that has to be noticed.
+  --tool X  another check of this folder with all its arguments (last on the line), each launch of a kept program spoiled as above: its own judgement
+            has to be the same. So every caller of `kept` can be tried: route_rust_check, gdp_rust_check, norm_rust_check, ...
+
 At the end how many calls of `renew` gave the same object again and how many a copy: with a library that changes in place, no copy may be left,
 or a caller holds a program longer than its launch (--in-place).
 
@@ -158,7 +161,31 @@ def dispatches(b, G, sizes):
     return {"sizes": sizes, "bad": bad, "ok": not any(bad)}
 
 
+def other_tool(name, args):
+    """0 if the check's own judgement is good though each launch was spoiled, and nobody held a program"""
+    import os
+    import runpy
+
+    import ttnn
+
+    from models.demos.blackhole.nc95.tt.fused import small_rust
+
+    watch = Watch()
+    watch.install(ttnn, small_rust.helper().safe_program.Kept)
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{name}.py")
+    sys.argv, code = [tool, *args], 0
+    try:
+        runpy.run_path(tool, run_name="__main__")
+    except SystemExit as e:
+        code = e.code
+    ok = not code and watch.n["launches spoiled"] > 0 and not watch.n["copies"]
+    print("KEPT", "OK" if ok else "FAIL", name, "its exit", code, json.dumps(watch.n), flush=True)
+    return 0 if ok else 1
+
+
 def main():
+    if sys.argv[1:2] == ["--tool"]:
+        return other_tool(sys.argv[2], sys.argv[3:])
     ap = argparse.ArgumentParser()
     ap.add_argument("--forms", type=int, nargs="*", default=[256, 64, 128, 256, 32], help="rows of each launch of count")
     ap.add_argument("--sizes", type=int, nargs="*", default=[256, 64, 128])

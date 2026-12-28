@@ -19,6 +19,7 @@ import struct
 
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused import rust_kept
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
@@ -29,7 +30,7 @@ MAX_CORES, PAGE, ADDED = 32, 1024, 1  # as in kernels/sums.rs
 # switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in SWITCHES}
 _SUMS = fp.MeshCache()
-_PLANS, PLANS_MAX = fp.MeshCache(), 2048  # a plan for each residual write of the model and each row count
+PROGRAMS = rust_kept.Programs(2048)  # one for each residual write of the model, as their factors differ, and each row count
 
 
 def enabled(name: str) -> bool:
@@ -149,27 +150,6 @@ def compute_config(places: int):
     return ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=places > 4)
 
 
-def planned(build, key, addresses, mesh):
-    """As moe_route's: build()'s program for these addresses, from the plan under `key`, which has to hold all else that
-    the program depends on. In a cache of its own, as there are many: the factors of a write differ from block to block."""
-    from models.demos.blackhole.nc95.tt.fused.moe_route import rust as plans
-
-    mode = fp.plans_mode()
-    if mode == "off":
-        return build()
-    plan = _PLANS.get(mesh, *key)
-    if plan is None:
-        if len(_PLANS) >= PLANS_MAX:
-            _PLANS.clear()
-        plan = _PLANS.put(mesh, plans.Plan(build(), addresses), *key)
-    desc = plan.descriptor(addresses)
-    if mode == "check":
-        new = build()
-        if (new.custom_program_hash, fp.describe(new)) != (desc.custom_program_hash, fp.describe(desc)):
-            raise RuntimeError(f"the planned program of {os.path.basename(str(key[0]))} is not the one that a new build gives: {key[1:8]}")
-    return desc
-
-
 def three(f):
     return tuple(float(v) for v in f) + (0.0,) * (3 - len(f))
 
@@ -183,20 +163,19 @@ def program(source: str, tensors: dict, form: dict, *, n: int, count: int, rows:
     page = sums_page(mesh, summer)
     k = rust.kernel(SOURCES[source], **form)
     s = rust.kernel(SOURCES["summer"], N=n, SUMS=count, ROWS=rows, INV=bits(1.0 / numbers), EPS=bits(eps), NORM=norm)
-    parts = ((k, {**tensors, "sums": page}), (s, {"sums": page}))
 
-    def build():
+    def of_cores():
         noc = lambda c: (lambda v: (v.x, v.y))(mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c)))  # noqa: E731
         to = [noc(c) for c in at]
         rects = [(*a, *b, (b[0] - a[0] + 1) * (b[1] - a[1] + 1)) for a, b in rust.safe_program.rectangles(to)]
-        return rust.fused([
-            k.part(parts[0][1], [(c, k.Args(core=i, added=noc(summer), **factors)) for i, c in enumerate(at)], compute=compute_config(places)),
-            s.part(parts[1][1], [(summer, s.Args(added=n, to=(to, rects)))], compute=compute_config(1))], semaphores={ADDED: [*at, summer]})
+        return [(c, k.Args(core=i, added=noc(summer), **factors)) for i, c in enumerate(at)], [(summer, s.Args(added=n, to=(to, rects)))]
 
-    args = [rust.safe_program.tensor_args(x.KERNEL, t) for x, t in parts]
+    def parts(of=None, of_summer=None):
+        return [k.part({**tensors, "sums": page}, of, compute=compute_config(places)), s.part({"sums": page}, of_summer, compute=compute_config(1))]
+
     flat = [v for f in factors.values() for v in (f if isinstance(f, tuple) else (f,))]
-    key = (SOURCES[source], n, *k.constants.values(), *s.constants.values(), *(w for compile_time, _ in args for w in compile_time), *flat)
-    return planned(build, key, [addresses for _, addresses in args], mesh)
+    key = (SOURCES[source], n, *k.constants.values(), *s.constants.values(), *flat)
+    return PROGRAMS.program(rust, mesh, key, parts, of_cores, {ADDED: [*at, summer]})
 
 
 def ln(x, w_rep, b_rep, eps: float, *, n: int, shard=None):
@@ -244,15 +223,15 @@ def rows_program(S, y, new, reads, outs, *, ret, wr, work, mesh):
     tensors = dict(s=S, y=y, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none)
     factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < len(reads) else ()) for i in range(2)})
 
-    def build():
-        config = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
-        args = [((int(w.core.x), int(w.core.y)), k.Args(row=w.index, step=len(work), **factors)) for w in work]
-        return rust.fused([k.part(tensors, args, compute=config)])
+    def cores():
+        return ([((int(w.core.x), int(w.core.y)), k.Args(row=w.index, step=len(work), **factors)) for w in work],)
 
-    compile_time, addresses = rust.safe_program.tensor_args(k.KERNEL, tensors)
+    def parts(of=None):
+        return [k.part(tensors, of, compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True))]
+
     # The kernel takes its rows from S's number of pages. RT by name: which rows a core has is made from it.
-    key = (SOURCES["rows"], len(work), RT, *k.constants.values(), *compile_time, *(v for f in factors.values() for v in f))
-    return planned(build, key, [addresses], mesh)
+    key = (SOURCES["rows"], len(work), RT, *k.constants.values(), *(v for f in factors.values() for v in f))
+    return PROGRAMS.program(rust, mesh, key, parts, cores)
 
 
 def run_rows(S, y, new, reads, outs, *, ret, wr, work, mesh):

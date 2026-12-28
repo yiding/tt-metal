@@ -19,6 +19,7 @@ import struct
 
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused import rust_kept
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
@@ -27,6 +28,7 @@ TOP, TILES, EXPERTS = 10, 16, 512
 # How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
 # switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {"rust": 0, "cpp": 0, "cpp_because": {}}
+PROGRAMS = rust_kept.Programs()
 
 
 def enabled() -> bool:
@@ -103,52 +105,6 @@ def row_args(kernel, *, rows: int, entry: int) -> list:
     return [kernel.Args(row=r, entry=entry, from_=(kernel.From.Writers if r % 2 else kernel.From.Readers)()) for r in range(rows)]
 
 
-class Plan:
-    """A program that was built once. Only its tensors' addresses and numbers of pages change from call to call, and they
-    are only in the common run-time arguments, a pair for each tensor: the same list for the three kernels of a part, which
-    are next to each other. What the library checks when it builds a program (links, arguments) depends on nothing else, so
-    it doesn't have to be done again."""
-
-    def __init__(self, desc, addresses):
-        self.kernels, self.cbs, self.semaphores = list(desc.kernels), desc.cbs, desc.semaphores
-        self.hash = desc.custom_program_hash
-        assert len(self.kernels) == 3 * len(addresses), (len(self.kernels), len(addresses))
-        for i, k in enumerate(self.kernels):
-            assert list(k.common_runtime_args) == addresses[i // 3], (i, list(k.common_runtime_args), addresses[i // 3])
-
-    def descriptor(self, addresses):
-        for i, k in enumerate(self.kernels):
-            k.common_runtime_args = addresses[i // 3]
-        # A copy: what generic_op keeps doesn't change with the next call.
-        desc = ttnn.ProgramDescriptor(kernels=self.kernels, semaphores=self.semaphores, cbs=self.cbs)
-        desc.custom_program_hash = self.hash
-        return desc
-
-
-PLANS = fp.MeshCache()
-PLANS_MAX = 256
-
-
-def planned(build, key, addresses, mesh):
-    """build()'s program for these addresses (one list per part), from the plan under `key`, which has to hold all else
-    that the program depends on. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or check (each call's
-    program is compared with a new one)."""
-    mode = fp.plans_mode()
-    if mode == "off":
-        return build()
-    plan = PLANS.get(mesh, *key)
-    if plan is None:
-        if len(PLANS) >= PLANS_MAX:
-            PLANS.clear()
-        plan = PLANS.put(mesh, Plan(build(), addresses), *key)
-    desc = plan.descriptor(addresses)
-    if mode == "check":
-        new = build()
-        if (new.custom_program_hash, fp.describe(new)) != (desc.custom_program_hash, fp.describe(desc)):
-            raise RuntimeError(f"moe_route's planned program is not the one that a new build gives: {key[:3]}")
-    return desc
-
-
 def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, remap, mesh):
     """The ProgramDescriptor: the cores with tiles, then those of the rows."""
     from models.demos.blackhole.nc95.tt.fused import resid
@@ -167,22 +123,19 @@ def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, 
                dict(first=card_off if remap is None else None, table=table, lat=lat, ids=ids, weights=ws, record=record)]
     n = TILES * len(shares(T))
 
-    def build():
-        cores = resid.cores_for(mesh, n + T)
-        noc = [mesh.worker_core_from_logical_core(c) for c in cores[n:]]
+    def cores():
+        at = resid.cores_for(mesh, n + T)
+        noc = [mesh.worker_core_from_logical_core(c) for c in at[n:]]
         noc = [(c.x, c.y) for c in noc]
-        at = [(c.x, c.y) for c in cores]
-        compute = lambda: ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)  # noqa: E731
-        return rust.fused([
-            tiles.part(tensors[0], list(zip(at[:n], tile_args(tiles, noc, rows=T))), compute=compute()),
-            rows.part(tensors[1], list(zip(at[n:], row_args(rows, rows=T, entry=entry))), compute=compute())])
+        at = [(c.x, c.y) for c in at]
+        return list(zip(at[:n], tile_args(tiles, noc, rows=T))), list(zip(at[n:], row_args(rows, rows=T, entry=entry)))
 
-    # The library's checks of the tensors, in each call, and all that the program takes from them: the compile-time
-    # arguments (page sizes, layouts, places) and the addresses with the numbers of pages. The cores follow from
-    # the rows and the mesh.
-    args = [rust.safe_program.tensor_args(k.KERNEL, t) for k, t in zip((tiles, rows), tensors)]
-    key = (SOURCES["rows"], entry, *rows.constants.values(), *(w for compile_time, _ in args for w in compile_time))
-    return planned(build, key, [addresses for _, addresses in args], mesh)
+    def parts(of_tiles=None, of_rows=None):
+        compute = lambda: ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)  # noqa: E731
+        return [tiles.part(tensors[0], of_tiles, compute=compute()), rows.part(tensors[1], of_rows, compute=compute())]
+
+    # The cores follow from the rows and the mesh.
+    return PROGRAMS.program(rust, mesh, (SOURCES["rows"], entry, *rows.constants.values()), parts, cores)
 
 
 def run(logits, bias_rep, card_off, *, e_local: int, scale: float, remap):

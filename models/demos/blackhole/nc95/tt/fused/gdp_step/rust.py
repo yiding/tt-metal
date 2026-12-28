@@ -15,12 +15,13 @@ import os
 
 import ttnn
 
-from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
+from models.demos.blackhole.nc95.tt.fused import rust_kept
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "step.rs")
 # How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
 # switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {"rust": 0, "cpp": 0, "cpp_because": {}}
+PROGRAMS = rust_kept.Programs()
 
 
 def enabled() -> bool:
@@ -96,52 +97,6 @@ def core_args(kernel, at, *, lanes: int, heads: int, rows: int, words, lane: int
     return out
 
 
-class Plan:
-    """A program that was built once. Only its tensors' addresses and numbers of pages change from call to call, and they
-    are only in the common run-time arguments, a pair for each tensor: the same list for a lane's three kernels, which are
-    next to each other. What the library checks when it builds a program (links, arguments) depends on nothing else, so
-    it doesn't have to be done again."""
-
-    def __init__(self, desc, addresses):
-        self.kernels, self.cbs, self.semaphores = list(desc.kernels), desc.cbs, desc.semaphores
-        self.hash = desc.custom_program_hash
-        assert len(self.kernels) == 3 * len(addresses), (len(self.kernels), len(addresses))
-        for i, k in enumerate(self.kernels):
-            assert list(k.common_runtime_args) == addresses[i // 3], (i, list(k.common_runtime_args), addresses[i // 3])
-
-    def descriptor(self, addresses):
-        for i, k in enumerate(self.kernels):
-            k.common_runtime_args = addresses[i // 3]
-        # A copy: what generic_op keeps doesn't change with the next call.
-        desc = ttnn.ProgramDescriptor(kernels=self.kernels, semaphores=self.semaphores, cbs=self.cbs)
-        desc.custom_program_hash = self.hash
-        return desc
-
-
-PLANS = fp.MeshCache()
-PLANS_MAX = 256
-
-
-def planned(build, key, addresses, mesh):
-    """build()'s program for these addresses (one list per lane), from the plan under `key`, which has to hold all else
-    that the program depends on. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or check (each call's
-    program is compared with a new one)."""
-    mode = fp.plans_mode()
-    if mode == "off":
-        return build()
-    plan = PLANS.get(mesh, *key)
-    if plan is None:
-        if len(PLANS) >= PLANS_MAX:
-            PLANS.clear()
-        plan = PLANS.put(mesh, Plan(build(), addresses), *key)
-    desc = plan.descriptor(addresses)
-    if mode == "check":
-        new = build()
-        if (new.custom_program_hash, fp.describe(new)) != (desc.custom_program_hash, fp.describe(desc)):
-            raise RuntimeError(f"gdp_step's planned program is not the one that a new build gives: {key[:3]}")
-    return desc
-
-
 def program(P, db, wins, taps, gc, o_norm, Ss, *, heads: int, rows: int, snaps, hists, out, shard, fold, verify: bool,
             cores, mesh):
     """The ProgramDescriptor: one part per lane, as the lanes have other tensors for their states."""
@@ -160,17 +115,12 @@ def program(P, db, wins, taps, gc, o_norm, Ss, *, heads: int, rows: int, snaps, 
                     accepted=fold[0] if fold is not None else None, out=out, shard=shard if shard is not None else out)
                for lane in range(B)]
 
-    def build():
-        return rust.fused([kernel.part(
-            tensors[lane],
-            [((cores[i].x, cores[i].y), a) for i, a in core_args(kernel, at, lanes=B, heads=heads, rows=rows, words=words, lane=lane)],
-            compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
-            defines=[("INP_FLOAT32", "1")]) for lane in range(B)])
+    def of_lanes():
+        return [[((cores[i].x, cores[i].y), a) for i, a in core_args(kernel, at, lanes=B, heads=heads, rows=rows, words=words, lane=lane)] for lane in range(B)]
 
-    # The library's checks of the tensors, in each call, and all that the program takes from them: the compile-time
-    # arguments (page sizes, layouts, places) and the addresses with the numbers of pages. The cores follow from
-    # the lanes, the heads and the mesh.
-    args = [rust.safe_program.tensor_args(kernel.KERNEL, t) for t in tensors]
-    key = (SOURCE, *kernel.constants.values(), *words, *(w for compile_time, _ in args for w in compile_time))
-    return planned(build, key, [addresses for _, addresses in args], mesh)
+    def parts(*of):
+        return [kernel.part(tensors[lane], of[lane] if of else None, defines=[("INP_FLOAT32", "1")],
+                            compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)) for lane in range(B)]
 
+    # The cores follow from the lanes, the heads and the mesh.
+    return PROGRAMS.program(rust, mesh, (SOURCE, *kernel.constants.values(), *words), parts, of_lanes)

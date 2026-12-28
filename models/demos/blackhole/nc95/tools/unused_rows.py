@@ -120,7 +120,7 @@ class UnusedRows:
 
     def planted(self, place, out_sorted, d, out):
         self.launch("rows_leak", dict(sorted=out_sorted, tokens=d.sorted_tokens, out=out), dict(TOKENS=int(place == "tokens")),
-                    dict(page=d.geo.cap_rows - 1, tokens=d.geo.cap_tiles - 1, row=d.geo.tokens - 1), [(0, 0)])
+                    dict(page=d.geo.cap_rows - 1, tokens=d.geo.max_passes * d.geo.cap_tiles - 1, row=d.geo.tokens - 1), [(0, 0)])
         self.stats["leaks"] += 1
 
     def counted(self, mesh):
@@ -194,7 +194,7 @@ class UnusedRows:
             if self.value is not None and pass_index == d.geo.max_passes - 1:  # the last page again, which no expert ever has
                 if self.leak == "sorted":
                     self.fill(out_sorted, "sorted fills", first=d.geo.cap_rows - 1)
-                if self.leak == "tokens":  # the round's own last page; the other rounds' are looked at, too
+                if self.leak == "tokens":  # of all rounds' pages; the planted read looks at this one
                     self.fill(d.sorted_tokens, "token fills", first=d.geo.max_passes * d.geo.cap_tiles - 1)
             return got
 

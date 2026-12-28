@@ -60,7 +60,7 @@ def test_what_is_planted_when(log):
     plant.remove()
     assert module() == before
 
-    leaks = [("rows_leak", {"page": 8511, "tokens": 265, "row": 39}, i) for i in (0, 1)]
+    leaks = [("rows_leak", {"page": 8511, "tokens": 531, "row": 39}, i) for i in (0, 1)]
     for read, leak, more, found in ((("sorted", "tokens"), None, [], leaks), ((), "sorted", [("sorted fills", "sorted", 8511)], leaks[:1]), ((), "tokens", [("token fills", "tokens", 531)], leaks[1:])):
         del log[:]
         plant = U.UnusedRows(float("nan"), read, leak).install()

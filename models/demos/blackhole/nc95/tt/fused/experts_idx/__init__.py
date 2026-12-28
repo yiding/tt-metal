@@ -15,6 +15,9 @@ which sums the quarters in order and writes the output. The A cores are B cores 
 lat bf16 [1, 1, T, L] (T <= MAX_ROWS), ids uint16 row-major [1, 1, 1, S], ws fp32 [1, 1, S, 1] (moe_route), w1 bfp4
 [1, E, L, H], w2 bfp4 [1, E, H, L] (xlayout.Banked: w1 one-column units, w2 (column, k quarter) units). Returns fp32 [1, 1, T, L] (this card's experts; the tile's
 padding rows T..31 are written as zeros).
+
+H 2048: this card has half of the hidden columns of every expert, so ids and ws are the same on both cards and the result is this half's
+part of the sum. Then w2's units are (column, half), and two cores read a half of each.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from models.demos.blackhole.nc95.tt.fused.rust_toolchain import refuse
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 FP32 = ttnn.float32
-Q = rust.QUARTERS  # k quarters of the second product, as in w2's layout
+Q = rust.WHOLE // rust.PIECE  # w2's layout: pieces of a column (k quarters); with half experts HALF // PIECE
 MAX_ROWS = rust.MAX_ROWS
 
 
@@ -42,14 +45,15 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, rows_out: bool = False, gath
     H = int(tuple(w1.shape)[-1])
     refuse("experts_idx", rust.unsupported(banked=isinstance(w1, XL.Banked) and isinstance(w2, XL.Banked), rows=T, k=k, L=L, H=H))
     assert tuple(w2.shape)[-2:] == (H, L), (tuple(w1.shape), tuple(w2.shape))
-    assert (w1.layout.BW, w1.layout.KS, w1.layout.order, w2.layout.BW, w2.layout.KS, w2.layout.order) == (1, 1, 0, 1, Q, 0), (w1.layout, w2.layout)
-    N = L // 32 * Q
-    cs = rust.ordered(resid.cores_for(mesh, N))
+    wide = H // 32
+    assert (w1.layout.BW, w1.layout.KS, w1.layout.order, w2.layout.BW, w2.layout.KS, w2.layout.order) == (1, 1, 0, 1, wide // rust.PIECE, 0), (w1.layout, w2.layout)
+    N = L // 32 * rust.QUARTERS
+    cs = rust.ordered(resid.cores_for(mesh, N), wide)
     assert not gather or rows_out, "gather: the rows form"
     if not gather:
         out = fp.allocate([1, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT if rows_out else ttnn.TILE_LAYOUT, mesh)
         io = dict(latent=lat, w1=w1.t, w2=w2.t, ids=ids, weights=ws, staging=out, out=out)
-        fp.run_program([lat, w1.t, w2.t, ids, ws, out], rust.program(io, cs, rust.LINES if rows_out else rust.TILE, clamp))
+        fp.run_program([lat, w1.t, w2.t, ids, ws, out], rust.program(io, cs, rust.LINES if rows_out else rust.TILE, clamp, wide=wide))
         out.update_tensor_topology(lat.tensor_topology())
         return out
     from models.demos.blackhole.nc95.tt.fused import line_gather as LG
@@ -65,12 +69,12 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, rows_out: bool = False, gath
     io = dict(latent=lat, w1=w1.t, w2=w2.t, ids=ids, weights=ws, staging=staging, out=out)
 
     def build(rank, connections):
-        d = rust.program(io, cs, rust.GATHER, clamp, rank=rank, links=links, ready_sem=LG.READY_SEM)
+        d = rust.program(io, cs, rust.GATHER, clamp, wide=wide, rank=rank, links=links, ready_sem=LG.READY_SEM)
         snd = LG.sender_kernels(mesh, rank, links, staging, out, T=T, H=GH, producers=per_link, connections=connections)
         return fp.program_descriptor([*d.kernels, *snd], list(d.cbs), list(d.semaphores))
 
     LG.launch(build, [lat, w1.t, w2.t, ids, ws, staging, out],
-              ("experts_idx.gather.rust", T, L, k, N, tuple((c.x, c.y) for c in cs)))
+              ("experts_idx.gather.rust", T, L, k, N, wide, tuple((c.x, c.y) for c in cs)))
     ttnn.deallocate(staging)  # in queue order: the next program to take these L1 bytes runs after this one
     out.update_tensor_topology(lat.tensor_topology())
     return out

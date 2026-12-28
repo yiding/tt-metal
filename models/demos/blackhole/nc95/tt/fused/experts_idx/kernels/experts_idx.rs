@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! The experts of a MoE layer, on 96 cores. For each row of latents and each of its K experts ("slot"; the ones with weight 0 are on the other card):
+//! The experts of a MoE layer, on 96 cores. For each row of latents and each of its K experts ("slot"; the ones with weight 0 are not here):
 //!
 //!     h = bf16(relu(CLAMP tanh(bf16(latent * w1) / CLAMP))^2),   result[row] = sum over its experts of weight * (h * w2)
 //!
-//! Every core has a column of the result and a quarter of the hidden columns as its part of w2. The first 16 cores of each quarter
-//! also have a pair of its hidden columns: they compute one after the other, for all slots, and send each to all cores of the quarter.
+//! A card has either some of the experts, or of every expert half of the hidden columns (WIDE). Then the result is this half's part of the sum.
+//!
+//! Every core has a column of the result and a quarter of the card's hidden columns as its part of w2. The first 16 cores of each quarter
+//! also have two of its hidden columns, or one if experts are halves: they compute one after the other, for all slots, and send each to all cores of the quarter.
 //!
 //! DRAM bounds the time. So the reader does nothing but read, one part of one expert's weights at a time, always the next one that has room: first the core's hidden columns, then its part
 //! of w2. What it has to fill in for the end is done while a read is under way, but see `FILL_FIRST`. The order of the cores (../__init__.py) and `column` keep the banks and the NoC's links evenly busy.
@@ -16,14 +18,17 @@
 #![forbid(unsafe_code)]
 use crate::safe::{*, sfpu::*};
 
-/// Experts of a row, tiles of a latent, hidden columns (tiles) in a quarter, quarters, and the experts that a card can have.
+/// Experts of a row, tiles of a latent, quarters, hidden columns (tiles) in a quarter, and the experts that a card can have.
 const K: u32 = 10;
 const LATENT: u32 = 24;
-const HIDDEN: u32 = 32;
 const QUARTERS: u32 = 4;
-const EXPERTS: usize = 256;
-/// Pairs of hidden columns in a quarter
-const PAIRS: u32 = HIDDEN / 2;
+const HIDDEN: u32 = WIDE / QUARTERS;
+const EXPERTS: usize = (256 * 128 / WIDE) as usize;
+/// Cores of a quarter that have hidden columns, and how many each has: two are a pair, one is called so too.
+const PAIRS: u32 = 16;
+const COLUMNS: u32 = HIDDEN / PAIRS;
+/// Tiles of w2 that are in one piece in DRAM: a column of the result and 32 hidden tiles. With halves a quarter is half of a piece.
+const PIECE: u32 = 32;
 const SLOTS: u32 = ROWS * K;
 /// Tiles for one hidden column of all slots.
 const TILES: u32 = SLOTS.div_ceil(32);
@@ -33,7 +38,7 @@ const LIVE: u32 = ROWS.next_multiple_of(4);
 /// columns then don't keep step. Measured on the cards, us per call of filling first at 3, 6, 9 and 12 rows: 0, -13, -13, +3. The bits are the same.
 const FILL_FIRST: bool = matches!(ROWS, 6 | 9);
 /// The 32 cores without hidden columns have time: they need their first part of w2 only when all of h is here. If they read at once, they are in the way of the 64 others, for whom all wait.
-/// HOLD: they read one part of w2 at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards.
+/// HOLD: they read one part of w2 (of halves two, as many bytes) at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards.
 const HOLD: bool = matches!(ROWS, 3 | 12);
 const HOLD_ROUTE: bool = matches!(ROWS, 3);
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
@@ -41,15 +46,15 @@ const BANKS: u32 = 8;
 
 kernel! {
     experts_idx
-    // FORM: see `Form`. CLAMP is an f32.
-    constants { ROWS, FORM, CLAMP }
+    // FORM: see `Form`. CLAMP is an f32. WIDE: the hidden tiles that the card has of each expert, 128 (all) or 64.
+    constants { ROWS, FORM, CLAMP, WIDE }
     buffers {
         ids:      Ids      = 0,  Live<U16>,  Reader  => Reader,  push 1, pop 1, depth 1;
         slots:    SlotW    = 1,  Fp32,       Reader  => Reader,  push TILES, pop TILES, depth TILES;
         plan:     Plan     = 2,  Line<U32, { WORDS }>, Reader => Compute, push 1, pop 1, depth 1, also plan2: Plan2 = 3 => Writer, pop 1;
         latent:   Latent   = 4,  Bf16,       Reader  => Compute, push LATENT, pop LATENT, depth LATENT;
         w1:       W1       = 5,  Bfp4,       Reader  => Compute, push LATENT, pop LATENT, depth 4 * LATENT;
-        w2:       W2       = 6,  Bfp4,       Reader  => Compute, push HIDDEN, pop HIDDEN, depth 2 * HIDDEN;
+        w2:       W2       = 6,  Bfp4,       Reader  => Compute, push HIDDEN, pop HIDDEN, depth 2 * PIECE;
         // A hidden column: of all rows for one expert, of 32 slots, and these after relu^2.
         product:  Product  = 7,  Live<Bf16>, Compute => Writer,  push 1, pop 1, depth 4;
         compact:  Compact  = 8,  Live<Bf16>, Writer  => Compute, push 1, pop 1, depth 2;
@@ -81,7 +86,7 @@ link! {
     Partials = semaphore 1 in parts { 15: Live<Fp32>, QUARTERS - 1 };
 }
 arguments! {
-    /// A pair of hidden columns, counted through all quarters, and the cores of the quarter, which get them: the s-th tile that this core sends goes to tile s * PAIRS + pair % PAIRS.
+    /// A pair of hidden columns (see COLUMNS), counted through all quarters, and the cores of the quarter, which get them: the s-th tile that this core sends goes to tile s * PAIRS + pair % PAIRS.
     pub struct Columns { pair: u32, to: Places<Hidden> }
     /// The core of the first quarter adds up the four parts of a column.
     pub enum Role { Owner { partials: Takes<Partials>, first_page: u32, gather: Option<Gather> }, Helper(Places<Partials>) }
@@ -90,12 +95,12 @@ arguments! {
 }
 
 /// The hidden column that a pair has first (turn 0) or second. The 64 cores of the pairs then read from all banks at any time: half of them start with the odd column.
-const fn column(pair: u32, turn: u32) -> u32 { 2 * pair + (turn ^ pair >> 2 & 1) }
+const fn column(pair: u32, turn: u32) -> u32 { if COLUMNS == 1 { pair } else { 2 * pair + (turn ^ pair >> 2 & 1) } }
 /// Where a tile of h is, of a hidden column of the quarter and slots 32 * tile to 32 * tile + 31, if each column has `tiles`. A core sends all tiles of its first column, then those of the second.
 /// So what a call doesn't need of the room for TILES is at the end.
 #[inline(always)]
 const fn place(of: u32, tile: u32, tiles: u32) -> u32 {
-    let pair = of / 2;
+    let pair = of / COLUMNS;
     let turn = if of == column(pair, 0) { 0 } else { 1 };
     (turn * tiles + tile) * PAIRS + pair
 }
@@ -148,10 +153,15 @@ fn plan(ids: &View<Live<U16>>, weight: impl Fn(u32) -> Element<Fp32>, experts: &
     groups as usize
 }
 
-/// Read part `part` of the `parts` that each expert has, of one expert after the other, and do something else while a read is under way or there is no room.
+/// Where a core's part of expert 0 is, and how far the next expert's is from it
+struct Part { bank: u32, first: u32, step: u32 }
+/// Unit `unit` of the `units` that each expert has, of `tiles` tiles each, from tile `from` of it on
 #[inline(always)]
-fn read_parts<'env, 'a: 'env, B: Buffer<Format = Bfp4, From = Reader>, const N: usize>(s: &mut Scope<'_, 'env, Reader>, to: &mut Blocks<'a, B>, from: &Tensor<Bfp4, N>, part: u32, parts: u32, experts: &[u16], idle: &mut impl FnMut()) {
-    let (bank, first, step) = (from.shard(part % BANKS), part / BANKS * B::PUSH, parts / BANKS * B::PUSH);
+const fn part(unit: u32, units: u32, tiles: u32, from: u32) -> Part { Part { bank: unit % BANKS, first: unit / BANKS * tiles + from, step: units / BANKS * tiles } }
+/// Read this part of one expert after the other, and do something else while a read is under way or there is no room.
+#[inline(always)]
+fn read_parts<'env, 'a: 'env, B: Buffer<Format = Bfp4, From = Reader>, const N: usize>(s: &mut Scope<'_, 'env, Reader>, to: &mut Blocks<'a, B>, from: &Tensor<Bfp4, N>, Part { bank, first, step }: Part, experts: &[u16], idle: &mut impl FnMut()) {
+    let bank = from.shard(bank);
     for &expert in experts {
         while !to.ready() { idle() }
         let mut read = s.start_reads(|r| r.runs(to.next(r), bank, 1, B::PUSH, |_| (0, first + expert as u32 * step)));
@@ -255,15 +265,19 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             };
             if let Some(Columns { pair, .. }) = a.columns {
                 let mut to = b.w1.tx.blocks(s);
-                for turn in 0..2 { read_parts(s, &mut to, &t.w1, column(pair, turn), HIDDEN * QUARTERS, experts, &mut idle) }
+                for turn in 0..COLUMNS { read_parts(s, &mut to, &t.w1, part(column(pair, turn), WIDE, LATENT, 0), experts, &mut idle) }
             }
-            let (mut to, part, mut experts) = (b.w2.tx.blocks(s), a.column * QUARTERS + a.quarter, experts);
-            if HOLD && a.columns.is_none() && let Some((first, others)) = experts.split_at_checked(1) {
-                read_parts(s, &mut to, &t.w2, part, LATENT * QUARTERS, first, &mut idle);
+            // A quarter of the hidden columns is a piece or a part of one.
+            const PIECES: u32 = WIDE / PIECE;
+            let hidden_from = a.quarter * HIDDEN;
+            let mine = || part(a.column * PIECES + hidden_from / PIECE, LATENT * PIECES, PIECE, hidden_from % PIECE);
+            let (mut to, mut experts) = (b.w2.tx.blocks(s), experts);
+            if HOLD && a.columns.is_none() && let Some((first, others)) = experts.split_at_checked((PIECE / HIDDEN) as usize) {
+                read_parts(s, &mut to, &t.w2, mine(), first, &mut idle);
                 while !hidden.poll(s, Hidden::COUNT) { idle() }
                 experts = others;
             }
-            read_parts(s, &mut to, &t.w2, part, LATENT * QUARTERS, experts, &mut idle);
+            read_parts(s, &mut to, &t.w2, mine(), experts, &mut idle);
             latent.wait();
             for slot in left { fill(slot) }
             weights.done().push();
@@ -277,7 +291,7 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let (slots, groups) = (number(&c.on, 0), number(&c.on, 1));
         if a.columns.is_some() {
             let latent = b.latent.rx.wait(&c.on);
-            for _ in 0..2 {
+            for _ in 0..COLUMNS {
                 let mut tile = 0;
                 for g in 0..groups {
                     let w = b.w1.rx.wait(&c.on);
@@ -358,8 +372,8 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
 
             if let Some(Columns { to, .. }) = a.columns {
                 let (mut compact, mut steps) = (b.compact.tx.blocks(s), b.send_hidden.steps(s, to));
-                let mut left = 2 * slots.div_ceil(32);
-                for _ in 0..2 {
+                let mut left = COLUMNS * slots.div_ceil(32);
+                for _ in 0..COLUMNS {
                     let (mut to, mut i) = (None, 0);
                     // The last tile's rows without a slot
                     let mut empty = slots..slots.next_multiple_of(32);

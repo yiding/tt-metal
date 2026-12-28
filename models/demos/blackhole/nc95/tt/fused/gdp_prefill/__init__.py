@@ -25,6 +25,11 @@ from models.demos.blackhole.nc95.tt.fused.rust_toolchain import refuse
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 DK, DV, NH = 128, 64, 3
+# Cores per head that carry the state through the chunk op's steps of 32 rows. Left to itself, ttnn takes 1, by a table
+# (t_step_us) with 2.63 us per step for 1 core and 3.17 for 2. Measured with 12 heads on Blackhole it is 4.07 and 2.34: a
+# span of 2048 tokens takes 507 us with 2 cores and 810 with 1, every size is shorter with 2, and the bits are the same
+# (28 Dec 2026, note "nc95 recurrence of prompts in rust"). Can go once ttnn's own choice is 2.
+STATE_CORES = 2
 
 
 def supported(heads: int, db) -> bool:
@@ -88,7 +93,7 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, rea
             ttnn.copy(win_out, win)
         o, Sn = ttnn.transformer.chunk_gated_delta_rule(
             q, k, v, g, beta, scale=DK**-0.5, initial_state=Sk, output_final_state=True, chunk_size=32,
-            output_head_major=True, num_key_heads=H)
+            output_head_major=True, num_key_heads=H, program_config=ttnn.ChunkGdnFusedProgramConfig(num_receivers=STATE_CORES))
         for t in (q, k, v, g, beta):
             ttnn.deallocate(t)
         if Sk is not S:

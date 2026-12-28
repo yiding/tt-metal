@@ -77,22 +77,31 @@ def test_the_kernels_shared_numbers():
         assert tuple(re.findall(r"(\w+): u32", found)) == rust.SHARED, n
 
 
-def test_run_says_which_tokens_count(monkeypatch):
-    """gdp_prefill.run gives post the tokens that count, as pre, for each span"""
-    seen, F = [], gdp_prefill.F
+def test_run(monkeypatch):
+    """gdp_prefill.run gives post the tokens that count, as pre, for each span; the chunk op gets two cores per head"""
+    seen, F, calls = [], gdp_prefill.F, []
     t = lambda *s: SimpleNamespace(shape=s, device=lambda: None, tensor_topology=lambda: None, update_tensor_topology=lambda x: None)  # noqa: E731
     monkeypatch.setattr(F, "allocate", lambda shape, *a: t(*shape))
     monkeypatch.setattr(gdp_prefill, "pre", lambda *a, real, front, tb0, n, **kw: seen.append(("pre", n, tb0, real, front)))
     monkeypatch.setattr(gdp_prefill, "post", lambda *a, real, front, tb0, n, **kw: seen.append(("post", n, tb0, real, front)))
     monkeypatch.setattr(gdp_prefill, "ttnn", SimpleNamespace(
-        copy=lambda *a: None, deallocate=lambda *a: None, TILE_LAYOUT=None,
-        transformer=SimpleNamespace(chunk_gated_delta_rule=lambda *a, **kw: (t(1), t(1)))))
+        copy=lambda *a: None, deallocate=lambda *a: None, TILE_LAYOUT=None, ChunkGdnFusedProgramConfig=ttnn.ChunkGdnFusedProgramConfig,
+        transformer=SimpleNamespace(chunk_gated_delta_rule=lambda *a, **kw: (calls.append(kw), (t(1), t(1)))[1])))
     gdp_prefill.run(t(1, 1, 256, 9), None, None, [], None, None, t(1), heads=2, span=96, real=100, front=3)
+    assert len(calls) == 3 and all(kw["program_config"].num_receivers == 2 and kw["program_config"].num_producers is None for kw in calls)
     want = [(96, 0, 96, 3), (96, 3, 4, 0), (64, 6, 0, 0)]
     assert seen == [(n, *w) for w in want for n in ("pre", "post")]
     seen.clear()
     gdp_prefill.run(t(1, 1, 40, 9), None, None, [], None, None, t(1), heads=2, span=96)
     assert seen == [("pre", 40, 0, None, 0), ("post", 40, 0, None, 0)]
+
+
+def test_two_cores_per_head_fit_at_each_size():
+    """ttnn finds a place for them, in one program, for the heads of a card with two cards (12) and with one (24)"""
+    of = ttnn._ttnn.operations.transformer.chunk_gdn_fused_geometry
+    for heads in (12, 24):
+        for n in (32, 64, 128, 256, 512, 768, 1024, 1536, 2048):
+            assert of(11, 10, heads, 3 * n // 32, Vt=2, fixed_nv=gdp_prefill.STATE_CORES)[0] == 2, (heads, n)
 
 
 def test_a_full_span_comes_before_each_smaller_one():

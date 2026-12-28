@@ -1,16 +1,15 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""gdp_prefill's programs in Rust (tt/fused/gdp_prefill/rust.py) against the C++ kernels and float64, on one card or two, or the simulator.
+"""gdp_prefill's programs (tt/fused/gdp_prefill) against float64 and the recorded bits, on one card or two, or the simulator.
 
 --kernels pre post (default: both). Each of --sizes is N, the tokens of a span, and the cases of a size are tokens that count (real), tokens of an
 earlier turn (front) and the span's first tile row, one after the other in the same program, so that a number that is left
-over from the call before is noticed: a full span comes before each smaller one. On the same inputs in the same job:
+over from the call before is noticed: a full span comes before each smaller one:
 
-  error     the live numbers of C++ and Rust against float64. g, beta and post's output: rms at most 1.02 times C++'s, the
-            largest at most 1.1 times. q, k and v against float64 rounded to bf16: over all cases at most
-            1.05 times as many wrong ones as C++, and none further off, in steps of bf16. The next window: each bit
-  bits      how many numbers differ from C++'s (no rule for them, but for --same-bits)
+  error     the live numbers against float64. g, beta and post's output, and q, k and v against float64 rounded to bf16: rms and the largest
+            at most as LIMITS has them; over all cases at most WRONG of the rounded ones are another number. The next window: each bit
+  bits      the bits are those of tools/recorded/gdp_prefill.json (tools/recorded.py), which both cards have to give
   padding   all other numbers of the span are exactly 0, and nothing is written outside of it
   poison    the same with NaN, inf and 3e38 in all that doesn't count: tokens, rows, columns, free L1, the old output: the same bits
   again     the same call twice more
@@ -28,14 +27,19 @@ import argparse
 import json
 import os
 import time
+import zlib
 
 import torch
 
+from models.demos.blackhole.nc95.tools import recorded
 from models.demos.blackhole.nc95.tt import runtime as R
 
 RUBBISH = torch.tensor([float("nan"), 3e38, float("inf"), -3e38, 1.0, float("-inf")])
 FILLS = (0x7FC07F80, 0x7F61FF80, 0xFFFF7F61)  # NaN, inf and 3e38, as bf16 pairs and as fp32
-RMS, LARGEST, WRONG = 1.02, 1.1, 1.05
+# (rms, largest) error in units of the right numbers' rms. The kernels of 2a040200 had at most 1.9e-3 and 3.3e-2 for out, 1.2e-4 and 1.6e-4 for g,
+# 7.5e-8 and 2.2e-7 for beta, and 9.2e-4 and 8.6e-2 for q, k and v, of whose numbers 1.1e-5 were wrong: the true one is halfway between two.
+LIMITS = {"out": (3.0e-3, 5e-2), "g": (1.8e-4, 2.5e-4), "beta": (1.2e-7, 3.4e-7), **dict.fromkeys("qkv", (1.4e-3, 1.3e-1))}
+WRONG = 2.5e-5
 
 
 def bits(x):
@@ -76,8 +80,16 @@ class Kernel:
         self.b, self.n, self.heads, self.rows = b, n, heads, -(-n // 32)
         self.C, self.N = heads * 704, 32 * self.rows
         self.label = f"{self.name} {n}, {heads} heads"
+        self.seed("fixed")
         self.fixed()
         self.data()
+
+    def key(self, case):
+        return f"{self.label}, seed {self.b.seed}, " + ":".join(map(str, case))
+
+    def seed(self, what):
+        """The numbers that follow depend on this and not on the cases before, so records fit any choice of cases"""
+        self.b.g.manual_seed(zlib.crc32(f"{self.label}, seed {self.b.seed}, {what}".encode()))
 
     def at_least(self):
         return 1
@@ -87,7 +99,7 @@ class Kernel:
         x[case[1] : case[0]] = True
         return x
 
-    def call(self, arm, case, *, poison=False, cores=None):
+    def call(self, case, *, poison=False, cores=None):
         """(each card's results, numbers written elsewhere)"""
         b, t = self.b, self.b.ttnn
         ins = [b.dev(x, d) for x, d in self.inputs(case, poison)]
@@ -95,7 +107,7 @@ class Kernel:
         before = [b.read(x) for x in outs]
         if poison:
             b.dirty()
-        self.launch(arm, ins, outs, case, cores)
+        self.launch(ins, outs, case, cores)
         after = [b.read(x) for x in outs]
         for x in (*ins, *outs):
             t.deallocate(x)
@@ -144,12 +156,11 @@ class Post(Kernel):
         x, y = after[0][0, 0], before[0][0, 0]
         return {"out": x[~outside].contiguous()}, different(x[outside].contiguous(), y[outside].contiguous())
 
-    def launch(self, arm, ins, outs, case, cores=None):
+    def launch(self, ins, outs, case, cores=None):
         b, (real, front, row0) = self.b, case
         if cores:
             b.rust.post(*ins, *outs, heads=self.heads, tb0=row0, rows=self.rows, z=self.C // 32, real=real, front=front, cores=cores)
         else:
-            os.environ[b.rust.SWITCH] = str(int(arm == "rust"))
             b.gp.post(*ins, *outs, heads=self.heads, tb0=row0, n=self.n, C=self.C, real=real, front=front)
 
     def want(self, case):
@@ -212,20 +223,19 @@ class Pre(Kernel):
         # Without a token there is no next window: the tensor keeps what it has.
         return {n: x for n, x in r.items() if n != "window"}, different(after[0], before[0])
 
-    def launch(self, arm, ins, outs, case, cores=None):
+    def launch(self, ins, outs, case, cores=None):
         b, (real, front, row0) = self.b, case
         P, db, win, *taps, gc = ins
         if cores:
             b.rust.pre(P, db, win, taps, gc, *outs, heads=self.heads, tb0=row0, rows=self.rows, real=real, front=front, cores=cores)
         else:
-            os.environ[b.rust.SWITCH] = str(int(arm == "rust"))
-            b.gp.pre2(P, db, win, taps, gc, *outs, heads=self.heads, tb0=row0, n=self.n, real=real, front=front)
+            b.gp.pre(P, db, win, taps, gc, *outs, heads=self.heads, tb0=row0, n=self.n, real=real, front=front)
 
     def want(self, case):
         (real, front, _), H, N = case, self.heads, self.N
         x = torch.cat([torch.zeros(front, self.C), self.win, self.x[front:]]).double()  # x[t + 3] is token t's
         y = sum(self.taps[i].double() * x[i : i + N] for i in range(4))
-        y = (y * torch.sigmoid(y)).float().bfloat16().float().double()  # through fp32, as C++'s own rounding
+        y = (y * torch.sigmoid(y)).float().bfloat16().float().double()  # through fp32, as the kernel's own rounding
         s = torch.nn.functional.softplus(self.db[:, :H].double() + self.dt.double(), threshold=40)
         live, r = self.live(case), {}
 
@@ -280,7 +290,7 @@ class Bench:
         from models.demos.blackhole.nc95.tt.fused.gdp_prefill import rust
 
         self.ttnn, self.mesh, self.tp, self.gp, self.rust, self.l1_fill = ttnn, mesh, tp, gp, rust, l1_fill
-        self.g, self.fills = torch.Generator().manual_seed(seed), 0
+        self.g, self.seed, self.fills = torch.Generator(), seed, 0
 
     def host(self, x, dtype):
         t = self.ttnn
@@ -311,53 +321,53 @@ def errors(got, want):
     return float(d.pow(2).mean().sqrt() / size), float(d.max() / size)
 
 
-def judge(cpp, rust, want, same_bits):
-    """what is wrong, and the numbers of the record. cpp, rust: (each card's results, numbers changed elsewhere)"""
+def judge(got, want, recorded=lambda card: True):
+    """what is wrong, and the numbers of the record. got: (each card's results, numbers changed elsewhere). recorded(card): has it the recorded bits"""
     bad, seen = {}, {}
-    for card, (cs, rs) in enumerate(zip(cpp[0], rust[0])):
+    for card, rs in enumerate(got[0]):
         for name, (rule, y, live) in want.items():
-            c, r, what = cs[name], rs[name], f"card {card}, {name}"
+            r, what = rs[name], f"card {card}, {name}"
             if n := int((bits(r[~live]) != 0).sum()):
                 bad[f"{what}: padding not 0"] = n
             if not live.any():
                 continue
-            c, r, y = c[live], r[live], y[live]
-            (ec, mc), (er, mr) = errors(c, y), errors(r, y)
-            x = seen[what] = {"rule": rule, "numbers": r.numel(), "other bits": different(c, r), "rms": [ec, er], "largest": [mc, mr],
-                              "wrong": [int((c.double() != y).sum()), int((r.double() != y).sum())]}
+            r, y = r[live], y[live]
+            rms, largest = errors(r, y)
+            x = seen[what] = {"rule": rule, "numbers": r.numel(), "rms": rms, "largest": largest, "wrong": int((r.double() != y).sum())}
             if rule == "rounded":
-                x["steps"] = [steps(c, y), steps(r, y)]
-            # Of rounded numbers a few are one step off, where the true one is halfway. How many is judged for all cases together.
-            if not {"error": lambda: er <= RMS * ec and mr <= LARGEST * mc, "rounded": lambda: x["steps"][1] <= max(1, x["steps"][0]), "exact": lambda: x["wrong"][1] == 0}[rule]():
+                x["steps"] = steps(r, y)
+            # How many rounded numbers may be wrong is judged for all cases together.
+            if x["wrong"] if rule == "exact" else not (rms <= LIMITS[name][0] and largest <= LIMITS[name][1]):
                 bad[f"{what}: error"] = x
-            if same_bits and x["other bits"]:
-                bad[f"{what}: other bits than C++"] = x["other bits"]
-    if rust[1]:
-        bad["written elsewhere"] = rust[1]
+        if not recorded(card):
+            bad[f"card {card}: other bits than recorded"] = True
+    if got[1]:
+        bad["written elsewhere"] = got[1]
     return bad, seen
 
 
-def one(b, k, case, a, keep):
+def one(b, k, case, a, keep, records):
     r = {"case": k.label, "real, front, row": case}
-    cpp, rust, want = k.call("cpp", case), k.call("rust", case), k.want(case)
-    r["bad"], r["seen"] = judge(cpp, rust, want, a.same_bits)
+    ins, got, want = [x for x, _ in k.inputs(case, False)], k.call(case), k.want(case)
+    same_bits = lambda card: a.expect_diff or records.same(k.key(case), ins, got[0][card].values())  # noqa: E731
+    r["bad"], r["seen"] = judge(got, want, same_bits)
 
     def same(what, other):
-        for card, (x, y) in enumerate(zip(rust[0], other[0])):
+        for card, (x, y) in enumerate(zip(got[0], other[0])):
             for name in x:
                 if n := different(x[name], y[name]):
                     r["bad"][f"{what}, card {card}, {name}"] = n
         if other[1]:
             r["bad"][f"{what}, elsewhere"] = other[1]
 
-    same("poison", k.call("rust", case, poison=True))
+    same("poison", k.call(case, poison=True))
     if a.again:
         for _ in range(2):
-            same("again", k.call("rust", case))
+            same("again", k.call(case))
     for n in {max(n, k.at_least()) for n in a.cores}:
-        same(f"{n} cores", k.call("rust", case, cores=n))
+        same(f"{n} cores", k.call(case, cores=n))
     if not keep and case[1] < case[0] < k.N:
-        keep.append((cpp, rust, want, case, k.label))
+        keep.append((got, want, k.label))
     r["ok"] = not r["bad"]
     return r
 
@@ -372,7 +382,7 @@ def trace(b, k, cases):
     for traced in (False, True):
         ins, runs, tid = [[b.dev(*x) for x in one] for one in given[0]], [], None
         outs = [[b.dev(*x) for x in k.olds(c, False)] for c in cases]
-        launch = lambda: [k.launch("rust", i, o, c) for i, o, c in zip(ins, outs, cases)]  # noqa: E731
+        launch = lambda: [k.launch(i, o, c) for i, o, c in zip(ins, outs, cases)]  # noqa: E731
         launch()
         n = b.mesh.num_program_cache_entries()
         if traced:
@@ -403,23 +413,25 @@ def trace(b, k, cases):
     return r
 
 
-def controls(kept, same_bits):
-    """a wrong number, a wrong bit and a number in padding of each output, and one written elsewhere, have to be noticed"""
-    cpp, rust, want, _, label = kept
+def controls(kept):
+    """a wrong number and a number in padding of each output, a wrong bit where each counts, and one written elsewhere, have to be noticed"""
+    got, want, label = kept
     r = {"part": "controls", "case": label, "bad": {}, "tried": 0}
     for name, (rule, _, live) in want.items():
-        # The largest number of C++: a flipped exponent bit there is an error by any rule.
-        big = int(torch.where(live, cpp[0][0][name].abs(), -1.0).argmax())
-        for what, at, by in (("a live number", big, 1 << (28 if rust[0][0][name].dtype == torch.float32 else 12)), ("a live bit", big, 1), ("padding", int((~live).flatten().nonzero()[0]) if (~live).any() else None, 1)):
-            if at is None or what == "a live bit" and not same_bits and rule != "exact":
+        x = got[0][0][name]
+        big = int(torch.where(live, x.abs(), -1.0).argmax())  # a flipped exponent bit there is an error by any rule
+        for what, at, by in (("a live number", big, 1 << (28 if x.dtype == torch.float32 else 12)), ("a live bit", big, 1), ("padding", int((~live).flatten().nonzero()[0]) if (~live).any() else None, 1)):
+            if at is None or what == "a live bit" and rule != "exact":
                 continue
-            wrong = [dict(x) for x in rust[0]]
+            wrong = [dict(x) for x in got[0]]
             wrong[0][name] = wrong[0][name].clone()
             bits(wrong[0][name]).view(-1)[at] ^= by
             r["tried"] += 1
-            if not judge(cpp, (wrong, 0), want, same_bits)[0]:
+            if not judge((wrong, 0), want)[0]:
                 r["bad"][f"{name}, {what}"] = "not noticed"
-    if not judge(cpp, (rust[0], 1), want, same_bits)[0]:
+            if recorded.digest(wrong[0].values()) == recorded.digest(got[0][0].values()):
+                r["bad"][f"{name}, {what}"] = "the same hash"
+    if not judge((got[0], 1), want)[0]:
         r["bad"]["elsewhere"] = "not noticed"
     r["ok"] = not r["bad"]
     return r
@@ -430,17 +442,20 @@ def main():
     ap.add_argument("--kernels", nargs="*", default=list(KERNELS), choices=list(KERNELS))
     ap.add_argument("--sizes", type=int, nargs="*", default=[256], help="tokens of a span")
     ap.add_argument("--heads", type=int, default=12)
-    ap.add_argument("--cores", type=int, nargs="*", default=[1, 5], help="Rust also on so many cores, or the fewest that can do it")
+    ap.add_argument("--cores", type=int, nargs="*", default=[1, 5], help="also on so many cores, or the fewest that can do it")
     ap.add_argument("--cases", nargs="*", help="real:front:row instead of all")
     ap.add_argument("--wide", action="store_true", help="a full span before each front too")
-    ap.add_argument("--same-bits", action="store_true", help="also stop at other bits than C++'s in live rows")
     ap.add_argument("--again", action="store_true")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--tp", type=int, default=1, choices=[1, 2])
     ap.add_argument("--expect-diff", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", required=True)
+    recorded.arguments(ap)
     a = ap.parse_args()
+    if a.record and a.expect_diff:
+        ap.error("--record with planted errors")
+    records = recorded.Records("gdp_prefill", a.record, a.unrecorded or a.expect_diff)
     if a.tp == 2:
         R.set_tp(2)
     mesh = R.open_mesh(a.tp, trace_region_size=(16 << 20) if a.trace else 0)
@@ -459,33 +474,34 @@ def main():
                 cases = [tuple(int(x) for x in c.split(":")) for c in a.cases] if a.cases else spans(n, wide=a.wide)
                 for case in cases:
                     t0 = time.time()
+                    k.seed(case)
                     k.data()
-                    r = one(b, k, case, a, keep)
+                    r = one(b, k, case, a, keep, records)
                     if a.expect_diff:
-                        found = {x.split(", ")[-1] for x in r["bad"] if x.startswith("card") and "other bits" not in x}
+                        found = {x.split(", ")[-1] for x in r["bad"] if x.startswith("card")}
                         r["ok"] = found == k.planted(case)
                     done(r | {"s": round(time.time() - t0, 1)})
                 if a.trace:
                     done(trace(b, k, cases[:6]))
             if not a.expect_diff and keep:
-                done(controls(keep[0], a.same_bits))
-        res["ran"], res["plans"], res["programs"] = b.rust.RAN, b.rust.STATS, mesh.num_program_cache_entries()
+                done(controls(keep[0]))
+        res["plans"], res["programs"] = b.rust.STATS, mesh.num_program_cache_entries()
         seen = [s for c in res["cases"] for s in c.get("seen", {}).values()]
-        res["numbers"], res["other bits"] = sum(s["numbers"] for s in seen), sum(s["other bits"] for s in seen)
         rounded = [s for s in seen if s["rule"] == "rounded"]
-        res["rounded"] = {"numbers": sum(s["numbers"] for s in rounded), "wrong": [sum(s["wrong"][i] for s in rounded) for i in (0, 1)],
-                          "steps": [max((s["steps"][i] for s in rounded), default=0) for i in (0, 1)]}
+        res["numbers"], res["rounded"] = sum(s["numbers"] for s in seen), {
+            "numbers": sum(s["numbers"] for s in rounded), "wrong": sum(s["wrong"] for s in rounded), "steps": max((s["steps"] for s in rounded), default=0)}
     finally:
         R.close_mesh(mesh)
     # A plan that is never used again has not shown that its numbers are changed
     res["n"], res["ok"] = len(res["cases"]), all(c["ok"] for c in res["cases"]) and (len(res["cases"]) < 3 or res["plans"]["used_again"] > 0)
     x = res["rounded"]
-    # Below 10^7 numbers there are too few wrong ones to compare how many: only a much larger share stops the check.
-    if not a.expect_diff and (x["wrong"][1] > (WRONG * x["wrong"][0] if x["numbers"] >= 1e7 else 2 * x["wrong"][0] + 10) or x["steps"][1] > max(x["steps"][0], 1)):
+    if not a.expect_diff and x["wrong"] > WRONG * x["numbers"] + 10:
         res["ok"] = False
-        print("more wrong numbers than C++, or further off:", x, flush=True)
+        print("too many wrong numbers:", x, flush=True)
+    if res["ok"] or not a.record:
+        records.close()
     json.dump(res, open(a.out, "w"), indent=1)
-    print("RESULT", "ALL OK" if res["ok"] else "FAIL", res["n"], "cases,", res["other bits"], "of", res["numbers"], "numbers with other bits, rounded ones", res["rounded"], res["plans"], flush=True)
+    print("RESULT", "ALL OK" if res["ok"] else "FAIL", res["n"], "cases,", res["numbers"], "numbers, rounded ones", res["rounded"], res["plans"], flush=True)
     return 0 if res["ok"] else 1
 
 

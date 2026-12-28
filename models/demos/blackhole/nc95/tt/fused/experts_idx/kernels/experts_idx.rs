@@ -4,7 +4,7 @@
 //!
 //!     h = bf16(relu(CLAMP tanh(bf16(latent * w1) / CLAMP))^2),   result[row] = sum over its experts of weight * (h * w2)
 //!
-//! The same numbers as the C++ kernels here, bit for bit. Every core has a column of the result and a quarter of the hidden columns as its part of w2. The first 16 cores of each quarter
+//! Every core has a column of the result and a quarter of the hidden columns as its part of w2. The first 16 cores of each quarter
 //! also have a pair of its hidden columns: they compute one after the other, for all slots, and send each to all cores of the quarter.
 //!
 //! DRAM bounds the time. So the reader does nothing but read, one part of one expert's weights at a time, always the next one that has room: first the core's hidden columns, then its part

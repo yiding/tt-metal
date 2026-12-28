@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! page_rows.translate in safe Rust, in place of translate.cpp and with the same results: the ids of the keys that a lane's rows selected, from the lane's rows to rows of the pool. 0xFFFFFFFF, no key, stays, and so does the order.
+//! page_rows.translate in safe Rust: the ids of the keys that a lane's rows selected, from the lane's rows to rows of the pool. 0xFFFFFFFF, no key, stays, and so does the order.
 //!
 //! Only data movement, by both data movement cores of all tiles, each with reads and writes of its own. What takes the time is loading an id from L1, at least 8 cycles, and its block of the page table. So
 //!  - 8 ids are loaded one after the other before the first is needed;

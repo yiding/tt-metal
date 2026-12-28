@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! The start of nc95's GDP for prompts, in safe Rust: the inputs of ttnn's chunk_gated_delta_rule. It takes the place of pre2_reader.cpp, pre2_compute.cpp and pre2_writer.cpp with
-//! NC95_GDP_PREFILL_RUST=1. For each token t, head and channel x of q, k0 to k2 and v0 to v2:
+//! The start of nc95's GDP for prompts, in safe Rust: the inputs of ttnn's chunk_gated_delta_rule.
+//! For each token t, head and channel x of q, k0 to k2 and v0 to v2:
 //!
 //!     y[t] = bf16(silu(x[t - 3] * tap0 + x[t - 2] * tap1 + x[t - 1] * tap2 + x[t] * tap3))
 //!
@@ -337,7 +337,7 @@ fn conv<const UPPER: bool, const I: usize, const P: usize, const O0: usize, cons
     v.store::<O1, 16>(t0); v.store::<O1, 20>(t1); v.store::<O1, 24>(t2); v.store::<O1, 28>(t3);
     let (x0, x1, x2, x3) = (v.load::<vFloat, I, Q0>(), v.load::<vFloat, I, Q1>(), v.load::<vFloat, I, Q2>(), v.load::<vFloat, I, Q3>());
     let p = if UPPER { v.load::<vFloat, P, R>() } else { v.load::<vFloat, I, 12>() };
-    // Register k has tokens 4 a + k, and those of a are 4 tokens earlier. The oldest one is added first, as in C++.
+    // Register k has tokens 4 a + k, and those of a are 4 tokens earlier. The oldest one is added first.
     let ([_, a1, a2, a3], [b0, b1, b2, b3]) = transpose([p, x0, x1, x2], [x0, x1, x2, x3]);
     if ROWS_CHECK { v.store::<S, 0>(a1); v.store::<S, 4>(a2); v.store::<S, 8>(a3); v.store::<S, 12>(b0); v.store::<S, 16>(b1); v.store::<S, 20>(b2); v.store::<S, 24>(b3) }
     macro_rules! kept { ($x:ident $r:literal) => { if ROWS_CHECK { v.load::<vFloat, S, $r>() } else { $x } } }

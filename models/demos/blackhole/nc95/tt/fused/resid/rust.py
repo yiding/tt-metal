@@ -1,15 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The norms in safe Rust: ln (NC95_LN_RUST=1) and the residual program of a step (NC95_RESID_RUST=1, kernels/step.rs), with
-the core that adds the sums of all cores (kernels/summer.rs), and the residual program's prompt form (NC95_RESID_ROWS_RUST=1,
-kernels/rows.rs), in which each core has whole rows.
+"""The programs of the norms in safe Rust: ln (kernels/ln.rs) and the residual program of a step (kernels/step.rs), both with a core that
+adds the sums of all cores (kernels/summer.rs), and the residual program's prompt form (kernels/rows.rs), in which each core has whole rows.
 
-ln and step: same tensors and the same bits as the C++ kernels in the rows that the step has; the other rows of the output are 0 (the
-C++ kernels leave there what the input has). The hidden is split over the same number of cores, and one more core adds
-their sums, computes the statistic once and gives it back.
-
-It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
+ln and step: the rows of the output that the step doesn't have are 0. The hidden is split over n cores, and one more core adds their sums,
+computes the statistic once and gives it back.
 """
 
 from __future__ import annotations
@@ -20,46 +16,18 @@ import struct
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import rust_kept
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 SOURCES = {n: os.path.join(KDIR, f"{n}.rs") for n in ("ln", "summer", "step", "rows")}
-SWITCHES = {"ln": "NC95_LN_RUST", "step": "NC95_RESID_RUST", "rows": "NC95_RESID_ROWS_RUST"}
 MAX_CORES, PAGE, ADDED = 32, 1024, 1  # as in kernels/sums.rs
-# How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
-# switch on: a job reads it to prove which kernel its numbers belong to.
-RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in SWITCHES}
 _SUMS = fp.MeshCache()
 PROGRAMS = rust_kept.Programs(2048)  # one for each residual write of the model, as their factors differ, and each row count
 
 
-def enabled(name: str) -> bool:
-    v = os.environ.get(SWITCHES[name], "0")
-    if v not in ("0", "1"):
-        raise ValueError(f"{SWITCHES[name]}={v!r}: 0 (default, the C++ kernels) or 1")
-    return v == "1"
-
-
-def helper(name: str):
-    """The module ttnn_rust of the toolchain. Imported only here, so with the switches off nothing needs it."""
-    root = os.environ.get("TT_METAL_RUST_TOOLCHAIN")
-    if not root or not os.path.isfile(os.path.join(root, "bin", "tt-rust-kernel")):
-        raise RuntimeError(f"{SWITCHES[name]}=1 needs TT_METAL_RUST_TOOLCHAIN to be tt-metal's toolchain for Rust kernels "
-                           f"(a folder with bin/tt-rust-kernel), it is {root!r}")
-    if name == "step":  # y in row-major parts is read with it
-        library = os.path.join(root, "rust", "safe", "data_movement.rs")
-        if not (os.path.isfile(library) and "pub fn segments<" in open(library).read()):
-            raise RuntimeError(f"{SWITCHES[name]}=1 needs a toolchain with r.segments, {root} has none")
-    try:
-        import ttnn_rust
-    except ImportError as e:
-        raise RuntimeError(f"{SWITCHES[name]}=1 needs the toolchain's Python module ttnn_rust: put {root}/python into "
-                           f"PYTHONPATH ({e})") from e
-    return ttnn_rust
-
-
 def unsupported_ln(*, rows: int, bf16: bool, n: int) -> str | None:
-    """Why this form takes the C++ path, or None. n: the cores that share the hidden."""
+    """What of this form the kernel doesn't have, or None. n: the cores that share the hidden."""
     if not 1 <= rows <= 16:
         return f"{rows} rows"
     if not bf16:
@@ -70,7 +38,7 @@ def unsupported_ln(*, rows: int, bf16: bool, n: int) -> str | None:
 
 
 def unsupported_step(*, rows: int, n: int, reads: int, parts: int, y_parts: int, fp32: bool) -> str | None:
-    """Why this form of a step takes the C++ path, or None. n: the cores that share the hidden. parts: of S. fp32: y is"""
+    """What of this form of a step the kernel doesn't have, or None. n: the cores that share the hidden. parts: of S. fp32: y is"""
     if not 1 <= rows <= 16:
         return f"{rows} rows"
     if n > MAX_CORES:
@@ -85,7 +53,7 @@ def unsupported_step(*, rows: int, n: int, reads: int, parts: int, y_parts: int,
 
 
 def unsupported_rows(*, rows: int, padded: int, tiles: int, parts: int, fp32: bool, tile_layout: bool) -> str | None:
-    """Why this prompt form takes the C++ path, or None. tiles: of a row. parts: of y (0: no write)"""
+    """What of this prompt form the kernel doesn't have, or None. tiles: of a row. parts: of y (0: no write)"""
     if not 0 <= padded - rows < 32:
         return f"{rows} of {padded} rows"
     if tiles % 12:
@@ -95,20 +63,6 @@ def unsupported_rows(*, rows: int, padded: int, tiles: int, parts: int, fp32: bo
     if parts and not (fp32 and tile_layout):
         return "y is not in tiles of float32"
     return None
-
-
-def select(name: str, why: str | None) -> bool:
-    """Whether this call runs the Rust kernels; counts it in RAN. why: what the form has that they don't."""
-    ran = RAN[name]
-    if not enabled(name):
-        ran["cpp"] += 1
-        return False
-    if why:
-        ran["cpp"] += 1
-        ran["cpp_because"][why] = ran["cpp_because"].get(why, 0) + 1
-        return False
-    ran["rust"] += 1
-    return True
 
 
 def bits(v: float) -> int:
@@ -158,7 +112,7 @@ def program(source: str, tensors: dict, form: dict, *, n: int, count: int, rows:
     """The ProgramDescriptor: the n cores that share the hidden (kernels/SOURCE.rs with the constants `form` and the
     arguments `factors`), then the summer. count: the sums of each core. numbers: of a row of the hidden. norm: as the
     summer's NORM. places: in Dst, the most that a section uses."""
-    rust, factors = helper(source), factors or {}
+    rust, factors = helper(), factors or {}
     at, summer = cores(mesh, n)
     page = sums_page(mesh, summer)
     k = rust.kernel(SOURCES[source], **form)
@@ -216,7 +170,7 @@ def step(S, y, a, z, new, reads, outs, shards, *, ret, wr, by, n: int):
 
 def rows_program(S, y, new, reads, outs, *, ret, wr, work, mesh):
     """run_rows' ProgramDescriptor. reads: [(factors, bf16 norm weight)], work: the cores."""
-    rust = helper("rows")
+    rust = helper()
     NS, Tp, D = (int(v) for v in tuple(S.padded_shape)[1:])
     parts, none, RT = int(tuple(y.shape)[0]) if y is not None else 1, [None] * (2 - len(reads)), Tp // 32
     k = rust.kernel(SOURCES["rows"], NS=NS, WRITE=int(y is not None), YP=parts, READS=len(reads), DT=D // 32, LAST=int(tuple(S.shape)[2]) - (Tp - 32))

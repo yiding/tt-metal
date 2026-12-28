@@ -25,7 +25,7 @@ pub fn no_other_rows<const N: usize, M: Marks>(v: &Lanes<N, M>) {
 /// The sum of each row of the TILES tiles of x, and that of the squares: in the first column, the sums in rows 0 to 15, those of the squares in rows 16 to 31.
 ///
 /// `sum_row` adds the columns of rows 0 to 3 and 16 to 19 in one order, and those of the other rows in others. So that a row's sum doesn't depend on where the row is, each group is summed in these rows,
-/// in a tile of its own. This is the order of the C++ kernels too (row_sum.h).
+/// in a tile of its own.
 pub fn sums(c: &mut Trisc, x: &Front<impl Input>, out: &mut Producer<impl Output>) {
     #[inline(always)]
     fn add_tile<const FIRST: bool, const N: usize, M: Marks>(v: &Lanes<N, M>) {

@@ -12,7 +12,7 @@ pub fn inverse_root(x: vFloat) -> vFloat {
     let rest = mad(neg(y), mul(x, y), 1.0);
     mad(rest, addexp(y, -1), y)
 }
-/// x without the bits that it loses in the C++ kernels. They repeat a statistic over the columns with the FPU, as hi * 1 + lo * 1, where hi has 9 bits after the point, and lo, the exact rest, goes through
+/// x without the bits that it loses in the FPU, as nc95's results were settled with them. The first kernels, in C++, repeated a statistic over the columns with the FPU, as hi * 1 + lo * 1, where hi has 9 bits after the point, and lo, the exact rest, goes through
 /// SrcB, which keeps 10. `copy_column` keeps all bits; this is only to give the same ones.
 #[inline(always)]
 pub fn as_the_fpu(x: vFloat) -> vFloat {

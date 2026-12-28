@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! The end of nc95's GDP for prompts, in safe Rust. It takes the place of post_reader.cpp, post_compute.cpp and post_writer.cpp with NC95_GDP_PREFILL_RUST=1. For each token t and head:
+//! The end of nc95's GDP for prompts, in safe Rust. For each token t and head:
 //!
 //!     g   = o[3 t + 2] * silu(z[t])
 //!     out = bf16(g / sqrt(sum of g^2 / 64 + EPS) * weight)

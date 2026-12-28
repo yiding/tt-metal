@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// SFPU helpers of the fused residual-stream program: in-place bf16 round-to-nearest-even of an fp32 DST tile (the
+// SFPU helpers, for relu2: in-place bf16 round-to-nearest-even of an fp32 DST tile (the
 // chain's fp32 -> bf16 typecast; the value stays fp32, exactly bf16-representable), and the in-order sum of gathered
 // partial faces into face 0 of the accumulator tile.
 #pragma once
@@ -47,7 +47,7 @@ ALWI void resid_rne_tile(uint32_t idst) {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, resid_rne_bf16, (8), idst, ckernel::VectorMode::RC));
 }
 
-// the rounding over rows [0, R) only (2 * ceil(R / 4) iterations of faces 0 and 1, gdp_rows.h's rule; N41 live rows):
+// the rounding over rows [0, R) only (2 * ceil(R / 4) iterations of faces 0 and 1):
 // each element as resid_rne_tile, the other rows left as they are
 template <uint32_t R>
 ALWI void resid_rne_rows(uint32_t idst) {

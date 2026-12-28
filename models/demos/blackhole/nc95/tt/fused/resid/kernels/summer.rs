@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! The core that adds the sums of all cores, computes the statistic of each row, and gives it back to all of them. The C++ kernels do this on every core.
+//! The core that adds the sums of all cores, computes the statistic of each row, and gives it back to all of them.
 //!
-//! It starts when all sums are there, and adds them in the order of the cores, whatever the order in which they came: the result has the same bits in each run, and those of the C++ kernels.
+//! It starts when all sums are there, and adds them in the order of the cores, whatever the order in which they came: the result has the same bits in each run.
 #![forbid(unsafe_code)]
 use crate::safe::*;
 mod statistic;

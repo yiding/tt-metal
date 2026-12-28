@@ -68,7 +68,7 @@ def decode_rows(lanes: int, depth: int = SPEC_DEPTH) -> tuple[int, ...]:
 def rows_form(tp: int, T: int) -> bool:
     """The cached call's experts output (and so host_lat) is N39's row-major live rows: MoELayer._call_cached asks for
     them when the latent all-reduce folds (AR_FOLD, SMALL_FUSED, TP > 1, ar_rows.admit) and experts_slots gives them
-    on its one-program path (EXPERTS_FUSED, T <= experts_idx.MAX_ROWS = 12 since N54 S3b; 13..16 rows: TILE pieces)."""
+    on its one-program path (EXPERTS_FUSED: a cached layer is banked; T <= experts_idx.MAX_ROWS = 12 since N54 S3b; 13..16 rows: TILE pieces)."""
     from models.demos.blackhole.nc95.tt import moe as MOE
     from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx
 
@@ -295,10 +295,6 @@ class CachePath:
         if why is not None:
             raise ValueError(why)
         self.m, self.config, self.mesh, self.tp = m, config, m.mesh, m.tp
-        from models.demos.blackhole.nc95.tt.fused import moe_route as _mr
-
-        if _mr.REMAP_NO_LAT and not config.probe:  # a timing tool's record without lat: misses would read zeros
-            raise ValueError("NC95_ROUTE_REMAP_NO_LAT=1 is for the probe only (NC95_EXPERT_CACHE_PROBE=1)")
         self.policy = EC.policy_from_config(config, m.tp)
         blocks = EC.moe_blocks(m.d.blocks)
         self.order = self.policy.order  # table row i = cached MoE ordinal order[i]
@@ -309,7 +305,7 @@ class CachePath:
                 continue
             moe = L["ffn_mod"]
             if not config.probe and not moe.banked:
-                raise ValueError("the expert cache's slots are banked (N16): NC95_XBANKED=0 is not supported")
+                raise ValueError("the expert cache's slots are banked (N16), which needs the fused MoE programs (NC95_MOE_FUSED, NC95_MOE_ROUTE_FUSED, NC95_MOE_EXPERTS_FUSED)")
             moe.cache, moe.cache_row, moe.cache_layer = self, row, ordinal
             self.layers[ordinal] = moe
         self.k, self.latent = m.d.topk_experts, m.d.latent

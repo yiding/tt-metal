@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's fused residual program for a step (1 to 16 rows), in safe Rust: K tiles of the hidden on each core, and one more core that adds the squares of all (summer.rs). It takes the place of reader.cpp,
-//! compute.cpp and writer.cpp with NC95_RESID_RUST=1, and computes the same bits. With y and x the sums of their gathered parts, each of them + z * by if there is a z:
+//! nc95's fused residual program for a step (1 to 16 rows), in safe Rust: K tiles of the hidden on each core, and one more core that adds the squares of all (summer.rs).
+//! With y and x the sums of their gathered parts, each of them + z * by if there is a z:
 //!
 //!     S'_s = S_s * keep_s + y * add_s         for the streams s, with WRITE
 //!     S'   = x + a                            for the one stream, with FOLD

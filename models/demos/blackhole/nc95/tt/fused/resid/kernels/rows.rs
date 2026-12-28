@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's fused residual program for prompts, in safe Rust: each core has whole row tiles, with all DT columns, so nothing goes from core to core. It takes the place of rows_reader.cpp, rows_compute.cpp and rows_writer.cpp
-//! with NC95_RESID_ROWS_RUST=1, and computes the same bits. For each row tile:
+//! nc95's fused residual program for prompts, in safe Rust: each core has whole row tiles, with all DT columns, so nothing goes from core to core.
+//! For each row tile:
 //!
 //!     S'_s = S_s * keep_s + (y_0 + y_1) * add_s                    for the streams s, with WRITE
 //!     x    = bf16(sum of S'_s * mix_s)                             for each of READS reads

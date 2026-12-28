@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! The law of the sampler, bit for bit tt/sampling.py, where it is explained, and samp.h. Only integers. Without the kernel library, so that tests/test_samp_rust_no_device.py can run it on the host. Kernels include it with `#[path]`.
+//! The law of the sampler, bit for bit tt/sampling.py, where it is explained. Only integers. Without the kernel library, so that tests/test_samp_rust_no_device.py can run it on the host. Kernels include it with `#[path]`.
 #![allow(dead_code)] // each kernel needs a part of it
 
 // ---------------------------------------------------------------- random numbers

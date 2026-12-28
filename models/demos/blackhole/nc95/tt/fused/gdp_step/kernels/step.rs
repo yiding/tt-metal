@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //! nc95's fused GDP step in safe Rust: the convolution, the gated delta rule with three householder changes per row, and the gated norm, for ROWS rows and half of one head on each
-//! core. It takes the place of reader.cpp, compute.cpp and writer.cpp with NC95_GDP_STEP_RUST=1; the tensors are the same.
+//! core.
 //!
 //! The design is another one: the three changes of a row are solved together (stages.rs, `solve`), so the state is read and written once per row, not three times. The rows still
 //! follow each other, each with the same operations as in a step of one row.

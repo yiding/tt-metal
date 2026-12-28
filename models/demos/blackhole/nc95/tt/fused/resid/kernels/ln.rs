@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! nc95's fused LayerNorm in safe Rust: `bf16(((x - mean) * rsqrt(var + eps)) * w + b)` for ROWS rows and K tiles of the hidden on each core. It takes the place of ln's reader.cpp, compute.cpp and
-//! writer.cpp with NC95_LN_RUST=1. The mean and the variance need the sums over all cores, which one more core adds (summer.rs).
+//! nc95's fused LayerNorm in safe Rust: `bf16(((x - mean) * rsqrt(var + eps)) * w + b)` for ROWS rows and K tiles of the hidden on each core.
+//! The mean and the variance need the sums over all cores, which one more core adds (summer.rs).
 //!
 //! Rows that this step doesn't have are 0 in the output, whatever the inputs have there.
 #![forbid(unsafe_code)]

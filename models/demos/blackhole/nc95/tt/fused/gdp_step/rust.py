@@ -1,13 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The GDP step's kernel in safe Rust (kernels/step.rs), for gdp_step.run with NC95_GDP_STEP_RUST=1.
-
-Same tensors and cores as the C++ kernels. The recurrence is another order of the same sums (kernels/stages.rs), so the
-results are not bit-identical; tools/gdp_rust_check.py compares both with float64.
-
-It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
-"""
+"""The GDP step's program (kernels/step.rs, safe Rust). The recurrence is another order of the reference's sums (kernels/stages.rs), so
+the results are not bit-identical to it; tools/gdp_rust_check.py compares them with float64."""
 
 from __future__ import annotations
 
@@ -16,63 +11,10 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import rust_kept
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "step.rs")
-# How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
-# switch on: a job reads it to prove which kernel its numbers belong to.
-RAN = {"rust": 0, "cpp": 0, "cpp_because": {}}
 PROGRAMS = rust_kept.Programs()
-
-
-def enabled() -> bool:
-    v = os.environ.get("NC95_GDP_STEP_RUST", "0")
-    if v not in ("0", "1"):
-        raise ValueError(f"NC95_GDP_STEP_RUST={v!r}: 0 (default, the C++ kernels) or 1")
-    return v == "1"
-
-
-def helper():
-    """The module ttnn_rust of the toolchain. Imported only here, so with the switch off nothing needs it."""
-    root = os.environ.get("TT_METAL_RUST_TOOLCHAIN")
-    if not root or not os.path.isfile(os.path.join(root, "bin", "tt-rust-kernel")):
-        raise RuntimeError("NC95_GDP_STEP_RUST=1 needs TT_METAL_RUST_TOOLCHAIN to be tt-metal's toolchain for Rust "
-                           f"kernels (a folder with bin/tt-rust-kernel), it is {root!r}")
-    try:
-        import ttnn_rust
-    except ImportError as e:
-        raise RuntimeError(f"NC95_GDP_STEP_RUST=1 needs the toolchain's Python module ttnn_rust: put {root}/python into "
-                           f"PYTHONPATH ({e})") from e
-    return ttnn_rust
-
-
-def unsupported(*, dvs: int, split: bool, win_pad_zero: bool) -> str | None:
-    """Why this form takes the C++ path, or None. The kernel has the served form only: two cores per head that share
-    q and k, and none of the C++ kernels' check builds."""
-    if dvs != 2:
-        return f"dvs {dvs}"
-    if not split:
-        return "NC95_GDP_QKW=none"
-    if not win_pad_zero:
-        return "WIN_PAD_ZERO off"
-    for name in ("NC95_GDP_SPLIT_MASK", "NC95_GDP_DEBUG", "NC95_GDP_ZONES", "NC95_GDP_READ_ZONES",
-                 "NC95_GDP_POISON_GALL", "NC95_GDP_LEAK_TEST"):
-        if os.environ.get(name, "0") not in ("", "0"):
-            return name
-    return None
-
-
-def select(**form) -> bool:
-    """Whether this call runs the Rust kernel; counts it in RAN."""
-    if not enabled():
-        RAN["cpp"] += 1
-        return False
-    why = unsupported(**form)
-    if why:
-        RAN["cpp"] += 1
-        RAN["cpp_because"][why] = RAN["cpp_because"].get(why, 0) + 1
-        return False
-    RAN["rust"] += 1
-    return True
 
 
 def constants(*, rows: int, lanes: int, heads: int, logits: int, verify: bool, fold: bool, shard: bool) -> dict:

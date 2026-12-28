@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The switch of the DSA's selection for all lanes in one program in safe Rust, NC95_DSA_SELECT_RUST: 0 (default) = one
-topk_large_indices and one page_rows.translate per lane.
+"""The DSA's selection for all lanes of a call in one program (kernels/select.rs, dealer.rs, safe Rust), its ids already pool rows.
 
-The rows differ from those of the C++ path, but only in which of several equal scores they have and in what order: here
-that follows from the positions alone (deal.py), there also from the number of cores."""
+Two ways select: this program, and for the forms that it isn't made for (`unsupported`) the op topk_large_indices once per lane, then
+page_rows.translate. `pool_rows` decides, nobody else. The rows of the two differ only in which of several equal scores they have and in
+what order: here that follows from the positions alone (deal.py), in the op also from the number of cores."""
 
 from __future__ import annotations
 
@@ -13,33 +13,10 @@ import os
 
 from models.demos.blackhole.nc95.tt.fused import rust_kept
 from models.demos.blackhole.nc95.tt.fused.dsa_select import deal
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
 
-SWITCH = "NC95_DSA_SELECT_RUST"
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
-# How many selections of a call's lanes each path launched (or recorded into a trace) in this process, and why the C++ path
-# ran with the switch on: a job reads it to prove which kernel its numbers belong to.
-RAN = {"rust": 0, "cpp": 0, "cpp_because": {}}
 PROGRAMS = rust_kept.Programs()
-
-
-def enabled() -> bool:
-    v = os.environ.get(SWITCH, "0")
-    if v not in ("0", "1"):
-        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the ops) or 1")
-    return v == "1"
-
-
-def helper():
-    """The module ttnn_rust of the toolchain. Imported only here, so with the switch off nothing needs it."""
-    root = os.environ.get("TT_METAL_RUST_TOOLCHAIN")
-    if not root or not os.path.isfile(os.path.join(root, "bin", "tt-rust-kernel")):
-        raise RuntimeError(f"{SWITCH}=1 needs TT_METAL_RUST_TOOLCHAIN to be tt-metal's toolchain for Rust kernels (a folder "
-                           f"with bin/tt-rust-kernel), it is {root!r}")
-    try:
-        import ttnn_rust
-    except ImportError as e:
-        raise RuntimeError(f"{SWITCH}=1 needs the toolchain's Python module ttnn_rust: put {root}/python into PYTHONPATH ({e})") from e
-    return ttnn_rust
 
 
 def dealer(positions, cores, *, rows: int, chunks: int, mesh, args: bool = True):
@@ -131,21 +108,18 @@ def run(lanes, *, mesh, cores=None, defines=()):
 
 
 def pool_rows(scores, positions, views, calls):
-    """Each call's pool rows (uint32 row-major [1, 1, rows, 2048]) for sparse_attend, or None: then the ops have to do it.
-    scores, positions, views: of each lane, as for `program`, but the positions as DevPos.i32, a tensor for each row, and the
-    view None if the lane has no pages. calls: call_plan's. With the switch off nothing is looked at."""
+    """Each call's pool rows (uint32 row-major [1, 1, rows, 2048]) for sparse_attend, or None: then the caller selects with the op (see
+    `unsupported`). scores, positions, views: of each lane, as for `program`, but the positions as DevPos.i32, a tensor for each row, and
+    the view None if the lane has no pages. calls: call_plan's."""
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
     import ttnn
 
-    if not enabled():
-        RAN["cpp"] += 1
-        return None
     mesh = scores[0].device()
     rows, width = (int(x) for x in tuple(scores[0].shape)[-2:])
     paged = all(v is not None for v in views)
-    if not select(lanes=len(scores), rows=rows, width=width, paged=paged, block_rows=views[0].bs if paged else 0, cores=cores_of(mesh),
-                  alike=all(tuple(s.shape) == tuple(scores[0].shape) for s in scores) and len({id(v and v.table) for v in views}) == 1):
+    if unsupported(lanes=len(scores), rows=rows, width=width, paged=paged, block_rows=views[0].bs if paged else 0, cores=cores_of(mesh),
+                   alike=all(tuple(s.shape) == tuple(scores[0].shape) for s in scores) and len({id(v and v.table) for v in views}) == 1):
         return None
     outs = [fp.allocate([1, 1, n, deal.K], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh) for _, n, _ in calls]
     run([(scores[l], positions[l][0], views[l], o, l * rows - row0) for o, (row0, _, lanes) in zip(outs, calls) for l in lanes], mesh=mesh)
@@ -153,8 +127,10 @@ def pool_rows(scores, positions, views, calls):
 
 
 def unsupported(*, lanes: int, rows: int, width: int, paged: bool, block_rows: int, cores: int, alike: bool = True) -> str | None:
-    """Why this form takes the C++ path, or None. width: positions that the score tensor has room for. cores: all, with the
-    dealer. alike: the lanes' scores have one shape, and one page table"""
+    """Why the op selects for this form, or None. These forms are served too, so this is a choice, not an error: with NC95_KV_PAGED=0 there is
+    no page table, whose rows the kernel's ids are, and with many rows and lanes (four streams with NC95_SPEC_DEPTH=3) there aren't
+    enough cores, as each block of 65,536 positions of each row has its own. width: positions that the score tensor has room for.
+    cores: all, with the dealer. alike: the lanes' scores have one shape, and one page table"""
     if not alike:
         return "lanes of different shapes"
     if not paged:
@@ -173,17 +149,3 @@ def unsupported(*, lanes: int, rows: int, width: int, paged: bool, block_rows: i
 def cores_of(mesh) -> int:
     g = mesh.compute_with_storage_grid_size()
     return g.x * g.y
-
-
-def select(**form) -> bool:
-    """Whether this call runs the Rust kernel; counts it in RAN."""
-    if not enabled():
-        RAN["cpp"] += 1
-        return False
-    why = unsupported(**form)
-    if why:
-        RAN["cpp"] += 1
-        RAN["cpp_because"][why] = RAN["cpp_because"].get(why, 0) + 1
-        return False
-    RAN["rust"] += 1
-    return True

@@ -52,12 +52,6 @@ FUSED_ROWS = 16
 # slot sum) as one program that reads only the valid on-card slots' experts (tt/fused/experts_idx, N6c); 0 = the
 # composed chain above
 EXPERTS_FUSED = os.environ.get("NC95_MOE_EXPERTS_FUSED", "1") != "0"
-# N16: routed expert weights relaid at load into the banked layout (tt/fused/xlayout: w1 one-column units, w2 (column,
-# k quarter) units, each one contiguous run in one DRAM bank) that experts_idx and moe_grouped read with one NoC read
-# per unit; the interleaved cache tensors are freed. Needs both fused expert paths (the composed sparse_matmul paths
-# read the interleaved layout): indexed calls of 13..16 rows run experts_idx in 8-row pieces (rows are independent),
-# indexed calls of 17..25 rows take the fused grouped path. 0 = interleaved (as before).
-BANKED = os.environ.get("NC95_XBANKED", "1") != "0"
 # N18: the MoE all-reduce adds folded into the neighbouring fused programs (same fp32 add order, bitwise): the latent
 # all-reduce's card sum into the latent norm (resid.norm of the gathered parts), and the tail's part_c + routed / tp
 # into the residual write (resid.ZParts). 0 = slice + add / multiply + add programs as before.
@@ -176,7 +170,12 @@ class MoELayer:
             self.lnorm_rep = resid.replicate_rows(ck.f32(prefix + "routed_expert_norm.weight"), mesh)
         # N38 expert cache (tt/cache_path.CachePath sets them on the cached layers; None: the cache off / resident)
         self.cache, self.cache_row, self.cache_layer = None, None, None
-        self.banked = BANKED and EXPERTS_FUSED and FUSED_GROUPED and ROUTE_FUSED
+        # N16: with the fused paths on, the expert weights are relaid at load into the banked layout (tt/fused/xlayout: w1 one-column
+        # units, w2 (column, k quarter) units, each one contiguous run in one DRAM bank), the only one that experts_idx and moe_grouped
+        # read; the interleaved cache tensors are freed. With one of the three off, the experts run as ttnn ops, which read the
+        # interleaved layout. Indexed calls of 13..16 rows run experts_idx in 8-row pieces (rows are independent), those of 17..25 rows
+        # take the fused grouped path.
+        self.banked = EXPERTS_FUSED and FUSED_GROUPED and ROUTE_FUSED
         # N38 S5: a streamed cached layer has no full weights on the device (tt/stream: the prefill's bank buffers)
         self.streamed = self.w1 is None
         if self.streamed and not self.banked:
@@ -206,18 +205,16 @@ class MoELayer:
         w = ttnn.multiply(w, self.scale)
         return (w, idx) if want_idx else w
 
-    def route_slots(self, xs, dense=True):
-        """route() + experts_indexed's slot glue in one program (indexed calls, <= 16 rows): (dense weights, local
-        expert ids uint16 [1, 1, 1, k*T], slot weights fp32 [1, 1, k*T, 1]). dense=False (N40): the dense weights
-        may be skipped (None); only return_routing reads them."""
+    def route_slots(self, xs):
+        """route() + experts_indexed's slot glue in one program (indexed calls, <= 16 rows), without the dense weights: (local
+        expert ids uint16 [1, 1, 1, k*T], slot weights fp32 [1, 1, k*T, 1])."""
         ops = self.ops
         logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=getattr(self, "_xsh", None))
-        return self._route_fused.run(logits, self.bias_rep, self.card_off_u, k=self.k, e_local=self.E, scale=self.scale,
-                                     dense=dense)
+        return self._route_fused.run(logits, self.bias_rep, self.card_off_u, k=self.k, e_local=self.E, scale=self.scale)
 
     def experts(self, lat, rl):
         """lat bf16 [1, 1, c, 768], rl fp32 [1, 1, c, E_local] -> fp32 [1, 1, c, 768] (this card's experts)."""
-        assert not self.banked, "composed experts read the interleaved layout (NC95_XBANKED=0)"
+        assert not self.banked, "composed experts read the interleaved layout"
         c = int(tuple(lat.shape)[-2])
         if c < SMALL_ROWS:
             return self.experts_small(lat, rl)
@@ -302,7 +299,7 @@ class MoELayer:
         c1, c2 = self.cfg[key]
         from models.demos.blackhole.nc95.tt.fused import experts_idx
 
-        if EXPERTS_FUSED and c <= experts_idx.MAX_ROWS:
+        if self.banked and c <= experts_idx.MAX_ROWS:
             from models.demos.blackhole.nc95.tt.fused import line_gather
 
             # N49 / B1 stage 2: the TP2 all-gather inside the experts program (Ops.all_reduce passes it through)
@@ -402,7 +399,7 @@ class MoELayer:
         gathered back (fp32 as bf16 hi + lo halves) and weighted-summed over the k ranks. lat bf16 [1, 1, T, 768],
         routing fp32 [1, 1, T, 512], idx [1, 1, T, k]. Returns fp32 [1, 1, T, 768] (this card's experts)."""
         ops, mesh = self.ops, self.ops.mesh
-        if FUSED_GROUPED:
+        if self.banked:
             return self.experts_fused(lat, routing, idx, real=real)
         T = int(tuple(lat.shape)[-2])
         k, H, L, M, tp = self.k, self.d.expert_hidden, self.d.latent, GROUP_M, ops.tp
@@ -492,11 +489,13 @@ class MoELayer:
         if indexed:  # indexed mode: at most E ids per call
             if self.cached_call(T):
                 assert self._pre is None, "MoELayer: a pre() without its post()"
-                return self._call_cached(xs, xf, return_routing, parts)
-            if ROUTE_FUSED and T <= 16:
+                if return_routing:
+                    raise ValueError("MoELayer: a cached layer has no dense routing weights to return")
+                return self._call_cached(xs, xf, parts)
+            if ROUTE_FUSED and T <= 16 and not return_routing:  # the fused route has no dense weights to return
                 self._xsh = ops.ds_shard(xs, self.gate, self.down)  # one activation shard for gate and down (or None)
                 try:
-                    routing, ids, w = self.route_slots(xs, dense=return_routing)
+                    ids, w = self.route_slots(xs)
                     lat = ops.linear(xs, self.down, xs=self._xsh)
                 finally:
                     if self._xsh is not None:
@@ -504,7 +503,7 @@ class MoELayer:
                     self._xsh = None
                 fold = AR_FOLD and SMALL_FUSED and ops.tp > 1  # the latent norm sums the gathered parts
                 acc = ops.all_reduce(self.experts_slots(lat, ids, w, rows=fold and ar_rows.admit(T, ops.tp)), parts=fold)
-                return self._tail(acc, xf, routing, return_routing, parts)
+                return self._tail(acc, xf, None, False, parts)
             routing, idx = self.route(xs, want_idx=True)
             lat = ops.linear(xs, self.down)
             acc = ops.all_reduce(self.experts_indexed(lat, routing, idx))
@@ -534,22 +533,21 @@ class MoELayer:
         indexed = T < INDEXED_ROWS and T * self.k <= self.E and not (self.banked and T > 16)
         return bool(indexed and self.cache is not None and ROUTE_FUSED and T <= 16)
 
-    def _pre_route(self, xs, return_routing):
+    def _pre_route(self, xs):
         ops, cache = self.ops, self.cache
         T = int(tuple(xs.shape)[-2])
         self._xsh = ops.ds_shard(xs, self.gate, self.down)
         try:
             lat = ops.linear(xs, self.down, xs=self._xsh)
             logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=self._xsh)
-            routing, ids, w = self._route_fused.run(logits, self.bias_rep, self.card_off_u, k=self.k, e_local=self.E,
-                                                    scale=self.scale, dense=return_routing,
-                                                    remap=cache.remap(self, T, lat))
+            ids, w = self._route_fused.run(logits, self.bias_rep, self.card_off_u, k=self.k, e_local=self.E, scale=self.scale,
+                                           remap=cache.remap(self, T, lat))
         finally:
             if self._xsh is not None:
                 ttnn.deallocate(self._xsh)
             self._xsh = None
         cache.cut(self, T)
-        return T, lat, routing, ids, w
+        return T, lat, ids, w
 
     def pre(self, xs):
         """N38 A, before the block's mixer: down, gate, the remapped route + record, the expert cut. The caller must
@@ -557,7 +555,7 @@ class MoELayer:
         assert self._pre is None, "MoELayer.pre twice without post"
         T = int(tuple(xs.shape)[-2])
         assert self.cached_call(T), T
-        self._pre = self._pre_route(xs, False)
+        self._pre = self._pre_route(xs)
         return self._pre
 
     def abort_pre(self) -> None:
@@ -569,7 +567,7 @@ class MoELayer:
         assert pre is not None and pre is self._pre, "MoELayer.post without its pre"
         self._pre = None
         ops, cache = self.ops, self.cache
-        T, lat, routing, ids, w = pre
+        T, lat, ids, w = pre
         fold = AR_FOLD and SMALL_FUSED and ops.tp > 1
         rows = fold and ar_rows.admit(T, ops.tp)
         zfold = self._zfold(parts, T)
@@ -581,14 +579,14 @@ class MoELayer:
         routed = self._routed(ops.all_reduce(acc, parts=fold))
         return self._combine(part, routed, zfold, parts, pg)
 
-    def _call_cached(self, xs, xf, return_routing, parts):
+    def _call_cached(self, xs, xf, parts):
         """N38: the indexed fused path of a cached layer (tt/cache_path): down before the route (the remapped route
         records lat), the expert cut after it, the cached experts and the shared expert in the device window, the resume
         cut, the host's miss sum (host_lat, in the experts output's layout: N39 rows or TILE) added before the latent
         all-reduce. Same ops as the resident path but the add (probe: + 0.0) and the order (down / gate; in the window the
         shared expert before the cached experts, CACHED_SHARED_FIRST: independent programs)."""
         ops, cache = self.ops, self.cache
-        T, lat, routing, ids, w = self._pre_route(xs, return_routing)
+        T, lat, ids, w = self._pre_route(xs)
         fold = AR_FOLD and SMALL_FUSED and ops.tp > 1  # the latent norm sums the gathered parts
         rows = fold and ar_rows.admit(T, ops.tp)
         zfold = self._zfold(parts, T)
@@ -603,8 +601,7 @@ class MoELayer:
         cache.resume(self, T)
         acc = ttnn.add(acc, cache.host_lat(T, acc))  # N49 gathered parts: host_lat is too (cache_path)
         routed = self._routed(ops.all_reduce(acc, parts=fold))
-        out = self._combine(part, routed, zfold, parts, pg)
-        return (out, routing) if return_routing else out
+        return self._combine(part, routed, zfold, parts, pg)
 
     def _routed(self, acc):
         ops = self.ops

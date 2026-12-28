@@ -329,7 +329,7 @@ class DSALayer:
                                  pv=st.get("pv"))  # N54: a paged state's index keys through the lane's table row
         from models.demos.blackhole.nc95.tt.fused.dsa_select import rust as select_rust
 
-        chosen = select_rust.pool_rows([scores], [dp.i32], [st.get("pv")], [(0, c, [0])])  # NC95_DSA_SELECT_RUST
+        chosen = select_rust.pool_rows([scores], [dp.i32], [st.get("pv")], [(0, c, [0])])  # None: a form for the op
         idx = DS.topk(scores, bound) if chosen is None else chosen[0]
         ttnn.deallocate(scores)
         if chosen is None and "pv" in st:  # N54: logical ids -> pool rows (order and sentinels kept)
@@ -403,32 +403,24 @@ class DSALayer:
         if score_lanes_applies(sts, lp):  # DS3: every lane's score in one program
             scored = DS.score_lanes(qib, wf, sts[0]["ik"], [(lp.lanes[l].pos_f, lp.lanes[l].rt, sts[l]["pv"], l * R, R)
                                                             for l in range(len(lp.lanes))])
+        if scored is None:
+            scored = [DS.score(qib, wf, s["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None, pv=s["pv"], row0=l * R, rows=R)
+                      for l, (s, dp) in enumerate(zip(sts, lp.lanes))]
         from models.demos.blackhole.nc95.tt.fused.dsa_select import rust as select_rust
 
-        idxs = None
-        if select_rust.enabled():  # NC95_DSA_SELECT_RUST: every lane's selection in one program
-            if scored is None:
-                scored = [DS.score(qib, wf, s["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None, pv=s["pv"], row0=l * R, rows=R)
-                          for l, (s, dp) in enumerate(zip(sts, lp.lanes))]
-            idxs = select_rust.pool_rows([s for s, _ in scored], [dp.i32 for dp in lp.lanes], [s["pv"] for s in sts], plan)
-            if idxs is not None:
-                for s, _ in scored:
-                    ttnn.deallocate(s)
-        else:
-            select_rust.RAN["cpp"] += 1
+        # Every lane's selection in one program; None: a form for the op, which selects lane by lane
+        idxs = select_rust.pool_rows([s for s, _ in scored], [dp.i32 for dp in lp.lanes], [s["pv"] for s in sts], plan)
         chosen, idxs = idxs is not None, idxs or []
+        if chosen:
+            for s, _ in scored:
+                ttnn.deallocate(s)
         for row0, rows, lanes in () if chosen else plan:
             shared = None
             if len(lanes) > 1:
                 shared = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rows, DS.TOPK]), ttnn.uint32,
                                                         ttnn.ROW_MAJOR_LAYOUT, q.device(), ttnn.DRAM_MEMORY_CONFIG)
             for l in lanes:
-                s, dp = sts[l], lp.lanes[l]
-                if scored is not None:
-                    scores, bound = scored[l]
-                else:
-                    scores, bound = DS.score(qib, wf, s["ik"], dp.pos_f, dp.Sp, rt=dp.rt if RT_WIDTH else None,
-                                             pv=s["pv"], row0=l * R, rows=R)
+                s, (scores, bound) = sts[l], scored[l]
                 idx = DS.topk(scores, bound)
                 ttnn.deallocate(scores)
                 if shared is None:

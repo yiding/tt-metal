@@ -18,8 +18,7 @@ use pages::*;
 
 /// Numbers of a page of jobs: how many, their tile rows, then expert, first tile row and rows of each
 const JOBS_PAGE: u32 = 784;
-/// REST: 1 fills the pages of sorted tokens behind the last expert's, which nobody reads, else they stay as they were.
-/// The page's last number: with REST the tile rows of all experts in the round, for gemm.rs. Else 0
+/// The page's last number: the tile rows of all experts in the round, for gemm.rs
 const USED: u32 = JOBS_PAGE - 1;
 /// The most jobs of a column that this kernel can deal; rust.py checks it.
 const MOST: usize = 64;
@@ -34,7 +33,7 @@ const BLOCK: u32 = 4;
 
 kernel! {
     moe_map
-    constants { LOCAL, REST }
+    constants { LOCAL }
     buffers {
         parts:  Parts  = 0, Line<U32, 16>, Reader => Reader, push READ, pop READ, depth { 3 * READ };
         hist:   Hist   = 1, Line<U32, { LOCAL + 16 }>, Reader => Reader, push 1, pop 1, depth 1;
@@ -201,15 +200,13 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 }
                 e += a.cores;
             }
-            if REST != 0 {
-                // Nor do the pages behind the last expert's have a token.
-                let mut page = all + a.core;
-                while page < a.capacity {
-                    tokens.next(s).numbers(|_| Element::new(NONE)).push();
-                    let block = tokens_out.next(s);
-                    sent_tokens.add(s.start_writes(|w| w.page(block, &t.sorted, round * a.capacity + page)));
-                    page += a.cores;
-                }
+            // Nor do the pages behind the last expert's have a token, and nobody reads them.
+            let mut page = all + a.core;
+            while page < a.capacity {
+                tokens.next(s).numbers(|_| Element::new(NONE)).push();
+                let block = tokens_out.next(s);
+                sent_tokens.add(s.start_writes(|w| w.page(block, &t.sorted, round * a.capacity + page)));
+                page += a.cores;
             }
 
             let limit = Limit::new(if a.limit > 0 { a.limit } else { 1 + (all > a.columns) as u32 + (all > 2 * a.columns) as u32 });
@@ -222,7 +219,7 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 jobs.next(s).numbers(|i| Element::new(match i {
                     0 => n as u32,
                     1 => tiles,
-                    USED => if REST != 0 { all } else { 0 },
+                    USED => all,
                     i => { let job = (i - 2) / 3; if job < n as u32 { let (e, at, rows) = of[job as usize]; [e, at, rows][(i - 2 - job * 3) as usize] as u32 } else { 0 } }
                 })).push();
                 let block = jobs_out.next(s);

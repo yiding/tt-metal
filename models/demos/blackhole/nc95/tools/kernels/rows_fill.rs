@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! For checks (tools/unused_rows.py): every page of a tensor of moe_grouped gets one number, whose bits are WORD. TOKENS: 1 for sorted tokens, 0 for sorted rows.
+//! For checks (tools/unused_rows.py): the pages of a tensor of moe_grouped from `first` on get one number, whose bits are WORD. TOKENS: 1 for sorted tokens, 0 for sorted rows.
 #![forbid(unsafe_code)]
 use crate::safe::*;
 
@@ -19,7 +19,7 @@ kernel! {
     }
     tensors { to: <Pages<TOKENS> as Of>::Page }
     args { core: u32 }
-    shared { cores: u32, pages: u32 }
+    shared { cores: u32, first: u32, pages: u32 }
 }
 
 trait Fill: Of { fn fill<const N: usize>(dm: &mut Dm<Reader>, b: &mut Buffers, to: &Tensor<Self::Page, N>, pages: impl Iterator<Item = u32>); }
@@ -41,6 +41,6 @@ impl Fill for Pages<1> {
 fn rows_fill(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| {
         assert!(t.to.pages() == a.pages && a.cores > 0);
-        <Pages<TOKENS> as Fill>::fill(dm, &mut b, &t.to, (a.core..a.pages).step_by(a.cores as usize));
+        <Pages<TOKENS> as Fill>::fill(dm, &mut b, &t.to, (a.first + a.core..a.pages).step_by(a.cores as usize));
     });
 }

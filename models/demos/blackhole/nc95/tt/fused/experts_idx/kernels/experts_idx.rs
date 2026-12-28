@@ -36,17 +36,15 @@ const FILL_FIRST: bool = matches!(ROWS, 6 | 9);
 /// HOLD: they read one part of w2 at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards.
 const HOLD: bool = matches!(ROWS, 3 | 12);
 const HOLD_ROUTE: bool = matches!(ROWS, 3);
-/// Rows from LIVE on, which no product reads (rust.py's REST). 1: `ranked` and `weights` get 0 there, while the cores wait anyway, and so `partial` and `out`. 2: only `partial` and `out`, in Dst before they
-/// are packed. 4, a planted read for tools: if row 31 of `out` isn't finite, the last row of the result is row 0
-/// in forms 1 and 2 with more than one row. A wrong row, but a finite one, as no server opens with NaN there.
-const FILLED: u32 = if REST & 1 != 0 { 32 } else { LIVE };
+/// Rows of `ranked` and `weights` that get a number: all of a tile. No product reads those from LIVE on, they are 0, and so in `partial` and `out`. They are filled while the cores wait anyway.
+const FILLED: u32 = 32;
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
 const BANKS: u32 = 8;
 
 kernel! {
     experts_idx
     // FORM: see `Form`. CLAMP is an f32.
-    constants { ROWS, FORM, CLAMP, REST }
+    constants { ROWS, FORM, CLAMP }
     buffers {
         ids:      Ids      = 0,  Live<U16>,  Reader  => Reader,  push 1, pop 1, depth 1;
         slots:    SlotW    = 1,  Fp32,       Reader  => Reader,  push TILES, pop TILES, depth TILES;
@@ -187,17 +185,13 @@ impl Output_ for Form<0> {
         dm.writes(|w| { w.rows(x.rows::<0, ROWS>(), to.rows::<0, ROWS>(column)); w.rows(z.rows::<ROWS, { 32 - ROWS }>(), to.rows::<ROWS, { 32 - ROWS }>(column)) });
     }
 }
-/// Which row of `out` is the result's last one: with the planted read (REST) another one
-#[inline(always)]
-fn last_row(dm: &mut Dm<Writer>, out: &Front<Out>) -> u32 { if REST & 4 != 0 && ROWS > 1 && !out.view(dm, 0).get(31, 0).value().is_finite() { 0 } else { ROWS - 1 } }
 pub type Row = Line<Fp32, { 32 * LATENT }>;
 impl Output_ for Form<1> {
     type Out = Row;
     type Format = Row;
     #[inline(always)]
     fn write<const S: usize, const O: usize>(dm: &mut Dm<Writer>, from: &Front<Out>, _: &mut Ends<Zero>, (_, to): (&Tensor<Row, S>, &Tensor<Row, O>), column: u32, first_page: u32, _: Option<Gather>) {
-        let last = last_row(dm, from);
-        dm.writes(|w| for row in 0..ROWS { w.segment(from, (0, if row == ROWS - 1 { last } else { row }), to, first_page + row, 32 * column) });
+        dm.writes(|w| for row in 0..ROWS { w.segment(from, (0, row), to, first_page + row, 32 * column) });
     }
 }
 impl Output_ for Form<2> {
@@ -207,11 +201,9 @@ impl Output_ for Form<2> {
     #[inline(always)]
     fn write<const S: usize, const O: usize>(dm: &mut Dm<Writer>, from: &Front<Out>, _: &mut Ends<Zero>, (staging, to): (&Tensor<Self::Format, S>, &Tensor<Row, O>), column: u32, first_page: u32, gather: Option<Gather>) {
         let Some(gather) = gather else { return };
-        let last = last_row(dm, from);
         dm.writes(|w| for row in 0..ROWS {
-            let of = if row == ROWS - 1 { last } else { row };
-            w.segment(from, (0, of), to, first_page + row, 32 * column);
-            w.segment(from, (0, of), staging, gather.first_page + row, 32 * column % (16 * LATENT));
+            w.segment(from, (0, row), to, first_page + row, 32 * column);
+            w.segment(from, (0, row), staging, gather.first_page + row, 32 * column % (16 * LATENT));
         });
         gather.ready.up(dm);
     }
@@ -320,9 +312,8 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             }
         }
         // The products in the order of the ranks, then the other quarters.
-        // Rows from LIVE on are old numbers in `weights` and `ranked`, and so in `partial` and `out`:
-        // no product reads them and they are never written to the output tensor. A new reader of
-        // `out` has to zero them first.
+        // Rows from LIVE on are 0 in `weights` and `ranked`. No product or sum touches them, so `partial` and `out` have there what
+        // `ranked` has.
         let (weights, ranked) = (b.weights.rx.wait(&c.on), b.ranked.rx.wait(&c.on));
         c.dst.section(|[x, y, w]| {
             // Rank j's row for each row, times its weight. Gives the place of the weight back.
@@ -345,12 +336,6 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     sum = c.sfpu.add_rows::<LIVE>().apply(sum, &x);
                     y = x.spent();
                 }
-            }
-            if REST & 2 != 0 {
-                [sum] = c.sfpu.columns(Set::from_bits(!0), [sum], |l| {
-                    macro_rules! rows { ($($row:literal)*) => { $(if $row >= LIVE { l.store::<0, $row>(splat(0.0)) })* } }
-                    rows!(0 4 8 12 16 20 24 28);
-                });
             }
             sum.into()
         }, |[x]| match a.role {

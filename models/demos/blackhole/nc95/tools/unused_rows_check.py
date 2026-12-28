@@ -1,18 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""moe_grouped's result with rubbish in the sorted rows and sorted tokens that no expert has (tools/unused_rows.py), on the simulator or a card. For each size, bit for
-bit against the same call without anything planted:
+"""What tools/unused_rows.py plants and counts, on moe_grouped alone, on the simulator or a card. For each size, against the same call without rubbish:
 
-  nan, inf, 3e38   these get that number before the kernels write the others
-  read             a planted read without rubbish: nothing may change
-  read nan         the planted read of a sorted row with NaN: has to be different, in one row
-  token nan        the same for a page of sorted tokens
-  zeroed           REST = 1: the same result, all rows behind the last expert's are 0, and the tokens "none"
-  zeroed read nan, zeroed token nan   REST = 1 with the planted reads and NaN: the same result again
+  nan, inf, 3e38   these are in all sorted rows and tokens before the kernels write them, and planted reads look for them: the result is the same, bit for bit, and all rows
+                   and tokens behind the last expert's are 0 and "none", as the host reads them and as the tool's own programs count them
+  sorted, tokens   the control, with NaN: a page of this place holds rubbish after the kernels, too. The planted read changes one row, and the count notices it
 
-experts_idx has its own check of the same kind: rs_xidx_check.py (NaN, inf and 3e38 in L1), with --rest 1, 2 for the zeroed rows, and --rest 4 for the
-planted read, which has to give a difference.
+experts_idx has its own check of the same kind: rs_xidx_check.py, with --plant.
 """
 
 import argparse
@@ -24,35 +19,36 @@ import torch
 
 from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import Bench, routes
 from models.demos.blackhole.nc95.tools.moe_grouped_rust_time import weights
-from models.demos.blackhole.nc95.tools.unused_rows import UnusedRows, word
+from models.demos.blackhole.nc95.tools.unused_rows import UnusedRows, wrong
 from models.demos.blackhole.nc95.tt import runtime as R
 
 NAN, INF = float("nan"), float("inf")
 NONE = 0xFFFFFFFF
-CASES = {"nan": (NAN, 0, None), "inf": (INF, 0, None), "3e38": (3e38, 0, None), "read": (None, 0, "sorted"), "read nan": (NAN, 0, "sorted"), "token nan": (NAN, 0, "tokens"),
-         "zeroed": (NAN, 1, None), "zeroed read nan": (NAN, 1, "sorted"), "zeroed token nan": (NAN, 1, "tokens")}
+CASES = {"nan": (NAN, None), "inf": (INF, None), "3e38": (3e38, None), "sorted": (NAN, "sorted"), "tokens": (NAN, "tokens")}
 
 
 def unused(schedule, rounds, capacity):
-    """schedule [rounds * columns, ..]: the tile rows of a column's jobs are number 1. The rounds with tokens, the first tile row of the sorted rows that no round used (they
-    all write to the same ones), and which pages of sorted tokens (each round has its own) no expert has"""
+    """schedule [rounds * columns, ..]: the tile rows of a column's jobs are number 1. The rounds with tokens, the first tile row of the sorted rows behind the last
+    one's (they all write to the same ones), and which pages of sorted tokens (each round has its own) no expert has"""
     tiles = schedule[:, 1].astype(np.int64).reshape(rounds, -1).sum(1)
-    return int((tiles > 0).sum()), int(tiles.max()), (np.arange(capacity) >= tiles[:, None]).reshape(-1)
+    last = tiles[tiles > 0][-1:]
+    return int((tiles > 0).sum()), int(last[0]) if len(last) else 0, (np.arange(capacity) >= tiles[:, None]).reshape(-1)
 
 
-def judge(name, base, got, tail, tokens):
-    """bits [rows, 768] of the result without and with what `name` plants, and those of the sorted rows and tokens behind the last expert's. What is wrong, or None"""
-    rows = int((got != base).any(1).sum())
+def judge(name, base, got, tail, tokens, counts):
+    """bits [rows, 768] of the result without and with what `name` plants; those of the sorted rows and tokens behind the last expert's; UnusedRows.counts. What is wrong, or None"""
+    rows, leak = int((got != base).any(1).sum()), CASES[name][1]
+    off = {"sorted": int((tail != 0).sum()), "tokens": int((tokens != NONE).sum())}
     if len(tail) == 0:
         return "no unused rows"
-    if name in ("read nan", "token nan"):
-        return None if rows == 1 else f"{rows} rows are different, not the one with the planted read"
-    if rows:
+    if rows != (leak is not None):
         return f"{rows} rows are different"
-    if name.startswith("zeroed"):
-        return "unused rows aren't 0" if tail.any() else "unused tokens aren't none" if (tokens != NONE).any() else None
-    old = CASES[name][0]
-    return None if old is None or (tail == word(old)).all() and (tokens == word(old)).all() else "the rubbish isn't there any more"
+    if any(bool(n) != (p == leak) for p, n in off.items()):
+        return f"numbers that are wrong, by the host: {off}"
+    if bad := [x for x in wrong(counts, leak) if not x.startswith("buffers")]:  # experts_idx doesn't run here
+        return f"counted: {bad}"
+    seen = {p: counts[p]["numbers"]["all"][:2] for p in off}
+    return None if seen == {"sorted": [tail.size, off["sorted"]], "tokens": [tokens.size, off["tokens"]]} else f"counted {seen}, the host has {off} of {tail.size} and {tokens.size}"
 
 
 def main():
@@ -75,8 +71,8 @@ def main():
 
             rounds = set()
 
-            def call(value, rest, leak):
-                plant, keep = UnusedRows(value, leak, (rest, 0)).install(), {}
+            def call(value, leak):
+                plant, keep = UnusedRows(value, ("sorted", "tokens") if value is not None else (), leak).install(), {}
                 try:
                     o = MG.routed(lat, x, rl, b.owner, *w, clamp=16.0, keep=keep)  # noqa: B023
                 finally:
@@ -84,11 +80,13 @@ def main():
                 d = keep["dispatch"]
                 n, first, pages = unused(b.read(d.schedule), d.geo.max_passes, d.geo.cap_tiles)
                 rounds.add(n)  # noqa: B023
-                out = bits(o), bits(keep["sorted"])[first * 32 :], b.read(d.sorted_tokens)[pages]
+                counts = plant.counts()
+                t.deallocate(plant.tensor)
+                out = bits(o), bits(keep["sorted"])[first * 32 :], b.read(d.sorted_tokens)[pages], counts
                 b.free([o, keep["sorted"], d.row_map, d.sorted_tokens, d.schedule, d.passes])
                 return out
 
-            base, *_ = call(None, 0, None)
+            base, *_ = call(None, None)
             bad = {name: why for name in a.cases if (why := judge(name, base, *call(*CASES[name])))}
             r = {"rows": rows, "rounds": sorted(rounds), "cases": a.cases, "finite": bool(np.isfinite(base.view(np.float32)).all()), "bad": bad}
             res["runs"].append(r)

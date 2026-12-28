@@ -132,9 +132,9 @@ def test_the_limit_of_map():
 def test_gemm_notices():
     tokens = np.array([5, 9, check.NONE, check.NONE])  # the last row is of no expert
     ok = np.arange(1, 4 * 768 + 1).reshape(4, 768)
-    ok[2], ok[3] = 0, check.OLD
+    ok[2:] = 0  # behind the experts' rows too
     assert not product.differences(ok, tokens, 3)
-    for at, value, what in (((2, 3), 1, "rows without a token"), ((3, 0), 0, "rows of no expert"), (1, check.OLD, "rows not written")):
+    for at, value, what in (((2, 3), 1, "rows without a token"), ((3, 0), 1, "rows of no expert"), (1, check.OLD, "rows not written")):
         other = ok.copy()
         other[at] = value
         assert product.differences(other, tokens, 3) == {what: 1}
@@ -380,7 +380,7 @@ def test_routes_and_model(kind):
             assert rows[t, slot] == at * 32 + i and tokens[at + i // 32, i % 32] == t
         at += check.tiles_of(len(lists[e]))
     pairs = sum(map(len, lists.values()))
-    assert (rows != check.NONE).sum() == pairs == (tokens != check.NONE).sum() and m["sorted tokens"][1].sum() == at
+    assert (rows != check.NONE).sum() == pairs == (tokens != check.NONE).sum() and m["sorted tokens"][1].all()
     page = m["jobs"][0]
     assert page[:, 1].sum() == at and sum(page[c, 4 + 3 * j] for c in range(110) for j in range(page[c, 0])) == pairs
 
@@ -388,16 +388,16 @@ def test_routes_and_model(kind):
 def test_the_check_notices():
     ids, owned, geo = case()
     want = check.model(ids, owned, geo, 2, rust.JOBS_PAGE)
-    pages = lambda: [np.where(want[n][1][:, None], want[n][0], check.OLD) for n in check.NAMES]  # noqa: E731
-    assert not check.judge(pages(), want, True)
+    pages = lambda: [want[n][0].copy() for n in check.NAMES]  # noqa: E731
+    assert not check.judge(pages(), want)
     for i, name in enumerate(check.NAMES):
         got = pages()
         got[i][0, -1] ^= 1
-        assert check.judge(got, want, True) == {name: 1}
+        assert check.judge(got, want) == {name: 1}
     got = pages()
-    got[1][-1, 3] = 0  # a page that no expert has
-    assert check.judge(got, want, True) == {"sorted tokens, unused pages": 1} and not check.judge(got, want, False)
-    assert check.judge([want[n][0] for n in check.NAMES], check.model(ids, owned, geo, 2, rust.JOBS_PAGE, wrong=True), False)
+    got[1][-1, 3] = check.OLD  # a page that no expert has, not written
+    assert check.judge(got, want) == {"sorted tokens": 1}
+    assert check.judge([want[n][0] for n in check.NAMES], check.model(ids, owned, geo, 2, rust.JOBS_PAGE, wrong=True))
 
 
 def test_combine_total():

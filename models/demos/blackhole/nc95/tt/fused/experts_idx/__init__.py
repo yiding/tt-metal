@@ -70,7 +70,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, rows_out: bool = False, gath
         return fp.program_descriptor([*d.kernels, *snd], list(d.cbs), list(d.semaphores))
 
     LG.launch(build, [lat, w1.t, w2.t, ids, ws, staging, out],
-              ("experts_idx.gather.rust", rust.REST, T, L, k, N, tuple((c.x, c.y) for c in cs)))
+              ("experts_idx.gather.rust", T, L, k, N, tuple((c.x, c.y) for c in cs)))
     ttnn.deallocate(staging)  # in queue order: the next program to take these L1 bytes runs after this one
     out.update_tensor_topology(lat.tensor_topology())
     return out

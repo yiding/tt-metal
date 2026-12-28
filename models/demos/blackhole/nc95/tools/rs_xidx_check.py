@@ -31,6 +31,7 @@ import zlib
 import torch
 
 from models.demos.blackhole.nc95.tools.recorded import Records
+from models.demos.blackhole.nc95.tools.unused_rows import UnusedRows, wrong
 
 K, L, H = 10, 768, 4096
 PLANTS = (float("nan"), 3e38, float("inf"))
@@ -81,14 +82,13 @@ def main(argv=None) -> int:
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
-    ap.add_argument("--rest", type=int, default=0, help="experts_idx.rust.REST: 1, 2 zero the rows that no product reads, + 4 a planted read of them: with --rest 4 a case has to be different if NaN or inf was in L1 and its first and last row aren't equal, else the same")
-    ap.add_argument("--today", action="store_true", help="compare with the same call with REST 0, and not with the records, which don't have all forms")
+    ap.add_argument("--plant", choices=["read", "leak"], help="a planted read of the rows that no product reads (tools/unused_rows.py), which finds nothing; leak: the kernel leaves them as they were, and a case has to be different if NaN or inf was in L1 and its first and last row aren't equal, else the same")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--bound", type=float, default=3e-3, help="the largest error against float64, relative to the largest number")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    if a.rest == 4 and (a.clean or "tile" in a.forms and a.tp == 1):
-        ap.error("--rest 4 needs what --clean leaves out, and only the forms with rows have it")
+    if a.plant and (a.clean or "tile" in a.forms and a.tp == 1):
+        ap.error("--plant needs what --clean leaves out, and only the forms with rows have it")
 
     from models.demos.blackhole.nc95.tt import runtime as R
 
@@ -98,7 +98,7 @@ def main(argv=None) -> int:
     from models.demos.blackhole.nc95.tt.fused import experts_idx
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
-    experts_idx.rust.REST = a.rest
+    unused = UnusedRows(None, ("buffers",) if a.plant == "read" else (), "buffers" if a.plant == "leak" else None).install()
     records = Records("experts_idx", a.record)
     g = torch.Generator().manual_seed(a.seed)
     TILE, RM, DRAM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG
@@ -186,19 +186,13 @@ def main(argv=None) -> int:
                         dirty_l1(old := next(plants))
                     o, missed = launch(dev, form)
                     got = bits(o)
-                    if a.today:
-                        experts_idx.rust.REST = 0
-                        today, _ = launch(dev, form)
-                        experts_idx.rust.REST = a.rest
-                        as_today = all(torch.equal(x, y) for x, y in zip(got, bits(today)))
-                        ttnn.deallocate(today)
                     for t in (*dev, o):
                         ttnn.deallocate(t)
                     want = torch.cat([reference(lat, ids, w, q1, q2) for w in ws])
                     live = got[0].view(torch.float32).reshape(-1, L)[: want.shape[0]].double()
                     pad = [int((y.view(torch.float32).reshape(-1, L)[want.shape[0]:].contiguous().view(torch.int32) != 0).sum()) for y in got]
                     r = {"rows": T, "form": form, "shape": shape, "groups": [len(set(ids[w != 0].tolist())) for w in ws],
-                         "same": as_today if a.today else records.same(f"tp{a.tp} E{a.experts} seed{a.seed} rows{T} {form} {shape} {groups}", [lat, ids, ws, q1[0], q2[0]], got),
+                         "same": records.same(f"tp{a.tp} E{a.experts} seed{a.seed} rows{T} {form} {shape} {groups}", [lat, ids, ws, q1[0], q2[0]], got),
                          "padding_not_0": sum(pad), "finite": bool(live.isfinite().all()),
                          "err": float((live - want).abs().max() / want.abs().max().clamp(min=1e-30)),
                          "cache_miss": not first_call and missed}
@@ -206,7 +200,7 @@ def main(argv=None) -> int:
                     ends = want.reshape(len(ws), T, L)
                     seen = bool((ends[:, 0] != ends[:, -1]).any())  # the planted read puts row 0 in the place of the last one
                     r["ok"] = not r["padding_not_0"] and not r["cache_miss"] and (
-                        r["same"] != (not math.isfinite(old) and seen) if a.rest == 4
+                        r["same"] != (not math.isfinite(old) and seen) if a.plant == "leak"
                         else r["same"] != bool((ws != 0).any()) if a.expect_diff
                         else r["same"] and r["finite"] and r["err"] <= a.bound)
                     res["cases"].append(r)
@@ -244,9 +238,12 @@ def main(argv=None) -> int:
                     ttnn.deallocate(o)
                     for t in dev:
                         ttnn.deallocate(t)
+        counts = {k: v for k, v in unused.counts().items() if k == "buffers"}
+        res.update(counts=counts, counted=[x for x in wrong(counts, unused.leak) if x.startswith("buffers")])  # moe_grouped doesn't run here
+        print("rows that no product reads", counts, res["counted"], flush=True)
     finally:
         records.close()
-        res.update(ok=bool(res["cases"]) and all(r["ok"] for r in res["cases"]), n=len(res["cases"]),
+        res.update(ok=bool(res["cases"]) and all(r["ok"] for r in res["cases"]) and res.get("counted") == [], n=len(res["cases"]),
                    finished=False, load_end=os.getloadavg(), wall_s=round(time.time() - t0, 1))
         json.dump(res, open(a.out, "w"), indent=1)
         R.close_mesh(mesh)

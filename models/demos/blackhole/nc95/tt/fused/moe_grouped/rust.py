@@ -27,7 +27,6 @@ STATS = {"built": 0, "used_again": 0, "checked": 0}
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
 LATENT = 768  # combine.rs, gemm.rs
 JOB, LIMIT = 3, 16.0  # gemm.rs: tile rows of a job at most, and relu_square.rs
-REST = 0  # 1: what is behind the last expert's rows is written too, sorted rows with 0 (gemm.rs), sorted tokens with "none" (map.rs). Only tools change it
 IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (ttnn.topk) gives uint32
 
 
@@ -142,7 +141,7 @@ def dispatch(idx, owner, geo, limit: int, cores: int | None = None):
     out = (make(geo.rows, 16), make(geo.max_passes * geo.cap_tiles, 32),
            make(geo.max_passes * geo.columns, JOBS_PAGE), make(geo.max_passes, 16))
     d = program("map", dict(hist=hist, lists=lists, runs=runs, map=out[0], sorted=out[1], jobs=out[2], rounds=out[3]),
-                dict(LOCAL=E, REST=REST),
+                dict(LOCAL=E),
                 dict(cores=len(at), chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, capacity=geo.cap_tiles, rounds=geo.max_passes, columns=geo.columns, limit=limit), at, mesh)
     F.run([hist, lists, runs, *out], d)
     for t in (hist, lists, runs):
@@ -177,7 +176,7 @@ def gemm(lat_rm, d, routing, w1, w2, out_sorted, round_: int):
 
     mesh, geo = lat_rm.device(), d.geo
     tensors = dict(latent=lat_rm, jobs=d.schedule, tokens=d.sorted_tokens, routing=routing, w1=w1.t, w2=w2.t, sorted=out_sorted)
-    p = program("gemm", tensors, dict(LOCAL=geo.local_experts, REST=REST),
+    p = program("gemm", tensors, dict(LOCAL=geo.local_experts),
                 dict(columns=geo.columns, round=round_, rounds=geo.max_passes, rows=geo.rows, capacity=geo.cap_tiles), grid(mesh, geo.columns), mesh,
                 compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True))
     F.run([*tensors.values()], p)

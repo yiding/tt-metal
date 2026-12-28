@@ -9,7 +9,7 @@
 //! "2026-12-27 - nc95 moe_grouped in rust").
 //!
 //! Rows without a token are 0 in all that is computed, and in the sorted rows.
-//! The sorted rows behind those of the last expert, which nobody reads, stay as they were in DRAM. With REST = 1 (rust.py) they are 0, too: each core writes a part of them whenever it waits for a product.
+//! So are those behind the last expert's, which nobody reads: each core writes a part of them whenever it waits for a product.
 #![forbid(unsafe_code)]
 use crate::safe::{*, sfpu::*};
 mod relu_square;
@@ -38,7 +38,7 @@ const NONE: u32 = u32::MAX;
 kernel! {
     moe_gemm
     // LOCAL: the card's experts
-    constants { LOCAL, REST }
+    constants { LOCAL }
     buffers {
         jobs:    Jobs    = 0,  Line<U32, { JOBS_PAGE }>, Reader => Reader, push 1, pop 1, depth 1;
         // How many jobs, then first sorted row and rows of each
@@ -170,7 +170,7 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let zeros = b.zeros.rx.wait(dm);
         // This core's part of the rows behind the last expert's. A round without tokens writes nothing: they are as the round before left them.
         let used = plan.numbers(dm).get(PLAN_USED).value() * 32;
-        let mut rest = (if REST == 0 || used == 0 && a.round > 0 { a.capacity * 32 } else { used + a.core }..a.capacity * 32).step_by(a.columns as usize);
+        let mut rest = (if used == 0 && a.round > 0 { a.capacity * 32 } else { used + a.core }..a.capacity * 32).step_by(a.columns as usize);
         for job in 0..plan.numbers(dm).get(0).value() {
             let [first, rows] = [1, 2].map(|i| plan.numbers(dm).get(2 * job + i).value());
             // TT_METAL_RUST_FLAGS=--wrong: the first job's first two rows change places, for the check.
@@ -178,7 +178,7 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             // The rows without a token, each with one request, while the job's first tiles are computed
             dm.writes(|w| for row in rows..rows.next_multiple_of(32) { w.page(&zeros, &t.sorted, to(row)); });
             for i in 0..LATENT { for tile in 0..rows.div_ceil(32) {
-                if REST != 0 { while !b.out.rx.ready(dm) { if let Some(row) = rest.next() { dm.writes(|w| { w.page(&zeros, &t.sorted, row); }) } } }
+                while !b.out.rx.ready(dm) { if let Some(row) = rest.next() { dm.writes(|w| { w.page(&zeros, &t.sorted, row); }) } }
                 let out = b.out.rx.wait(dm);
                 dm.writes(|w| for row in 0..Ord::min(rows - tile * 32, 32) { w.segment(&out, (0, row), &t.sorted, to(tile * 32 + row), column(i) * 32) });
             } }

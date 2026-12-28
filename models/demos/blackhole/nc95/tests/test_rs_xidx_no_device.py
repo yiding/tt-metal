@@ -98,11 +98,10 @@ def test_each_part_is_done_once(rows, rank, links):
 def test_the_kernel_declares_what_the_host_gives(rows, form):
     import ttnn_rust
 
-    for rest in (0, 1, 2):
-        k = ttnn_rust.kernel(XR.SOURCE, ROWS=rows, FORM=form, CLAMP=0x41800000, REST=rest)
-        assert list(k.KERNEL["tensors"]) == ["latent", "w1", "w2", "ids", "weights", "staging", "out"]
-        l1 = sum(b["depth"] * b["page_size"] for b in k.KERNEL["buffers"].values() if "shares" not in b)
-        assert l1 <= 600 * 1024, l1
+    k = ttnn_rust.kernel(XR.SOURCE, ROWS=rows, FORM=form, CLAMP=0x41800000)
+    assert list(k.KERNEL["tensors"]) == ["latent", "w1", "w2", "ids", "weights", "staging", "out"]
+    l1 = sum(b["depth"] * b["page_size"] for b in k.KERNEL["buffers"].values() if "shares" not in b)
+    assert l1 <= 600 * 1024, l1
 
 
 def test_a_kernel_of_another_tree_stops_the_run(monkeypatch, tmp_path):

@@ -48,13 +48,13 @@ def noc_coords(mesh):
     if key not in _NOC:
         grid = mesh.compute_with_storage_grid_size()
         cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
-        out = fp.allocate((1, 1, 32, 32 * len(cores)), ttnn.uint32, ttnn.TILE_LAYOUT, mesh)
+        out = fp.allocate((1, 1, len(cores), 4), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)  # a page is all that a core writes
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
         probe = fp.writer_kernel(PROBE, crs, fp.accessor_args(out), [(c, [out.buffer_address(), i]) for i, c in enumerate(cores)])
         fp.run_program([out, out], fp.program_descriptor([probe], cbs=[fp.cb_descriptor(0, ttnn.uint32, fp.TILE_BYTES[ttnn.uint32], 1, crs)]))
         maps = []
         for shard in ttnn.get_device_tensors(out):
-            words = ttnn.to_torch(shard).reshape(32, len(cores), 32)[0]
+            words = ttnn.to_torch(shard)[0, 0]
             maps.append({(c.x, c.y): tuple(int(words[i, j]) for j in range(4)) for i, c in enumerate(cores)})
         ttnn.deallocate(out)
         assert all(m == maps[0] for m in maps[1:]), "NoC maps differ across devices"

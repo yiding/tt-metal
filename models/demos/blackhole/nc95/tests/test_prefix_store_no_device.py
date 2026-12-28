@@ -288,7 +288,7 @@ def test_state_lists():
 
 
 def test_kv_image_includes_the_packed_cache():
-    """N30 KVP (default on): the packed [V|K] cache holds the rows decode / select read; K / V are then only the small
+    """N30 KVP: the packed [V|K] cache holds the rows decode / select read; K / V are then only the small
     dense-prefill copy. A KV image without it restored a lane with another history's packed rows (N34 B2 sim)."""
     plain = {"k": "K", "v": "V", "ik": "IK"}
     assert PS.dsa_tensors(plain) == ["K", "V", "IK"]

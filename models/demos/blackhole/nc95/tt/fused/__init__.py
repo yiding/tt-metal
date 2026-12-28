@@ -4,9 +4,9 @@
 """nc95 fused kernels: a thin layer over ``ttnn.generic_op`` (adapted from qwen38_flash_next/ttnn/fused/program.py,
 the parts nc95 needs; that file is unchanged).
 
-A fused kernel is one program: kernel sources under ``tt/fused/<name>/kernels/*.cpp`` (paths relative to the
-workspace root, which must be the CWD: ``runtime.require_kernel_root``), circular buffers, semaphores and per-core
-runtime args described from Python.
+A fused kernel is one program: kernel sources under ``tt/fused/<name>/kernels/`` (in Rust, except line_gather's
+sender and two kernels of check tools; paths relative to the workspace root, which must be the CWD:
+``runtime.require_kernel_root``), circular buffers, semaphores and per-core runtime args described from Python.
 """
 
 from __future__ import annotations

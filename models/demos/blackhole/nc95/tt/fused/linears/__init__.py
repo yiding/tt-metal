@@ -16,7 +16,7 @@ from collections import namedtuple
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import resid, rust_kept
+from models.demos.blackhole.nc95.tt.fused import rust_kept
 from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of, refuse
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
@@ -28,6 +28,8 @@ BANKS, TILE = 8, 32
 DST = 4  # tiles, with numbers of 32 bits and half of Dst for the packer
 PIECE = 8  # the most tiles of a weight that a core reads with one another
 NOC = (17, 12)  # the size of the NoC, whose links go round
+# Where the grid's columns are on it, on our cards. The numbers of the cores leave out the columns without cores, so they don't count the steps.
+PLACES = (1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15)
 BITS = {ttnn.bfloat4_b: 4, ttnn.bfloat8_b: 8, ttnn.bfloat16: 16}
 
 Form = namedtuple("Form", "k n bank_tiles readers banks constants")  # k, n and bank_tiles in tiles. banks: how many have a part of the weight
@@ -61,14 +63,14 @@ def unsupported(x, weights, plans) -> str | None:
     return None
 
 
-def place(ports, forms, noc, taken) -> list:
-    """For each form its cores, [(logical core, bank, which of the bank's readers)]. ports: the core next to each bank, noc: the cores' places on the NoC, taken: cores that
+def place(ports, forms, grid, taken) -> list:
+    """For each form its cores, [(logical core, bank, which of the bank's readers)]. ports: the core next to each bank, grid: its size, taken: cores that
     are not to be used. As ttnn's matmul: the first reader of a bank is the port, the next ones are the free cores to which the data has the fewest steps on NoC 0."""
-    free, out = {c for c in noc if c not in taken}, [[] for _ in forms]
+    free, out = {(x, y) for x in range(grid[0]) for y in range(grid[1])} - set(taken), [[] for _ in forms]
 
     def nearest(bank):
-        px, py = noc[ports[bank]]
-        return min(free, key=lambda c: ((noc[c][0] - px) % NOC[0] + (noc[c][1] - py) % NOC[1], c))
+        x, y = ports[bank]
+        return min(free, key=lambda c: ((PLACES[c[0]] - PLACES[x]) % NOC[0] + (c[1] - y) % NOC[1], c))
 
     # The ports first: the nearest core to one bank can be the port of another. A form with more work goes first.
     order = sorted(range(len(forms)), key=lambda i: -forms[i].n)
@@ -89,9 +91,10 @@ def place(ports, forms, noc, taken) -> list:
 
 def cores(mesh, forms, taken) -> list:
     """For each form [(logical core, arguments)]"""
+    size = mesh.compute_with_storage_grid_size()
     ports = [(int(c.x), int(c.y)) for c in mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)]
     return [[(c, dict(bank=bank, column=reader * f.constants["COLUMNS"], page=bank * f.bank_tiles + reader * f.constants["COLUMNS"])) for c, bank, reader in at]
-            for f, at in zip(forms, place(ports, forms, resid.noc_coords(mesh), taken))]
+            for f, at in zip(forms, place(ports, forms, (int(size.x), int(size.y)), taken))]
 
 
 def run(x, weights, plans) -> list:

@@ -12,16 +12,15 @@ ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import library  # noqa: E402,F401
 from models.demos.blackhole.nc95.tt import dsmm  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import linears, resid, rust_kept  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import linears, rust_kept  # noqa: E402
 
 GRID = [(x, y) for x in range(11) for y in range(10)]
-NOC = {(x, y): (x + 1 + (x > 6) * 2, y + 2) for x, y in GRID}
 PORTS = [(0, 0), (0, 2), (0, 5), (0, 9), (7, 1), (7, 3), (7, 6), (7, 8)]
 OWNERS = {(x, 0) for x in range(8)}
 QKVZ, DB = dsmm.Plan(3072, 9216, 8, "r3w6"), dsmm.Plan(3072, 64, 8, "r1w12")
 BF8, BF16 = ttnn.bfloat8_b, ttnn.bfloat16
 
-MESH = SimpleNamespace(id=lambda: 0, get_optimal_dram_bank_to_logical_worker_assignment=lambda noc: [ttnn.CoreCoord(*c) for c in PORTS])
+MESH = SimpleNamespace(id=lambda: 0, compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10), get_optimal_dram_bank_to_logical_worker_assignment=lambda noc: [ttnn.CoreCoord(*c) for c in PORTS])
 
 
 class Tensor(SimpleNamespace):
@@ -53,7 +52,6 @@ def calls(library, monkeypatch):  # noqa: F811
     monkeypatch.setattr(linears, "helper", lambda: library)
     monkeypatch.setattr(linears, "PROGRAMS", rust_kept.Programs())
     monkeypatch.setattr(linears.fp, "allocate", lambda shape, *a: Tensor(shape=tuple(shape), address=100 + shape[-1]))
-    monkeypatch.setattr(resid, "noc_coords", lambda mesh: NOC)
     return library
 
 
@@ -67,7 +65,7 @@ def test_forms():
 @pytest.mark.parametrize("plans", [(QKVZ, DB), (dsmm.Plan(3072, 2688, 8, "r3w12"),), (dsmm.Plan(3072, 768, 8, "r3w12"), dsmm.Plan(3072, 512, 8, "r2w12"))])
 def test_every_column_has_one_core(plans):
     forms = [linears.form(p, BF8) for p in plans]
-    placed = linears.place(PORTS, forms, NOC, OWNERS)
+    placed = linears.place(PORTS, forms, (11, 10), OWNERS)
     used = [c for at in placed for c, _, _ in at]
     assert len(set(used)) == len(used) and not set(used) & OWNERS and set(used) <= set(GRID)
     for f, at in zip(forms, placed):
@@ -77,7 +75,7 @@ def test_every_column_has_one_core(plans):
 
 
 def test_the_ports_go_to_the_weight_with_more_work():
-    placed = linears.place(PORTS, [linears.form(DB, BF16), linears.form(QKVZ, BF8)], NOC, OWNERS)
+    placed = linears.place(PORTS, [linears.form(DB, BF16), linears.form(QKVZ, BF8)], (11, 10), OWNERS)
     ports = {c: b for b, c in enumerate(PORTS)}
     assert {ports[c]: r for c, _, r in placed[1] if c in ports} == {b: 0 for b in range(1, 8)}  # (0, 0) has x
     assert not {c for c, _, _ in placed[0]} & set(PORTS)

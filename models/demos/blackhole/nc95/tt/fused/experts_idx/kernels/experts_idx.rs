@@ -35,12 +35,13 @@ const TILES: u32 = SLOTS.div_ceil(32);
 /// The SFPU computes with four rows together. Those after the last one count as rows without an expert, so nothing old gets into a sum.
 const LIVE: u32 = ROWS.next_multiple_of(4);
 /// Whether the reader fills W before its first weight read and not while it reads. Weight reads that start while the latents are still on their way slow both down, and the cores with hidden
-/// columns then don't keep step. Measured on the cards, us per call of filling first at 3, 6, 9 and 12 rows: 0, -13, -13, +3. The bits are the same.
-const FILL_FIRST: bool = matches!(ROWS, 6 | 9);
+/// columns then don't keep step. Measured on the cards, us per call of filling first at 3, 6, 9 and 12 rows: 0, -13, -13, +3. The bits are the same. With halves it pays only at 3 rows (-4).
+const FILL_FIRST: bool = if WIDE == 64 { ROWS < 6 } else { matches!(ROWS, 6 | 9) };
 /// The 32 cores without hidden columns have time: they need their first part of w2 only when all of h is here. If they read at once, they are in the way of the 64 others, for whom all wait.
-/// HOLD: they read one part of w2 (of halves two, as many bytes) at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards.
-const HOLD: bool = matches!(ROWS, 3 | 12);
-const HOLD_ROUTE: bool = matches!(ROWS, 3);
+/// HOLD: they read one part of w2 (of halves two, as many bytes) at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards. With halves: HOLD always, HOLD_ROUTE
+/// from 6 rows on.
+const HOLD: bool = WIDE == 64 || matches!(ROWS, 3 | 12);
+const HOLD_ROUTE: bool = if WIDE == 64 { ROWS >= 6 } else { ROWS == 3 };
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
 const BANKS: u32 = 8;
 

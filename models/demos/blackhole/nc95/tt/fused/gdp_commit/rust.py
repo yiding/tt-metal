@@ -20,5 +20,4 @@ def program(states, rows, abuf):
     tensors = dict(snapshots=[s["snap"] for s in states], states=[s["S"] for s in states], histories=[s["hist"] for s in states],
                    windows=[s["win"] for s in states], accepted=abuf)
     args = lambda: [((c.x, c.y), {"state": i // CORES, "half": i % CORES}) for i, c in enumerate(resid.cores_for(mesh, CORES * n))]  # noqa: E731
-    form = (n, abuf is not None)  # one program for both, but the library is slower where a tensor comes and goes
-    return small_rust.program(KERNEL, dict(STATES=n), tensors, dict(told=abuf is not None, row=[int(a) for a in rows]), form, args, mesh)
+    return small_rust.program(KERNEL, dict(STATES=n), tensors, dict(told=abuf is not None, row=[int(a) for a in rows]), n, args, mesh)

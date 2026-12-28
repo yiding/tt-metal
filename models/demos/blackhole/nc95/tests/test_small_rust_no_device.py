@@ -227,6 +227,13 @@ def test_another_layout_is_another_program_and_check_notices_an_old_one(small, m
         made(a, 6)
 
 
+def test_a_call_without_a_tensor_has_a_kept_program_of_its_own(small):
+    x, table = Tensor((1, 1, 32, 32), 8), Tensor((1, 1, 32, 16), 16)
+    for t in (table, None, table, None):
+        small_rust.program("a.rs", dict(TABLE=16), dict(x=x, table=t), dict(row=0), 1, lambda: [((0, 0), dict(core=0))], x.device())
+    assert [b[2]["table"] for b in small.built] == [table, None] and small.renewed == 2
+
+
 def test_commit_has_two_cores_for_a_state(small):
     states = [{k: Tensor((1,), 10 * i + j) for j, k in enumerate(("S", "snap", "win", "hist"))} for i in range(32)]
     commit.program(states, [1] * 32, None)

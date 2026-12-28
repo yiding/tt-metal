@@ -73,7 +73,9 @@ def program(source, constants: dict, tensors: dict, shared: dict | None, cores, 
     part = lambda args: [k.part(tensors, args, shared=shared)]  # noqa: E731
     if mode == "off":
         return rust.fused(part(args()))
-    key, same, desc = (source, *k.constants.values(), cores), dict(cores=cores), None
+    # Which tensors aren't there belongs to the key: the library's short way only takes a call with the same ones as the kept program's first
+    there = tuple(t is not None for t in tensors.values())
+    key, same, desc = (source, *k.constants.values(), cores, there), dict(cores=cores), None
     plans = PLANS.get(mesh, *key)
     if plans is None:
         if len(PLANS) >= PLANS_MAX:

@@ -1,0 +1,5 @@
+{
+"200:256, 256 experts on each of 1, mixed, seed 0": ["0b6bd78ef1ee4d4b1f95", "cd410424ba6af3045362"],
+"40:64, 256 experts on each of 1, mixed, seed 0": ["59525ffbaf5097efff19", "7ee5d1f0f2fb6c72cea8"],
+"96:96, 256 experts on each of 1, mixed, seed 0": ["5c413dbdecaab9414943", "1e795ca82d5635b858b8"]
+}

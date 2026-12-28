@@ -67,5 +67,4 @@ class Records:
         if self.record:
             os.makedirs(FOLDER, exist_ok=True)
             with open(self.path, "w") as f:
-                json.dump(dict(sorted(self.cases.items())), f, indent=0)
-                f.write("\n")
+                f.write("{\n" + ",\n".join(f"{json.dumps(k)}: {json.dumps(v)}" for k, v in sorted(self.cases.items())) + "\n}\n")  # a line for each case

@@ -1,0 +1,11 @@
+{
+"heads12 rows1 lanes1 verify0 fold0 shard0 seed1000": ["dde42907d9ee8c970b28", "92eb87724994a497f06a"],
+"heads12 rows1 lanes1 verify1 fold0 shard0 seed1000": ["d23e32f0450d215c8f42", "ecce7f679bfe472dddf3"],
+"heads12 rows3 lanes1 verify0 fold0 shard0 seed1000": ["ac1fd1a569a24efb84ad", "248b36bea4e43c00ea83"],
+"heads12 rows3 lanes1 verify1 fold0 shard1 seed1000": ["a162854f98d9d616553a", "79fa7b73753e6ff49c6b"],
+"heads12 rows3 lanes1 verify1 fold1 shard1 seed1000": ["0006fd73fca9edac9526", "3a3660d47b906803d65e"],
+"heads12 rows3 lanes2 verify1 fold1 shard1 seed1000": ["c93ddb55919e25375c67", "f07571fc8045ffb9d13f"],
+"heads12 rows3 lanes3 verify1 fold1 shard1 seed1000": ["a35ad295bcb10dea0c3b", "34295c5b3b5c4b5b1703"],
+"heads12 rows3 lanes4 verify1 fold0 shard1 seed1000": ["b3899a344adce8779acc", "0c5c70e27b72798d99d2"],
+"heads12 rows3 lanes4 verify1 fold1 shard1 seed1000": ["dcd0c1d8eb3db3423b68", "4a8de1d91922b37cacd6"]
+}

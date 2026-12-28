@@ -6,6 +6,8 @@
 //! The number of rows and what follows from it are arguments: nothing that is compiled depends on the size.
 //!
 //! Each id is looked up once: this takes most of the time. All tables are on the core's stack, which has less than 5 KB.
+//!
+//! With LOCAL = EXPERTS the card has a part of every expert, and an expert's number is its id.
 #![forbid(unsafe_code)]
 use crate::safe::*;
 use core::{array::from_fn, cell::Cell};
@@ -35,6 +37,8 @@ pub trait Id { type Format: Format; }
 impl Id for Width<2> { type Format = U16; }
 impl Id for Width<4> { type Format = U32; }
 
+const ALL: bool = LOCAL == EXPERTS;
+
 fn moe_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| dm.scope(|s| {
         // A tensor of another call's size would be a wrong program of the host, and not noticed otherwise.
@@ -48,19 +52,22 @@ fn moe_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         // Tiles without a row that counts aren't read.
         let (owner, ids) = s.reads(|r| (r.page(b.owner.tx.reserve(r), &t.owner, 0),
             from_fn::<_, CHUNK_TILES, _>(|i| (i as u32 * 32 + first < a.real && (i as u32) < tiles).then(|| r.page(room.block(), &t.ids, first / 32 + i as u32)))));
-        let (mut here, mut number) = ([0u32; EXPERTS as usize / 32], [0u8; EXPERTS as usize]);
+        let (mut here, mut number) = ([0u32; EXPERTS as usize / 32], [0u8; if ALL { 0 } else { EXPERTS as usize }]);
         {
             let (owner, mut n) = (owner.numbers(s), 0);
-            for (word, (here, number)) in here.iter_mut().zip(number.chunks_exact_mut(32)).enumerate() {
-                for (bit, number) in number.iter_mut().enumerate() {
-                    if owner.get((word * 32 + bit) as u32).value() != 0 && n < LOCAL { *here |= 1 << bit; *number = n as u8; n += 1 }
+            for (word, here) in here.iter_mut().enumerate() {
+                for bit in 0..32 {
+                    if owner.get((word * 32 + bit) as u32).value() != 0 && n < LOCAL { *here |= 1 << bit; if !ALL { number[word * 32 + bit] = n as u8 } n += 1 }
                 }
             }
+            assert!(!ALL || n == LOCAL);
         }
         for x in ids { if let Some(x) = x { x.push() } }
 
         // For each row which slots are here, and the experts of these pairs, one after the other
         let (mut slots, mut experts, mut all) = ([0u16; CHUNK], [0u8; LIST as usize], 0);
+        // The ninth bit of the experts' numbers
+        let mut high = [0u32; if ALL { LIST as usize / 32 } else { 0 }];
         let mut counts = [0u16; LOCAL as usize];
         let rows = Ord::min(a.real.saturating_sub(first), tiles * 32);
         for (tile, slots) in slots[..rows as usize].chunks_mut(32).enumerate() {
@@ -70,11 +77,12 @@ fn moe_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 for slot in 0..SLOTS {
                     let id = ids.get(row as u32, slot).value();
                     if id >= EXPERTS || here[id as usize / 32] >> id % 32 & 1 == 0 { continue }
-                    let mut e = number[id as usize];
+                    let mut e = if ALL { id } else { number[id as usize] as u32 };
                     // TT_METAL_RUST_FLAGS=--wrong gives the first pair of all to the next expert, for the check.
-                    if cfg!(wrong) && first == 0 && tile == 0 && all == 0 { e = if e as u32 + 1 < LOCAL { e + 1 } else { 0 } }
+                    if cfg!(wrong) && first == 0 && tile == 0 && all == 0 { e = if e + 1 < LOCAL { e + 1 } else { 0 } }
                     counts[e as usize] += 1;
-                    experts[all] = e;
+                    experts[all] = e as u8;
+                    if ALL && e > 0xff { high[all / 32] |= 1 << all % 32 }
                     all += 1;
                     *slots |= 1 << slot;
                 }
@@ -92,11 +100,12 @@ fn moe_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             } else { Element::new(if e == LOCAL { all as u32 } else { 0 }) }).push();
         }
         for n in &mut counts { let start = starts; starts += *n; *n = start }
-        let (mut list, mut experts) = ([0u16; LIST as usize], experts.iter());
+        let (mut list, mut experts) = ([0u16; LIST as usize], experts.iter().enumerate());
         for (row, slots) in slots.iter().enumerate() {
             for slot in Set::from_bits(*slots as u32).iter() {
-                let Some(e) = experts.next() else { break };
-                let at = &mut counts[*e as usize];
+                let Some((i, e)) = experts.next() else { break };
+                let e = if ALL { (high[i / 32] >> i % 32 & 1) << 8 | *e as u32 } else { *e as u32 };
+                let at = &mut counts[e as usize];
                 list[*at as usize] = (row as u16) << 4 | slot as u16;
                 *at += 1;
             }

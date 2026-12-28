@@ -7,6 +7,8 @@ use crate::safe::*;
 /// Experts of a token
 pub const SLOTS: u32 = 10;
 pub const EXPERTS: u32 = 512;
+/// Most tile rows of the sorted rows, for a card with this many experts. One that has a part of all of them needs up to 3,056, and then a row's number has more than 16 bits.
+pub const fn most_tiles(local: u32) -> u32 { if local == EXPERTS { 4096 } else { 2048 } }
 /// Tile rows of the largest chunk
 pub const CHUNK_TILES: usize = 3;
 /// Rows of the largest chunk

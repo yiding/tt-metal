@@ -5,7 +5,7 @@
 //!     h = bf16(relu(LIMIT tanh(bf16(latent * w1[e]) / LIMIT))^2),   its sorted row = weight[token, e] * (h * w2[e])
 //!
 //! All tile rows of a job go through the two products together: each tile of the weights is unpacked once and multiplied with a tile of each row. The sums go over the hidden columns in their order, which
-//! settles the bits. The reader reads one column of the weights at a time: with several on the way it wasn't faster on the cards, as all cores read from the same eight banks (note
+//! settles the bits. A card has either some of the experts, or of each one half of the hidden columns (WIDE); then its rows are this half's part of the sum. The reader reads one column of the weights at a time: with several on the way it wasn't faster on the cards, as all cores read from the same eight banks (note
 //! "2026-12-27 - nc95 moe_grouped in rust").
 //!
 //! Rows without a token are 0 in all that is computed, and in the sorted rows.
@@ -15,13 +15,16 @@ mod relu_square;
 use relu_square::*;
 
 const LATENT: u32 = 24;
-const HIDDEN: u32 = 128;
+/// The hidden tiles that the card has of each expert: all 128, or half of them
+const HIDDEN: u32 = WIDE;
 /// The most tile rows of a job, as in rust.py: with a place for the routing weights Dst has no room for more
 const JOB: u32 = 3;
 /// Banks of DRAM, over which each expert's columns go. w1 has a column in one piece, w2 in pieces of `PIECE` tiles.
 const BANKS: u32 = 8;
 const PIECE: u32 = 32;
 const PIECES: u32 = HIDDEN / PIECE;
+/// Columns of w2 that are read together, always 4 pieces
+const COLUMNS: u32 = 4 / PIECES;
 /// Rows of the routing weights that are read together
 const ROUTES: u32 = 8;
 /// Numbers of a page of jobs, and the most jobs, as in map.rs
@@ -33,8 +36,8 @@ const NONE: u32 = u32::MAX;
 
 kernel! {
     moe_gemm
-    // LOCAL: the card's experts
-    constants { LOCAL }
+    // LOCAL: the card's experts. WIDE: see HIDDEN
+    constants { LOCAL, WIDE }
     buffers {
         jobs:    Jobs    = 0,  Line<U32, { JOBS_PAGE }>, Reader => Reader, push 1, pop 1, depth 1;
         // How many jobs, then first sorted row and rows of each
@@ -46,7 +49,7 @@ kernel! {
         // x, product and h have only the tile rows that the job has, one after the other without gaps.
         x:       X       = 6,  Bf16,       Compute => Compute, push LATENT, pop LATENT * JOB, depth LATENT * JOB;
         w1:      W1      = 7,  Bfp4,       Reader  => Compute, push LATENT, pop LATENT, depth 3 * LATENT;
-        w2:      W2      = 8,  Bfp4,       Reader  => Compute, push HIDDEN, pop HIDDEN, depth 2 * HIDDEN;
+        w2:      W2      = 8,  Bfp4,       Reader  => Compute, push HIDDEN * COLUMNS, pop HIDDEN, depth 2 * HIDDEN * COLUMNS;
         product: Product = 9,  Bf16,       Compute => Compute, push 1, pop JOB, depth 2 * JOB;
         // The columns in the order in which they are computed, the job's tile rows of each
         h:       H       = 10, Bf16,       Compute => Compute, push 1, pop HIDDEN * JOB, depth HIDDEN * JOB;
@@ -108,9 +111,9 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 weights.done().push();
             }
             for _ in tiles..JOB { b.weights.tx.reserve(dm).by_rows().done().push() }
-            for i in 0..LATENT {
-                dm.reads(|r| r.runs_of(b.w2.tx.reserve(r), PIECES, PIECE, |piece| {
-                    let part = column(i) * PIECES + piece;
+            for i in (0..LATENT).step_by(COLUMNS as usize) {
+                dm.reads(|r| r.runs_of(b.w2.tx.reserve(r), COLUMNS * PIECES, PIECE, |piece| {
+                    let part = column(i + piece / PIECES) * PIECES + piece % PIECES;
                     (t.w2.shard(part % BANKS), (0, (part / BANKS + expert * (PIECES * LATENT / BANKS)) * PIECE))
                 })).push();
             }

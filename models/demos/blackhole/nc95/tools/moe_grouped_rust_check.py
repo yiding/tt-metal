@@ -14,6 +14,9 @@ form) and kinds of routes (--routes):
   equal     every expert has the same number of pairs, so the columns tie
   rests     odd numbers of tile rows, so that much is dealt after the full jobs
 
+--experts 512: the card has a part of every expert, as with halves. There is no other card then: its places have other experts, and `none` and
+`once` don't exist. Then `last row` in a case is the largest row number of the row map, above 65,535 for 8192 mixed rows.
+
 For each case, all words of all pages have to be the model's, and pages that the case doesn't use as before, in a buffer that was
 filled with a pattern:
 
@@ -59,7 +62,10 @@ def tiles_of(n):
 def routes(kind, rows, owned, rng):
     """[rows, 10] ids, distinct in each row. owned: the card's experts"""
     other = np.setdiff1d(np.arange(512), owned)
+    if everything := not len(other):
+        assert kind not in ("none", "once"), kind
     pick = lambda of, n, p=None: rng.choice(of, n, replace=False, p=p)  # noqa: E731
+    fill = lambda mine: np.concatenate([mine, pick(np.setdiff1d(owned, mine) if everything else other, 10 - len(mine))])  # noqa: E731
     ids = np.zeros((rows, 10), np.int64)
     weight = 1 / (1 + rng.permutation(512))  # some experts are far more frequent
     weight /= weight.sum()
@@ -69,13 +75,14 @@ def routes(kind, rows, owned, rng):
         elif kind == "none":
             ids[t] = pick(other, 10)
         elif kind == "one":
-            ids[t] = np.concatenate([owned[len(owned) // 3 : len(owned) // 3 + 1], pick(other, 9)])
+            ids[t] = fill(owned[len(owned) // 3 : len(owned) // 3 + 1])
         elif kind == "once":
             ids[t] = np.concatenate([owned[t : t + 1], pick(other, 10)])[:10]
         elif kind == "equal":
-            ids[t] = np.concatenate([owned[(np.arange(4) + 4 * t) % len(owned)], pick(other, 6)])
+            n = 10 if everything else 4
+            ids[t] = fill(owned[(np.arange(n) + n * t) % len(owned)])
         else:  # one tile row of most experts, three of a few
-            ids[t] = np.concatenate([owned[[(t * 7) % len(owned), t % 5 + 1]] if (t * 7) % len(owned) not in range(1, 6) else owned[[0, t % 5 + 1]], pick(other, 8)])
+            ids[t] = fill(owned[[(t * 7) % len(owned), t % 5 + 1]] if (t * 7) % len(owned) not in range(1, 6) else owned[[0, t % 5 + 1]])
         rng.shuffle(ids[t])
     return ids
 
@@ -244,11 +251,11 @@ def main():
             for real in [r for r in reals if r <= rows]:
                 for kind in a.routes:
                     ids = routes(kind, rows, b.owned, b.rng)
-                    if kind == "once" and real > b.E:
+                    if kind == "once" and real > b.E or kind in ("none", "once") and b.E == 512:
                         continue
                     geo = b.geometry(rows, real)
                     want = model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE)
-                    case = {"rows": rows, "real": real, "routes": kind, "rounds used": want["rounds used"], "of": geo.max_passes, "bad": {}}
+                    case = {"rows": rows, "real": real, "routes": kind, "rounds used": want["rounds used"], "of": geo.max_passes, "last row": int(np.where(want["row map"][0] == NONE, -1, want["row map"][0]).max()), "most rows of an expert": int(np.bincount(ids[:real].reshape(-1), minlength=512)[b.owned].max()), "bad": {}}
                     for arm in a.arms:
                         t = b.ids(ids, real, arm == "poison")
                         b.dirty(l1=arm in ("poison", "few"))

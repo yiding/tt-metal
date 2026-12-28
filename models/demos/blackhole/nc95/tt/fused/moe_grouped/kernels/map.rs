@@ -66,7 +66,7 @@ fn end_of_round(pairs: &[u16], start: u32, last: bool, capacity: u32) -> u32 {
 
 fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| dm.scope(|s| {
-        assert!(a.chunks <= CHUNKS as u32 && a.cores > 0 && a.chunk % 32 == 0 && a.rows % 32 == 0 && a.capacity < 2048);
+        assert!(a.chunks <= CHUNKS as u32 && a.cores > 0 && a.chunk % 32 == 0 && a.rows % 32 == 0 && a.capacity < most_tiles(LOCAL));
         assert!(t.map.pages() == a.rows && t.sorted.pages() == a.rounds * a.capacity && t.jobs.pages() == a.rounds * a.columns && t.rounds.pages() == a.rounds && t.hist.pages() == a.chunks && t.lists.pages() == a.chunks && t.runs.pages() == LOCAL);
         let first_row = a.core * a.chunk;
         let tiles = if a.core < a.chunks { assert!(first_row < a.rows); Ord::min(a.chunk, a.rows - first_row) / 32 } else { 0 };
@@ -97,58 +97,65 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             if start < a.chunks { end = end_of_round(pairs, start, round + 1 == a.rounds, a.capacity) }
             let mine = start <= a.core && a.core < end;
 
-            // Rows and first tile row of each expert, and the sorted row of its next token in this chunk
-            let mut all = 0;
-            let (mut count, mut first, mut row) = ([0u16; LOCAL as usize], [0u16; LOCAL as usize], [0u16; LOCAL as usize]);
+            // Rows of each expert, and the first tile row of each READ-th one
+            let (mut count, mut first, mut all) = ([0u16; LOCAL as usize], [0u16; (LOCAL as usize).div_ceil(READ as usize)], 0);
             if start < end {
+                // For this chunk the row of each slot + 1, or 0. With all experts here it has 17 bits, the last one in `high`.
+                let (mut rows, mut high, mut at) = ([[0u16; SLOTS as usize]; CHUNK], [0u32; if LOCAL == EXPERTS { LIST as usize / 32 } else { 0 }], 0);
+                let here = if mine { own.as_ref().map(|(hist, list)| (hist.numbers(s), list.numbers(s))) } else { None };
                 // Of each expert's page the numbers of chunks 'end', 'start' and this one: the tokens before them
                 let of = [Some(end), (start > 0).then_some(start), mine.then_some(a.core)];
                 let mut e0 = 0;
                 while e0 < LOCAL {
                     let mut room = b.parts.tx.room::<3>(s);
                     let parts = s.reads(|r| of.map(|chunk| chunk.map(|chunk| r.tiles(room.block(), |x, i| r.segment(x, t.runs.numbers::<16>(Ord::min(e0 + i, LOCAL - 1), chunk & !15))))));
+                    // The group's experts: how many of their tokens in this round are in chunks before this one
+                    let mut before = [0u16; READ as usize];
                     for (which, part) in parts.into_iter().enumerate() {
                         let (Some(part), Some(chunk)) = (part, of[which]) else { continue };
                         part.push();
                         let part = b.parts.rx.wait(s);
                         let part = part.lines(s);
                         for i in 0..Ord::min(READ, LOCAL - e0) {
-                            let (e, before) = ((e0 + i) as usize, lower(part.get(i, chunk & 15)) as u16);
-                            match which { 0 => count[e] = before, 1 => { count[e] -= before; row[e] = before } _ => row[e] = before.wrapping_sub(row[e]) }
+                            let (count, before, n) = (&mut count[(e0 + i) as usize], &mut before[i as usize], lower(part.get(i, chunk & 15)) as u16);
+                            match which { 0 => *count = n, 1 => { *count -= n; *before = n } _ => *before = n - *before }
                         }
+                    }
+                    first[(e0 / READ) as usize] = all as u16;
+                    for (e, before) in (e0..Ord::min(e0 + READ, LOCAL)).zip(before) {
+                        if let Some((hist, list)) = &here {
+                            let row = all * 32 + before as u32 + 1;
+                            for row in row..row + lower(hist.get(e)) {
+                                let pair = list.get(at).value() as usize;
+                                rows[pair >> 4][pair & 15] = row as u16;
+                                if LOCAL == EXPERTS && row > 0xffff { let i = (pair >> 4) * SLOTS as usize + (pair & 15); high[i / 32] |= 1 << i % 32 }
+                                at += 1;
+                            }
+                        }
+                        all += tiles_of(count[e as usize] as u32);
                     }
                     e0 += READ;
                 }
-                for e in 0..LOCAL as usize {
-                    first[e] = all as u16;
-                    row[e] = row[e].wrapping_add((all * 32) as u16);
-                    all += tiles_of(count[e] as u32);
-                }
                 assert!(all <= a.capacity);
-            }
-
-            if mine && let Some((hist, list)) = &own {
-                let (hist, list) = (hist.numbers(s), list.numbers(s));
-                // The row of each slot + 1, or 0
-                let (mut rows, mut at) = ([[0u16; SLOTS as usize]; CHUNK], 0);
-                for (e, row) in row.iter().enumerate() {
-                    for i in 0..lower(hist.get(e as u32)) {
-                        let pair = list.get(at).value();
-                        rows[pair as usize >> 4][pair as usize & 15] = row + i as u16 + 1;
-                        at += 1;
-                    }
-                }
-                for (tile, rows) in rows[..tiles as usize * 32].chunks(32).enumerate() {
-                    maps.next(s).lines(|row| { let of = &rows[row as usize]; from_fn::<_, { SLOTS as usize + 6 }, _>(|slot| Element::new(if slot < SLOTS as usize && of[slot] != 0 { of[slot] as u32 - 1 } else { NONE })) }).push();
-                    let (block, page) = (map_out.next(s), first_row + tile as u32 * 32);
+                for tile in 0..if mine { tiles } else { 0 } {
+                    maps.next(s).lines(|row| {
+                        let row = (tile * 32 + row) as usize;
+                        from_fn::<_, { SLOTS as usize + 6 }, _>(|slot| Element::new(if slot < SLOTS as usize {
+                            let i = row * SLOTS as usize + slot;
+                            let high = if LOCAL == EXPERTS { high[i / 32] >> i % 32 & 1 } else { 0 };
+                            (high << 16 | rows[row][slot] as u32).wrapping_sub(1)
+                        } else { NONE }))
+                    }).push();
+                    let (block, page) = (map_out.next(s), first_row + tile * 32);
                     sent_maps.add(s.start_writes(|w| w.pages(block, &t.map, |i| page + i)));
                 }
             }
 
             let mut e = a.core;
             while e < LOCAL {
-                let (rows, mut page) = (count[e as usize] as u32, round * a.capacity + first[e as usize] as u32);
+                let rows = count[e as usize] as u32;
                 if rows > 0 {
+                    let mut page = round * a.capacity + first[(e / READ) as usize] as u32 + count[(e / READ * READ) as usize..e as usize].iter().map(|n| tiles_of(*n as u32)).sum::<u32>();
                     let runs = s.reads(|r| r.page(b.runs.tx.reserve(r), &t.runs, e));
                     let runs = runs.numbers(s);
                     let (mut line, mut have) = ([NONE; 32], 0);
@@ -205,7 +212,7 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 let (mut n, mut tiles, mut of) = (0, 0, [(0u16, 0u16, 0u16); MOST]);
                 // TT_METAL_RUST_FLAGS=--wrong gives the first two columns each other's jobs, for the check.
                 let which = if cfg!(wrong) && column < 2 { 1 - column } else { column };
-                deal::jobs(&count, &first, limit, which, a.columns, |e, at, rows| { of[n] = (e as u16, at as u16, rows as u16); n += 1; tiles += tiles_of(rows) });
+                deal::jobs(&count, limit, which, a.columns, |e, at, rows| { of[n] = (e as u16, at as u16, rows as u16); n += 1; tiles += tiles_of(rows) });
                 jobs.next(s).numbers(|i| Element::new(match i {
                     0 => n as u32,
                     1 => tiles,

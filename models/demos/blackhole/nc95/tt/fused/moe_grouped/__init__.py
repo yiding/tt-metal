@@ -23,6 +23,10 @@ and the fp32 rows are not split into bf16 halves (the composed gather keeps ~16 
 
 A form that the kernels don't have is an error that names it (rust.py's unsupported_*). The largest pass has about 9,500
 rows; a prompt comes in pieces of 8192 (tt/model.py).
+
+A card has either some of the experts, or of all of them the same half of the hidden columns: then w1 is [512, 768, 2048], w2 [512, 2048, 768],
+`rl` the routing weights of all experts, and the result this half's part of the sum. The sorted rows then have room for all
+of a token's slots, so there is one pass.
 """
 
 from __future__ import annotations
@@ -67,6 +71,9 @@ def geometry(tokens: int, *, local_experts: int, columns: int, cores: int = rust
     assert tokens <= rows
     chunk = 32 * -(-rows // (32 * cores))
     n = -(-rows // chunk)
+    if local_experts == rust.EXPERTS:
+        # All slots of all tokens are here: each expert's last tile row can have 31 rows without a token
+        return Geometry(rows, tokens, local_experts, columns, chunk, n, (TOP_K * rows + 31 * min(local_experts, TOP_K * rows)) // 32, 1)
     # about CAPACITY_FACTOR x rows (at least one chunk's top_k pairs), plus one pad row tile per expert
     cap_tiles = max(int(-(-CAPACITY_FACTOR * rows // 32)), TOP_K * chunk // 32) + local_experts
     m = (cap_tiles - local_experts) * 32 // (TOP_K * chunk)
@@ -112,14 +119,16 @@ def routed(lat, idx, rl, owner, w1, w2, *, clamp: float, columns: int | None = N
     """This card's routed expert sum. ``lat`` bf16 TILE ``[1, 1, T, 768]``; ``idx`` the router's top-k ids TILE
     ``[1, 1, T, 10]``; ``rl`` this card's routing weights fp32 TILE ``[1, 1, T, E_local]`` (zeros off the top-k);
     ``owner`` uint16 ROW_MAJOR ``[1, 512]``; ``w1`` / ``w2`` bfp4_b ``[1, E_local, 768, 4096]`` /
-    ``[1, E_local, 4096, 768]`` in the banks (xlayout.Banked). Returns fp32 TILE ``[1, 1, T, 768]``. ``keep`` (debug): a dict that receives the
+    ``[1, E_local, 4096, 768]`` in the banks (xlayout.Banked), or halves of all 512. Returns fp32 TILE ``[1, 1, T, 768]``. ``keep`` (debug): a dict that receives the
     dispatch and the sorted rows instead of their deallocation. ``real`` (N32): only rows < real are routed (a fixed row
     form's real rows; the rest return 0)."""
     mesh = lat.device()
     T = int(tuple(lat.shape)[-2])
     E = int(tuple(w1.shape)[1])
-    assert tuple(w1.shape)[-2:] == (LATENT, HIDDEN) and tuple(w2.shape)[-2:] == (HIDDEN, LATENT)
-    assert int(tuple(rl.shape)[-1]) == E
+    hidden = int(tuple(w1.shape)[-1])
+    assert tuple(w1.shape)[-2:] == (LATENT, hidden) and tuple(w2.shape)[-2:] == (hidden, LATENT)
+    assert hidden == HIDDEN // 2 or hidden == HIDDEN and E < rust.EXPERTS
+    assert int(tuple(rl.shape)[-1]) == E and int(tuple(idx.shape)[-1]) == TOP_K  # the sorted rows have room for so many of a token
     g = mesh.compute_with_storage_grid_size()
     geo = geometry(T if real is None else real, local_experts=E, columns=columns or g.x * g.y, rows=T)
     lat_rm = ttnn.to_layout(lat, ttnn.ROW_MAJOR_LAYOUT)

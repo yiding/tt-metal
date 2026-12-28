@@ -39,8 +39,28 @@ def test_forms():
     for kw in (dict(limit=-1), dict(limit=5), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
                dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.int32)), dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16))):
         assert why(ok, **kw), kw
-    assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=512)) and why(geometry(16384)) and why(geometry(8192, columns=10))
+    assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=384)) and why(geometry(16384)) and why(geometry(8192, columns=10))
     assert why(geometry(8192), limit=1) is None and why(geometry(8192, columns=30), limit=1) and why(geometry(8192, columns=30), limit=0) is None
+
+
+def test_a_part_of_every_expert():
+    """has one round, with room for all slots of all tokens wherever they go, and a kernel for each size; more slots than that are refused"""
+    rng = np.random.default_rng(5)
+    for n in check.FORMS:
+        for tokens in (n, n - 5):
+            geo = geometry(tokens, local_experts=512, rows=n)
+            assert geo.max_passes == 1 and all(rust.unsupported_dispatch(IDS, geo, limit, 110) is None for limit in (0, 1, 2, 3)), n
+            for slots in (rng.integers(0, 512, 10 * n), np.arange(10 * n) % 512, np.zeros(10 * n, int), np.concatenate([np.arange(512) % (10 * n), np.zeros(max(0, 10 * n - 512), int)])[: 10 * n]):
+                assert check.tiles_of(np.bincount(slots, minlength=512)).sum() <= geo.cap_tiles, n
+    assert geometry(8192, local_experts=512).cap_tiles == 3056 and geometry(32, local_experts=512).cap_tiles == 320
+    # the worst case is reached: 31 rows without a token for each expert
+    worst = np.full(512, 1 + 32 * ((81920 - 512) // (32 * 512)))
+    assert 0 <= 3056 - check.tiles_of(worst).sum() - (81920 - worst.sum()) // 32 <= 16
+    x = lambda *shape: SimpleNamespace(shape=shape, device=lambda: SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10)))  # noqa: E731
+    with pytest.raises(AssertionError):
+        MG.routed(x(1, 1, 32, 768), x(1, 1, 32, 11), x(1, 1, 32, 512), None, x(1, 512, 768, 2048), x(1, 512, 2048, 768), clamp=16.0)
+    with pytest.raises(AssertionError):
+        MG.routed(x(1, 1, 32, 768), x(1, 1, 32, 10), x(1, 1, 32, 512), None, x(1, 512, 768, 4096), x(1, 512, 4096, 768), clamp=16.0)
 
 
 def test_combine_forms():
@@ -59,6 +79,9 @@ def test_gemm_forms():
     w1, w2 = w(24, 128, 1), w(128, 24, 4)
     ok = dict(lat_rm=lat, routing=rl, w1=w1, w2=w2, geo=geometry(1024), clamp=16.0)
     assert rust.unsupported_gemm(**ok) is None and all(rust.unsupported_gemm(**ok | dict(geo=geometry(n))) is None for n in check.FORMS)
+    half = dict(w1=w(24, 64, 1, E=512), w2=w(64, 24, 2, E=512), geo=geometry(1024, local_experts=512))
+    assert rust.unsupported_gemm(**ok | half) is None
+    assert all(rust.unsupported_gemm(**ok | half | kw) for kw in (dict(w1=w1), dict(w2=w2), dict(w2=w(64, 24, 4)), dict(w1=w(24, 32, 1), w2=w(32, 24, 1))))
     for kw in (dict(w1=w1.t), dict(w2=w(128, 24, 1)), dict(w1=w(24, 128, 1, BW=2)), dict(w2=w(128, 24, 4, order=1)), dict(lat_rm=rl), dict(routing=lat), dict(clamp=8.0),
                dict(geo=geometry(1024, local_experts=16)), dict(geo=geometry(1024, columns=120))):
         assert rust.unsupported_gemm(**ok | kw), kw
@@ -290,7 +313,7 @@ def test_the_division_by_the_limit():
     text = open(os.path.join(rust.KDIR, "deal.rs")).read()
     assert "part: (1 << 16) / tiles + 1 }" in text and "tiles * self.part >> 16" in text
     for job in (1, 2, 3, 4):
-        assert all(n * ((1 << 16) // job + 1) >> 16 == n // job for n in range(rust.CAPACITY))
+        assert all(n * ((1 << 16) // job + 1) >> 16 == n // job for n in range(rust.capacity(512)))
 
 
 def test_the_kernels_constants():
@@ -301,8 +324,11 @@ def test_the_kernels_constants():
     c = constants("combine.rs")
     assert [int(c[n]) for n in ("K", "LATENT")] == [rust.SLOTS, rust.LATENT] == [MG.TOP_K, MG.LATENT] and c["NONE"] == "u32::MAX"
     g, r = constants("gemm.rs"), constants("relu_square.rs")
-    assert [int(g[n]) for n in ("LATENT", "HIDDEN", "JOB", "JOBS_PAGE", "MOST")] == [MG.LATENT // 32, MG.HIDDEN // 32, rust.JOB, rust.JOBS_PAGE, rust.MOST] and float(r["LIMIT"]) == rust.LIMIT
-    assert f"a.capacity < {rust.CAPACITY}" in open(os.path.join(rust.KDIR, "map.rs")).read()
+    assert [int(g[n]) for n in ("LATENT", "JOB", "JOBS_PAGE", "MOST")] == [MG.LATENT // 32, rust.JOB, rust.JOBS_PAGE, rust.MOST] and g["HIDDEN"] == "WIDE" and int(g["PIECE"]) == 32 and float(r["LIMIT"]) == rust.LIMIT
+    text = open(os.path.join(rust.KDIR, "pages.rs")).read()
+    assert f"if local == EXPERTS {{ {rust.capacity(512)} }} else {{ {rust.capacity(256)} }}" in text and "a.capacity < most_tiles(LOCAL)" in open(os.path.join(rust.KDIR, "map.rs")).read()
+    # A row's number + 1 has 16 bits, or 17 for a card with a part of every expert
+    assert (rust.capacity(256) - 1) * 32 < 1 << 16 and (rust.capacity(512) - 1) * 32 < 1 << 17
 
 
 @pytest.mark.parametrize("name", KERNELS)
@@ -357,18 +383,18 @@ def test_the_deal_said_for_each_column_alone():
 # ---------------------------------------------------------------- the tools
 
 
-def case(rows=64, real=40, kind="mixed", capacity=None):
+def case(rows=64, real=40, kind="mixed", experts=256):
     rng = np.random.default_rng(1)
-    owned = np.sort(rng.choice(512, 256, replace=False))
-    geo = geometry(real, rows=rows)
+    owned = np.sort(rng.choice(512, experts, replace=False))
+    geo = geometry(real, rows=rows, local_experts=experts)
     ids = check.routes(kind, rows, owned, rng)
     return ids, owned, geo
 
 
-@pytest.mark.parametrize("kind", check.ROUTES)
-def test_routes_and_model(kind):
+@pytest.mark.parametrize("kind, experts", [*((k, 256) for k in check.ROUTES), *((k, 512) for k in ("mixed", "one", "equal", "rests"))])
+def test_routes_and_model(kind, experts):
     """the model's pages against a slow form"""
-    ids, owned, geo = case(kind=kind)
+    ids, owned, geo = case(kind=kind, experts=experts)
     assert all(len(set(r)) == 10 for r in ids.tolist())
     m = check.model(ids, owned, geo, 2, rust.JOBS_PAGE)
     rows, tokens = m["row map"][0], m["sorted tokens"][0]

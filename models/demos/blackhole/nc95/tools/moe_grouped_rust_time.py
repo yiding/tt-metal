@@ -92,15 +92,21 @@ def over(runs, stop):
     return [[r["rows"], r["layer"], r["us of a launch"]] for r in runs if r["program"] == "map" and r["rows"] == 8192 and r["us of a launch"] > stop]
 
 
-def weights(b):
-    """w1 and w2 of all experts, in the order of the banks as served: a few random experts, repeated"""
+def weights(b, half=False, zeros=False):
+    """w1 and w2 of all experts, in the order of the banks as served: a few random experts, repeated. half: the first half of their hidden columns;
+    zeros: all columns, and those of the second half are 0"""
     from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, xlayout as XL
 
     t, MG, g, out = b.ttnn, b.MG, torch.Generator().manual_seed(1), []
-    for shape, q in (((MG.LATENT, MG.HIDDEN), 1), ((MG.HIDDEN, MG.LATENT), XI.Q)):
-        few = t.from_torch(torch.randn(1, 8, *shape, generator=g) * 0.02, dtype=t.bfloat4_b, layout=t.TILE_LAYOUT, device=b.mesh)
+    for dim, shape, q in ((3, (MG.LATENT, MG.HIDDEN), 1), (2, (MG.HIDDEN, MG.LATENT), XI.Q)):
+        x = torch.randn(1, 8, *shape, generator=g) * 0.02
+        if half or zeros:
+            x = x.narrow(dim, 0, MG.HIDDEN // 2).contiguous()
+        if zeros:
+            x = torch.cat([x, x * 0], dim)
+        few = t.from_torch(x, dtype=t.bfloat4_b, layout=t.TILE_LAYOUT, device=b.mesh)
         all_ = few if b.E == 8 else t.concat([few] * (b.E // 8), dim=1)
-        out.append(XL.Banked(*XL.relayout(all_, 1, q, 0)))
+        out.append(XL.Banked(*XL.relayout(all_, 1, max(q // 2, 1) if half else q, 0)))
         t.deallocate(all_)
     return out
 

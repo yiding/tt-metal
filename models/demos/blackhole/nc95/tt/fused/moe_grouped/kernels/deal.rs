@@ -24,21 +24,23 @@ impl Limit {
 #[derive(Clone, Copy)]
 struct Group { end: u16, load: u16 }
 
-/// (expert, its first tile row in the sorted rows, rows), in the order in which they are dealt. `count` and `first`: rows and first tile row of each expert.
+/// (expert, the job's first tile row in the sorted rows, rows), in the order in which they are dealt. `count`: rows of each expert. Each begins with a tile row of its own, right behind the one before.
 #[inline(always)]
-pub fn jobs(count: &[u16], first: &[u16], limit: Limit, column: u32, columns: u32, mut job: impl FnMut(u32, u32, u32)) {
+pub fn jobs(count: &[u16], limit: Limit, column: u32, columns: u32, mut job: impl FnMut(u32, u32, u32)) {
     assert!(columns <= CHUNKS as u32);
     // The full ones go round by round. How many rests there are of each size is counted on the way.
-    let (mut next, mut before, mut left) = (column, 0, [0u16; 4]);
-    for (e, (&n, &first)) in count.iter().zip(first).enumerate() {
-        let (full, rest) = limit.split(tiles_of(n as u32));
+    let (mut next, mut before, mut left, mut first) = (column, 0, [0u16; 4], 0);
+    for (e, &n) in count.iter().enumerate() {
+        let tiles = tiles_of(n as u32);
+        let (full, rest) = limit.split(tiles);
         left[rest as usize & 3] += 1;
         while next < before + full {
             let at = (next - before) * limit.tiles;
-            job(e as u32, first as u32 + at, Ord::min(n as u32 - at * 32, limit.tiles * 32));
+            job(e as u32, first + at, Ord::min(n as u32 - at * 32, limit.tiles * 32));
             next += columns;
         }
         before += full;
+        first += tiles;
     }
     // What the columns have more than the one with the least: at first two groups of neighbours. The last level of each size of rests can end inside a group, which makes two of it.
     let mut groups = [Group { end: columns as u16, load: 0 }; 5];
@@ -72,13 +74,14 @@ pub fn jobs(count: &[u16], first: &[u16], limit: Limit, column: u32, columns: u3
             }
         }
         let (mut mine, mut i) = (mine[..n].iter(), 0);
-        let mut next = mine.next();
-        for (e, (&n, &first)) in count.iter().zip(first).enumerate() {
+        let (mut next, mut end) = (mine.next(), 0);
+        for (e, &n) in count.iter().enumerate() {
             let Some(&this) = next else { break };
             let tiles = tiles_of(n as u32);
+            end += tiles;
             if limit.split(tiles).1 != rest { continue }
             if i == this {
-                job(e as u32, first as u32 + tiles - rest, n as u32 - (tiles - rest) * 32);
+                job(e as u32, end - rest, n as u32 - (tiles - rest) * 32);
                 next = mine.next();
             }
             i += 1;

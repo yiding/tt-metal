@@ -24,7 +24,7 @@ KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 PLANS, PLANS_MAX = fp.MeshCache(), 256
 STATS = {"built": 0, "used_again": 0, "checked": 0}
 # kernels/pages.rs and map.rs
-SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
+SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST = 10, 512, 960, 110, 96, 112, 784, 64
 LATENT = 768  # combine.rs, gemm.rs
 JOB, LIMIT = 3, 16.0  # gemm.rs: tile rows of a job at most, and relu_square.rs
 IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (ttnn.topk) gives uint32
@@ -101,6 +101,11 @@ def chosen(tiles: int, columns: int) -> int:
     return 1 + (tiles > columns) + (tiles > 2 * columns)
 
 
+def capacity(local_experts: int) -> int:
+    """pages.rs, most_tiles: a round has fewer tile rows of sorted rows"""
+    return 4096 if local_experts == EXPERTS else 2048
+
+
 def most_jobs(geo, limit: int) -> int:
     """No column has more jobs than this, whatever the tokens are. limit: as for `dispatch`"""
     ends = {limit: geo.cap_tiles} if limit else {1: min(geo.columns, geo.cap_tiles), 2: min(2 * geo.columns, geo.cap_tiles), JOB: geo.cap_tiles}
@@ -113,9 +118,9 @@ def unsupported_dispatch(idx, geo, limit: int, cores: int) -> str | None:
         return f"ids in {idx.dtype}, {idx.layout}"
     if not 0 <= limit <= 4 or geo.columns > CHUNKS:
         return f"jobs of {limit} tile rows for {geo.columns} columns"
-    if geo.local_experts % 16 or not 0 < geo.local_experts <= 256:
+    if geo.local_experts % 16 or not (0 < geo.local_experts <= 256 or geo.local_experts == EXPERTS):
         return f"{geo.local_experts} experts"
-    if geo.chunk > CHUNK or geo.cores > min(CHUNKS, cores) or geo.rows >= 1 << 16 or geo.cap_tiles >= CAPACITY:
+    if geo.chunk > CHUNK or geo.cores > min(CHUNKS, cores) or geo.rows >= 1 << 16 or geo.cap_tiles >= capacity(geo.local_experts):
         return f"{geo.rows} rows in chunks of {geo.chunk}, capacity {geo.cap_tiles}"
     if most_jobs(geo, limit) > MOST:
         return f"{geo.columns} columns for {geo.cap_tiles} tile rows"
@@ -159,7 +164,8 @@ def unsupported_gemm(lat_rm, routing, w1, w2, geo, clamp: float) -> str | None:
     if not (isinstance(w1, XL.Banked) and isinstance(w2, XL.Banked)):
         return "weights that aren't in banks"
     a, b = w1.layout, w2.layout
-    if (a.BW, a.KS, a.order) != (1, 1, 0) or (b.BW, b.KS, b.order) != (1, 4, 0):
+    # All 128 hidden tiles of an expert or half of them, w2 in units of 32
+    if (a.BW, a.KS, a.order) != (1, 1, 0) or (b.BW, b.KS, b.order) != (1, b.KT // 32, 0) or a.NT != b.KT or b.KT not in (128, 64):
         return f"weights in the banks as {a}, {b}"
     if (lat_rm.dtype, lat_rm.layout) != (ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT) or (routing.dtype, routing.layout) != (ttnn.float32, ttnn.TILE_LAYOUT):
         return f"latent rows in {lat_rm.dtype}, routing weights in {routing.dtype}"
@@ -176,7 +182,7 @@ def gemm(lat_rm, d, routing, w1, w2, out_sorted, round_: int):
 
     mesh, geo = lat_rm.device(), d.geo
     tensors = dict(latent=lat_rm, jobs=d.schedule, tokens=d.sorted_tokens, routing=routing, w1=w1.t, w2=w2.t, sorted=out_sorted)
-    p = program("gemm", tensors, dict(LOCAL=geo.local_experts),
+    p = program("gemm", tensors, dict(LOCAL=geo.local_experts, WIDE=w2.layout.KT),
                 dict(columns=geo.columns, round=round_, rounds=geo.max_passes, rows=geo.rows, capacity=geo.cap_tiles), grid(mesh, geo.columns), mesh,
                 compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True))
     F.run([*tensors.values()], p)

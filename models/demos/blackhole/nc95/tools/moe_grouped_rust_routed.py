@@ -14,6 +14,8 @@ has its own experts, as in the model. The weights are random, in the order of th
 --poison: before each program all free L1 is filled, with NaN, 0 or ones in turn. --trace: then the calls of all cases go into one trace,
 which is replayed twice with other inputs and has to give the bits of the same calls without a trace.
 --columns: the product on fewer cores than there are, so that each has several jobs. The bits are the same.
+--half: each card has its half of the hidden columns of all 512 experts. Each card's rows are judged as above. With --tp 2 the cards' sum is also
+compared with float64, beside that of the form with whole experts, 256 on each card, with the same weights and inputs (`sum`).
 --expect-diff: with TT_METAL_RUST_FLAGS=--wrong each case has to be noticed.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so TT_METAL_RUST_TOOLCHAIN=DIR PYTHONPATH=$PWD:DIR/python \\
@@ -62,6 +64,13 @@ def differences(got, want, real):
     return {k: v for k, v in bad.items() if v}
 
 
+def error_of_sum(got, want, real):
+    """of the cards' sum against float64's, in parts of the largest number: the largest error, the mean of each row's largest, rows"""
+    x, y = got[:, :real].double().sum(0), want[:, :real].sum(0)
+    e = (x - y).abs().amax(-1) / y.abs().max()
+    return {"most": float(f"{float(e.max()):.4g}"), "mean of the rows": float(f"{float(e.mean()):.4g}")}
+
+
 @contextlib.contextmanager
 def poisoned(mesh, on):
     """All free L1 filled before each program that is launched"""
@@ -97,11 +106,14 @@ def main():
     ap.add_argument("--columns", type=int, help="cores of the product (default: all)")
     ap.add_argument("--poison", action="store_true")
     ap.add_argument("--trace", action="store_true")
+    ap.add_argument("--half", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     recorded.arguments(ap)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    if a.half:
+        a.experts, a.unrecorded = 512, True
     import ttnn
 
     from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, moe_grouped as MG, xlayout as XL
@@ -112,30 +124,44 @@ def main():
         E, g = a.experts, torch.Generator().manual_seed(a.seed)
         same, own = ttnn.ReplicateTensorToMesh(mesh), ttnn.ShardTensorToMesh(mesh, dim=0)
         dev = lambda x, dt, lay=ttnn.TILE_LAYOUT, to=same, host=False: ttnn.from_torch(x.contiguous(), dtype=dt, layout=lay, mesh_mapper=to, **({} if host else {"device": mesh}))  # noqa: E731
-        w, values = [], []
-        for shape, q in (((MG.LATENT, MG.HIDDEN), 1), ((MG.HIDDEN, MG.LATENT), XI.Q)):
-            few = dev(torch.randn(1, FEW, *shape, generator=g) * 0.05, ttnn.bfloat4_b)
-            values.append(ttnn.to_torch(ttnn.get_device_tensors(few)[0]).float()[0])
-            all_ = few if E == FEW else ttnn.concat([few] * (E // FEW), dim=1)
-            w.append(XL.Banked(*XL.relayout(all_, 1, q, 0)))
+        w, values, whole = [], [], []
+
+        def banked(few, n, q):
+            all_ = few if n == FEW else ttnn.concat([few] * (n // FEW), dim=1)
+            out = XL.Banked(*XL.relayout(all_, 1, q, 0))
             ttnn.deallocate(all_)
-        experts = np.sort(np.random.default_rng(a.seed).permutation(512)[: a.tp * E].reshape(a.tp, E), axis=1)
-        owner = torch.zeros(a.tp, 512, dtype=torch.int32)
-        for c in range(a.tp):
-            owner[c, experts[c]] = 1
-        owner = dev(owner, ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, own)
+            return out
+
+        for dim, shape, q in ((3, (MG.LATENT, MG.HIDDEN), 1), (2, (MG.HIDDEN, MG.LATENT), XI.Q)):
+            x = torch.randn(1, FEW, *shape, generator=g) * 0.05
+            few = dev(torch.cat(x.split(MG.HIDDEN // 2, dim)[: a.tp]), ttnn.bfloat4_b, to=own) if a.half else dev(x, ttnn.bfloat4_b)
+            values.append([ttnn.to_torch(y).float()[0] for y in ttnn.get_device_tensors(few)])
+            w.append(banked(few, E, max(q // 2, 1) if a.half else q))
+            if a.half and a.tp == 2:
+                whole.append(banked(dev(x, ttnn.bfloat4_b), 256, q))
+        values = list(zip(*values))  # w1 and w2 of each card
+
+        def owners(experts):
+            owner = torch.zeros(a.tp, 512, dtype=torch.int32)
+            for c in range(a.tp):
+                owner[c, experts[c]] = 1
+            return dev(owner, ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, own)
+
+        experts = np.stack([np.arange(512)] * a.tp) if a.half else np.sort(np.random.default_rng(a.seed).permutation(512)[: a.tp * E].reshape(a.tp, E), axis=1)
+        owner = owners(experts)
+        dealt = owners(np.arange(512).reshape(2, 256)) if whole else None
 
         def inputs(key, T, host=False):
             """(on the host, the tensors) of this case, whatever ran before"""
             seed = zlib.crc32(f"{a.seed} {key}".encode())
             g, rng = torch.Generator().manual_seed(seed), np.random.default_rng(seed)
             xs = ((torch.randn(1, 1, T, MG.LATENT, generator=g) * 2.0).bfloat16(), torch.from_numpy(routes(a.routes, T, experts[0], rng)).int().view(1, 1, T, -1),
-                  torch.rand(a.tp, 1, T, E, generator=g) * 0.5 + 0.05)
+                  torch.rand(1 if a.half else a.tp, 1, T, E, generator=g).expand(a.tp, -1, -1, -1).contiguous() * 0.5 + 0.05)
             return xs, [dev(xs[0], ttnn.bfloat16, host=host), dev(xs[1], ttnn.uint32, host=host), dev(xs[2], ttnn.float32, to=own, host=host)]
 
         def want(xs):
             lat, ids, weight = xs
-            return torch.stack([reference(lat[0, 0], ids[0, 0], weight[c, 0], experts[c], *values) for c in range(a.tp)])
+            return torch.stack([reference(lat[0, 0], ids[0, 0], weight[c, 0], experts[c], *values[c]) for c in range(a.tp)])
 
         call = lambda ins, n: MG.routed(*ins, owner, *w, clamp=16.0, columns=a.columns, real=n)  # noqa: E731
         read = lambda o, T: torch.stack([ttnn.to_torch(x).view(T, -1) for x in ttnn.get_device_tensors(o)])  # noqa: E731
@@ -155,13 +181,20 @@ def main():
                 got = read(o, T)
                 ttnn.deallocate(o)
                 x = differences(got, ref, n)
-                if not records.same(key, [*xs, *values], [got]):
+                if not records.same(key, [*xs, *values[0]], [got]):
                     x["bits"] = "not the recorded ones"
                 if x:
                     bad[turn] = x
+            of_sum = {}
+            if whole:
+                rl = dev(torch.cat(xs[2][:1].split(256, -1)), ttnn.float32, to=own)
+                o = MG.routed(*ins[:2], rl, dealt, *whole, clamp=16.0, real=n)
+                of_sum = {"sum": {"halves": error_of_sum(got, ref, n), "whole": error_of_sum(read(o, T), ref, n)}}
+                for x in (o, rl):
+                    ttnn.deallocate(x)
             for x in ins:
                 ttnn.deallocate(x)
-            note({"tokens": n, "rows": T, "numbers": got.numel(), "error": round(float((got.double() - ref)[:, :n].abs().max() / ref.abs().max()), 6), "bad": bad})
+            note(of_sum | {"tokens": n, "rows": T, "numbers": got.numel(), "error": round(float((got.double() - ref)[:, :n].abs().max() / ref.abs().max()), 6), "bad": bad})
         res["filled"] = poisoned.count
         if a.trace:
             entries, ins = mesh.num_program_cache_entries(), [inputs(f"recording {i}", T)[1] for i, (_, T) in enumerate(cases)]

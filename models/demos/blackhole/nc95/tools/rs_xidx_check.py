@@ -204,7 +204,7 @@ def main(argv=None) -> int:
                          "cache_miss": not first_call and missed}
                     first_call = False
                     ends = want.reshape(len(ws), T, L)
-                    seen = T == 1 or bool((ends[:, 0] != ends[:, -1]).any())  # the planted read puts row 0 in the place of the last one
+                    seen = bool((ends[:, 0] != ends[:, -1]).any())  # the planted read puts row 0 in the place of the last one
                     r["ok"] = not r["padding_not_0"] and not r["cache_miss"] and (
                         r["same"] != (not math.isfinite(old) and seen) if a.rest == 4
                         else r["same"] != bool((ws != 0).any()) if a.expect_diff

@@ -37,8 +37,8 @@ const FILL_FIRST: bool = matches!(ROWS, 6 | 9);
 const HOLD: bool = matches!(ROWS, 3 | 12);
 const HOLD_ROUTE: bool = matches!(ROWS, 3);
 /// Rows from LIVE on, which no product reads (rust.py's REST). 1: `ranked` and `weights` get 0 there, while the cores wait anyway, and so `partial` and `out`. 2: only `partial` and `out`, in Dst before they
-/// are packed. 4, a planted read for tools: if row 31 of `out` isn't finite, the last row of the result is row 0 (with one row: row 31)
-/// in forms 1 and 2. A wrong row, but a finite one, as no server opens with NaN there.
+/// are packed. 4, a planted read for tools: if row 31 of `out` isn't finite, the last row of the result is row 0
+/// in forms 1 and 2 with more than one row. A wrong row, but a finite one, as no server opens with NaN there.
 const FILLED: u32 = if REST & 1 != 0 { 32 } else { LIVE };
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
 const BANKS: u32 = 8;
@@ -189,7 +189,7 @@ impl Output_ for Form<0> {
 }
 /// Which row of `out` is the result's last one: with the planted read (REST) another one
 #[inline(always)]
-fn last_row(dm: &mut Dm<Writer>, out: &Front<Out>) -> u32 { if REST & 4 != 0 && !out.view(dm, 0).get(31, 0).value().is_finite() { if ROWS > 1 { 0 } else { 31 } } else { ROWS - 1 } }
+fn last_row(dm: &mut Dm<Writer>, out: &Front<Out>) -> u32 { if REST & 4 != 0 && ROWS > 1 && !out.view(dm, 0).get(31, 0).value().is_finite() { 0 } else { ROWS - 1 } }
 pub type Row = Line<Fp32, { 32 * LATENT }>;
 impl Output_ for Form<1> {
     type Out = Row;

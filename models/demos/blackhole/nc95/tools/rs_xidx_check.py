@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 import os
 import random
 import time
@@ -80,10 +81,13 @@ def main(argv=None) -> int:
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
+    ap.add_argument("--rest", type=int, default=0, help="experts_idx.rust.REST: 1, 2 zero the rows that no product reads, + 4 a planted read of them: with --rest 4 a case has to be different if NaN or inf was in L1, else the same")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--bound", type=float, default=3e-3, help="the largest error against float64, relative to the largest number")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
+    if a.rest == 4 and (a.clean or "tile" in a.forms and a.tp == 1):
+        ap.error("--rest 4 needs what --clean leaves out, and only the forms with rows have it")
 
     from models.demos.blackhole.nc95.tt import runtime as R
 
@@ -93,6 +97,7 @@ def main(argv=None) -> int:
     from models.demos.blackhole.nc95.tt.fused import experts_idx
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
+    experts_idx.rust.REST = a.rest
     records = Records("experts_idx", a.record)
     g = torch.Generator().manual_seed(a.seed)
     TILE, RM, DRAM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG
@@ -177,7 +182,7 @@ def main(argv=None) -> int:
                     lat, ids, ws = case = draw(T, groups, shape)
                     dev = shaped([ttnn.to_device(t, mesh, memory_config=DRAM) for t in inputs(*case, next(plants))], T)
                     if not a.clean:
-                        dirty_l1(next(plants))
+                        dirty_l1(old := next(plants))
                     o, missed = launch(dev, form)
                     got = bits(o)
                     for t in (*dev, o):
@@ -192,7 +197,8 @@ def main(argv=None) -> int:
                          "cache_miss": not first_call and missed}
                     first_call = False
                     r["ok"] = not r["padding_not_0"] and not r["cache_miss"] and (
-                        r["same"] != bool((ws != 0).any()) if a.expect_diff
+                        r["same"] == math.isfinite(old) if a.rest == 4
+                        else r["same"] != bool((ws != 0).any()) if a.expect_diff
                         else r["same"] and r["finite"] and r["err"] <= a.bound)
                     res["cases"].append(r)
                     print(json.dumps(r), f"{time.time() - t0:.0f} s", flush=True)

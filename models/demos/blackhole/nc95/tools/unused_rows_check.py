@@ -1,0 +1,93 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""moe_grouped's result with rubbish in the sorted rows that no expert has (tools/unused_rows.py), on the simulator or a card. For each size, bit for
+bit against the same call without anything planted:
+
+  nan, inf, 3e38   the rows get that number before the product
+  read             a planted read without rubbish: nothing may change
+  read nan         the planted read with NaN: has to be different, in one row
+  zeroed           REST = 1: the same result, and all rows behind the last expert's are 0
+  zeroed read nan  REST = 1 with the planted read and NaN: the same result again
+
+experts_idx has its own check of the same kind: rs_xidx_check.py (NaN, inf and 3e38 in L1), with --rest 1, 2 for the zeroed rows, and --rest 4 for the
+planted read, which has to give a difference.
+"""
+
+import argparse
+import json
+import sys
+
+import numpy as np
+import torch
+
+from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import Bench, routes
+from models.demos.blackhole.nc95.tools.moe_grouped_rust_time import weights
+from models.demos.blackhole.nc95.tools.unused_rows import UnusedRows
+from models.demos.blackhole.nc95.tt import runtime as R
+
+NAN, INF = float("nan"), float("inf")
+CASES = {"nan": (NAN, 0, False), "inf": (INF, 0, False), "3e38": (3e38, 0, False), "read": (None, 0, True), "read nan": (NAN, 0, True),
+         "zeroed": (NAN, 1, False), "zeroed read nan": (NAN, 1, True)}
+
+
+def judge(name, base, got, tail):
+    """bits [rows, 768] of the result without and with what `name` plants, and those of the rows behind the last expert's. What is wrong, or None"""
+    rows = int((got != base).any(1).sum())
+    if len(tail) == 0:
+        return "no unused rows"
+    if name == "read nan":
+        return None if rows == 1 else f"{rows} rows are different, not the one with the planted read"
+    if rows:
+        return f"{rows} rows are different"
+    if name.startswith("zeroed"):
+        return "unused rows aren't 0" if tail.any() else None
+    return None if CASES[name][0] is None or tail.all() else "the rubbish isn't there any more"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sizes", type=int, nargs="*", default=[8192, 1024, 256, 32])
+    ap.add_argument("--experts", type=int, default=256)
+    ap.add_argument("--cases", nargs="*", default=list(CASES), choices=list(CASES))
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    mesh, res = R.open_mesh(1), {"args": vars(a), "runs": [], "ok": False}
+    try:
+        b = Bench(mesh, 0, a.experts)
+        t, MG, w = b.ttnn, b.MG, weights(b)
+        bits = lambda x: t.to_torch(x).contiguous().view(torch.int32).numpy().reshape(-1, 768)  # noqa: E731
+        for rows in a.sizes:
+            g = torch.Generator().manual_seed(rows)
+            lat = t.from_torch(torch.randn(1, 1, rows, 768, generator=g).bfloat16(), dtype=t.bfloat16, layout=t.TILE_LAYOUT, device=mesh)
+            rl = t.from_torch(torch.rand(1, 1, rows, b.E, generator=g) * 0.5 + 0.05, dtype=t.float32, layout=t.TILE_LAYOUT, device=mesh)
+            x = b.ids(routes("mixed", rows, b.owned, np.random.default_rng(rows)), rows, False)
+
+            def call(value, rest, leak):
+                plant, keep = UnusedRows(value, ("sorted",), leak, (rest, 0)).install(), {}
+                try:
+                    o = MG.routed(lat, x, rl, b.owner, *w, clamp=16.0, keep=keep)  # noqa: B023
+                finally:
+                    plant.remove()
+                d = keep["dispatch"]
+                tiles = int(b.read(d.schedule)[: d.geo.columns, 1].sum())
+                out = bits(o), bits(keep["sorted"])[tiles * 32 :]
+                b.free([o, keep["sorted"], d.row_map, d.sorted_tokens, d.schedule, d.passes])
+                return out
+
+            base, _ = call(None, 0, False)
+            bad = {name: why for name in a.cases if (why := judge(name, base, *call(*CASES[name])))}
+            r = {"rows": rows, "cases": a.cases, "finite": bool(np.isfinite(base.view(np.float32)).all()), "bad": bad}
+            res["runs"].append(r)
+            print("UNUSED", json.dumps(r), flush=True)
+            b.free([lat, rl, x])
+        res["ok"] = bool(res["runs"]) and all(r["finite"] and not r["bad"] for r in res["runs"])
+    finally:
+        R.close_mesh(mesh)
+        json.dump(res, open(a.out, "w"), indent=1)
+    print("RESULT", "ALL OK" if res["ok"] else "FAIL", flush=True)
+    return 0 if res["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

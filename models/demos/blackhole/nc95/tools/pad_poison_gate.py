@@ -55,6 +55,13 @@ leak_reached). With --poison nan the gate must report a MATERIAL difference (tok
 compare.material); with --poison none, or without --leak, none. --leak 3: the same from free L1 (circular buffers of the programs before it
 may overwrite it: informational).
 
+Rows that nobody reads (--unused): the fills above are before a pass or a step, and what runs in between writes over them, so two places never
+have the poison when their kernel runs: moe_grouped's sorted rows behind the last expert's (each layer's rows lie on those of the layer before) and
+experts_idx's rows from LIVE on in its circular buffers (the step's earlier programs have theirs there). tools/unused_rows.py puts the
+number there directly before each launch, also in the recordings (verdict unused_filled: both places were filled). --unused-leak sorted | buffers
+plants a read of one of them, which has to give a MATERIAL difference with nan and none with --poison none. --rest A B: moe_grouped's and
+experts_idx's REST (1: these rows are written with 0; then the leak finds nothing).
+
 The comparison reads this run's result through JSON first, as the reference was read (a tuple is a list there).
 
 Exit 0 when every part ran and (with --ref) the run equals the reference; 3 otherwise.
@@ -740,6 +747,9 @@ def main(argv=None) -> int:
                     help="poison the pool's null block 0 too (its readers); default: block 0 is checked all zero instead")
     ap.add_argument("--pad-nan", action="store_true",
                     help="plant NaN in every prefill pass's pad rows at the DSA cache write; check the written ik pad rows")
+    ap.add_argument("--unused", action="store_true", help="the poison also in rows that nobody reads, before each launch of moe_grouped and experts_idx")
+    ap.add_argument("--unused-leak", choices=["sorted", "buffers"], help="a planted read of these rows")
+    ap.add_argument("--rest", type=int, nargs=2, default=[0, 0], metavar=("MOE", "EXPERTS"), help="what the kernels do with these rows: their REST")
     ap.add_argument("--lanes", type=int, default=4)
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--pool", type=int, default=TR.POOL)
@@ -750,6 +760,11 @@ def main(argv=None) -> int:
     ap.add_argument("--grammar", action=argparse.BooleanOptionalAction, default=True)
     a = ap.parse_args(argv)
     leak = Leak("DRAM" if a.leak == "2" else "L1") if a.leak != "0" else None
+    unused = None
+    if a.unused or a.unused_leak or any(a.rest):
+        from models.demos.blackhole.nc95.tools.unused_rows import PLACES, UnusedRows
+
+        unused = UnusedRows(POISON[a.poison] if a.unused else None, (a.unused_leak,) if a.unused_leak else PLACES, bool(a.unused_leak), tuple(a.rest))
     a.prefill_only, a.cut_trace, a.fit_check, a.max_new = False, False, True, max(n for _, _, n in RF.REPLIES)
     prompts = RF.prompts_from(a.prompts)
     missing = sorted(({i for i, _, _ in RF.REPLIES} | {"capital", "math", "ctx8k"}) - set(prompts))
@@ -765,6 +780,8 @@ def main(argv=None) -> int:
     try:
         if leak is not None:  # before the open, which makes and records the programs of the steps
             leak.install()
+        if unused is not None:
+            unused.install()
         mesh, m, be, info = TR.open_target(a)
         out["open"] = info
         dev = Device(mesh, m, be, null_block=a.poison_null)
@@ -828,6 +845,9 @@ def main(argv=None) -> int:
         if leak is not None:
             leak.remove()
             out["leak"] = {"address": leak.addr, "calls": leak.calls}
+        if unused is not None:
+            unused.remove()
+            out["unused"] = unused.stats
         out["load_end"] = load_avg()
         out["wall_s"] = round(time.time() - t0, 1)
         if mesh is not None:
@@ -852,6 +872,8 @@ def main(argv=None) -> int:
         first = (pz.stats["coverage"].get("DRAM" if a.leak == "2" else "L1") or {}).get("leak") or {} if pz else {}
         out["verdict"]["leak_reached"] = bool(lf) and all(x["free_before_fill"] and x["covered"] for x in lf) \
             and bool(first.get("readback_ok"))
+    if a.unused and unused.value is not None:
+        out["verdict"]["unused_filled"] = all(unused.stats[{"sorted": "sorted fills", "buffers": "buffer fills"}[p]] > 0 for p in unused.places)
     if a.pad_nan:
         ps = out.get("pad_plant") or {}
         out["verdict"]["pad_rows_zero"] = bool(ps.get("passes")) and not ps.get("bad") and not ps.get("unpaged")

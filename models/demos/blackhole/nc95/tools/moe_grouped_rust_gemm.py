@@ -34,11 +34,11 @@ def latent(rows, seed):
     return x
 
 
-def differences(got, tokens, used):
+def differences(got, tokens, used, rest=OLD):
     """got: the bits [rows, 768] of the sorted rows; tokens: [rows], NONE for a row without a token; used: how many rows the
-    experts have. What is wrong, whatever the numbers of the tokens' rows are"""
+    experts have; rest: what the rows after them hold. What is wrong, whatever the numbers of the tokens' rows are"""
     live, inside = tokens != NONE, np.arange(len(tokens)) < used
-    bad = {"rows without a token": int((got[inside & ~live] != 0).sum()), "rows of no expert": int((got[~inside] != OLD).sum()), "rows not written": int((got[live] == OLD).all(1).sum())}
+    bad = {"rows without a token": int((got[inside & ~live] != 0).sum()), "rows of no expert": int((got[~inside] != rest).sum()), "rows not written": int((got[live] == OLD).all(1).sum())}
     if not live.any() or not (got[live] & 0x7FFFFFFF).any():
         bad["nothing to compare"] = 1
     return {k: v for k, v in bad.items() if v}
@@ -51,6 +51,7 @@ def main():
     ap.add_argument("--experts", type=int, default=256)
     ap.add_argument("--limits", type=int, nargs="*", default=[], choices=[1, 2, 3], help="also with jobs of at most this many tile rows")
     ap.add_argument("--expect-diff", action="store_true", help="for TT_METAL_RUST_FLAGS=--wrong")
+    ap.add_argument("--rest", type=int, default=0, choices=[0, 1], help="rust.REST; with 1 the pages behind the last expert's have to be 0")
     recorded.arguments(ap)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -59,7 +60,7 @@ def main():
     try:
         b = Bench(mesh, 0, a.experts)
         t, MG, rust = b.ttnn, b.MG, b.rust
-        w = weights(b)
+        w, rust.REST = weights(b), a.rest
         for rows in a.sizes:
             key = f"{rows} rows, {a.routes}, {a.experts} experts"
             seed = zlib.crc32(key.encode())
@@ -76,7 +77,7 @@ def main():
                 # Pages of tile rows that no expert has are never written.
                 tiles, tokens = int(b.read(d.schedule)[: geo.columns, 1].sum()), b.read(d.sorted_tokens)[: geo.cap_tiles].reshape(-1)
                 tokens[tiles * 32 :] = NONE
-                name, y = f"limit {limit}" if limit else "as served", differences(got, tokens, tiles * 32)
+                name, y = f"limit {limit}" if limit else "as served", differences(got, tokens, tiles * 32, 0 if a.rest else OLD)
                 if not records.same(key, [*on_host, ids], [got[tokens != NONE]]):
                     y["bits"] = "not the recorded ones"
                 if y:

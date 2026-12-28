@@ -11,7 +11,7 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import rust_kept
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "step.rs")
 PROGRAMS = rust_kept.Programs()
@@ -44,8 +44,8 @@ def program(P, db, wins, taps, gc, o_norm, Ss, *, heads: int, rows: int, snaps, 
     """The ProgramDescriptor: one part per lane, as the lanes have other tensors for their states."""
     rust = helper()
     B = len(wins)
-    kernel = rust.kernel(SOURCE, **constants(rows=rows, lanes=B, heads=heads, logits=int(tuple(db.padded_shape)[-1]) // 32,
-                                             verify=verify, fold=fold is not None, shard=shard is not None))
+    kernel = kernel_of(rust, SOURCE, **constants(rows=rows, lanes=B, heads=heads, logits=int(tuple(db.padded_shape)[-1]) // 32,
+                                                  verify=verify, fold=fold is not None, shard=shard is not None))
 
     def at(lane, h, d):
         c = mesh.worker_core_from_logical_core(cores[(lane * heads + h) * 2 + d])

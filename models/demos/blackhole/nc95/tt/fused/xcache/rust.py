@@ -15,6 +15,7 @@ import os
 
 from models.demos.blackhole.nc95.tt import fused as F
 from models.demos.blackhole.nc95.tt.fused import small_rust
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import kernel_of
 
 KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "slot_copy.rs")
 TILE_BYTES = 576
@@ -32,7 +33,7 @@ class Program:
         run, chunk = copier.run // TILE_BYTES, chunk_bytes // TILE_BYTES // 4
         if run % (2 * chunk):
             raise ValueError(f"xcache: {run} tiles of an expert in a bank are not a whole number of pairs of {chunk} tiles")
-        k = small_rust.helper().kernel(KERNEL, STAGING=len(staging), SLOTS=len(slots), RUN=run, CHUNK=chunk, WORDS=copier.row_words)
+        k = kernel_of(small_rust.helper(), KERNEL, STAGING=len(staging), SLOTS=len(slots), RUN=run, CHUNK=chunk, WORDS=copier.row_words)
         tensors = dict(list=copier.list, staging=[b.t for b in staging], slots=[b.t for b in slots])
         self.descriptor = k.program(tensors, [((w.core.x, w.core.y), {"row": w.index}) for w in F.grid_cores(copier.mesh, copier.cores)])
 

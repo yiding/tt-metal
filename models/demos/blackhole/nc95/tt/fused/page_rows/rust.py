@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 
 from models.demos.blackhole.nc95.tt.fused import rust_kept
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 
 KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "translate.rs")
 K = 2048  # kernels/translate.rs: ids of a row
@@ -38,7 +38,7 @@ def program(idx, pv, out, out_row0: int, cores: int | None = None):
     rust, mesh = helper(), idx.device()
     grid = mesh.compute_with_storage_grid_size()
     n = min(cores or int(grid.x) * int(grid.y), int(grid.x) * int(grid.y))
-    k = rust.kernel(KERNEL, TABLE=pv.width)
+    k = kernel_of(rust, KERNEL, TABLE=pv.width)
     shared = dict(cores=n, lane=int(pv.lane), shift=int(pv.lbs), first=int(out_row0))
     parts = lambda of=None: [k.part(dict(ids=idx, table=pv.table, out=out), of, shared=shared)]  # noqa: E731
     of_cores = lambda: ([((int(w.core.x), int(w.core.y)), k.Args(core=w.index)) for w in F.grid_cores(mesh, n)],)  # noqa: E731

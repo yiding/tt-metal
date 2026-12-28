@@ -22,7 +22,7 @@ ttnn = pytest.importorskip("ttnn")
 from models.demos.blackhole.nc95.tests import rust_library  # noqa: E402
 from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import MESH, Tensor  # noqa: E402
 from models.demos.blackhole.nc95.tt import fused as F  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import kv_rows, rust_kept, small_rust  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import kv_rows, rust_kept, rust_toolchain, small_rust  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.kv_write import rust as kv  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.moe_grouped import rust  # noqa: E402
 
@@ -126,6 +126,21 @@ def test_the_small_kernels_drop_their_programs(launched, monkeypatch):
         kv.keep_front(x, pool, 4096 * i, 17, pv)
     kv_rows.run([kv_rows.Job(pairs[i % 4], 64 * i, pairs[(i + 1) % 4], 32 * i, 32) for i in range(3 * kv_rows.MAX_JOBS)])  # several launches in one call
     in_place(lib, out, 4)
+
+
+def test_the_library_is_asked_once_for_a_kernel(launched, monkeypatch):
+    """its own `kernel` looks on the disk each time, so the launches after the first take the object that rust_toolchain keeps"""
+    lib, _ = launched
+    asked, real = [], lib.kernel
+    monkeypatch.setattr(lib, "kernel", lambda source, **constants: asked.append((os.path.basename(source), constants)) or real(source, **constants))
+    x, pool = tensor((1, 1, 8192, 128), 100), tensor((1, 1, 1 << 19, 128), 200)
+    pv = SimpleNamespace(table=tensor((1, 1, 32, 128), 9), lane=3, lbs=11, rows=262144, width=128)
+    for i in range(3):
+        kv.tile_rows(x, pool, 4096 * i, 8192, pv, 16)
+    assert [a[0] for a in asked] == ["tile_rows.rs"]
+    a, b = (rust_toolchain.kernel_of(lib, kv.TILE_ROWS, TABLE=n) for n in (1, 2))
+    assert a.constants != b.constants and rust_toolchain.kernel_of(lib, kv.TILE_ROWS, TABLE=1) is a and len(asked) == 3
+    assert rust_toolchain.kernel_of(type(lib)(), kv.TILE_ROWS, TABLE=1) is not a, "another library"
 
 
 def test_a_holder_is_noticed(launched):

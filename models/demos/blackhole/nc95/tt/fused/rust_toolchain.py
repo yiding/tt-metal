@@ -12,6 +12,7 @@ import os
 
 VARIABLE = "TT_METAL_RUST_TOOLCHAIN"
 _found = set()  # folders that were looked at and are one: this runs before each launch
+_kernels = {}  # (the library, source, constants): its Kernel
 
 
 def helper():
@@ -27,6 +28,16 @@ def helper():
     except ImportError as e:
         raise RuntimeError(f"nc95's kernels are in Rust: put {root}/python into PYTHONPATH, for the module ttnn_rust of {VARIABLE} ({e})") from e
     return ttnn_rust
+
+
+def kernel_of(rust, source: str, **constants):
+    """The library's Kernel of this source and these constants (rust: helper()). Kept here: the library's own `kernel` also gives the same object
+    again, but looks on the disk for the source first, at each launch. source: an absolute path"""
+    key = (rust, source, *constants.items())
+    k = _kernels.get(key)
+    if k is None:
+        k = _kernels[key] = rust.kernel(source, **constants)
+    return k
 
 
 def refuse(kernel: str, why: str | None) -> None:

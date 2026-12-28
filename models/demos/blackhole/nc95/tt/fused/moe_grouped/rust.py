@@ -17,7 +17,7 @@ import os
 
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
@@ -35,7 +35,7 @@ def program(name: str, tensors: dict, constants: dict, numbers: dict, cores, mes
     numbers are shared arguments, which are written once for all cores. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off,
     or check (each call's program is compared with a new one)."""
     rust, source = helper(), os.path.join(KDIR, f"{name}.rs")
-    k, cores = rust.kernel(source, **constants), cores if isinstance(cores, Cores) else Cores(cores)
+    k, cores = kernel_of(rust, source, **constants), cores if isinstance(cores, Cores) else Cores(cores)
     if [list(k.KERNEL[x]) for x in ("args", "shared")] != [["core"], [*numbers]]:
         raise RuntimeError(f"{name}.rs has the arguments {list(k.KERNEL['args'])}, shared {list(k.KERNEL['shared'])}, not core, shared {', '.join(numbers)}")
     part = lambda args: [k.part(tensors, args, compute=compute, shared=k.Shared(**numbers))]  # noqa: E731

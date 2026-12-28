@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 
 from models.demos.blackhole.nc95.tt.fused import head_unshard, rust_kept
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 
 KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "unshard.rs")
 PROGRAMS = rust_kept.Programs()
@@ -19,7 +19,7 @@ PROGRAMS = rust_kept.Programs()
 
 def program(ys, starts, lg):
     rust = helper()
-    k = rust.kernel(KERNEL, ROWS=int(tuple(lg.shape)[-2]), CHUNKS=len(ys))
+    k = kernel_of(rust, KERNEL, ROWS=int(tuple(lg.shape)[-2]), CHUNKS=len(ys))
     tensors, shared = dict(ys=list(ys), logits=lg), dict(start=[int(s) for s in starts])
 
     def cores():

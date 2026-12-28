@@ -16,7 +16,7 @@ import struct
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import rust_kept
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
@@ -115,8 +115,8 @@ def program(source: str, tensors: dict, form: dict, *, n: int, count: int, rows:
     rust, factors = helper(), factors or {}
     at, summer = cores(mesh, n)
     page = sums_page(mesh, summer)
-    k = rust.kernel(SOURCES[source], **form)
-    s = rust.kernel(SOURCES["summer"], N=n, SUMS=count, ROWS=rows, INV=bits(1.0 / numbers), EPS=bits(eps), NORM=norm)
+    k = kernel_of(rust, SOURCES[source], **form)
+    s = kernel_of(rust, SOURCES["summer"], N=n, SUMS=count, ROWS=rows, INV=bits(1.0 / numbers), EPS=bits(eps), NORM=norm)
 
     def of_cores():
         noc = lambda c: (lambda v: (v.x, v.y))(mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c)))  # noqa: E731
@@ -173,7 +173,7 @@ def rows_program(S, y, new, reads, outs, *, ret, wr, work, mesh):
     rust = helper()
     NS, Tp, D = (int(v) for v in tuple(S.padded_shape)[1:])
     parts, none, RT = int(tuple(y.shape)[0]) if y is not None else 1, [None] * (2 - len(reads)), Tp // 32
-    k = rust.kernel(SOURCES["rows"], NS=NS, WRITE=int(y is not None), YP=parts, READS=len(reads), DT=D // 32, LAST=int(tuple(S.shape)[2]) - (Tp - 32))
+    k = kernel_of(rust, SOURCES["rows"], NS=NS, WRITE=int(y is not None), YP=parts, READS=len(reads), DT=D // 32, LAST=int(tuple(S.shape)[2]) - (Tp - 32))
     tensors = dict(s=S, y=y, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none)
     factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < len(reads) else ()) for i in range(2)})
 

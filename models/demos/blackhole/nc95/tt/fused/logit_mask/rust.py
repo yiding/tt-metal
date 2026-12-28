@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 
 from models.demos.blackhole.nc95.tt.fused import resid, rust_kept, sampler_rust
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 
 KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 MASK, STORE = (os.path.join(KERNELS, f"{n}.rs") for n in ("mask", "store"))
@@ -23,7 +23,7 @@ PROGRAMS = rust_kept.Programs()
 def program(lg, idx, sets, cores: int):
     rust, mesh = helper(), lg.device()
     rows, columns = (int(v) for v in tuple(lg.shape)[-2:])
-    k = rust.kernel(MASK, ROWS=rows, CORES=cores, TILES=columns // 32 // cores)
+    k = kernel_of(rust, MASK, ROWS=rows, CORES=cores, TILES=columns // 32 // cores)
     tensors = dict(logits=lg, index=idx, sets=sets)
     of_cores = lambda: ([((c.x, c.y), k.Args(core=i)) for i, c in enumerate(resid.cores_for(mesh, cores))],)  # noqa: E731
     return PROGRAMS.program(rust, mesh, (MASK, *k.constants.values()), lambda of=None: [k.part(tensors, of)], of_cores)

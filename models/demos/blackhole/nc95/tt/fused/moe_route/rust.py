@@ -16,7 +16,7 @@ import struct
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import rust_kept
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
@@ -62,9 +62,9 @@ def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, 
     T = int(tuple(logits.shape)[-2])
     lat, record, table = (remap.lat, remap.record, remap.table) if remap is not None else (None, None, None)
     width = lambda t: int(tuple(t.shape)[-1])  # noqa: E731
-    tiles = rust.kernel(SOURCES["tiles"], ROWS=T, LINES=-(-T // 4))
+    tiles = kernel_of(rust, SOURCES["tiles"], ROWS=T, LINES=-(-T // 4))
     # Without the remap its constants only say how large buffers are that nothing uses.
-    rows = rust.kernel(SOURCES["rows"], ROWS=T, LOCAL=e_local, SCALE=struct.unpack("<I", struct.pack("<f", scale))[0],
+    rows = kernel_of(rust, SOURCES["rows"], ROWS=T, LOCAL=e_local, SCALE=struct.unpack("<I", struct.pack("<f", scale))[0],
                        REMAP=int(remap is not None), LAT=width(lat) // 32 if remap is not None else 1,
                        RECORD=width(record) if remap is not None else 8, TABLE=width(table) if remap is not None else 32)
     entry = remap.row if remap is not None else 0

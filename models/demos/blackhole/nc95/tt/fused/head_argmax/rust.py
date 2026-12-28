@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 
 from models.demos.blackhole.nc95.tt.fused import resid, rust_kept
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 
 KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "argmax.rs")
 PROGRAMS = rust_kept.Programs()
@@ -20,7 +20,7 @@ PROGRAMS = rust_kept.Programs()
 def program(lg, vocab_ar, out, cores: int):
     """The ProgramDescriptor. cores: at most one for each tile of the logits' row. The first one merges, too."""
     rust, mesh, rows = helper(), lg.device(), int(tuple(lg.shape)[-2])
-    k = rust.kernel(KERNEL, ROWS=rows, CORES=cores)
+    k = kernel_of(rust, KERNEL, ROWS=rows, CORES=cores)
     tensors = dict(logits=lg, tokens=vocab_ar, out=out)
 
     def of_cores():

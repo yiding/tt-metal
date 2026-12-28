@@ -15,7 +15,7 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import rust_kept
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
@@ -46,7 +46,7 @@ def program(name: str, tensors: dict, form: dict, *, rows: int, heads: int, shar
     from models.demos.blackhole.nc95.tt import fused as F
 
     rust = helper()
-    k = rust.kernel(SOURCES[name], **form)
+    k = kernel_of(rust, SOURCES[name], **form)
     units = rows * heads
     n = min(units, cores or units)
 

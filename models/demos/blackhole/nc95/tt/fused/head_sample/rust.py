@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 
 from models.demos.blackhole.nc95.tt.fused import resid, rust_kept, sampler_rust
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 
 KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 ROWS, RESIDUAL = (os.path.join(KERNELS, f"{n}.rs") for n in ("rows", "residual"))
@@ -25,7 +25,7 @@ def _sizes(lg, pair, lanes: int, rows: int, cores: int) -> dict:
 def _program(source, constants: dict, tensors: dict, shared: dict, cores: int, mesh):
     """(all tensors, the ProgramDescriptor). The first core merges, too."""
     rust = helper()
-    k = rust.kernel(source, **constants)
+    k = kernel_of(rust, source, **constants)
 
     def of_cores():
         at = resid.cores_for(mesh, cores)

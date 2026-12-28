@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 SWITCH = "NC95_SMALL_RUST"
@@ -35,7 +35,7 @@ def program(source, constants: dict, tensors: dict, shared: dict | None, cores, 
     the launch: the library changes it for the next one. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or check (each call's
     program is compared with a new one)."""
     rust = helper()
-    k, mode = rust.kernel(source, **constants), fp.plans_mode()
+    k, mode = kernel_of(rust, source, **constants), fp.plans_mode()
     part = lambda args: [k.part(tensors, args, shared=shared)]  # noqa: E731
     if mode == "off":
         return rust.fused(part(args()))

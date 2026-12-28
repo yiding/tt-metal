@@ -13,7 +13,7 @@ import os
 
 from models.demos.blackhole.nc95.tt.fused import rust_kept
 from models.demos.blackhole.nc95.tt.fused.dsa_select import deal
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 PROGRAMS = rust_kept.Programs()
@@ -23,7 +23,7 @@ def dealer(positions, cores, *, rows: int, chunks: int, mesh, args: bool = True)
     """The part of the program in which the last of `cores` reads the lanes' positions (int32 [1] of each one's first row),
     deals out the others, and tells them (kernels/dealer.rs). args: False leaves out the core's arguments, for a kept program."""
     rust, n = helper(), len(cores) - 1
-    k = rust.kernel(os.path.join(KDIR, "dealer.rs"), LANES=len(positions), ROWS=rows, CORES=n, CHUNKS=chunks)
+    k = kernel_of(rust, os.path.join(KDIR, "dealer.rs"), LANES=len(positions), ROWS=rows, CORES=n, CHUNKS=chunks)
     if not args:
         return k.part({"positions": lane_list(positions)})
     to = [(c.x, c.y) for c in map(mesh.worker_core_from_logical_core, cores[:-1])]
@@ -70,7 +70,7 @@ def program(lanes, *, mesh, cores=None, defines=()):
     assert all(v.table is views[0].table for v in views), "the lanes have different page tables"
     pages = [v.lane for v in views]
     form = dict(LANES=len(lanes), ROWS=rows, CHUNKS=width // deal.K)
-    k = rust.kernel(os.path.join(KDIR, "select.rs"), **form, WIDTH=width, TABLE=views[0].width)
+    k = kernel_of(rust, os.path.join(KDIR, "select.rs"), **form, WIDTH=width, TABLE=views[0].width)
     tensors = {"scores": lane_list(scores), "table": views[0].table, **lane_tensors("o", outs)}
     if cores is None:
         cores = resid.cores_for(mesh, cores_of(mesh))

@@ -11,7 +11,7 @@ import struct
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import resid, rust_kept
-from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "experts_idx.rs")
 # What the kernel is written for: experts per row, tiles of a latent, hidden tiles, quarters, hidden columns of a core.
@@ -79,7 +79,7 @@ def program(tensors: dict, cs, form: int, clamp: float, *, rank: int = 0, links=
     """The ProgramDescriptor. cs: the cores of parts 0 to 95. rank, links and ready_sem: of the gather form (line_gather)."""
     mesh = tensors["latent"].device()
     rows = int(tuple(tensors["latent"].shape)[-2])
-    k = helper().kernel(SOURCE, ROWS=rows, FORM=form, CLAMP=struct.unpack("<I", struct.pack("<f", clamp))[0])
+    k = kernel_of(helper(), SOURCE, ROWS=rows, FORM=form, CLAMP=struct.unpack("<I", struct.pack("<f", clamp))[0])
     at = [(int(c.x), int(c.y)) for c in cs]
     ends = [(int(c.x), int(c.y)) for c in links]
 

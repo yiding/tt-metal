@@ -50,7 +50,7 @@ def main():
     gc = torch.zeros(1, 1, 32, 64)
     gc[0, 0, :, :H] = dt
     gc[0, 0, :, 32 : 32 + H] = negA
-    taps = [dev(taps_h[j].reshape(1, 1, 1, C), ttnn.bfloat16) for j in range(4)]
+    own = dev(gdp_step.own_taps(taps_h, H).reshape(1, 1, 32, -1), ttnn.bfloat16)
     gc_d = dev(gc, ttnn.float32)
     onw_d = dev(onw.reshape(1, 1, 1, H * dv), ttnn.float32)
 
@@ -82,7 +82,7 @@ def main():
                        "hist": dev(torch.zeros(1, 1, rows + 3, C), ttnn.bfloat16)} for l in range(B)]
                 ab = abuf_of(acc)
                 lane = (lambda k: [s[k] for s in st]) if B > 1 else (lambda k: st[0][k])
-                gdp_step.run(P1, db1, lane("win"), taps, gc_d, onw_d, lane("S"), heads=H, rows=rows, snap=lane("snap"),
+                gdp_step.run(P1, db1, lane("win"), own, gc_d, onw_d, lane("S"), heads=H, rows=rows, snap=lane("snap"),
                              hist=lane("hist"))
                 fold = None
                 if arm == "base":
@@ -90,7 +90,7 @@ def main():
                         gdp_commit.run([st[l]], [l], abuf=ab)
                 else:
                     fold = (ab, list(range(B)))
-                out = gdp_step.run(P2, db2, lane("win"), taps, gc_d, onw_d, lane("S"), heads=H, rows=rows,
+                out = gdp_step.run(P2, db2, lane("win"), own, gc_d, onw_d, lane("S"), heads=H, rows=rows,
                                    snap=lane("snap"), hist=lane("hist"), fold=fold)
                 arms[arm] = {"out": host(out)[..., : B * rows, :],
                              **{f"{k}{l}": host(st[l][k]) for l in range(B) for k in ("S", "snap")},

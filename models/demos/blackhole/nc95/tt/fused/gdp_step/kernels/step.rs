@@ -15,12 +15,19 @@ use {links::*, stages::*};
 /// The tiles that a core convolves: 4 for each of its two of q, k0, k1, k2, and one for each of v0, v1, v2
 const TILES: u32 = 11;
 const N: usize = TILES as usize;
-const HISTORY: u32 = if FOLD == 1 { TILES } else { 1 };
+/// The reader takes its tiles in this many batches of 4, so that the convolution can start with the first ones while the others arrive. The last place is z's.
+const BATCHES: usize = 3;
+const PLACES: u32 = 4 * BATCHES as u32;
+const HISTORY: u32 = if FOLD == 1 { PLACES } else { 4 };
 /// The other lanes. A link has at least one tile.
 pub const OTHERS: u32 = if LANES > 1 { LANES - 1 } else { 1 };
 const GATES: u32 = LOGITS + 1;
 /// The rows of the inputs' upper faces that have no data
 const TOP: u32 = 16 - 3 - ROWS;
+/// Of the tiles read, the rows that any lane can have: with both halves they are one request. The DRAM's time goes with the requests, much less with the bytes.
+const UPPER: u32 = 16;
+/// The core's rows of the taps, 4 for each of its tiles, and the tiles that have them
+const TAP_TILES: u32 = (4 * TILES).div_ceil(32);
 
 arguments! {
     /// Lanes: the core of lane 0 writes the output rows of all lanes, which are in one tile.
@@ -32,19 +39,19 @@ kernel! {
     constants { ROWS, LANES, HEADS, LOGITS, VERIFY, FOLD, SHARD }
     buffers {
         // Read, and only for the reader
-        projected:  Projected  = 0,  Bf16, Reader => Reader,  push 1, pop 1, depth TILES + 1;
-        logits_in:  LogitsIn   = 1,  Bf16, Reader => Reader,  push LOGITS, pop LOGITS, depth LOGITS;
-        history_in: HistoryIn  = 2,  Bf16, Reader => Reader,  push 1, pop 1, depth HISTORY;
+        projected:  Projected  = 0,  Live<Bf16>, Reader => Reader,  push 1, pop 4, depth PLACES;
+        logits_in:  LogitsIn   = 1,  Live<Bf16>, Reader => Reader,  push LOGITS, pop LOGITS, depth LOGITS;
+        history_in: HistoryIn  = 2,  Live<Bf16>, Reader => Reader,  push 1, pop 4, depth HISTORY;
         word:       Word       = 3,  Live<U32>, Reader => Reader, push 1, pop 1, depth 1;
         // The three rows before this step's, then its rows
         inputs:     Inputs     = 4,  Bf16, Reader => Writer,  push 1, pop TILES, depth TILES;
         // For each tap a tile whose row t is what it multiplies in row t
         shifted:    Shifted    = 5,  Live<Bf16>, Reader => Compute, push 4, pop 4, depth 4 * TILES;
-        taps:       Taps       = 6,  Part<Bf16, 1, 32>, Reader => Compute, push 1, pop 4, depth 4 * TILES;
+        taps:       Taps       = 6,  Live<Bf16>, Writer => Compute, push 4, pop 4, depth 4 * TILES;
         logits:     Logits     = 7,  Live<Bf16>, Reader => Compute, push LOGITS, pop LOGITS, depth LOGITS;
-        constants:  Constants  = 8,  Fp32, Reader => Compute, push 2, pop 2, depth 2, unpack_to Dst;
+        constants:  Constants  = 8,  Live<Fp32>, Reader => Compute, push 2, pop 2, depth 2, unpack_to Dst;
         z:          Z          = 9,  Live<Bf16>, Reader => Compute, push 1, pop 1, depth 1;
-        weight:     Weight     = 10, Fp32, Reader => Compute, push 1, pop 1, depth 1, unpack_to Dst;
+        weight:     Weight     = 10, Live<Fp32>, Reader => Compute, push 1, pop 1, depth 1, unpack_to Dst;
         start:      Start      = 11, Fp32, Reader => Compute, push 4, pop 4, depth 4, unpack_to Dst;
         // Compute's. Pairs are hi, lo
         gates:      Gates      = 12, Fp32, Compute => Compute, push GATES, pop GATES, depth GATES;
@@ -69,6 +76,8 @@ kernel! {
         whole:      Whole      = 31, Bf16, Writer => Writer,   push 1, pop 1, depth 1;
         // The reader's, for the history
         no_rows:    NoRows     = 32, Bf16, Reader => Reader,   push 1, pop 1, depth 1;
+        // The core's taps, for the writer, who has nothing else to do then: row 4 i + t is tap t of tile i
+        tap_rows:   TapRows    = 33, Bf16, Reader => Writer,   push TAP_TILES, pop TAP_TILES, depth TAP_TILES;
     }
     links {
         half_to: Halves, scattered by Writer: Half;
@@ -79,7 +88,7 @@ kernel! {
         lanes: LaneRows, received by Writer: OthersOut;
     }
     tensors {
-        projected: Bf16, window: Bf16, tap0: Bf16, tap1: Bf16, tap2: Bf16, tap3: Bf16, logits: Bf16, constants: Fp32, weight: Fp32, state: Fp32,
+        projected: Bf16, window: Bf16, taps: Bf16, logits: Bf16, constants: Fp32, weight: Fp32, state: Fp32,
         states: Fp32, history: Bf16, accepted: Line<U32, 32>, out: Bf16, shard: Bf16
     }
     // row0: where this lane's rows start in the inputs. lane: its number, for the accepted row.
@@ -104,60 +113,74 @@ fn gdp_step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let row = b.word.rx.wait(dm).view(dm, 0).get(a.lane / 16, a.lane % 16).value();
             (row + 1 < ROWS).then_some(row)
         } else { None };
-        let (mut projected, mut inputs, mut taps, mut shifted) = (b.projected.tx.room::<{ N + 1 }>(dm), b.inputs.tx.room::<N>(dm), b.taps.tx.room::<{ 4 * N }>(dm), b.shifted.tx.room::<N>(dm));
+        let (mut projected, mut inputs, mut shifted) = (b.projected.tx.room::<{ PLACES as usize }>(dm), b.inputs.tx.room::<N>(dm), b.shifted.tx.room::<N>(dm));
         let mut history = b.history_in.tx.room::<{ HISTORY as usize }>(dm);
-        let (logits_in, logits, constants) = (b.logits_in.tx.reserve(dm).tiles::<{ LOGITS as usize }>(), b.logits.tx.reserve(dm).tiles::<{ LOGITS as usize }>(), b.constants.tx.reserve(dm));
-        let ([z], weight, start) = (b.z.tx.reserve(dm).tiles(), b.weight.tx.reserve(dm), b.start.tx.reserve(dm));
+        let (logits_in, logits, constants) = (b.logits_in.tx.reserve(dm).tiles::<{ LOGITS as usize }>(), b.logits.tx.reserve(dm).tiles::<{ LOGITS as usize }>(), b.constants.tx.reserve(dm).tiles::<2>());
+        let ([z], [weight], start, tap_rows) = (b.z.tx.reserve(dm).tiles(), b.weight.tx.reserve(dm).tiles(), b.start.tx.reserve(dm), b.tap_rows.tx.reserve(dm));
+        let mut z = Some(z);
         let [no_rows] = b.no_rows.tx.reserve(dm).tiles();
         let no_rows = no_rows.fill(Element::new(0.0));
         dm.scope(|s| {
             zone!("inputs");
             let gates = s.start_reads(|r| {
-                let mut i = 0;
-                (logits_in.map(|x| { i += 1; r.tile(x, &t.logits, i - 1) }), r.pages(constants, &t.constants, |i| i))
+                let (mut i, mut k) = (0, 0);
+                (logits_in.map(|x| { i += 1; r.some_rows(x, 0, t.logits.rows::<0, UPPER>(i - 1)) }), constants.map(|x| { k += 1; r.some_rows(x, 0, t.constants.rows::<0, UPPER>(k - 1)) }))
             });
-            let tiles = s.start_reads(|r| core::array::from_fn::<_, N, _>(|i| {
-                let page = column(i as u32);
-                let ([x], [w]) = (projected.block().tiles(), inputs.block().tiles());
-                (r.tile(x, &t.projected, page), r.tile(w, &t.window, page),
-                    (r.part(taps.block(), &t.tap0, page), r.part(taps.block(), &t.tap1, page), r.part(taps.block(), &t.tap2, page), r.part(taps.block(), &t.tap3, page)),
-                    accepted.map(|_| { let [h] = history.block().tiles(); r.tile(h, &t.history, page) }))
-            }));
-            let [z_in] = projected.block().tiles();
+            let tap_rows = s.start_reads(|r| r.pages(tap_rows, &t.taps, |i| (head * 2 + half) * TAP_TILES + i));
+            // The rows before this step's are the window's, or after a redirect the history's. What isn't read of a tile that goes on to DRAM is 0 from here.
+            let batches = core::array::from_fn::<_, BATCHES, _>(|batch| s.start_reads(|r| core::array::from_fn::<_, 4, _>(|i| {
+                let i = 4 * batch + i;
+                let page = if i < N { column(i as u32) } else { HEADS * 22 + head * 2 + half };
+                let [x] = projected.block().tiles();
+                let x = r.some_rows(x, 0, t.projected.rows::<0, UPPER>(page));
+                // Nobody looks at the last tile of the history.
+                let h = accepted.map(|_| { let [h] = history.block().tiles(); if i < N { r.some_rows(h, 0, t.history.rows::<0, UPPER>(page)) } else { r.some_rows(h, 0, no_rows.rows::<0, 1>()) } });
+                let w = (i < N).then(|| {
+                    let ([w], zeros) = (inputs.block().tiles(), no_rows.rows::<0, UPPER>());
+                    if accepted.is_none() { r.stack(w, (t.window.rows::<0, UPPER>(page), zeros)) } else { r.stack(w, (no_rows.rows::<0, UPPER>(), zeros)) }
+                });
+                (x, h, w)
+            })));
             let others = s.start_reads(|r| (
-                r.tile(z_in, &t.projected, HEADS * 22 + head * 2 + half), r.page(weight, &t.weight, head * 2 + half),
+                r.some_rows(weight, 0, t.weight.rows::<0, UPPER>(head * 2 + half)),
                 if let Some(row) = accepted { r.pages(start, &t.states, |i| row * HEADS * 8 + state_page(i)) } else { r.pages(start, &t.state, state_page) },
             ));
 
             let (read, constants) = gates.wait();
-            constants.push();
-            let mut to = logits.into_iter();
-            Filled::of(s.reads(|r| read.each_ref().map(|x| { let Some(to) = to.next() else { unreachable!() }; r.some_rows(to, 0, x.rows_at::<ROWS>(a.row0)) }))).push();
+            Filled::of(constants).push();
+            Filled::of(read).push();
+            let read = b.logits_in.rx.wait(s);
+            let mut i = 0;
+            Filled::of(s.reads(|r| logits.map(|x| { i += 1; r.some_rows(x, 0, read.rows_at::<ROWS>(i - 1, a.row0)) }))).push();
 
-            let mut tiles = { zone!("wait for tiles"); tiles.wait() };
-            {
+            tap_rows.wait().push();
+            let mut done = [const { None }; BATCHES];
+            for (batch, tiles) in batches.into_iter().enumerate() {
+                let tiles = { zone!("wait for tiles"); tiles.wait() };
                 zone!("rows");
-                if let Some(row) = accepted { s.reads(|r| for (_, w, _, h) in &mut tiles { if let Some(h) = h { r.rows(w.rows_mut::<3>(0), h.rows_at::<3>(row + 1)) } }) }
-                s.reads(|r| for (x, w, _, _) in &mut tiles { r.rows(w.rows_mut::<ROWS>(3), x.rows_at::<ROWS>(a.row0)) });
+                let mut tiles = tiles.map(|(x, h, w)| { Filled::of([x]).push(); if let Some(h) = h { Filled::of([h]).push() } w });
+                let projected = b.projected.rx.wait(s);
+                if batch + 1 == BATCHES { if let Some(z) = z.take() { Filled::of([s.reads(|r| r.some_rows(z, 0, projected.rows_at::<ROWS>(3, a.row0)))]).push() } }
+                let history = accepted.map(|row| (row, b.history_in.rx.wait(s)));
+                s.reads(|r| for (i, w) in tiles.iter_mut().flatten().enumerate() { r.rows(w.rows_mut::<ROWS>(3), projected.rows_at::<ROWS>(i as u32, a.row0)) });
+                if let Some((row, history)) = &history { s.reads(|r| for (i, w) in tiles.iter_mut().flatten().enumerate() { r.rows(w.rows_mut::<3>(0), history.rows_at::<3>(i as u32, row + 1)) }) }
                 // Row t of the tile for tap i is row t + i of the inputs.
-                let mut to = core::array::from_fn::<_, N, _>(|_| shifted.block().tiles()).into_iter();
-                let filled = s.reads(|r| tiles.each_ref().map(|(_, w, _, _)| {
-                    let Some([one, two, three, four]) = to.next() else { unreachable!() };
+                let filled = s.reads(|r| tiles.each_ref().map(|w| w.as_ref().map(|w| {
+                    let [one, two, three, four] = shifted.block().tiles();
                     (r.some_rows(one, 0, w.rows_at::<ROWS>(0)), r.some_rows(two, 0, w.rows_at::<ROWS>(1)), r.some_rows(three, 0, w.rows_at::<ROWS>(2)), r.some_rows(four, 0, w.rows_at::<ROWS>(3)))
-                }));
-                for (one, two, three, four) in filled { Filled::of([one, two, three, four]).push() }
-                let mut tiles = tiles.map(|(x, w, (t0, t1, t2, t3), h)| { t0.push(); t1.push(); t2.push(); t3.push(); (x, w, (), h) });
-                // The compute cores can go on. The rows after this step's are 0 in the history, whatever the window has there.
-                if VERIFY == 1 {
-                    s.reads(|r| for (_, w, _, _) in &mut tiles { r.rows(w.rows_mut::<TOP>(ROWS + 3), no_rows.rows::<0, TOP>()) });
-                    s.reads(|r| for (_, w, _, _) in &mut tiles { r.rows(w.rows_mut::<16>(16), no_rows.rows::<0, 16>()) });
-                }
-                for (_, w, _, _) in tiles { Filled::of([w]).push() }
+                })));
+                for (one, two, three, four) in filled.into_iter().flatten() { Filled::of([one, two, three, four]).push() }
+                done[batch] = Some(tiles);
             }
-            let (z_in, weight, start) = { zone!("wait for state"); others.wait() };
+            // The compute cores can go on. The rows after this step's are 0 in the history, whatever the window has there.
+            {
+                zone!("inputs for the writer");
+                if VERIFY == 1 && accepted.is_none() { s.reads(|r| for w in done.iter_mut().flatten().flatten().flatten() { r.rows(w.rows_mut::<TOP>(ROWS + 3), no_rows.rows::<0, TOP>()) }) }
+                for w in done.into_iter().flatten().flatten().flatten() { Filled::of([w]).push() }
+            }
+            let (weight, start) = { zone!("wait for state"); others.wait() };
             start.push();
-            weight.push();
-            Filled::of([s.reads(|r| r.some_rows(z, 0, z_in.rows_at::<ROWS>(a.row0)))]).push();
+            Filled::of([weight]).push();
         });
         { zone!("wait for halves"); b.both.receive(dm).push() }
         { zone!("wait for gated"); b.both_gated.receive(dm).push() }
@@ -208,6 +231,17 @@ fn gdp_step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let [zeros] = b.zeros.tx.reserve(dm).tiles();
         let zeros = zeros.fill(Element::new(0.0));
         {
+            zone!("taps");
+            let mut room = b.taps.tx.room::<N>(dm);
+            let to = core::array::from_fn::<_, N, _>(|_| room.block().tiles::<4>());
+            let rows = b.tap_rows.rx.wait(dm);
+            let mut row = 0;
+            let filled = dm.reads(|r| to.map(|to| to.map(|x| { row += 1; r.some_rows(x, 0, rows.rows_at::<1>((row - 1) / 32, (row - 1) % 32)) })));
+            for x in filled { Filled::of(x).push() }
+        }
+        // First what the other core waits for
+        { zone!("send half"); b.half_to.scatter(dm, &b.half.rx.wait(dm), a.halves) }
+        {
             zone!("window");
             let inputs = { zone!("wait for inputs"); b.inputs.rx.wait(dm) };
             // The last three rows are what the next step starts with.
@@ -218,7 +252,6 @@ fn gdp_step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             // The other half's core has other pages, and this one has read its own.
             dm.writes(|w| { w.pages(&window, &t.window, column); if VERIFY == 1 { w.pages(&inputs, &t.history, column) } });
         }
-        { zone!("send half"); b.half_to.scatter(dm, &b.half.rx.wait(dm), a.halves) }
         for row in 0..ROWS - 1 {
             zone!("write state");
             let state = b.states.rx.wait(dm);

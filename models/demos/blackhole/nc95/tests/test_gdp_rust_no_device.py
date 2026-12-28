@@ -10,6 +10,10 @@ import pytest
 
 ttnn = pytest.importorskip("ttnn")
 
+import torch  # noqa: E402
+
+from models.demos.blackhole.nc95.tools import gdp_capture  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import gdp_step  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.gdp_step import rust  # noqa: E402
 
 
@@ -46,6 +50,28 @@ def test_parts(lanes):
     assert all(p == list(range(lanes - 1)) for p in lane_places.values()) and len(lane_places) == (24 if lanes > 1 else 0)
 
 
+def test_own_taps():
+    """row 4 i + t of a core's two tiles is tap t of the i-th column of tiles that the kernel gives it, and the other rows are 0; gdp_capture gets the taps back"""
+    H, C = 12, 12 * 704
+    x = torch.arange(1, 2 * 4 * C + 1, dtype=torch.int32).reshape(2, 4, C)
+    own = gdp_step.own_taps(x, H)
+    assert tuple(own.shape) == (2, 32, 128 * H)
+    seen = []
+    for h in range(H):
+        for d in range(2):
+            columns = gdp_step.own_columns(H, h, d)
+            # q's, k0's, k1's and k2's four tiles, of which this half has two groups, and its tile of v0 to v2
+            groups = [[h * 4 + i for i in range(4)]] + [[H * 4 + h * 12 + g * 4 + i for i in range(4)] for g in range(3)]
+            assert columns[:8:2] == groups[2 * d] and columns[1:8:2] == groups[2 * d + 1]
+            assert columns[8:] == [H * 16 + h * 6 + v * 2 + d for v in range(3)]
+            seen += columns
+            tiles = own[..., (h * 2 + d) * 64 :][..., :64]
+            rows = torch.cat([tiles[..., :32], tiles[..., 32:]], -2)
+            assert torch.equal(rows[:, :44], torch.stack([x[:, t, c * 32 : c * 32 + 32] for c in columns for t in range(4)], 1)) and not rows[:, 44:].any()
+    assert sorted(seen) == list(range(C // 32))
+    assert torch.equal(gdp_capture.Recorder(gdp_step, 1, 1).in_order(own, H), x)
+
+
 def test_a_kept_program_for_each_form(monkeypatch):
     """a part for each lane with its own tensors, which later calls write into the first one's program; the fold's words are in the cores' arguments"""
     from models.demos.blackhole.nc95.tests.rust_library import Library
@@ -64,11 +90,12 @@ def test_a_kept_program_for_each_form(monkeypatch):
         t = lambda: Tensor((1, 1, 32, 64), next(new))  # noqa: E731
         P, db, gc, o_norm, out, fold, *rest = [t() for _ in range(6)]
         db.padded_shape = db.shape
-        wins, taps, Ss, snaps, hists = ([t() for _ in range(n)] for n in (2, 4, 2, 2, 2))
+        taps = t()
+        wins, Ss, snaps, hists = ([t() for _ in range(2)] for _ in range(4))
         d = rust.program(P, db, wins, taps, gc, o_norm, Ss, heads=4, rows=3, snaps=snaps, hists=hists, out=out, shard=None, fold=(fold, words) if folds else None,
                          verify=False, cores=cores, mesh=MESH)
         for lane in range(2):
-            its = [P, wins[lane], *taps, db, gc, o_norm, Ss[lane], snaps[lane], hists[lane]]
+            its = [P, wins[lane], taps, db, gc, o_norm, Ss[lane], snaps[lane], hists[lane]]
             assert lib.words(d, lane) == [*(x.address for x in its), fold.address if folds else 0, out.address, out.address]
             own = lib.own(d, lane)
             assert list(own) == [(c.x, c.y) for c in cores[8 * lane : 8 * lane + 8]] and {a.lane for a in own.values()} == {words[lane] if folds else 0}

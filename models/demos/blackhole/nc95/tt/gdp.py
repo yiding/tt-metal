@@ -174,6 +174,7 @@ class GDPLayer:
         self.o_norm = sh(per_card(lambda c: onw[c * H * dv : (c + 1) * H * dv]).reshape(tp, 1, 1, H * dv))
         self.fused = FUSED
         self._fused_consts = None
+        self._step_taps = None
         self._taps_host = taps  # [tp, 4, 1, 1, C] fp32 (bf16-exact), for the fused constants
         self._gc_host = (-A, dt)
 
@@ -197,6 +198,16 @@ class GDPLayer:
                 gc[c, 0, :, 32 : 32 + H] = negA[c * H : (c + 1) * H]
             self._fused_consts = (taps, sh(gc, ttnn.float32))
         return self._fused_consts
+
+    def step_taps(self):
+        """the taps in the order of gdp_step's cores, made once: by NC95Device.make_constants when a server opens, in tools on first use"""
+        if self._step_taps is None:
+            tp = self.ops.tp
+            x = gdp_step.own_taps(self._taps_host.reshape(tp, 4, self.C).to(torch.bfloat16), self.H)
+            tiles = ttnn.from_torch(x.reshape(tp, 1, 32, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                    mesh_mapper=ttnn.ShardTensorToMesh(self.ops.mesh, dim=0) if tp > 1 else None)
+            self._step_taps = ttnn.to_device(tiles, self.ops.mesh, memory_config=DRAM)  # tiles made on the host: on the cards it takes a program
+        return self._step_taps
 
     # ------------------------------------------------------------------------------------------------ state
     def _zeros(self, shape, dtype=ttnn.float32):
@@ -286,8 +297,8 @@ class GDPLayer:
                 "N29: GDP state with a pending folded commit used without settle()"
         if isinstance(st, list):  # N13 lanes: B lane states, rows lane-major (B x T/B), the fused step's lanes mode
             assert all(s.get("fused") for s in st) and T % len(st) == 0, "GDP lanes: fused states only"
-            taps, gc = self.fused_consts()
-            on = gdp_step.run(P, db, [s["win"] for s in st], taps, gc, self.o_norm, [s["S"] for s in st], heads=H,
+            _, gc = self.fused_consts()
+            on = gdp_step.run(P, db, [s["win"] for s in st], self.step_taps(), gc, self.o_norm, [s["S"] for s in st], heads=H,
                               rows=T // len(st), snap=[s["snap"] for s in st] if verify else None,
                               hist=[s["hist"] for s in st] if verify else None, shard=ops.ds_cfg(self.wo, T) if wo_shard else None,
                               fold=_fold_of(st) if verify else None)
@@ -296,8 +307,8 @@ class GDPLayer:
             return ops.ds_out(on, self.wo)
         fused = st.get("fused", False)
         if fused and (T == 1 or (not chunked and T <= gdp_step.MAX_ROWS)):
-            taps, gc = self.fused_consts()
-            on = gdp_step.run(P, db, st["win"], taps, gc, self.o_norm, st["S"], heads=H, rows=T,
+            _, gc = self.fused_consts()
+            on = gdp_step.run(P, db, st["win"], self.step_taps(), gc, self.o_norm, st["S"], heads=H, rows=T,
                               snap=st["snap"] if verify else None, hist=st["hist"] if verify else None,
                               shard=ops.ds_cfg(self.wo, T) if wo_shard else None, fold=_fold_of([st]) if verify else None)
             ttnn.deallocate(P)

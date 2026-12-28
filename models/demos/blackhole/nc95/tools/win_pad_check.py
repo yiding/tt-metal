@@ -85,7 +85,7 @@ def main():
         gc[0, 0, :, :H] = rnd(H, scale=0.5).bfloat16().float()
         gc[0, 0, :, 32 : 32 + H] = -torch.exp(rnd(H, scale=0.5))
         onw = (1 + rnd(H * dv, scale=0.1)).bfloat16().float()
-        return (C, [dev(taps_h[j].reshape(1, 1, 1, C), ttnn.bfloat16) for j in range(4)], dev(gc, ttnn.float32),
+        return (C, taps_h, dev(gc, ttnn.float32),
                 dev(onw.reshape(1, 1, 1, H * dv), ttnn.float32))
 
     res, ok_all = {"plant": [hex(p) for p in PLANT], "cases": []}, True
@@ -99,7 +99,8 @@ def main():
     try:
         if "prefill" in a.parts:
             H = a.prefill_heads
-            C, taps, gc_d, onw_d = consts(H)
+            C, taps_h, gc_d, onw_d = consts(H)
+            taps = [dev(taps_h[j].reshape(1, 1, 1, C), ttnn.bfloat16) for j in range(4)]
             T = a.tokens
             for front in a.fronts:
                 S_h = rnd(1, H, dk, dv, scale=0.05)
@@ -129,7 +130,8 @@ def main():
                 report(r)
         if "step" in a.parts:
             H, rows = a.step_heads, a.rows
-            C, taps, gc_d, onw_d = consts(H)
+            C, taps_h, gc_d, onw_d = consts(H)
+            taps = dev(gdp_step.own_taps(taps_h, H).reshape(1, 1, 32, -1), ttnn.bfloat16)
             S0 = rnd(1, H, dk, dv, scale=0.05)
             W0 = rnd(1, 1, 3, C).bfloat16()
             P1 = rnd(1, 1, rows, C + H * dv).bfloat16()

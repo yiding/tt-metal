@@ -50,6 +50,7 @@ def main():
     gc[0, 0, :, :H] = dt
     gc[0, 0, :, 32: 32 + H] = negA
     taps = [dev(taps_h[j].reshape(1, 1, 1, C), ttnn.bfloat16) for j in range(4)]
+    own = dev(gdp_step.own_taps(taps_h, H).reshape(1, 1, 32, -1), ttnn.bfloat16)
     gc_d = dev(gc, ttnn.float32)
     onw_d = dev(onw.reshape(1, 1, 1, H * dv), ttnn.float32)
     L = GDPLayer.__new__(GDPLayer)
@@ -77,11 +78,11 @@ def main():
                     vf = verify and arm == "fused"
                     snap = dev(torch.zeros(rows, H, dk, dv), ttnn.float32) if vf else None
                     hist = dev(torch.zeros(1, 1, rows + 3, C), ttnn.bfloat16) if vf else None
-                    out = gdp_step.run(P_d, db_d, win_d, taps, gc_d, onw_d, S_d, heads=H, rows=rows, snap=snap, hist=hist)
+                    out = gdp_step.run(P_d, db_d, win_d, own, gc_d, onw_d, S_d, heads=H, rows=rows, snap=snap, hist=hist)
 
                     def call():
                         p, d = ttnn.clone(P_d), ttnn.clone(db_d)  # the same input copies as the composed arm
-                        gdp_step.run(p, d, win_d, taps, gc_d, onw_d, S_d, heads=H, rows=rows, snap=snap, hist=hist,
+                        gdp_step.run(p, d, win_d, own, gc_d, onw_d, S_d, heads=H, rows=rows, snap=snap, hist=hist,
                                      out=out)
                         ttnn.deallocate(p)
                         ttnn.deallocate(d)

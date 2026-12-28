@@ -52,7 +52,7 @@ def program(P, db, wins, taps, gc, o_norm, Ss, *, heads: int, rows: int, snaps, 
         return (c.x, c.y)
 
     words = [int(w) for w in fold[1]] if fold is not None else [0] * B
-    tensors = [dict(projected=P, window=wins[lane], **{f"tap{i}": t for i, t in enumerate(taps)}, logits=db,
+    tensors = [dict(projected=P, window=wins[lane], taps=taps, logits=db,
                     constants=gc, weight=o_norm, state=Ss[lane], states=snaps[lane], history=hists[lane],
                     accepted=fold[0] if fold is not None else None, out=out, shard=shard if shard is not None else out)
                for lane in range(B)]

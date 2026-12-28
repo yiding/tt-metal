@@ -7,7 +7,7 @@ Inputs (per card, H heads, C = H*(128 + 3*128 + 3*64) conv channels):
   P      bf16 [1, 1, rows, C + 64H]   the qkv | z projection (ops.linear output)
   db     bf16 [1, 1, rows, 32*dbt]    decay (H) | beta (3H) logits
   win    bf16 [1, 1, 3, C]            conv window (rows 0..2 = the last three conv inputs), updated in place
-  taps   4 x bf16 [1, 1, 1, C]        depthwise conv taps
+  taps   bf16 [1, 1, 32, 128H]        depthwise conv taps in the cores' order (own_taps): two tiles for each core, which reads no others
   gc     fp32 [1, 1, 32, 64]          tile 0: dt_bias at the decay columns (rows replicated), tile 1: -exp(A_log)
   o_norm fp32 [1, 1, 1, 64H]
   S      fp32 [1, H, 128, 64]         state S^T (dk rows, dv columns), updated in place
@@ -18,6 +18,8 @@ kernel is in safe Rust (rust.py, kernels/step.rs; stages.rs has the math).
 """
 
 from __future__ import annotations
+
+import torch
 
 import ttnn
 
@@ -39,6 +41,24 @@ def cores_for(heads: int, grid=None):
         if -(-heads // 8) > gy:
             w = gx
     return [ttnn.CoreCoord(h % w, h // w) for h in range(heads)]
+
+
+def own_columns(heads: int, head: int, half: int) -> list[int]:
+    """the 11 columns of tiles that a core convolves, in the kernel's order (`column` in step.rs)"""
+    qk = [head * 4 + i // 2 if (g := 2 * half + i % 2) == 0 else heads * 4 + head * 12 + (g - 1) * 4 + i // 2 for i in range(8)]
+    return qk + [heads * 16 + head * 6 + i * 2 + half for i in range(3)]
+
+
+def own_taps(taps, heads: int):
+    """The taps [.., 4, C] (torch) as run wants them, [.., 32, 128 * heads]: row 4 i + t of a core's two tiles, one below the other, is tap t of its tile i, and
+    the rest is 0. In four tensors a core's 44 rows were 88 reads from DRAM, more time than all its other inputs took."""
+    x = taps.reshape(*taps.shape[:-1], -1, 32)  # [.., 4, column, 32]
+    out = torch.zeros(*taps.shape[:-2], 32, heads * 4, 32, dtype=taps.dtype)
+    for h in range(heads):
+        for d in range(2):
+            for row, (c, t) in enumerate((c, t) for c in own_columns(heads, h, d) for t in range(4)):
+                out[..., row % 32, (h * 2 + d) * 2 + row // 32, :] = x[..., t, c, :]
+    return out.reshape(*out.shape[:-2], -1)
 
 
 def _lanes(x):
@@ -90,7 +110,7 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
     cores = cores_for(B * H * 2, mesh.compute_with_storage_grid_size())
     desc = rust.program(P, db, wins, taps, gc, o_norm, Ss, heads=H, rows=rows, snaps=snaps, hists=hists, out=out, shard=sht, fold=fold,
                         verify=verify, cores=cores, mesh=mesh)
-    io = [P, db, *wins, *taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + ([fold[0]] if fold is not None else []) + [out] + ([sht] if sht is not None else [])
+    io = [P, db, *wins, taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + ([fold[0]] if fold is not None else []) + [out] + ([sht] if sht is not None else [])
     fp.run_program(io, desc)
     out.update_tensor_topology(P.tensor_topology())
     if sht is not None:

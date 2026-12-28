@@ -82,7 +82,7 @@ class Bench:
                       negA=-torch.exp(self.rnd(H, scale=0.5)), onw=onw)
         gc = torch.zeros(1, 1, 32, 64)
         gc[0, 0, :, :H], gc[0, 0, :, 32 : 32 + H] = self.c["dt"], self.c["negA"]
-        self.taps = [self.dev(self.c["taps"][j].reshape(1, 1, 1, -1), ttnn.bfloat16) for j in range(4)]
+        self.taps = self.dev(gdp_step.own_taps(self.c["taps"], H).reshape(1, 1, 32, -1), ttnn.bfloat16)
         self.gc, self.onw = self.dev(gc, ttnn.float32), self.dev(onw.reshape(1, 1, 1, -1), ttnn.float32)
         self.fills = 0
         self.records = None

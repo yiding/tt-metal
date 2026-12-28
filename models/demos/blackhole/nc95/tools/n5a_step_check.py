@@ -109,6 +109,7 @@ def main():
     gc[0, 0, :, :H] = dt
     gc[0, 0, :, 32 : 32 + H] = negA
     taps = [dev(taps_h[j].reshape(1, 1, 1, C), ttnn.bfloat16) for j in range(4)]
+    own = dev(gdp_step.own_taps(taps_h, H).reshape(1, 1, 32, -1), ttnn.bfloat16)
     gc_d = dev(gc, ttnn.float32)
     onw_d = dev(onw.reshape(1, 1, 1, H * dv), ttnn.float32)
 
@@ -157,7 +158,7 @@ def main():
                 c_out = host(ttnn.typecast(con, ttnn.bfloat16)).reshape(rows, H * dv)
                 c_S = host(cst["S"]).reshape(H, dv, dk).transpose(1, 2)
                 t0 = time.time()
-                out_d = gdp_step.run(P_d, db_d, win_d, taps, gc_d, onw_d, S_d, heads=H, rows=rows, snap=snap_d, hist=hist_d)
+                out_d = gdp_step.run(P_d, db_d, win_d, own, gc_d, onw_d, S_d, heads=H, rows=rows, snap=snap_d, hist=hist_d)
                 ttnn.synchronize_device(mesh)
                 dt_s = time.time() - t0
                 ref_out, ref_S, ref_snaps, xc = reference(P_h, db_h, win_h, taps_h, dt, negA, onw, S_h, H, rows)

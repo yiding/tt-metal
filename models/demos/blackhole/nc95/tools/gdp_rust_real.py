@@ -60,7 +60,7 @@ def main():
                 res["seconds"][f"{rows} {arm}"] = 0.0
             for l in layers:
                 for c in a.cards:
-                    b.taps = [b.dev(cap["taps"][l, c, j].reshape(1, 1, 1, -1), t.bfloat16) for j in range(4)]
+                    b.taps = b.dev(b.step.own_taps(cap["taps"][l, c], a.heads).reshape(1, 1, 32, -1), t.bfloat16)
                     b.gc = b.dev(cap["gc"][l, c].reshape(1, 1, 32, 64), t.float32)
                     b.onw = b.dev(cap["onw"][l, c].reshape(1, 1, 1, -1), t.float32)
                     inputs = [(b.rows_dev(cap["P"][n, l, c, r : r + rows], False), b.rows_dev(cap["db"][n, l, c, r : r + rows], False))

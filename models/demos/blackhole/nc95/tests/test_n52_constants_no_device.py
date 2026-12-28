@@ -11,6 +11,7 @@ open_serving, and a scan of tt/ for lazy caches, each of which must be made at o
 import inspect
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ from models.demos.blackhole.nc95.tt import serving as S  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import resid  # noqa: E402
 
 TT = Path(M.__file__).parent
+TAPS = []  # the blocks whose step_taps were made
 
 
 def _model(mtp=True):
@@ -36,6 +38,8 @@ def _model(mtp=True):
         if ffn != "none":
             L["ffn_norm_r"] = f"ffn{bi}"
             L["ffn_mod"] = object()
+        if kind == "gdp":
+            L["mixer"] = SimpleNamespace(fused=True, step_taps=lambda bi=bi: TAPS.append(bi))
         if ffn == "moe":
             L["short_read_h"], L["short_norm_r"] = f"s{bi}", f"short{bi}"
         m.layers[bi] = L
@@ -76,6 +80,7 @@ def test_rows_norms_match_the_forward_reads():
 def test_make_constants_makes_every_copy(monkeypatch):
     m = _model()
     made = []
+    TAPS.clear()
     monkeypatch.setattr(resid, "_nw_bf16", lambda nw: made.append(nw))
     monkeypatch.setattr(M.R, "dram_view", lambda mesh: {"allocated_gb": 0.0})
     monkeypatch.setattr(M, "RESID_FUSED", True)
@@ -83,6 +88,7 @@ def test_make_constants_makes_every_copy(monkeypatch):
     rec = m.make_constants()
     assert made == m.rows_norms()
     assert rec["norm_reads"] == len(made)
+    assert TAPS == [0, 2, 4] and rec["step_taps"] == 3  # every gdp block's, whatever its ffn
     made.clear()
     monkeypatch.setattr(M, "RESID_PREFILL", False)  # no rows form in prefill: no bf16 copies
     assert m.make_constants()["norm_reads"] == 0 and not made

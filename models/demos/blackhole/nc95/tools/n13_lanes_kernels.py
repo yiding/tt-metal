@@ -58,7 +58,7 @@ def main():
         gc = torch.zeros(1, 1, 32, 64)
         gc[0, 0, :, :H] = dt
         gc[0, 0, :, 32 : 32 + H] = negA
-        taps = [dev(taps_h[j].reshape(1, 1, 1, C)) for j in range(4)]
+        own = dev(gdp_step.own_taps(taps_h, H).reshape(1, 1, 32, -1))
         gc_d = dev(gc, ttnn.float32)
         onw_d = dev(onw.reshape(1, 1, 1, H * dv), ttnn.float32)
         for R_ in a.rows if "gdp_step" not in a.skip else []:
@@ -77,12 +77,12 @@ def main():
                 hi = [dev(torch.zeros(1, 1, R_ + 3, C)) for _ in range(B)] if verify else None
                 t0 = time.time()
                 if lanes_mode:
-                    o = host(gdp_step.run(dev(P_h), dev(db_h), ws, taps, gc_d, onw_d, Ss, heads=H, rows=R_, snap=sn, hist=hi))
+                    o = host(gdp_step.run(dev(P_h), dev(db_h), ws, own, gc_d, onw_d, Ss, heads=H, rows=R_, snap=sn, hist=hi))
                 else:
                     outs = []
                     for l in range(B):
                         Pl, dbl = P_h[:, :, l * R_ : (l + 1) * R_], db_h[:, :, l * R_ : (l + 1) * R_]
-                        outs.append(host(gdp_step.run(dev(Pl), dev(dbl), ws[l], taps, gc_d, onw_d, Ss[l], heads=H, rows=R_,
+                        outs.append(host(gdp_step.run(dev(Pl), dev(dbl), ws[l], own, gc_d, onw_d, Ss[l], heads=H, rows=R_,
                                                       snap=sn[l] if verify else None, hist=hi[l] if verify else None)))
                     o = torch.cat(outs, dim=2)
                 s = time.time() - t0

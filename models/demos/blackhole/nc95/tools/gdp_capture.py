@@ -45,12 +45,21 @@ class Recorder:
     def __exit__(self, *_):
         self.module.run = self.real
 
+    def in_order(self, own, heads):
+        """[tp, 4, C] from gdp_step.own_taps' [tp, 32, 128 * heads]: each value from the place where own_taps puts it"""
+        n = heads * 704  # columns of the convolution
+        places = self.module.own_taps(torch.arange(4 * n, dtype=torch.int32).reshape(4, n), heads)
+        out, used = torch.empty(own.shape[0], 4 * n, dtype=own.dtype), torch.zeros_like(places, dtype=torch.bool)
+        used[:12], used[12:] = True, torch.arange(own.shape[-1]) // 32 % 2 == 0  # 44 rows of 64
+        out[:, places[used].long()] = own[:, used]
+        return out.reshape(-1, 4, n)
+
     def __call__(self, P, db, win, taps, gc, o_norm, S, *, rows, **more):
         assert rows == ROWS and not isinstance(S, (list, tuple)) and more.get("fold") is None, (rows, more.keys())
         step = self.n // self.layers
         if step == 0:
             self.first.append((cards(S)[:, 0], cards(win)[:, 0, 0]))
-            self.consts.append((torch.stack([cards(t)[:, 0, 0, 0] for t in taps], 1), cards(gc)[:, 0, 0], cards(o_norm)[:, 0, 0, 0]))
+            self.consts.append((self.in_order(cards(taps)[:, 0, 0], more["heads"]), cards(gc)[:, 0, 0], cards(o_norm)[:, 0, 0, 0]))
         self.P.append(cards(P)[:, 0, 0])
         self.db.append(cards(db)[:, 0, 0])
         r = self.real(P, db, win, taps, gc, o_norm, S, rows=rows, **more)

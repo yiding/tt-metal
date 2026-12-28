@@ -6,10 +6,12 @@
 The device builds the banked layout at load (``xlayout.relayout``: a tile copy of the interleaved cache tensor). A
 cached / streamed layer never holds the full interleaved tensor on the device, so its banked bytes come from the host:
 
-- the **full-layer image** (256 experts of a card) is the prefill stream's source (one whole-tensor write into a bank
-  buffer of the resident layer's shape) and the CPU kernel's source (N38 S4 banked addressing mode);
-- **one expert's runs** (:func:`expert_runs`) are the slot upload's source: with ``U % 8 == 0`` (w1 U = 128, w2 U = 96)
-  an expert's units fill one contiguous run per bank, at the same offset in every bank.
+- the **files** hold 256 whole experts each (experts 0-255 in card 0's, the others in card 1's): the CPU kernel's source (N38 S4
+  banked addressing mode), and the prefill stream's and the slot uploads';
+- on the device each card has **half of the hidden columns of every expert** (:func:`half_layout`: w1 [768, 2048], w2 [2048, 768];
+  card c has columns c * 2048 on). Both halves are whole units of the files, so a read scatters them (:func:`read_halves`);
+- **one expert's runs** (:func:`expert_runs`): with ``U % 8 == 0`` (w1 U = 128, w2 U = 96, halves 64 and 48) an expert's units
+  fill one contiguous run per bank, at the same offset in every bank.
 
 Layout (``xlayout``): a [1, E, K, N] bfp4_b matrix = E x (KT x NT) tiles is cut into units (column block j of BW
 columns x k part p of KT / KS tiles), u = j * KS + p, U = (NT / BW) * KS per expert, unit tiles [kt][c] (order 0) or
@@ -29,6 +31,7 @@ import argparse
 import json
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -36,10 +39,14 @@ import numpy as np
 BANKS = 8
 TB = 576  # bfp4_b tile bytes
 LAT, HID = 768, 4096
-CARD_EXPERTS = 256
+CARD_EXPERTS = 256  # of a file
+ALL_EXPERTS = 512  # half experts of a layer that a card has
 FORMAT = "nc95-banked-v1"
 ROOT = "/data/models/nc95-cache/banked"
 W2_Q = 4  # experts_idx.Q: w2 k quarters (KS)
+CARDS = 2
+HALF_HID = HID // CARDS
+IOV_MAX = 1024  # buffers of one preadv
 
 
 @dataclass(frozen=True)
@@ -100,6 +107,62 @@ def matrix_layout(kind: str, E: int = CARD_EXPERTS) -> Layout:
     if kind == "w2":
         return Layout(E, HID // 32, LAT // 32, 1, W2_Q, 0)
     raise ValueError(f"kind must be w1 or w2, got {kind!r}")
+
+
+def half_layout(kind: str, E: int = ALL_EXPERTS) -> Layout:
+    """The layouts of a card's half experts on the device: ``matrix_layout``'s units, half as many."""
+
+    if kind == "w1":
+        return Layout(E, LAT // 32, HALF_HID // 32, 1, 1, 0)
+    if kind == "w2":
+        return Layout(E, HALF_HID // 32, LAT // 32, 1, W2_Q // CARDS, 0)
+    raise ValueError(f"kind must be w1 or w2, got {kind!r}")
+
+
+@lru_cache
+def half_pieces(kind: str) -> tuple:
+    """Where a whole expert's bytes go. Per bank of the file, in the order of the expert's run there: ``(card, bank, byte offset in the
+    half expert's run, size)``, neighbours joined."""
+
+    whole, half = matrix_layout(kind, 1), half_layout(kind, 1)
+    out = []
+    for units in range(BANKS):  # one bank's units u = units, units + 8, ...
+        pieces = []
+        for u in range(units, whole.U, BANKS):
+            j, p = divmod(u, whole.KS)
+            card, (j, p) = (j // half.NT, (j % half.NT, p)) if kind == "w1" else (p // half.KS, (j, p % half.KS))
+            bank, off = half.unit(0, j, p)
+            if pieces and pieces[-1][:2] == (card, bank) and pieces[-1][2] + pieces[-1][3] == off:
+                pieces[-1] = (card, bank, pieces[-1][2], pieces[-1][3] + half.unit_bytes)
+            else:
+                pieces.append((card, bank, off, half.unit_bytes))
+        out.append(tuple(pieces))
+    return tuple(out)
+
+
+def read_halves(fd: int, kind: str, first: int, count: int, views, slot: int, slots: int) -> None:
+    """Experts ``first`` to ``first + count`` of a file (0..255) into ``slot`` and the next ones of both cards' tensors of ``slots`` half
+    experts. ``views``: a uint8 memoryview for each card, bank after bank. Every byte is read once, to its place."""
+
+    whole, half = matrix_layout(kind), half_layout(kind, slots)
+    if not (0 <= first and first + count <= whole.E and 0 <= slot and slot + count <= slots):
+        raise ValueError(f"experts {first} to {first + count} into slot {slot} of {slots}")
+    run, size = half.U // BANKS * half.unit_bytes, whole.U // BANKS * whole.unit_bytes
+    for bank, pieces in enumerate(half_pieces(kind)):
+        at = bank * whole.bank_bytes + first * size
+        targets = [views[card][b * half.bank_bytes + s * run + off :][:n] for s in range(slot, slot + count) for card, b, off, n in pieces]
+        for i in range(0, len(targets), IOV_MAX):
+            part = targets[i : i + IOV_MAX]
+            want = sum(len(t) for t in part)
+            while part:
+                got = os.preadv(fd, part, at)
+                if got <= 0:
+                    raise OSError(f"short read of a banked {kind} image at {at}: {want} bytes missing")
+                at, want = at + got, want - got
+                while part and got >= len(part[0]):
+                    got -= len(part.pop(0))
+                if got:
+                    part[0] = part[0][got:]
 
 
 def banked_image(tiles: np.ndarray, lay: Layout) -> np.ndarray:

@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""experts_idx's core order (rust.CORE_ORDER): the cores of the grid's first rows, no other grid touched, and the best that the search finds."""
+"""experts_idx's core order (rust.CORE_ORDER) and the parts' hidden columns (rust.HIDDEN_OF): the cores of the grid's first rows, no other grid
+touched, and the best that the search finds."""
 
 from types import SimpleNamespace
 
@@ -20,6 +21,10 @@ def test_order_is_a_permutation_of_the_same_cores():
     cs = _cells(96, 11)
     out = rust.ordered(cs)
     assert sorted(rust.CORE_ORDER) == list(range(96)) and out == [cs[w] for w in rust.CORE_ORDER] and out != cs
+
+
+def test_each_quarter_has_its_hidden_columns_once():
+    assert len(rust.HIDDEN_OF) == rust.QUARTERS and all(sorted(q) == list(range(rust.HIDDEN)) for q in rust.HIDDEN_OF)
 
 
 @pytest.mark.parametrize("n,width", [(96, 12), (96, 8), (64, 11)])
@@ -48,13 +53,19 @@ def test_the_parts_of_the_search():
 def test_the_table_is_searched_for_the_parts_as_they_are():
     """If this fails after a change of what a part does: search again (tools/xidx_order_search.py), then measure on the cards. The kernel
     once had a table that was made for other parts, and nobody noticed."""
-    parts = S.served_parts()
-    found = [S.busiest(parts, S.find(parts, seed)) for seed in range(2)]
-    w1, w2, _ = S.busiest(parts, rust.CORE_ORDER)
+    found = [S._job(seed)[0] for seed in range(2)]
+    w1, w2, _ = S.busiest(S.served_parts(), rust.CORE_ORDER)
     assert w1 + w2 <= min(a + b for a, b, _ in found) + 1e-9, ((w1, w2), found)
+
+
+def test_no_link_has_more_readers_than_a_bank():
+    """8 of w1 and 12 of w2. With hidden column c on part c this isn't possible: banks 0 and 4 share links then"""
+    w1, w2, _ = S.busiest(S.served_parts(), rust.CORE_ORDER)
+    assert (w1, w2) == pytest.approx((8 * S.W1_BYTES / S.GBS / 1e3, 12 * S.W2_BYTES / 2 / S.GBS / 1e3))
 
 
 def test_the_test_above_would_have_seen_it():
     parts = S.served_parts()
+    assert rust.HIDDEN_OF != tuple(tuple(range(16)) for _ in range(4))
     (a1, a2, _), (b1, b2, _) = S.busiest(parts, range(96)), S.busiest(parts, rust.CORE_ORDER)
     assert a1 + a2 > b1 + b2 + 0.5

@@ -46,7 +46,7 @@ def test_each_part_is_done_once(rows, rank, links):
     args = XR.core_args(KERNEL, NOC, rows=rows, rank=rank, links=links)
     room = (rows * 10 + 31) // 32
     assert len(args) == 96 and sorted((a.column, a.quarter) for a in args) == [(m, q) for m in range(24) for q in range(4)]
-    assert [a.own.hidden for a in args if a.own] == list(range(64))
+    assert sorted(a.own.hidden for a in args if a.own) == list(range(64)) and all((a.own is not None) == (a.column < 16) for a in args)
     assert all(a.own.hidden // 16 == a.quarter for a in args if a.own)
     # h: every core gets each place of its room once, and only from its quarter
     got = collections.defaultdict(list)

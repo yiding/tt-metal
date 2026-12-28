@@ -84,20 +84,28 @@ def core_args(kernel, noc, *, rows: int, rank: int = 0, links=(), hidden_of=HIDD
     return out
 
 
-def program(tensors: dict, cs, form: int, clamp: float, *, rank: int = 0, links=(), ready_sem=None):
-    """The ProgramDescriptor. cs: the cores of parts 0 to 95. rank, links and ready_sem: of the gather form (line_gather)."""
-    mesh = tensors["latent"].device()
-    rows = int(tuple(tensors["latent"].shape)[-2])
-    k = kernel_of(helper(), SOURCE, ROWS=rows, FORM=form, CLAMP=struct.unpack("<I", struct.pack("<f", clamp))[0])
-    at = [(int(c.x), int(c.y)) for c in cs]
-    ends = [(int(c.x), int(c.y)) for c in links]
+def _part(tensors: dict, form: int, clamp: float):
+    """The kernel of this form, and `part(args)` with these tensors"""
+    k = kernel_of(helper(), SOURCE, ROWS=int(tuple(tensors["latent"].shape)[-2]), FORM=form, CLAMP=struct.unpack("<I", struct.pack("<f", clamp))[0])
+    return k, lambda of=None: k.part(tensors, of, ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True))
+
+
+def program(tensors: dict, cs, form: int, clamp: float):
+    """The ProgramDescriptor of the forms TILE and LINES. cs: the cores of parts 0 to 95."""
+    mesh, at = tensors["latent"].device(), [(int(c.x), int(c.y)) for c in cs]
+    k, part = _part(tensors, form, clamp)
 
     def cores():
         noc = resid.noc_coords(mesh)
-        return (list(zip(at, core_args(k, [noc[c] for c in at], rows=rows, rank=rank, links=[noc[c] for c in ends]))),)
+        return (list(zip(at, core_args(k, [noc[c] for c in at], rows=k.constants["ROWS"]))),)
 
-    def parts(of=None):
-        return [k.part(tensors, of, ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True))]
+    return PROGRAMS.program(helper(), mesh, (SOURCE, *k.constants.values(), *(x for c in at for x in c)), lambda of=None: [part(of)], cores)
 
-    key = (SOURCE, *k.constants.values(), rank, *(x for c in at + ends for x in c))
-    return PROGRAMS.program(helper(), mesh, key, parts, cores, {ready_sem: at + ends} if ends else {})
+
+def gather(tensors: dict, cs, clamp: float, links):
+    """For line_gather.launch: the form GATHER as a function of the card, its cores and those of the links. cs as in `program`"""
+    noc = resid.noc_coords(tensors["latent"].device())
+    at, ends = ([(int(c.x), int(c.y)) for c in cores] for cores in (cs, links))
+    k, part = _part(tensors, GATHER, clamp)
+    args = lambda card: core_args(k, [noc[c] for c in at], rows=k.constants["ROWS"], rank=card, links=[noc[c] for c in ends])  # noqa: E731
+    return lambda card: part(list(zip(at, args(card)))), at, ends

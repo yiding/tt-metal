@@ -27,6 +27,7 @@ class Library:
         self.given = []  # (tensors, shared numbers) of each call's first part
         self.classes = {}  # a kernel's Args and enums, in place of dicts
         self.forgets = False  # a `renew` that does nothing, for the check mode
+        self.exchanges, self.kept_exchanges = [], 0  # of `cards`: each program's parts by card, its semaphores and `same`; how many are kept
         lib = self
 
         class Kept:
@@ -66,6 +67,28 @@ class Library:
         return SimpleNamespace(KERNEL=KERNEL, source=source, constants=constants, part=part,
                                program=lambda tensors, cores, shared=None: self.fused([part(tensors, cores, shared=shared)]),
                                **dict(Args=lambda **kw: kw, Shared=lambda **kw: kw) | self.classes)
+
+    Link = namedtuple("Link", "index")
+
+    def cards(self, mesh):
+        """two cards that exchange rows: what both programs are made of. That they fit together the library checks, only with real tensors"""
+        def program(build, semaphores={}, same={}):
+            self.exchanges.append(([build(card) for card in range(2)], semaphores, same))
+            return Program()
+
+        def kept(build, semaphores={}, same={}):
+            form = lambda build: [self._form(build(card)) for card in range(2)]  # noqa: E731
+            first = form(build)
+
+            def renew(build, same={}):
+                if form(build) != first:
+                    raise ValueError("another program than the kept one")
+                return program(build, semaphores, same)
+
+            self.kept_exchanges += 1
+            return SimpleNamespace(program=program(build, semaphores, same), renew=renew)
+
+        return SimpleNamespace(program=program, kept=kept)
 
     @staticmethod
     def _form(parts):

@@ -5,7 +5,6 @@
 window, the link split, the transport-core choice, dsmm.linear asking for the gather exactly when admitted, and
 Ops.all_reduce passing the already-gathered rows through (fake mesh / registry; imports ttnn, opens no device)."""
 
-import os
 import types
 
 import pytest
@@ -13,13 +12,13 @@ import torch
 
 ttnn = pytest.importorskip("ttnn")
 
+from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
 from models.demos.blackhole.nc95.tt import dsmm  # noqa: E402
 from models.demos.blackhole.nc95.tt import ops as O  # noqa: E402
 from models.demos.blackhole.nc95.tt import runtime as R  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import ar_rows  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, resid, xlayout  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import line_gather as LG  # noqa: E402
 
-KERNELS = os.path.join(os.path.dirname(LG.__file__), "kernels")
 
 
 def test_admit_window(monkeypatch):
@@ -125,18 +124,106 @@ def test_page_layout_matches_all_gather():
     assert per_link == [cores // 2, cores // 2]
 
 
-def test_sender_kernel_protocol_order():
-    """the data semaphore rides behind the writes with the flush flag, and each side resets its own semaphores"""
-    src = open(os.path.join(KERNELS, "rows_dram_send.cpp")).read()
-    i_barrier = src.index("// 1. barrier")
-    i_ready = src.index("ready.wait_min(producers)")
-    i_write = src.index("fabric_unicast_noc_unicast_write(")
-    i_data = src.index("// 4. the data inc")
-    i_wait = src.index("noc_semaphore_wait_min(data, 1)")
-    assert i_barrier < i_ready < i_write < i_data < i_wait
-    data_inc = src[i_data:src.index("connection.close()")]
-    assert "data_addr, 0), 1, true}" in data_inc  # flush flag on the inc
-    assert "noc_semaphore_set(barrier, 0)" in src and "noc_semaphore_set(data, 0)" in src
+class _Tensor:
+    """a tensor of the calls below, by name"""
+
+    def __init__(self, name, *shape, **more):
+        self.name, self.shape = name, shape
+        vars(self).update(more)
+
+    device = staticmethod(lambda: MESH)
+    tensor_topology = staticmethod(lambda: None)
+    update_tensor_topology = staticmethod(lambda x: None)
+
+
+MESH = types.SimpleNamespace(compute_with_storage_grid_size=lambda: types.SimpleNamespace(x=11, y=10))
+NOC = {(x, y): (x + 1, y + 2) for x in range(11) for y in range(10)}
+
+
+@pytest.fixture
+def exchanges(monkeypatch):
+    """the programs that a call makes, without a device: [(the parts of card 0 and 1, semaphores, same)]"""
+    lib, record = Library(), lambda **kw: types.SimpleNamespace(**kw)
+    lib.classes = dict(Gather=record, HiddenColumn=record, Args=record, Role=types.SimpleNamespace(Owner=lambda **kw: record(owner=True, **kw), Helper=lambda to: record(owner=False)))
+    for m in (LG, ar_rows, experts_idx.rust):
+        monkeypatch.setattr(m, "helper", lambda: lib)
+    monkeypatch.setattr(LG, "_KEPT", type(LG._KEPT)())
+    monkeypatch.setattr(LG.fp, "plans_mode", lambda: "on")
+    monkeypatch.setattr(LG, "_CARDS", types.SimpleNamespace(get=lambda mesh: lib.cards(mesh)))
+    monkeypatch.setattr(resid, "noc_coords", lambda mesh: NOC)
+    monkeypatch.setattr(resid, "cores_for", lambda mesh, n: [ttnn.CoreCoord(i % 11, i // 11) for i in range(n)])
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda shape, *a: _Tensor("staging", *shape))
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: lib.ran.append("free " + t.name))
+    allocate = lambda shape, *a: _Tensor("out", *shape)  # noqa: E731
+    monkeypatch.setattr(ar_rows.F, "allocate", allocate)
+    monkeypatch.setattr(LG.fp, "allocate", allocate)
+    lib.ran = []
+    monkeypatch.setattr(LG.fp, "run_program", lambda io, program: lib.ran.append([t.name for t in io]))
+    return lib
+
+
+def _unshard(monkeypatch, T, N):
+    monkeypatch.setattr(ar_rows, "shard_cores", lambda y: ([ttnn.CoreCoord(x, 0) for x in range(8)], (32, N // 8)))
+    ar_rows.unshard(_Tensor("y", 1, 1, 32, N, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), T, gather=True)
+
+
+def _experts(monkeypatch, T, N=768):
+    layout = types.SimpleNamespace(BW=1, KS=1, order=0)
+    banked = lambda name, *shape: xlayout.Banked.__new__(xlayout.Banked)  # noqa: E731
+    w1, w2 = banked("w1"), banked("w2")
+    monkeypatch.setattr(xlayout.Banked, "shape", property(lambda s: s.__dict__["_shape"]), raising=False)
+    for w, shape, KS in ((w1, (1, 512, 768, 2048), 1), (w2, (1, 512, 2048, 768), 2)):
+        w.__dict__.update(_shape=shape, t=_Tensor("w"), layout=types.SimpleNamespace(**{**vars(layout), "KS": KS}))
+    experts_idx.run(_Tensor("latent", 1, 1, T, N), _Tensor("ids"), _Tensor("weights"), w1, w2, 10, 16.0, rows_out=True, gather=True)
+
+
+@pytest.mark.parametrize("T", [1, 3, 12])
+@pytest.mark.parametrize("call,N", [(_unshard, 3072), (_unshard, 768), (_experts, 768)])
+def test_both_cards_programs(monkeypatch, exchanges, call, N, T):
+    """What the library doesn't check, as it sees only one program at a time: the producers write only their card's half of the pages, each part of
+    a row goes to the core that sends it, and as many producers raise a sender's semaphore as it waits for"""
+    call(monkeypatch, T, N)
+    (((one, two), semaphores, same),) = exchanges.exchanges
+    assert same == {"rows": T}
+    ends, H = [(10, 9), (9, 9)], LG.link_bytes(N)
+    for card, (producer, sender) in enumerate((one, two)):
+        assert producer["constants"]["ROWS"] == T and producer["tensors"]["out"] is sender["tensors"]["gathered"]
+        assert producer["tensors"]["staging"] is sender["tensors"]["staging"] and tuple(sender["tensors"]["staging"].shape) == (2 * T, H // 4)
+        assert (sender["source"], sender["constants"], sender["shared"].rows if hasattr(sender["shared"], "rows") else sender["shared"]["rows"]) == (LG.SEND, {}, T)
+        assert semaphores == {LG.READY_SEM: [*[c for c, _ in producer["args"]], *ends]} and not {c for c, _ in producer["args"]} & {*ends}
+        got, first_pages = {e: [] for e in ends}, set()
+        if call is _unshard:  # out: shared first_page; core i has tiles 0..tiles-1 of its shard
+            first_pages.add(producer["shared"]["first_page"])
+            wide = producer["shared"]["tiles"] * 128
+            writes = [(a.shard * wide, wide, a.gather) for _, a in producer["args"]]
+        else:
+            owners = [a for _, a in producer["args"] if a.role.owner]
+            first_pages |= {a.role.first_page for a in owners}
+            writes = [(a.column * 128, 128, a.role.gather) for a in owners]
+        assert first_pages == {card * T}  # rows 0..ROWS-1 from there: this card's half
+        for at, wide, to in writes:
+            link = at // H
+            assert (to.first_page, to.ready) == (link * T, NOC[ends[link]]) and at + wide <= (link + 1) * H
+            got[ends[link]].append((at, wide))
+        assert [x for e in ends for x in sorted(got[e])] == sorted((at, wide) for at, wide, _ in writes) and sum(w for _, w, _ in writes) == N * 4
+        args = {c: (a.other, a.ready) for c, a in sender["args"]}
+        assert args == {e: (exchanges.Link(i), len(got[e])) for i, e in enumerate(ends)}
+    assert exchanges.ran[-1] == "free staging" and exchanges.ran[0][-2:] == ["staging", "out"]
+
+
+def test_a_program_is_kept_for_each_form(monkeypatch, exchanges):
+    """a recording calls it for every layer: the second call renews the program of the first, with its own tensors"""
+    for T, N, kept in ((3, 3072, 1), (3, 3072, 1), (1, 3072, 2), (3, 768, 3), (3, 3072, 3)):
+        _unshard(monkeypatch, T, N)
+        assert exchanges.kept_exchanges == kept
+    first, again = (exchanges.exchanges[i][0][0][0]["tensors"] for i in (0, 1))
+    assert first["y"] is not again["y"] and first["out"] is not again["out"]
+    _experts(monkeypatch, 3)
+    _experts(monkeypatch, 3)
+    assert exchanges.kept_exchanges == 4
+    monkeypatch.setattr(LG.fp, "plans_mode", lambda: "off")
+    _experts(monkeypatch, 3)
+    assert exchanges.kept_exchanges == 4 and len(exchanges.exchanges) == 8
 
 
 # ---- stage 2: the experts_idx (MoE latent) gather

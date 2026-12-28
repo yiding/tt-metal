@@ -63,13 +63,8 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, rows_out: bool = False, gath
     out = fp.allocate([2, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     io = dict(latent=lat, w1=w1.t, w2=w2.t, ids=ids, weights=ws, staging=staging, out=out)
 
-    def build(rank, connections):
-        d = rust.program(io, cs, rust.GATHER, clamp, rank=rank, links=links, ready_sem=LG.READY_SEM)
-        snd = LG.sender_kernels(mesh, rank, links, staging, out, T=T, H=GH, producers=per_link, connections=connections)
-        return fp.program_descriptor([*d.kernels, *snd], list(d.cbs), list(d.semaphores))
-
-    LG.launch(build, [lat, w1.t, w2.t, ids, ws, staging, out],
-              ("experts_idx.gather.rust", T, L, k, N, tuple((c.x, c.y) for c in cs)))
+    producer, at, ends = rust.gather(io, cs, clamp, links)
+    LG.launch([lat, w1.t, w2.t, ids, ws, staging, out], producer, at, ends, per_link, staging=staging, out=out, T=T)
     ttnn.deallocate(staging)  # in queue order: the next program to take these L1 bytes runs after this one
     out.update_tensor_topology(lat.tensor_topology())
     return out

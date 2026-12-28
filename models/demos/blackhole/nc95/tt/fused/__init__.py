@@ -4,8 +4,8 @@
 """nc95 fused kernels: a thin layer over ``ttnn.generic_op`` (adapted from qwen38_flash_next/ttnn/fused/program.py,
 the parts nc95 needs; that file is unchanged).
 
-A fused kernel is one program: kernel sources under ``tt/fused/<name>/kernels/`` (in Rust, except line_gather's
-sender and two kernels of check tools; paths relative to the workspace root, which must be the CWD:
+A fused kernel is one program: kernel sources under ``tt/fused/<name>/kernels/`` (in Rust, except four
+kernels of check tools; paths relative to the workspace root, which must be the CWD:
 ``runtime.require_kernel_root``), circular buffers, semaphores and per-core runtime args described from Python.
 """
 
@@ -87,12 +87,8 @@ def reader(source, cores, ct_args, rt_args, defines=(), named=()):
     return _kernel(source, cores, ct_args, rt_args, defines, ttnn.ReaderConfigDescriptor(), named)
 
 
-def writer(source, cores, ct_args, rt_args, defines=(), named=()):
-    return _kernel(source, cores, ct_args, rt_args, defines, ttnn.WriterConfigDescriptor(), named)
-
-
-def program(kernels, cbs=(), semaphores=()):
-    return ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
+def program(kernels, cbs=()):
+    return ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=[], cbs=list(cbs))
 
 
 def allocate(shape, dtype, layout, mesh):

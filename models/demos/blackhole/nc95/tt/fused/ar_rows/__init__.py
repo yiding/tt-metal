@@ -24,7 +24,6 @@ from models.demos.blackhole.nc95.tt import fused as F
 from models.demos.blackhole.nc95.tt.fused import line_gather as LG
 from models.demos.blackhole.nc95.tt.fused import resid, rust_kept
 from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
-from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 ENABLED = os.environ.get("NC95_AR_ROWS", "1") != "0"
 MAX_ROWS = 16  # live rows inside a tile's top faces (resid / experts_idx row layout)
@@ -50,23 +49,25 @@ def shard_cores(y):
     return cores, tuple(spec.shape)
 
 
-def _program(y, staging, out, T, cores, *, rank=0, links=()):
-    """The ProgramDescriptor of kernels/unshard.rs (safe Rust): one for each number of rows, N, cores and rank"""
+def _at(cores) -> list:
+    return [(int(c.x), int(c.y)) for c in cores]
+
+
+def _producer(y, staging, out, T, cores, links=()):
+    """kernels/unshard.rs (safe Rust) for these tensors: the kernel, `part(args, card)`, and `args()`, the cores' arguments"""
     N, tiles, mesh = int(tuple(y.shape)[-1]), int(shard_cores(y)[1][1]) // 32, y.device()
     k = kernel_of(helper(), KERNEL, ROWS=T, N=N)
-    at, ends = [(int(c.x), int(c.y)) for c in cores], [(int(c.x), int(c.y)) for c in links]
 
     def args():
         noc = resid.noc_coords(mesh)
-        link = [i * tiles * 32 * len(ends) // N for i in range(len(at))]
-        return ([(c, k.Args(shard=i, gather=k.Gather(first_page=n * T, ready=noc[ends[n]]) if ends else None)) for i, (c, n) in enumerate(zip(at, link))],)
+        link = [i * tiles * 32 * len(links) // N for i in range(len(cores))]
+        return [(c, k.Args(shard=i, gather=k.Gather(first_page=n * T, ready=noc[links[n]]) if links else None)) for i, (c, n) in enumerate(zip(cores, link))]
 
-    def parts(of=None):
-        return [k.part(dict(y=y, staging=staging, out=out), of, ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True),
-                       shared=dict(tiles=tiles, first_page=rank * T))]
+    def part(args=None, card=0):
+        return k.part(dict(y=y, staging=staging, out=out), args, ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True),
+                      shared=dict(tiles=tiles, first_page=card * T))
 
-    key = (KERNEL, *k.constants.values(), rank, tiles, *(x for c in at + ends for x in c))
-    return PROGRAMS.program(helper(), mesh, key, parts, args, {LG.READY_SEM: at + ends} if ends else {})
+    return k, part, args
 
 
 def unshard(y, T: int | None = None, gather: bool = False):
@@ -83,7 +84,10 @@ def unshard(y, T: int | None = None, gather: bool = False):
     if gather:
         _run_gather(y, out, T, N, cores, sh_w * 4)
     else:
-        F.run([y, out], _program(y, None, out, T, cores))
+        at = _at(cores)
+        k, part, args = _producer(y, None, out, T, at)
+        key = (KERNEL, *k.constants.values(), *(x for c in at for x in c))
+        F.run([y, out], PROGRAMS.program(helper(), mesh, key, lambda of=None: [part(of)], lambda: (args(),)))
     out.update_tensor_topology(y.tensor_topology())
     return out
 
@@ -97,10 +101,8 @@ def _run_gather(y, out, T, N, cores, seg):
                                              LG.staging_config(links, T, H))
     per_link = [sum(1 for i in range(len(cores)) if (i * seg) // H == l) for l in range(LG.LINKS)]
 
-    def build(rank, connections):
-        d = _program(y, staging, out, T, cores, rank=rank, links=links)
-        snd = LG.sender_kernels(mesh, rank, links, staging, out, T=T, H=H, producers=per_link, connections=connections)
-        return fp.program_descriptor([*d.kernels, *snd], list(d.cbs), list(d.semaphores))
-
-    LG.launch(build, [y, staging, out], ("ar_rows.unshard_gather", T, N, seg // 128, tuple((c.x, c.y) for c in cores)))
+    at, ends = _at(cores), _at(links)
+    _, part, args = _producer(y, staging, out, T, at, ends)
+    of = args()
+    LG.launch([y, staging, out], lambda card: part(of, card), at, ends, per_link, staging=staging, out=out, T=T)
     ttnn.deallocate(staging)  # in queue order: the next program to take these L1 bytes runs after this one

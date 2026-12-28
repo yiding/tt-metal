@@ -1,21 +1,22 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""nc95 line_gather (N49 / B1): the TP2 rows all-gather run inside the producing program, over the 1D fabric.
+"""nc95 line_gather (N49 / B1): the all-gather of an all-reduce's rows between the two cards, inside the program that makes them.
 
-Model-side port of q38fn's ``ttnn/fused/line_gather`` (AG1; that package and ``gr_fold`` are unchanged): the line
-geometry (``gr_fold.Line``), the global barrier / data semaphores, the per-rank mesh launch with one fabric connection
-per transport core, and the protocol of q38fn's ``kernels/stream.h`` (barrier handshake; the data semaphore raised
-behind the data with the flush flag; each global semaphore reset by its owner before the program ends).
+The producers (ar_rows.unshard, experts_idx) write fp32 row-major live rows, T of N numbers, for ``[2, 1, T, N]`` row-major in DRAM
+(page = one row; card c's rows are pages c*T ..). Each producer writes its part of a row twice: to its own card's pages, and into the
+L1 of one of two transport cores (link l has bytes [l*H, (l+1)*H) of every row, H = N*4 / links). kernels/send_rows.rs there sends
+them straight into the other card's pages, over the 1D fabric, and waits for the other card's rows. So there is no landing
+region and no unpack, and the gathered tensor is byte for byte ``ttnn.all_gather``'s.
 
-What differs from q38fn's rows form (``rows_send.cpp``): nc95's all-reduce inputs are fp32 row-major live rows (N39,
-``tt/fused/ar_rows``) gathered into [tp, 1, T, N] row-major DRAM (page = one row; rank c's rows are pages c*T ..). The
-producers stage their row segments in the transport cores' L1 (link l carries bytes [l*H, (l+1)*H) of every row,
-H = N*4 / links) and write their own slot locally; ``kernels/rows_dram_send.cpp`` sends the staged bytes straight into
-the peer's DRAM pages of this rank's slot (<= 4 KB packets), so there is no landing region and no unpack. The gathered
-tensor is byte for byte ``ttnn.all_gather``'s.
+The exchange itself, its order, the connections, the check that both cards' programs fit together and that a sender waits for as many
+producers as raise READY_SEM are the Rust library's (``ttnn_rust.cards``, rust/safe/across.rs). It doesn't check that the
+producers write only their own card's half of the pages: they write rows 0..T-1 from page card*T on
+(tests/test_n49_line_gather_no_device.py), the senders only the other card's half.
 
-TP2 only. LINKS = 2 (the 400G config's mesh graph offers channels count 2; one sender channel per link, as q38fn).
+If a producer stops at a failed check, both cards wait, and the host's next wait raises the error with its card, core and line.
+
+Two cards only. LINKS = 2 (the 400G config's mesh graph offers channels count 2; one core per link).
 """
 
 from __future__ import annotations
@@ -24,71 +25,30 @@ import os
 
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-from models.demos.blackhole.nc95.tt import fused as F
-
-NAME = "line_gather"
 ENABLED = os.environ.get("NC95_AR_FUSED", "1") != "0"  # B1 off switch (separate ttnn.all_gather when 0)
 XIDX = os.environ.get("NC95_AR_FUSED_XIDX", "1") != "0"  # B1 stage 2 alone: the experts_idx (MoE latent) gather
 LINKS = 2
 READY_SEM = 4  # program semaphore id on producers + transport cores: producers raise it on their link's core
-MAX_PACKET = 4096  # payload bytes per fabric packet (the fabric's 4352-byte packet holds 4 KB of data)
 MAX_ROWS = 16  # staging rows (decode / verify / lanes); more rows keep ttnn.all_gather
-_SEMAPHORES = fp.MeshCache()
-_LINES = fp.MeshCache()
-_CONNECTIONS = fp.MeshCache()
+KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
+SEND = os.path.join(KERNELS, "send_rows.rs")
+_CARDS = fp.MeshCache()
+_KEPT = fp.MeshCache()  # for each form a list of programs that the library keeps (`cards.kept`)
 
 
-class Line:
-    """The (1, 2) mesh as the fabric's line: rank r -> (mesh coordinate, fabric node id); ``links`` per direction.
-    (q38fn gr_fold.Line, TP2 only.)"""
-
-    def __init__(self, mesh) -> None:
-        shape = tuple(int(v) for v in mesh.shape)
-        if shape != (1, 2):
-            raise ValueError(f"line_gather needs the (1, 2) mesh, got {shape}")
-        self.coordinates = [ttnn.MeshCoordinate(0, r) for r in range(2)]
-        self.nodes = [mesh.get_fabric_node_id(c) for c in self.coordinates]
-        fwd = ttnn.get_eth_forwarding_direction(self.nodes[0], self.nodes[1])
-        bwd = ttnn.get_eth_forwarding_direction(self.nodes[1], self.nodes[0])
-        if fwd is None or bwd is None or fwd == bwd:
-            raise RuntimeError(f"mesh axis 1 is not the fabric's line: forward {fwd} backward {bwd}")
-        counts = {len(ttnn.get_forwarding_link_indices(mesh, self.nodes[a], self.nodes[b])) for a, b in ((0, 1), (1, 0))}
-        if len(counts) != 1 or min(counts) < 1:
-            raise RuntimeError(f"the line's directions offer different link counts: {counts}")
-        self.links = counts.pop()
-
-    def ranks(self):
-        return list(zip(self.coordinates, self.nodes))
-
-
-def line(mesh) -> Line:
-    cached = _LINES.get(mesh)
-    return cached if cached is not None else _LINES.put(mesh, Line(mesh))
-
-
-class GatherSemaphores:
-    """(barrier, data) global semaphores on every core of the grid, one address on both devices (made before any
-    trace capture: ``prepare``)."""
-
-    def __init__(self, mesh) -> None:
-        grid = mesh.compute_with_storage_grid_size()
-        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
-        self.handles = (ttnn.create_global_semaphore(mesh, cores, 0), ttnn.create_global_semaphore(mesh, cores, 0))
-        self.barrier, self.data = (int(ttnn.get_global_semaphore_address(h)) for h in self.handles)
-
-
-def semaphores(mesh) -> GatherSemaphores:
-    cached = _SEMAPHORES.get(mesh)
-    return cached if cached is not None else _SEMAPHORES.put(mesh, GatherSemaphores(mesh))
+def cards(mesh):
+    """the library's ``Cards`` of this mesh: the links, and two global semaphores on every core of the grid"""
+    cached = _CARDS.get(mesh)
+    return cached if cached is not None else _CARDS.put(mesh, helper().cards(mesh))
 
 
 def prepare(mesh) -> None:
-    """line + global semaphores of ``mesh``: call at open, before any trace capture"""
+    """``cards`` of a (1, 2) mesh: call at open, before any trace capture (it allocates in L1)"""
     if tuple(int(v) for v in mesh.shape) == (1, 2):
-        line(mesh)
-        semaphores(mesh)
+        cards(mesh)
 
 
 def admit(T: int, tp: int) -> bool:
@@ -118,57 +78,41 @@ def staging_config(cores, T: int, H: int):
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
 
 
-def sender_kernels(mesh, rank: int, cores, staging, out, *, T: int, H: int, producers, connections=None):
-    """the BRISC transport kernels (``rows_dram_send.cpp``), one per link core: link i sends bytes [i*H, (i+1)*H) of
-    staged rows 0..T-1 into the peer's pages rank*T + r of ``out``; ``producers[i]``: READY_SEM raises on link i"""
-    sems = semaphores(mesh)
-    src = F.kernel_source(NAME, "rows_dram_send.cpp")
-    return [
-        F.writer(src, ttnn.CoreRangeSet([ttnn.CoreRange(c, c)]),
-                 [T, H, READY_SEM, producers[i]] + F.accessor_args(out),
-                 [(c, [out.buffer_address(), staging.buffer_address(), rank, i, sems.barrier, sems.data]
-                   + list(extra))])
-        for i, (c, extra) in enumerate(zip(cores, connections or [[]] * len(cores)))
-    ]
-
-
-def _transport_cores_of(descriptor) -> list:
-    cores = []
-    for k in descriptor.kernels:
-        if k.kernel_source.endswith("line_gather/kernels/rows_dram_send.cpp"):
-            for r in k.core_ranges.ranges():
-                cores.append(ttnn.CoreCoord(int(r.start.x), int(r.start.y)))
-    return cores
-
-
-def launch(build, io, key: tuple):
-    """Run ``build(rank, connections)`` (a ProgramDescriptor per device) as one MeshProgramDescriptor. The fabric
-    connection runtime args and the semaphores ``setup_fabric_connection`` adds depend on the transport cores and the
-    program's own semaphores only: they are made once per (mesh, key, rank) and reused."""
-    mesh = io[0].device()
-    ln = line(mesh)
-    mp = ttnn.MeshProgramDescriptor()
-    for rank, (coord, node) in enumerate(ln.ranks()):
-        conn = _CONNECTIONS.get(mesh, *key, rank)
-        if conn is None:
-            seed = build(rank, None)
-            own = len(seed.semaphores)
-            connections = [list(ttnn.setup_fabric_connection(mesh, node, ln.nodes[1 - rank], i, seed, c))
-                           for i, c in enumerate(_transport_cores_of(seed))]
-            conn = _CONNECTIONS.put(mesh, (connections, list(seed.semaphores)[own:]), *key, rank)
-        connections, extra = conn
-        d = build(rank, connections)
-        mp[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
-            kernels=list(d.kernels), semaphores=list(d.semaphores) + list(extra), cbs=list(d.cbs))
-    return fp.run_program(list(io), mp)
+def launch(io, producer, producers, links, raises, *, staging, out, T: int):
+    """Run the program of the producers and the senders on both cards. producer(card): the producers' ``part`` for that card, with T as its
+    constant ROWS. producers: their cores, links: the transport cores, both as (x, y). raises[l]: how many producers raise READY_SEM on
+    link l's core. Only a warm-up or the recording of a trace comes here. A program is kept for each form (QWEN38_FUSED_PLANS=off: none);
+    unlike in rust_kept, `renew` gets and compares all arguments, so nothing can be missing in the key."""
+    rust, mesh = helper(), out.device()
+    k = kernel_of(rust, SEND)
+    ends = [(c, k.Args(other=rust.Link(i), ready=n)) for i, (c, n) in enumerate(zip(links, raises))]
+    sender = k.part(dict(staging=staging, gathered=out), ends, shared=k.Shared(rows=T))
+    halves = [[producer(card), sender] for card in range(2)]
+    build, of, same = halves.__getitem__, {READY_SEM: [*producers, *links]}, {"rows": T}
+    if fp.plans_mode() == "off":
+        return fp.run_program(list(io), cards(mesh).program(build, of, same))
+    first = halves[0][0]
+    key = (first["source"], *first["constants"].values(), *producers, *links)
+    kept, program = _KEPT.get(mesh, *key), None
+    if kept is None:
+        kept = _KEPT.put(mesh, [], *key)
+    for x in kept:  # nearly always one: another only if a tensor has another layout, which `renew` refuses
+        try:
+            program = x.renew(build, same)
+            break
+        except ValueError:
+            pass
+    if program is None:
+        kept.append(cards(mesh).kept(build, of, same))
+        program = kept[-1].program
+    return fp.run_program(list(io), program)
 
 
 def spin(mesh, rank: int, cycles: int, anchor) -> None:
-    """test aid: one core of device ``rank`` spins ``cycles`` wall-clock cycles (the other device runs nothing), so that
-    device's next program starts late. ``anchor``: any mesh tensor (generic_op's io)."""
-    c = ttnn.CoreCoord(0, 0)
-    k = F.reader(F.kernel_source(NAME, "spin.cpp"), ttnn.CoreRangeSet([ttnn.CoreRange(c, c)]), [], [(c, [int(cycles)])])
-    coord = line(mesh).coordinates[rank]
-    mp = ttnn.MeshProgramDescriptor()
-    mp[ttnn.MeshCoordinateRange(coord, coord)] = F.program([k])
+    """test aid: one core of device ``rank`` is busy for about ``cycles`` clock cycles (the other device runs nothing), so that device's
+    next program starts late. ``anchor``: any mesh tensor (generic_op's io). A round of the kernel's loop takes 4 cycles (27000 rounds
+    took 80 us on the cards)."""
+    k = kernel_of(helper(), os.path.join(KERNELS, "spin.rs"))
+    at, mp = ttnn.MeshCoordinate(0, rank), ttnn.MeshProgramDescriptor()
+    mp[ttnn.MeshCoordinateRange(at, at)] = k.program({}, [((0, 0), k.Args(rounds=int(cycles) // 4))])
     fp.run_program([anchor, anchor], mp)  # generic_op takes >= 2 io tensors (nothing is written)

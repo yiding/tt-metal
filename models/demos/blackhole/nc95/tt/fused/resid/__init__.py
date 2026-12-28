@@ -24,7 +24,6 @@ import ttnn
 from models.demos.blackhole.nc95.tt.fused.rust_toolchain import refuse
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-PROBE = "models/demos/blackhole/nc95/tt/fused/resid/kernels/noc_probe.cpp"
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 MAX_ROWS = 16
 CORES = 32  # card: 32 fastest of 12/24/32/48/96 (N6a); also the most that rust.MAX_CORES has room for
@@ -43,22 +42,12 @@ def replicate_rows(w_host: torch.Tensor, mesh):
 
 
 def noc_coords(mesh):
-    """logical (x, y) -> (noc0 x, noc0 y, noc1 x, noc1 y), probed once per mesh (identical on every device)."""
+    """logical (x, y) -> the core's numbers on the NoCs, the same on both and on every card, for all cores of the grid"""
     key = id(mesh)
     if key not in _NOC:
         grid = mesh.compute_with_storage_grid_size()
-        cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
-        out = fp.allocate((1, 1, len(cores), 4), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)  # a page is all that a core writes
-        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
-        probe = fp.writer_kernel(PROBE, crs, fp.accessor_args(out), [(c, [out.buffer_address(), i]) for i, c in enumerate(cores)])
-        fp.run_program([out, out], fp.program_descriptor([probe], cbs=[fp.cb_descriptor(0, ttnn.uint32, fp.TILE_BYTES[ttnn.uint32], 1, crs)]))
-        maps = []
-        for shard in ttnn.get_device_tensors(out):
-            words = ttnn.to_torch(shard)[0, 0]
-            maps.append({(c.x, c.y): tuple(int(words[i, j]) for j in range(4)) for i, c in enumerate(cores)})
-        ttnn.deallocate(out)
-        assert all(m == maps[0] for m in maps[1:]), "NoC maps differ across devices"
-        _NOC[key] = (mesh, maps[0])  # keep the mesh alive with its map (no id reuse while cached)
+        at = {(x, y): mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for x in range(int(grid.x)) for y in range(int(grid.y))}
+        _NOC[key] = (mesh, {c: (int(n.x), int(n.y)) for c, n in at.items()})  # keep the mesh alive with its map (no id reuse while cached)
     return _NOC[key][1]
 
 
@@ -70,8 +59,8 @@ def cores_for(mesh, n):
 
 def rect_cores(mesh, n, at=(0, 0)):
     """n cores on a logical rectangle w x h (the widest w <= grid.x dividing n with h <= grid.y), row-major, and
-    the multicast rectangle (NoC 0 numbers x0, y0, x1, y1). Every grid Tensix inside that NoC rectangle must be one of
-    the n cores (non-Tensix columns inside it are masked by firmware on BH), and both NoCs must use the same numbers."""
+    the multicast rectangle (x0, y0, x1, y1 in the NoCs' numbers). Every grid Tensix inside that NoC rectangle must be one of
+    the n cores (non-Tensix columns inside it are masked by firmware on BH)."""
     grid = mesh.compute_with_storage_grid_size()
     gx, gy = int(grid.x), int(grid.y)
     w = next((w for w in range(min(gx, n), 0, -1) if n % w == 0 and n // w <= gy), None)
@@ -82,7 +71,6 @@ def rect_cores(mesh, n, at=(0, 0)):
     assert 0 <= x0 and x0 + w <= gx and 0 <= y0 and y0 + h <= gy, f"resid: {w} x {h} at {at} leaves the {gx} x {gy} grid"
     cs = [ttnn.CoreCoord(x0 + x, y0 + y) for y in range(h) for x in range(w)]
     noc = noc_coords(mesh)
-    assert all(noc[(c.x, c.y)][:2] == noc[(c.x, c.y)][2:] for c in cs), "resid: NoC 0 and NoC 1 numbers differ"
     xs = [noc[(c.x, c.y)][0] for c in cs]
     ys = [noc[(c.x, c.y)][1] for c in cs]
     rect = (min(xs), min(ys), max(xs), max(ys))

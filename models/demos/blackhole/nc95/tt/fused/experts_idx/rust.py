@@ -85,7 +85,7 @@ def program(tensors: dict, cs, form: int, clamp: float, *, rank: int = 0, links=
 
     def cores():
         noc = resid.noc_coords(mesh)
-        return (list(zip(at, core_args(k, [tuple(noc[c][:2]) for c in at], rows=rows, rank=rank, links=[tuple(noc[c][:2]) for c in ends]))),)
+        return (list(zip(at, core_args(k, [noc[c] for c in at], rows=rows, rank=rank, links=[noc[c] for c in ends]))),)
 
     def parts(of=None):
         return [k.part(tensors, of, ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True))]

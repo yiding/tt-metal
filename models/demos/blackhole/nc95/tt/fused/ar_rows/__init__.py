@@ -100,7 +100,7 @@ def _unshard_gather(y, T):
         lc = [noc[(t.x, t.y)] for t in links]
         rd = F.reader(src, prod, [T, NT] + F.accessor_args(out),
                       [(c, [y.buffer_address(), out.buffer_address(), i, rank, staging.buffer_address(), H,
-                             *lc[(i * seg) // H]]) for i, c in enumerate(cores)], defines=defs)
+                             *lc[(i * seg) // H] * 2]) for i, c in enumerate(cores)], defines=defs)
         snd = LG.sender_kernels(mesh, rank, links, staging, out, T=T, H=H, producers=per_link,
                                 connections=connections)
         cbs = [F.cb(0, FP32, T * NT * 128, 1, prod)]

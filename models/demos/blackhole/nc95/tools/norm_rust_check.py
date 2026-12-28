@@ -406,7 +406,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--kernels", nargs="*", default=["ln"], choices=["ln", "step", "rows"])
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 2, 3, 4, 5, 6, 8, 9, 12, 13, 16])
-    ap.add_argument("--prompt-rows", type=int, nargs="*", default=[64], help="for rows")
+    ap.add_argument("--prompt-rows", type=int, nargs="*", default=[64, 59], help="for rows; 59: the last tile has 5 rows of padding")
     ap.add_argument("--cores", type=int, help="for rows: at most so many (default: all)")
     ap.add_argument("--forms", nargs="*", default=list(Rows.FORMS), choices=list(Rows.FORMS))
     ap.add_argument("--step-forms", nargs="*", default=list(Step.FORMS), choices=list(Step.FORMS))

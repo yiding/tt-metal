@@ -49,7 +49,8 @@ def test_experts_idx_slot_validity_is_the_exact_weight_bits():
 
 def test_experts_idx_rows_without_an_expert_are_zeros():
     # the sum over the ranks sees a row for every (row, rank): the experts' own, and zeros for the ones that aren't here, all of them before
-    # the tiles go on (a row that nobody wrote isn't possible: `by_rows` checks at the end that each was)
+    # the tiles go on. Rows from LIVE on are never filled (nor were they in C++) and hold what L1 had: the sum works on LIVE rows only and
+    # ROWS of them are written, so nothing of it leaves the core. tools/rs_xidx_check.py sees that, with NaN and inf in L1 before each call
     src = code(ROOT / "tt" / "fused" / "experts_idx" / "kernels" / "experts_idx.rs")
     assert "let mut absent = (0..LIVE * K).filter(|&i| here[i as usize / 32] >> i % 32 & 1 == 0);" in src
     rest = "for i in absent { ranked.fill_row(i % K, i / K, Element::new(0.0)) }"

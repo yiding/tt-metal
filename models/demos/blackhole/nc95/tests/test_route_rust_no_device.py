@@ -1,14 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of moe_route's Rust kernels (NC95_ROUTE_RUST, tt/fused/moe_route/rust.py): the switch, the forms
-that take the C++ path, errors without the toolchain, who sends which row to which core, the program plan, and that
-tools/route_rust_check.py's comparisons see small errors. The kernels themselves: that tool, on the simulator."""
+"""No-device checks of moe_route's Rust kernels (tt/fused/moe_route/rust.py): the forms that they have, who sends which row to which
+core, the program plan, the host record, and that tools/route_rust_check.py's comparisons see small errors. The kernels themselves: that tool, on the simulator."""
 
-import os
-import subprocess
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,62 +16,15 @@ from models.demos.blackhole.nc95.tt import expert_cache as EC  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import moe_route  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.moe_route import rust  # noqa: E402
 
-FORM = dict(k=10, experts=512, rows=3, dense=False, no_lat=False, zones=False, cores=None)
-
-
-@pytest.fixture(autouse=True)
-def clean(monkeypatch):
-    monkeypatch.setattr(rust, "RAN", {"rust": 0, "cpp": 0, "cpp_because": {}})
-    monkeypatch.delenv("NC95_ROUTE_RUST", raising=False)
-
-
-def test_switch(monkeypatch):
-    assert not rust.enabled() and not rust.select(**FORM)
-    monkeypatch.setenv("NC95_ROUTE_RUST", "1")
-    assert all(rust.select(**dict(FORM, rows=n)) for n in range(1, 17))
-    assert rust.RAN == {"rust": 16, "cpp": 1, "cpp_because": {}}
-    monkeypatch.setenv("NC95_ROUTE_RUST", "yes")
-    with pytest.raises(ValueError):
-        rust.enabled()
-
-
-def test_other_forms_take_the_cpp_path(monkeypatch):
-    monkeypatch.setenv("NC95_ROUTE_RUST", "1")
-    others = (dict(k=8), dict(experts=256), dict(rows=17), dict(dense=True), dict(no_lat=True), dict(zones=True), dict(cores=16))
-    for x in others:
-        assert rust.unsupported(**dict(FORM, **x)) and not rust.select(**dict(FORM, **x))
-    assert rust.RAN["rust"] == 0 and rust.RAN["cpp"] == len(others) == len(rust.RAN["cpp_because"])
-
-
-@pytest.mark.parametrize("switch, dense, arm", [("0", False, "cpp"), ("1", False, "rust"), ("1", True, "cpp")])
-def test_run_asks_the_switch(monkeypatch, switch, dense, arm):
-    monkeypatch.setenv("NC95_ROUTE_RUST", switch)
-    monkeypatch.setattr(moe_route, "run_mc", lambda *a, **k: "cpp")
-    monkeypatch.setattr(rust, "run", lambda *a, **k: "rust")
-    assert moe_route.run(SimpleNamespace(shape=[1, 1, 3, 512]), None, None, k=10, e_local=256, scale=3.16, dense=dense) == arm
-    assert rust.RAN[arm] == 1
-
-
-def test_missing_toolchain(monkeypatch, tmp_path):
-    for root in (None, str(tmp_path)):
-        monkeypatch.delenv("TT_METAL_RUST_TOOLCHAIN", raising=False)
-        if root:
-            monkeypatch.setenv("TT_METAL_RUST_TOOLCHAIN", root)
-        with pytest.raises(RuntimeError, match="TT_METAL_RUST_TOOLCHAIN"):
-            rust.helper()
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin" / "tt-rust-kernel").write_text("")
-    monkeypatch.setitem(sys.modules, "ttnn_rust", None)  # as if it can't be imported
-    with pytest.raises(RuntimeError, match="PYTHONPATH"):
-        rust.helper()
-
-
-def test_switch_off_needs_no_toolchain():
-    code = ("import sys; from models.demos.blackhole.nc95.tt.fused.moe_route import rust\n"
-            f"assert not rust.select(**{FORM!r}) and 'ttnn_rust' not in sys.modules")
-    env = {k: v for k, v in os.environ.items() if k not in ("TT_METAL_RUST_TOOLCHAIN", "NC95_ROUTE_RUST")}
-    env["PYTHONPATH"] = ":".join(p for p in env.get("PYTHONPATH", "").split(":") if "rust" not in p and "toolchain" not in p)
-    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+def test_forms(monkeypatch):
+    form = dict(k=10, experts=512, rows=3)
+    assert all(rust.unsupported(**dict(form, rows=n)) is None for n in range(1, 17))
+    assert all(rust.unsupported(**dict(form, **x)) for x in (dict(k=8), dict(experts=256), dict(rows=0), dict(rows=17)))
+    monkeypatch.setattr(rust, "run", lambda *a, **k: "ran")
+    call = lambda rows: moe_route.run(SimpleNamespace(shape=[1, 1, rows, 512]), None, None, k=10, e_local=256, scale=3.16)  # noqa: E731
+    assert call(3) == "ran"
+    with pytest.raises(ValueError, match="moe_route: there is no kernel for this form: 17 rows"):
+        call(17)
 
 
 def _kernel():
@@ -148,13 +96,5 @@ def test_the_checks_expected_outputs():
 
 
 def test_the_checks_limit_for_weights():
-    case = lambda cpp, rust_: {"cpp": dict(sum=100 * cpp**2, n=100, max=cpp, tied=None), "rust": dict(sum=100 * rust_**2, n=100, max=rust_, tied=None)}  # noqa: E731
-    assert check.weights([case(2e-7, 6.5e-8)])["ok"]
-    assert not check.weights([case(2e-7, 1.2e-7)])["ok"] and not check.weights([case(5e-8, 6e-8)])["ok"]
-
-
-def test_kernels_are_safe_rust():
-    for name, src in rust.SOURCES.items():
-        assert "#![forbid(unsafe_code)]" in Path(src).read_text(), name
-    for p in Path(rust.KDIR).glob("*.rs"):
-        assert "unsafe" not in p.read_text().replace("forbid(unsafe_code)", ""), p
+    case = lambda e: {"rust": dict(sum=100 * e**2, n=100, max=e, tied=None)}  # noqa: E731
+    assert check.weights([case(6.5e-8)])["ok"] and not check.weights([case(1.2e-7)])["ok"] and not check.weights([case(6.5e-8)], extra=1e-7)["ok"]

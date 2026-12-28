@@ -4,7 +4,7 @@
 """N45b: the shared lane-major draft-law store (tt/fused/samp_ctl.SharedLaws) and its host tracking, with the device
 buffers faked (no device): a lane's B=1 SampCtl addresses slots lane * K; `invalidate(lanes)` clears only those lanes'
 slots; `keep` holds only for exactly the noted drafts / params / position; `forget` and another decoder's note end it.
-Plus a source check that every draft-law index in the kernels carries qbase."""
+Plus a source check that the kernels count every draft-law index from qbase (their first_law)."""
 
 import re
 from pathlib import Path
@@ -95,15 +95,15 @@ def test_unshared_unchanged(fake):
     assert sc.qbuf.words == [0] * 64
 
 
-def test_kernels_index_laws_with_qbase():
-    src = {n: (FUSED / n).read_text() for n in ("head_sample/kernels/reader.cpp", "head_sample/kernels/writer.cpp",
-                                                 "samp_ctl/kernels/ctl.cpp")}
-    for name, s in src.items():
-        code = "\n".join(l.split("//")[0] for l in s.splitlines())
-        assert "qbase" in code, name
-        # every lane-major law index (l * K + .. / o * K + ..) is offset by qbase
-        for m in re.finditer(r"\(([^()]*\b[lo] \* K \+[^()]*)\)", code):
-            assert "qbase" in m.group(1), (name, m.group(1))
+def test_kernels_index_laws_with_the_first_one():
+    """every place of a lane's draft among the laws is counted from first_law (qbase)"""
+    code = {n: "\n".join(l.split("//")[0] for l in (FUSED / n).read_text().splitlines()) for n in ("head_sample/kernels/rows.rs", "head_sample/kernels/residual.rs", "samp_ctl/kernels/ctl.rs")}
+    for name in ("head_sample/kernels/rows.rs", "head_sample/kernels/residual.rs"):
+        places = re.findall(r"(\S+ \+ )?lane \* DRAFTS \+", code[name])
+        assert places and all(x.endswith("first_law + ") for x in places), name
+    control = code["samp_ctl/kernels/ctl.rs"]
+    assert "let law = |draft| (a.first_law + own + draft) * LAW;" in control and "own, start) = (lane * ROWS, lane * DRAFTS," in control
+    assert set(re.findall(r"[^\w.]laws\[([^\]]*)\]", control)) == {"q", "q + 1", "q + 2", "q + 3", "i"} and "law(*i))" in control and "zip([1, all as u32" in control
 
 
 def test_drop_ends_one_lanes_record(fake):

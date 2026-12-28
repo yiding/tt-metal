@@ -260,18 +260,6 @@ def test_pool_rows():
 FORM = dict(lanes=4, rows=3, width=262144, paged=True, block_rows=2048, cores=110)
 
 
-def test_switch(monkeypatch):
-    monkeypatch.setattr(rust, "RAN", {"rust": 0, "cpp": 0, "cpp_because": {}})
-    monkeypatch.delenv(rust.SWITCH, raising=False)
-    assert not rust.select(**FORM)
-    monkeypatch.setenv(rust.SWITCH, "1")
-    assert rust.select(**FORM) and not rust.select(**{**FORM, "paged": False})
-    assert rust.RAN == {"rust": 1, "cpp": 2, "cpp_because": {"no page table": 1}}
-    monkeypatch.setenv(rust.SWITCH, "yes")
-    with pytest.raises(ValueError):
-        rust.enabled()
-
-
 def test_forms():
     ok = lambda **k: rust.unsupported(**{**FORM, **k}) is None  # noqa: E731
     assert ok() and ok(rows=1) and ok(lanes=1, rows=4) and ok(rows=4)
@@ -285,6 +273,7 @@ def test_forms():
 
 def test_lanes_of_different_shapes_take_the_ops():
     assert rust.unsupported(**FORM, alike=False) == "lanes of different shapes"
+    assert rust.unsupported(**{**FORM, "paged": False}) == "no page table"  # NC95_KV_PAGED=0
 
 
 def test_arguments_of_the_cores():
@@ -309,7 +298,6 @@ def test_calls_that_share_an_output(monkeypatch):
 
     mesh = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
     ran = []
-    monkeypatch.setattr(rust, "RAN", {"rust": 0, "cpp": 0, "cpp_because": {}})
     monkeypatch.setattr(rust, "run", lambda lanes, mesh: ran.append(lanes))
     monkeypatch.setattr(fp, "allocate", lambda shape, *_: tuple(shape))
     table = object()
@@ -318,9 +306,7 @@ def test_calls_that_share_an_output(monkeypatch):
             sc = [SimpleNamespace(shape=(1, 1, rows, 262144), device=lambda: mesh) for _ in range(lanes)]
             views = [SimpleNamespace(table=table, bs=2048, lane=l) for l in range(lanes)]
             calls = call_plan(lanes, rows)
-            monkeypatch.setenv(rust.SWITCH, "0")
-            assert rust.pool_rows(sc, [None] * lanes, views, calls) is None and not ran  # tools give no positions
-            monkeypatch.setenv(rust.SWITCH, "1")
+            assert rust.pool_rows(sc, [None] * lanes, [None] * lanes, calls) is None and not ran  # without pages the op selects
             outs = rust.pool_rows(sc, [[l] * rows for l in range(lanes)], views, calls)
             assert [o[-2] for o in outs] == [n for _, n, _ in calls]
             (got,) = ran

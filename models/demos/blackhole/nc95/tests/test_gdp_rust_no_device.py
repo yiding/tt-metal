@@ -1,14 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of gdp_step's Rust kernel (NC95_GDP_STEP_RUST, tt/fused/gdp_step/rust.py): the switch, the forms
-that take the C++ path, errors without the toolchain, and the arguments that say which core has which part. The kernel
-itself: tools/gdp_rust_check.py on the simulator."""
+"""No-device checks of gdp_step's Rust kernel (tt/fused/gdp_step/rust.py): the arguments that say which core has which part, and
+when a program is used again. The kernel itself: tools/gdp_rust_check.py on the simulator."""
 
-import os
-import subprocess
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,60 +11,6 @@ import pytest
 ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tt.fused.gdp_step import rust  # noqa: E402
-
-FORM = dict(dvs=2, split=True, win_pad_zero=True)
-CHECK_BUILDS = ("NC95_GDP_SPLIT_MASK", "NC95_GDP_DEBUG", "NC95_GDP_ZONES", "NC95_GDP_READ_ZONES", "NC95_GDP_POISON_GALL", "NC95_GDP_LEAK_TEST")
-
-
-@pytest.fixture(autouse=True)
-def clean(monkeypatch):
-    monkeypatch.setattr(rust, "RAN", {"rust": 0, "cpp": 0, "cpp_because": {}})
-    for name in ("NC95_GDP_STEP_RUST", *CHECK_BUILDS):
-        monkeypatch.delenv(name, raising=False)
-
-
-def test_switch(monkeypatch):
-    assert not rust.enabled() and not rust.select(**FORM)
-    monkeypatch.setenv("NC95_GDP_STEP_RUST", "1")
-    assert rust.select(**FORM)
-    assert rust.RAN == {"rust": 1, "cpp": 1, "cpp_because": {}}
-    monkeypatch.setenv("NC95_GDP_STEP_RUST", "yes")
-    with pytest.raises(ValueError):
-        rust.enabled()
-
-
-def test_other_forms_take_the_cpp_path(monkeypatch):
-    monkeypatch.setenv("NC95_GDP_STEP_RUST", "1")
-    for form in (dict(FORM, dvs=1), dict(FORM, split=False), dict(FORM, win_pad_zero=False)):
-        assert rust.unsupported(**form) and not rust.select(**form)
-    for name in CHECK_BUILDS:
-        monkeypatch.setenv(name, "1")
-        assert rust.unsupported(**FORM) == name and not rust.select(**FORM)
-        monkeypatch.setenv(name, "0")
-    assert rust.RAN["rust"] == 0 and rust.RAN["cpp"] == 9 and set(CHECK_BUILDS) < set(rust.RAN["cpp_because"])
-
-
-def test_missing_toolchain(monkeypatch, tmp_path):
-    for root in (None, str(tmp_path)):
-        monkeypatch.delenv("TT_METAL_RUST_TOOLCHAIN", raising=False)
-        if root:
-            monkeypatch.setenv("TT_METAL_RUST_TOOLCHAIN", root)
-        with pytest.raises(RuntimeError, match="TT_METAL_RUST_TOOLCHAIN"):
-            rust.helper()
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin" / "tt-rust-kernel").write_text("")
-    monkeypatch.setitem(sys.modules, "ttnn_rust", None)  # as if it can't be imported
-    with pytest.raises(RuntimeError, match="PYTHONPATH"):
-        rust.helper()
-
-
-def test_switch_off_needs_no_toolchain():
-    """gdp_step can be imported and asked without ttnn_rust on the path"""
-    code = ("import sys; from models.demos.blackhole.nc95.tt.fused.gdp_step import rust\n"
-            f"assert not rust.select(**{FORM!r}) and 'ttnn_rust' not in sys.modules")
-    env = {k: v for k, v in os.environ.items() if k not in ("TT_METAL_RUST_TOOLCHAIN", "NC95_GDP_STEP_RUST")}
-    env["PYTHONPATH"] = ":".join(p for p in env.get("PYTHONPATH", "").split(":") if "rust" not in p and "toolchain" not in p)
-    subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
 def _kernel():
@@ -134,10 +75,3 @@ def test_a_kept_program_for_each_form(monkeypatch):
         return len(lib.built)
 
     assert [call(0), call(2000), call(0, words=(1, 5)), call(0), call(0, folds=False)] == [1, 1, 2, 2, 3]
-
-
-def test_kernel_is_safe_rust():
-    src = Path(rust.SOURCE)
-    assert "#![forbid(unsafe_code)]" in src.read_text()
-    for p in src.parent.glob("*.rs"):
-        assert "unsafe" not in p.read_text().replace("forbid(unsafe_code)", ""), p

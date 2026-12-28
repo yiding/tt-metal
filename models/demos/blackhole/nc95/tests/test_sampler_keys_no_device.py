@@ -159,18 +159,16 @@ def test_plain_rows_lane_free():
 
 
 def _tag_rows(path):
-    src = Path(path).read_text()
-    src = "\n".join(l.split("//")[0] for l in src.splitlines())  # code only
-    return re.findall(r"samp::tag\(\s*[^,]+,\s*([^,]+),", src)
+    src = "\n".join(l.split("//")[0] for l in Path(path).read_text().splitlines())  # code only
+    return sorted(row.strip() for row in re.findall(r"\btag\([^,]+,\s*([^,]+),", src))
 
 
 def test_device_kernels_tag_rows_lane_free():
-    """the device twins: head_sample's writer keys by r.row (set to rr = t % R in MODE 0, 0 in MODE 1), samp_ctl by
-    the row within the lane (a / K / 0)"""
-    w = FUSED / "head_sample" / "kernels" / "writer.cpp"
-    assert sorted(_tag_rows(w)) == ["r.row", "rows[o].row"]
-    src = w.read_text()
-    assert "r.row = rr;" in src and "r.row = 0;" in src
-    assert "r.row = o;" not in src and "r.row = l;" not in src
-    rows = _tag_rows(FUSED / "samp_ctl" / "kernels" / "ctl.cpp")
-    assert sorted(r.strip() for r in rows) == ["0", "0", "K", "a", "a"]
+    """the kernels' keys have the row within its lane: head_sample's rows, its residual draw (always 0) and samp_ctl"""
+    sample, control = FUSED / "head_sample" / "kernels", FUSED / "samp_ctl" / "kernels" / "ctl.rs"
+    rows = _tag_rows(sample / "rows.rs")
+    assert rows and set(rows) == {"row % ROWS"}
+    rows = _tag_rows(sample / "residual.rs")
+    assert rows and set(rows) == {"0"}
+    # accept: the draft's; a drafted token: 0; at the end the residual draw's 0, or that of the row behind the last accepted draft
+    assert _tag_rows(control) == ["*i", "0", "0", "n.min(DRAFTS)"] and "let keeps = |i: &u32|" in control.read_text()

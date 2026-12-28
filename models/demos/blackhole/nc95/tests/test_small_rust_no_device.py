@@ -1,12 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of the small kernels in Rust (tt/fused/small_rust.py): the switch, what each call gives the kernels, which forms stay
-with C++, and when a program is used again. The kernels themselves: tools/small_rust_check.py, on the simulator or a card."""
+"""No-device checks of the small kernels in Rust (tt/fused/small_rust.py): the switch of the three that exist in C++ too, what each call gives the kernels, which
+forms they don't have, and when a program is used again. The kernels themselves: tools/small_rust_check.py, on the simulator or a card."""
 
-import os
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -28,7 +25,6 @@ NONE = kv.NONE
 
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
-    monkeypatch.setattr(small_rust, "RAN", {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in small_rust.PARTS})
     monkeypatch.delenv(small_rust.SWITCH, raising=False)
 
 
@@ -41,30 +37,17 @@ def small(library, monkeypatch):  # noqa: F811
 
 
 def test_the_switch(monkeypatch):
-    assert small_rust.wanted() == () and not small_rust.select("kv")
-    for v, parts in (("0", ()), ("1", small_rust.PARTS), ("kv", ("kv",)), ("attend,kv", ("attend", "kv"))):
+    assert small_rust.wanted() == () and not small_rust.select("slots")
+    for v, parts in (("", ()), ("0", ()), ("1", small_rust.PARTS), ("slots", ("slots",)), ("keep_front,slots", ("keep_front", "slots"))):
         monkeypatch.setenv(small_rust.SWITCH, v)
-        assert small_rust.wanted() == parts and small_rust.select("kv") == bool(parts)
-    assert not small_rust.select("kv", "a form") and small_rust.RAN["kv"] == {"rust": 3, "cpp": 3, "cpp_because": {"a form": 1}}
-    for v in ("", "yes", "kv,", "attend kv"):
+        assert small_rust.wanted() == parts and small_rust.select("slots") == bool(parts) and small_rust.select("tile_rows") == (v == "1")
+    for v in ("yes", "slots,", "slots tile_rows", "kv", "prompt"):
         monkeypatch.setenv(small_rust.SWITCH, v)
         with pytest.raises(ValueError, match=small_rust.SWITCH):
-            small_rust.select("kv")
-
-
-def test_a_prompts_kernels_are_parts_of_their_own(monkeypatch):
-    monkeypatch.setenv(small_rust.SWITCH, "attend,kv,chunk_rows,pick,commit,prefix,layout")
-    assert [n for n in small_rust.PARTS if not small_rust.select(n)] == ["slots", "tile_rows", "keep_front"]
-    monkeypatch.setenv(small_rust.SWITCH, "prompt")
-    with pytest.raises(ValueError, match="prompt"):
-        small_rust.wanted()
-
-
-def test_nothing_needs_the_toolchain_with_the_switch_off():
-    code = ("import sys; from models.demos.blackhole.nc95.tt.fused import kv_write, small_rust, sparse_attend\n"
-            "assert not small_rust.select('kv') and 'ttnn_rust' not in sys.modules")
-    env = {k: v for k, v in os.environ.items() if k not in ("TT_METAL_RUST_TOOLCHAIN", small_rust.SWITCH)}
-    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+            small_rust.select("slots")
+    monkeypatch.setenv(small_rust.SWITCH, "1")
+    with pytest.raises(ValueError, match="kv is not one of slots, tile_rows, keep_front"):
+        small_rust.select("kv")
 
 
 def test_attend_is_one_program_for_any_calls(small):
@@ -118,10 +101,12 @@ def test_kv_form_without_a_packed_cache():
     assert tensors["packed"] == [None] * 4 and shared["column"] == [NONE] * 3 and shared["limit"][3:] == [0] * 9 and tensors["caches"][3:] == [None] * 9
 
 
-def test_kv_forms_that_stay_with_cpp(small, monkeypatch):
+def test_kv_forms_that_are_refused(small):
     lanes, _ = lanes_of(4)
     other = Tensor((1, 1, 32, 128), 99)
     assert kv.form(lanes + lanes[:1], 3) == "5 lanes"
+    with pytest.raises(ValueError, match="kv_write: there is no kernel for this form: 5 lanes"):
+        kv_write.run_lanes(lanes + lanes[:1], 3)
     pairs, pos, row0 = lanes[1]
     assert kv.form([lanes[0], ([(other, pairs[0][1]), *pairs[1:]], pos, row0)], 3) == "other inputs"
     assert kv.form([lanes[0], (pairs[:3], pos, row0)], 3) == "lanes of different forms"
@@ -134,7 +119,6 @@ def test_kv_forms_that_stay_with_cpp(small, monkeypatch):
 
 
 def test_kv_runs_all_lanes_in_one_program(small, monkeypatch):
-    monkeypatch.setenv(small_rust.SWITCH, "kv")
     ran = []
     monkeypatch.setattr(kv_write.fp, "run_program", lambda io, d: ran.append((io, d)) or io[-1])
     lanes, _ = lanes_of(4)
@@ -149,7 +133,6 @@ def test_kv_runs_all_lanes_in_one_program(small, monkeypatch):
     assert len(small.built) == 1
     kv_write.run_lanes(lanes_of(2)[0], 3)
     assert len(small.built) == 2 and len(small.built[1][3]) == 20
-    assert small_rust.RAN["kv"] == {"rust": 3, "cpp": 0, "cpp_because": {}}
 
 
 class Padded(Tensor):
@@ -177,7 +160,7 @@ def test_a_prompts_rows(small, ran):
     want = [(kv.CHUNK_ROWS, 128, 64, dict(cores=64, start=4096, lo=17, end=700, **where)), (kv.TILE_ROWS, 128, 16, dict(cores=16, columns=4, rows=256, start=128, **where)),
             (kv.TILE_ROWS, 16, 16, dict(cores=16, columns=8, rows=16, start=32, paged=False, entry=0, shift=0)), (kv.KEEP_FRONT, 128, 4, dict(columns=4, start=128, rows=17, **where))]
     assert [(s, c["TABLE"], len(at), shared) for s, c, _, at, shared in small.built] == want
-    # The target is the last one of each launch, as in C++
+    # The target is the last one of each launch
     assert [io[-1].address for io, _ in ran] == [6, 5, 4, 5] and [len(io) for io, _ in ran] == [4, 3, 2, 3]
     # Other rows are the same program
     kv.chunk_rows(k, v, kvp, 0, 8192, 0, pv, 64)
@@ -224,6 +207,8 @@ def test_commit_has_two_cores_for_a_state(small):
     assert constants == dict(STATES=32) and [t.address for t in tensors["snapshots"]] == [10 * i + 1 for i in range(32)] and tensors["accepted"] is None
     assert [x for _, x in at] == [dict(state=i // 2, half=i % 2) for i in range(64)] and len({c for c, _ in at}) == 64
     assert shared == dict(told=False, row=[1] * 32) and told[4] == dict(told=True, row=[3] * 32) and told[2]["accepted"].address == 999
+    with pytest.raises(ValueError, match=f"{commit.MOST + 1} states"):
+        commit.program([states[0]] * (commit.MOST + 1), [1] * (commit.MOST + 1), None)
 
 
 def test_prefix_jobs_have_numbers_of_caches(small):
@@ -238,7 +223,8 @@ def test_prefix_jobs_have_numbers_of_caches(small):
     assert len(tensors["packed"]) == len(tensors["keys"]) == 24 and shared["jobs"][9:] == [[0] * 4] * 31
     copies.program(jobs[:9][::-1], 64, kv_rows._coords, 32)
     assert len(small.built) == 1  # other jobs of as many caches
-    assert copies.unsupported(jobs) is None and copies.unsupported([kv_rows.Job(p, 0, stage, 0, 32) for p in pairs[:24]]) == "25 caches"
+    with pytest.raises(ValueError, match="kv_rows: there is no kernel for this form: 25 caches"):
+        copies.program([kv_rows.Job(p, 0, stage, 0, 32) for p in pairs[:24]], 64, kv_rows._coords, 32)
 
 
 def test_the_copier_refuses_a_tensor_that_it_does_not_know(small):

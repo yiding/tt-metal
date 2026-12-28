@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """No-device checks of head_sample in Rust (tt/fused/head_sample/rust.py): which forms the kernels take, what each call gives them, when a
-program is used again, and that the kernels have no second copy of the law. The kernels themselves: tools/i3_check.py --arms rust and
-tools/n23_sample_check.py with NC95_SAMPLER_RUST=sample, on the simulator or a card."""
+program is used again, and that the kernels have no second copy of the law. The kernels themselves: tools/i3_check.py and
+tools/n23_sample_check.py, on the simulator or a card."""
 
 import re
 from types import SimpleNamespace
@@ -49,9 +49,8 @@ def fresh_programs(monkeypatch):
 @pytest.fixture
 def library(monkeypatch):
     lib, lib.ran, address = Library(), [], iter(range(5000, 9000, 8))
-    monkeypatch.setattr(sampler_rust, "RAN", {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in sampler_rust.PARTS})
-    monkeypatch.setenv(sampler_rust.SWITCH, "sample")
-    monkeypatch.setattr(sampler_rust, "helper", lambda: lib)
+    for m in (rust, sampler_rust, unshard, mask, argmax):
+        monkeypatch.setattr(m, "helper", lambda: lib)
     fresh_programs(monkeypatch)
     monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: "on")
     monkeypatch.setattr(rust_kept.fp, "allocate", lambda shape, *a: Tensor(tuple(shape), next(address)))
@@ -82,7 +81,7 @@ def test_rows(library):
     assert len(library.built) == 1 and library.ran[-1][1][:5] == [1000, 1008, 1016, 1024, 1032]
     head_sample.rows(*y, B=4, R=3, K=2)
     head_sample.rows(*given(4, 3, columns=160), B=4, R=3, K=2)  # never a core without a tile
-    assert [(b[1]["PROBES"], b[1]["CORES"]) for b in library.built[1:]] == [(0, 64), (0, 5)] and sampler_rust.RAN["sample"] == {"rust": 4, "cpp": 0, "cpp_because": {}}
+    assert [(b[1]["PROBES"], b[1]["CORES"]) for b in library.built[1:]] == [(0, 64), (0, 5)]
 
 
 def test_residual(library):
@@ -114,28 +113,13 @@ def test_drafts_are_kept(library):
     assert len(library.built) == 2 and [w[-1] for _, w in library.ran] == [0, 2, 6]
     head_sample.rows(*x, B=4, R=1, K=2, draft=True)
     assert library.built[-1][1]["KEEPS"] == 0 and library.built[-1][2]["laws"] == [None]
-    assert sampler_rust.RAN["sample"] == {"rust": 4, "cpp": 0, "cpp_because": {}}
 
 
-def test_what_stays_with_cpp(library, monkeypatch):
-    class Cpp(Exception):
-        pass
-
-    def cpp(*a, **kw):
-        raise Cpp
-
-    monkeypatch.setattr(resid, "noc_coords", lambda mesh: {(0, 0): (1, 2)})
-    monkeypatch.setattr(head_sample.fp, "accessor_args", lambda t: [])
-    monkeypatch.setattr(ttnn, "CoreRange", lambda *a: a)
-    monkeypatch.setattr(ttnn, "CoreRangeSet", list)
-    monkeypatch.setattr(head_sample.fp, "reader_kernel", cpp)
-    x, one = given(4, 1), Tensor((1, 1, 32, 64), 300)
-    with pytest.raises(Cpp):  # the program has a draft for each row but a lane's last one
+def test_what_is_refused(library):
+    one = Tensor((1, 1, 32, 64), 300)
+    with pytest.raises(ValueError, match="1 drafts for 3 rows"):  # the program has a draft for each row but a lane's last one
         head_sample.residual(*given(2, 3), B=2, R=3, K=1, qc=one, abuf=one, qbuf=one, stats=one)
-    monkeypatch.setenv(sampler_rust.SWITCH, "argmax,ctl")
-    with pytest.raises(Cpp):
-        head_sample.rows(*x, B=4, R=1, K=2)
-    assert not library.built and sampler_rust.RAN["sample"] == {"rust": 0, "cpp": 2, "cpp_because": {"not one draft for each row but the last": 1}}
+    assert not library.built and not library.ran
 
 
 def test_the_law_is_that_of_samp_rs():

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """No-device checks of DSL (the lanes step's DSA select path on the shared pool without row slices): when the new form
-applies, the call plans and runtime-arg layout of the q pack / o unpack, and the score reader's row-offset argument.
+applies, the call plans of the q pack / o unpack, and the score reader's row-offset argument.
 The kernels run on the simulator and the cards (tools/dsl_lanes_check.py)."""
 
 import re
@@ -64,21 +64,6 @@ def test_call_plan_checks():
             SA._check_calls(bad, T)
 
 
-def test_call_args_fixed_count():
-    t = [SimpleNamespace(buffer_address=lambda a=a: a) for a in (100, 200)]
-    args = SA._call_args(t, [(0, 3), (3, 3)])
-    assert args == [100, 0, 3, 200, 3, 3] + [0] * 6 and len(args) == 3 * SA.MAX_CALLS
-    one = SA._call_args(t[:1], [(0, 3)])
-    assert len(one) == len(args)  # same per-core arg count for every call count (inventory A13)
-
-
-def test_kernels_read_the_fixed_slots():
-    for name, first in (("q_rows_lanes.cpp", "out address"), ("o_rows_lanes.cpp", "o address")):
-        src = (FUSED / "sparse_attend" / "kernels" / name).read_text()
-        assert "get_arg_val<uint32_t>(3 + 3 * c)" in src and "get_arg_val<uint32_t>(5 + 3 * c)" in src, name
-        assert f"MAX_CALLS slots of ({first}, row0, rows)" in src, name
-
-
 def test_score_row0_is_the_last_reader_arg():
     src = (FUSED / "dsa_select" / "kernels" / "score_reader.cpp").read_text()
     vals = [int(v) for v in re.findall(r"constexpr uint32_t row0_arg = (\d+);", src)]
@@ -101,10 +86,3 @@ def test_call_plan_pairs(monkeypatch):
         assert all(n * SA.SPLITS <= 110 for _, n, _ in plan)  # every row keeps SPLITS splits on the 110-core grid
     monkeypatch.setattr(SA, "LANE_PAIRS", False)
     assert SA.call_plan(3, 3) == [(0, 3, [0]), (3, 3, [1]), (6, 3, [2])]
-
-
-def test_translate_out_args():
-    src = (FUSED / "page_rows" / "kernels" / "translate.cpp").read_text()
-    assert "get_arg_val<uint32_t>(10)" in src and "get_arg_val<uint32_t>(11)" in src
-    py = (FUSED / "page_rows" / "__init__.py").read_text()
-    assert "pv.args()\n           + [dst.buffer_address(), int(out_row0)]" in py  # in place: idx's own address and row 0

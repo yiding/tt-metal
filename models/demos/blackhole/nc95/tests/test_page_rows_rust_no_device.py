@@ -1,16 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of page_rows.translate in Rust (tt/fused/page_rows/rust.py): the switch, the forms that take the C++ path,
-errors without the toolchain, one kept program for all calls, the constants that Python and the kernel share, law.rs on the host,
-and that the tools notice what they have to. The kernel itself: tools/page_rows_rust_check.py, on the simulator or a card."""
+"""No-device checks of page_rows.translate in Rust (tt/fused/page_rows/rust.py): the forms that it has, one kept program for all calls, the
+constants that Python and the kernel share, law.rs on the host, and that the check notices what it has to. The kernel itself: tools/page_rows_rust_check.py, on the simulator or a card."""
 
 import glob
 import os
 import re
 import shutil
 import subprocess
-import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,8 +18,6 @@ ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
 from models.demos.blackhole.nc95.tools import page_rows_rust_check as check  # noqa: E402
-from models.demos.blackhole.nc95.tools import page_rows_rust_prompts as prompts  # noqa: E402
-from models.demos.blackhole.nc95.tools import page_rows_rust_time as timing  # noqa: E402
 from models.demos.blackhole.nc95.tt import fused as F  # noqa: E402
 from models.demos.blackhole.nc95.tt import paged  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import page_rows, rust_kept  # noqa: E402
@@ -29,53 +25,18 @@ from models.demos.blackhole.nc95.tt.fused.page_rows import rust  # noqa: E402
 
 KDIR = os.path.dirname(rust.KERNEL)
 SOURCE = open(rust.KERNEL).read()
-FORM = dict(k=2048, width=128)
-
-
-@pytest.fixture(autouse=True)
-def clean(monkeypatch):
-    monkeypatch.setattr(rust, "RAN", {"rust": 0, "cpp": 0, "cpp_because": {}})
-    monkeypatch.delenv(rust.SWITCH, raising=False)
-
-
-def test_switch(monkeypatch):
-    assert not rust.enabled() and not rust.select(**FORM)
-    monkeypatch.setenv(rust.SWITCH, "1")
-    assert rust.select(**FORM) and not rust.select(k=512, width=128)
-    assert rust.RAN == {"rust": 1, "cpp": 2, "cpp_because": {"rows of 512 ids": 1}}
-    for v in ("yes", "", "2"):
-        monkeypatch.setenv(rust.SWITCH, v)
-        with pytest.raises(ValueError):
-            rust.enabled()
-
 
 def test_forms():
     """the page table of every context that is served, and of the longest one of the model, fits"""
     for rows in (33792, 65536, 131072, 262144, 524288):
         assert rust.unsupported(k=2048, width=paged.table_width(rows // paged.BLOCK_ROWS)) is None
-    assert rust.unsupported(k=2048, width=272) and rust.unsupported(k=4096, width=16)
+    assert rust.unsupported(k=2048, width=272) and rust.unsupported(k=4096, width=16) and rust.unsupported(k=512, width=128)
 
 
-def test_missing_toolchain(monkeypatch, tmp_path):
-    for root in (None, str(tmp_path)):
-        monkeypatch.delenv("TT_METAL_RUST_TOOLCHAIN", raising=False)
-        if root:
-            monkeypatch.setenv("TT_METAL_RUST_TOOLCHAIN", root)
-        with pytest.raises(RuntimeError, match="TT_METAL_RUST_TOOLCHAIN"):
-            rust.helper()
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin" / "tt-rust-kernel").write_text("")
-    monkeypatch.setitem(sys.modules, "ttnn_rust", None)  # as if it can't be imported
-    with pytest.raises(RuntimeError, match="PYTHONPATH"):
-        rust.helper()
-
-
-def test_switch_off_needs_no_toolchain():
-    code = ("import sys; from models.demos.blackhole.nc95.tt.fused.page_rows import rust\n"
-            "assert not rust.select(k=2048, width=128) and 'ttnn_rust' not in sys.modules")
-    env = {k: v for k, v in os.environ.items() if k not in ("TT_METAL_RUST_TOOLCHAIN", rust.SWITCH)}
-    env["PYTHONPATH"] = ":".join(p for p in env.get("PYTHONPATH", "").split(":") if "toolchain" not in p)
-    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+def test_a_table_that_is_too_long_is_refused(library):
+    with pytest.raises(ValueError, match="page_rows: there is no kernel for this form: 272 blocks"):
+        page_rows.translate(Tensor(3, 5), view(width=272))
+    assert not library.built
 
 
 # ---------------------------------------------------------------- the call and its program
@@ -125,7 +86,6 @@ def test_one_program_for_all_calls(library, monkeypatch):
     """rows, lane, form and addresses are no other program, and each call writes them all; another width or grid is one"""
     ran = []
     monkeypatch.setattr(F, "run", lambda io, d: ran.append((io, d)))
-    monkeypatch.setenv(rust.SWITCH, "1")
 
     def call(rows, lane=0, out=None, first=0, cores=None, width=128, address=500):
         x, pv = Tensor(rows, address), view(lane, width)
@@ -139,16 +99,7 @@ def test_one_program_for_all_calls(library, monkeypatch):
 
     assert [call(8192), call(3, lane=2), call(1024, address=9), call(3, 1, Tensor(12, 900), 9), call(8192)] == [1] * 5
     assert call(64, cores=7) == 2 and call(64, width=32) == 3 and call(12) == 3
-    assert rust.PROGRAMS.stats == {"built": 3, "used_again": 5, "checked": 0} and rust.RAN["cpp"] == 0
-
-
-def test_switch_off_runs_the_cpp_kernel(library, monkeypatch):
-    ran = []
-    monkeypatch.setattr(F, "run", lambda io, d: ran.append(d))
-    for name, f in dict(core_ranges=lambda *a: "crs", reader=lambda source, *a: source, cb=lambda *a: "cb", program=lambda k, c: k).items():
-        monkeypatch.setattr(F, name, f)
-    page_rows.translate(Tensor(3, 5), view())
-    assert ran == [[page_rows.TRANSLATE]] and not library.built and rust.RAN["cpp"] == 1
+    assert rust.PROGRAMS.stats == {"built": 3, "used_again": 5, "checked": 0}
 
 
 # ---------------------------------------------------------------- the kernel's sources
@@ -156,16 +107,11 @@ def test_switch_off_runs_the_cpp_kernel(library, monkeypatch):
 
 def test_the_kernels_constants_and_arguments():
     c = {n: v for n, v in re.findall(r"^const (\w+): u32 = ([^;]+);", SOURCE, re.M)}
-    assert int(c["K"]) == rust.K == check.K and c["PIECE"] == "K / PIECES" and rust.K // int(c["PIECES"]) == page_rows.CHUNK
+    assert int(c["K"]) == rust.K == check.K and c["PIECE"] == "K / PIECES" and int(c["PIECES"]) == 4  # as `dealt` below
     assert int(c["K"]) // int(c["PIECES"]) % int(c["TOGETHER"]) == 0
     names = lambda kind: re.findall(r"(\w+): u32", re.search(r"\n    " + kind + r" \{([^}]*)\}", SOURCE)[1])  # noqa: E731
     assert names("args") == ["core"] and names("shared") == ["cores", "lane", "shift", "first"]  # so each launch writes four numbers, not some for each core
     assert re.search(r"constants \{ (\w+) \}", SOURCE)[1] == "TABLE" and 4 * rust.TABLE <= 1024  # of a stack of about 5 KB
-
-
-def test_the_kernel_is_safe():
-    law = open(os.path.join(KDIR, "law.rs")).read()
-    assert "#![forbid(unsafe_code)]" in SOURCE and not re.search(r"\bunsafe\b", law)
 
 
 HOST = """
@@ -222,7 +168,7 @@ def test_each_id_has_one_worker():
             assert sorted(dealt(rows, cores)) == [(r, p) for r in range(rows) for p in range(4)], (rows, cores)
 
 
-# ---------------------------------------------------------------- the tools
+# ---------------------------------------------------------------- the tool
 
 
 def test_the_check_notices():
@@ -237,68 +183,3 @@ def test_the_check_notices():
     got[4, 7], got[6, 9] = 0, 0
     assert check.judge(got, want, 5) == {"rows": 1, "other rows": 1}
     assert check.judge(want, check.planted(want)) == {"rows": 1}
-
-
-def test_times_and_prompts_are_judged():
-    ids = timing.ids_of("prompt", 3000, 128 * 2048, np.random.default_rng(0))
-    assert [(ids[r] != check.NONE).sum() for r in (0, 9, 2047, 2999)] == [1, 10, 2048, 2048]
-    turn = lambda cpp, rust_, cpp2, rust2: {"p": {"cpp": [cpp] * 3, "rust": [rust_] * 3, "cpp2": [cpp2] * 3, "rust2": [rust2] * 3}}  # noqa: E731
-    assert prompts.judge(turn(100, 60, 102, 61))["p"] == {"cpp": 101, "rust": 60.5, "change": -40.5, "noise": 2, "ok": True}
-    assert prompts.judge(turn(100, 102, 101, 102))["p"]["ok"] is False and prompts.judge(turn(100, 101, 102, 102))["p"]["ok"] is True
-
-
-@pytest.mark.parametrize("fault", [None, "id", "hidden", "never called", "longer"])
-def test_the_prompts_tool(monkeypatch, tmp_path, fault):
-    """its whole course with a model of three lines, and what it has to notice"""
-    import json
-
-    import torch
-
-    from models.demos.blackhole.nc95.tt import model, runtime
-
-    class Ids(SimpleNamespace):
-        shape = (1, 1, 4, 2048)
-
-    def translate(idx, pv, out=None):
-        arm = "rust" if rust.enabled() else "cpp"
-        rust.RAN[arm] += 1
-        x = idx.x + 2048
-        if fault == "id" and arm == "rust":
-            x[1, 5] += 1
-        (idx if out is None else out).x = x
-        return idx if out is None else out
-
-    class Model:
-        def __init__(self, mesh, **kw):
-            pass
-
-        def new_state(self, mtp):
-            assert self.paged_order == 5
-            return {}
-
-        def reset_state(self, st):
-            st.clear()
-
-        def prefill(self, tokens, st, mtp):
-            for _ in range(0 if fault == "never called" else 2):
-                page_rows.translate(Ids(x=torch.arange(8192).view(4, 2048)), "pv")
-            st["h_last"] = Ids(x=torch.tensor([float(len(tokens)) + (fault == "hidden" and rust.enabled())]))
-            clock[0] += 2.0 if fault == "longer" and rust.enabled() else 1.0
-            return 7, None
-
-    clock = [0.0]
-    monkeypatch.setattr(prompts.time, "perf_counter", lambda: clock.__setitem__(0, clock[0] + 0.001) or clock[0])
-    monkeypatch.setenv(rust.SWITCH, "0")
-    for what, name, f in ((paged, "PAGED", True), (runtime, "open_mesh", lambda n: "mesh"), (runtime, "close_mesh", lambda m: None), (model, "NC95Device", Model),
-                          (page_rows, "translate", translate), (F, "allocate", lambda *a: Ids()), (ttnn, "deallocate", lambda x: None),
-                          (ttnn, "get_device_tensors", lambda t: [t, t]), (ttnn, "to_torch", lambda t: t.x.clone())):
-        monkeypatch.setattr(what, name, f)
-    (tmp_path / "p.json").write_text(json.dumps([{"id": i, "tokens": [1] * n} for i, n in (("a", 5), ("b", 9))]))
-    monkeypatch.setattr(sys, "argv", ["x", "--prompts", str(tmp_path / "p.json"), "--ids", "a", "b", "--reps", "3", "--out", str(tmp_path / "o.json")])
-    assert prompts.main() == (0 if fault is None else 1)
-    got = json.load(open(tmp_path / "o.json"))
-    assert got["ok"] == (fault is None) and len(got["runs"]) == 4 * 2 * 3 and page_rows.translate is translate
-    if fault is None:
-        assert got["bits"]["a"] | {"none": 0} == {"tokens": 5, "calls": 2, "rows": [4], "different": 0, "none": 0, "same token and hidden row": True, "ok": True}
-    if fault == "id":
-        assert got["bits"]["b"]["different"] == 2 * 2

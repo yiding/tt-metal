@@ -36,18 +36,21 @@ def test_dsa_gathers_zero_the_sentinel_rows():
 
 
 def test_experts_idx_slot_validity_is_the_exact_weight_bits():
-    # experts_idx treats a slot as valid when its fp32 weight's bits are nonzero; moe_route writes exactly 0u for an
-    # off-card / not-cached slot and zeroes the whole ws tile first (so ws padding is never read as a valid slot)
-    rd = code(ROOT / "tt" / "fused" / "experts_idx" / "kernels" / "reader.cpp")
-    assert "!= 0)" in rd and "for (uint32_t s = 0; s < S; ++s)" in rd
-    wr = code(ROOT / "tt" / "fused" / "moe_route" / "kernels" / "mc_writer.cpp")
-    assert "zero_l1(ws_l1, WST * fp32_tile_bytes);" in wr
-    assert wr.count("? wv : 0u") + wr.count(": 0u;") >= 2
+    # experts_idx takes a slot as "here" when the bits of its fp32 weight aren't 0. moe_route writes zeros to every row of the weights' tiles
+    # first and then the weights of the experts that are here, so no row without a slot can look like one
+    experts = code(ROOT / "tt" / "fused" / "experts_idx" / "kernels" / "experts_idx.rs")
+    assert "if weight(s as u32).value().to_bits() == 0 { continue }" in experts
+    route = code(ROOT / "tt" / "fused" / "moe_route" / "kernels" / "rows.rs")
+    assert "let end = if last { SLOTS.next_multiple_of(32) } else { slot + TOP };" in route
+    zeros = "for s in slot..end { slots.fill_row(s / 32 - page, s % 32, Element::new(0.0)) }"
+    weights = "for i in 0..TOP { if ids[i as usize] != NONE { let s = slot + i; slots.set("
+    assert route.index(zeros) < route.index(weights) < route.index("slots.done().push();")
 
 
-def test_experts_idx_p_rows_zeroed_before_the_slot_rows():
-    # P_j rows t < T are zeroed for every j before the valid slots' rows land, so the SFPU P_j * W_j (IEEE under fp32
-    # dest) never sees an L1 leftover in a live row
-    wr = code(ROOT / "tt" / "fused" / "experts_idx" / "kernels" / "writer.cpp")
-    i = wr.index("CircularBuffer(cb_p).reserve_back(KK);")
-    assert "p[o + c] = 0;" in wr[i: i + 600]
+def test_experts_idx_rows_without_an_expert_are_zeros():
+    # the sum over the ranks sees a row for every (row, rank): the experts' own, and zeros for the ones that aren't here, all of them before
+    # the tiles go on (a row that nobody wrote isn't possible: `by_rows` checks at the end that each was)
+    src = code(ROOT / "tt" / "fused" / "experts_idx" / "kernels" / "experts_idx.rs")
+    assert "let mut absent = (0..LIVE * K).filter(|&i| here[i as usize / 32] >> i % 32 & 1 == 0);" in src
+    rest = "for i in absent { ranked.fill_row(i % K, i / K, Element::new(0.0)) }"
+    assert src.index(rest) < src.index("ranked.done()")

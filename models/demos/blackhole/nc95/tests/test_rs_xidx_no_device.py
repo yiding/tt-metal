@@ -1,84 +1,34 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""experts_idx's Rust form without a device: which calls take it, the clear error without the toolchain, and each core's
-arguments: together they are what the C++ program computes (tools/rs_xidx_check.py compares the bits)."""
+"""experts_idx without a device: which calls the kernel is for, and each core's arguments: together they are the whole result
+(tools/rs_xidx_check.py checks the numbers)."""
 
 import collections
-import importlib
 import importlib.util
 import itertools
-import os
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
 
 from models.demos.blackhole.nc95.tools import rs_run
+from models.demos.blackhole.nc95.tt.fused import experts_idx
 from models.demos.blackhole.nc95.tt.fused.experts_idx import rust as XR
-from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-SERVED = dict(banked=True, rows=12, k=10, L=768, H=4096, quarters=4, columns=2, fidelity="HiFi3", dedup=1, sweep=1,
-              lat_early=1, ahead=(4, 2), zones=False)
+SERVED = dict(banked=True, rows=12, k=10, L=768, H=4096)
 ROWS = range(1, 13)
 
 
-@pytest.fixture(autouse=True)
-def counts(monkeypatch):
-    monkeypatch.setattr(XR, "RAN", {"rust": 0, "cpp": 0, "cpp_because": {}})
+def test_forms():
+    assert experts_idx.MAX_ROWS == 12 and all(XR.unsupported(**{**SERVED, "rows": rows}) is None for rows in ROWS)
+    for change in (dict(banked=False), dict(rows=0), dict(rows=13), dict(k=8), dict(L=512), dict(H=2048)):
+        assert XR.unsupported(**{**SERVED, **change}), change
 
 
-@pytest.mark.parametrize("rows", ROWS)
-def test_the_served_forms_take_it(monkeypatch, rows):
-    monkeypatch.setenv(XR.SWITCH, "1")
-    assert XR.select(**{**SERVED, "rows": rows}) and XR.RAN == {"rust": 1, "cpp": 0, "cpp_because": {}}
-
-
-def test_the_defaults_are_what_it_is_written_for():
-    x = importlib.import_module(XR.__name__.rpartition(".")[0])
-    assert (x.W1_SLOTS, x.W2_SLOTS) == XR.AHEAD and x.MAX_ROWS == XR.MAX_ROWS
-    assert (x.Q, x.NA_COLS, x.FIDELITY, x.DEDUP, x.SWEEP, x.LAT_EARLY, x.ZONES) == (4, 2, "HiFi3", 1, 1, 1, False)
-
-
-@pytest.mark.parametrize("change", [dict(banked=False), dict(rows=0), dict(rows=13), dict(k=8), dict(L=512), dict(H=2048),
-                                    dict(quarters=2), dict(columns=1), dict(fidelity="HiFi4"), dict(dedup=0), dict(sweep=0),
-                                    dict(lat_early=0), dict(ahead=(4, 6)), dict(zones=True)])
-def test_the_others_stay_with_cpp_and_are_counted(monkeypatch, change):
-    monkeypatch.setenv(XR.SWITCH, "1")
-    assert not XR.select(**{**SERVED, **change})
-    assert XR.RAN["cpp"] == 1 and sum(XR.RAN["cpp_because"].values()) == 1
-
-
-def test_the_switch(monkeypatch):
-    monkeypatch.delenv(XR.SWITCH, raising=False)
-    assert not XR.select(**SERVED) and XR.RAN == {"rust": 0, "cpp": 1, "cpp_because": {}}
-    assert XR.select(rust=True, **SERVED)  # a check's own choice
-    monkeypatch.setenv(XR.SWITCH, "1")
-    assert XR.enabled() and not XR.select(rust=False, **SERVED)
-    monkeypatch.setenv(XR.SWITCH, "yes")
-    with pytest.raises(ValueError, match="NC95_XIDX_RUST"):
-        XR.enabled()
-
-
-def test_without_the_toolchain(monkeypatch, tmp_path):
-    monkeypatch.delenv("TT_METAL_RUST_TOOLCHAIN", raising=False)
-    with pytest.raises(RuntimeError, match="TT_METAL_RUST_TOOLCHAIN"):
-        XR.helper()
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin" / "tt-rust-kernel").write_text("")
-    monkeypatch.setenv("TT_METAL_RUST_TOOLCHAIN", str(tmp_path))
-    monkeypatch.setitem(sys.modules, "ttnn_rust", None)
-    with pytest.raises(RuntimeError, match="PYTHONPATH"):
-        XR.helper()
-
-
-def test_nothing_is_imported_with_the_switch_off():
-    env = {n: v for n, v in os.environ.items() if n != XR.SWITCH}
-    code = ("import sys; from models.demos.blackhole.nc95.tt.fused import experts_idx as x; "
-            "print('SWITCH', x.XR.enabled(), 'ttnn_rust' in sys.modules)")
-    out = subprocess.run([sys.executable, "-c", code], env=env, cwd=fp.REPO_ROOT, capture_output=True, text=True).stdout
-    assert "SWITCH False False" in out
+def test_weights_that_are_not_banked_are_refused():
+    t = lambda *s: SimpleNamespace(shape=s, device=lambda: None)  # noqa: E731
+    with pytest.raises(ValueError, match="experts_idx: there is no kernel for this form: interleaved weights"):
+        experts_idx.run(t(1, 1, 3, 768), None, None, t(1, 256, 768, 4096), t(1, 256, 4096, 768), 10, 16.0)
 
 
 class Record(SimpleNamespace):
@@ -91,14 +41,10 @@ NOC = [(i % 11 + 1, i // 11 + 2) for i in range(96)]
 LINKS = [(11, 11), (10, 11)]
 
 
-def test_the_columns_order_is_the_cpp_one():
-    """kernels/experts_idx.rs `column` against reader.cpp's XIDX_SWEEP: a pair is an A core, its columns are 2i and 2i + 1"""
-    text = open(XR.SOURCE).read()
-    assert "2 * pair + (turn ^ pair >> 2 & 1)" in text  # `column` and `place`, as here
-    cpp = open(os.path.join(os.path.dirname(XR.SOURCE), "reader.cpp")).read()
-    assert "n0 + (c + ((n0 / nA) >> 2)) % nA" in cpp
-    for pair, turn in itertools.product(range(64), range(2)):
-        assert 2 * pair + (turn ^ pair >> 2 & 1) == 2 * pair + (turn + (pair >> 2)) % 2
+def test_the_columns_order():
+    """a pair is a core with hidden columns, 2i and 2i + 1, and every other four of the cores begin with the second one: as `place` here"""
+    assert "2 * pair + (turn ^ pair >> 2 & 1)" in open(XR.SOURCE).read()
+    assert [[2 * pair + (turn ^ pair >> 2 & 1) for turn in range(2)] for pair in (0, 3, 4, 7, 8)] == [[0, 1], [6, 7], [9, 8], [15, 14], [16, 17]]
 
 
 def place(of, tile, tiles):
@@ -156,12 +102,10 @@ def test_the_kernel_declares_what_the_host_gives(rows, form):
     assert list(k.KERNEL["tensors"]) == ["latent", "w1", "w2", "ids", "weights", "staging", "out"]
     l1 = sum(b["depth"] * b["page_size"] for b in k.KERNEL["buffers"].values() if "shares" not in b)
     assert l1 <= 600 * 1024, l1
-    text = open(XR.SOURCE).read()
-    assert "#![forbid(unsafe_code)]" in text and "unsafe {" not in text
 
 
 def test_a_kernel_of_another_tree_stops_the_run(monkeypatch, tmp_path):
-    here = "models/demos/blackhole/nc95/tt/fused/experts_idx/kernels/reader.cpp"
+    here = "models/demos/blackhole/nc95/tt/fused/ar_rows/kernels/unshard.cpp"
     monkeypatch.setattr(rs_run, "SEEN", set())
     monkeypatch.chdir(rs_run.ROOT)
     rs_run.check(here)

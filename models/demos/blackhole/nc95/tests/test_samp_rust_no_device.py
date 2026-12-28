@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The sampler's law three times, on the host: tt/fused/kernels/samp.rs (Rust), samp.h (C++, what the server runs) and
-tt/sampling.py. The same integers for borders and random numbers. No device, no ttnn."""
+"""The sampler's law twice, on the host: tt/fused/kernels/samp.rs, what the kernels run, and tt/sampling.py. The same integers for borders and
+random numbers. No device, no ttnn."""
 
 import glob
 import os
@@ -56,46 +56,6 @@ fn main() {
 }
 """
 
-CPP = """
-#include <cstdio>
-#include <cstring>
-#include <vector>
-#define FORCE_INLINE inline
-#define tt_l1_ptr
-#include "samp.h"
-#include "samp_scan.h"
-uint64_t answer(const uint64_t* x) {
-    auto w = [&](int i) { return static_cast<uint32_t>(x[i]); };
-    samp::Row r;
-    if (x[0] == 5 || x[0] == 6) r.set(w(1), w(2), w(3), (x[4] & 0xffffffffu) | (x[5] << 32));
-    switch (x[0]) {
-        case 0: return samp::hash32(w(1), w(2), w(3), w(4));
-        case 1: return samp::draw(w(1), w(2), w(3), w(4), x[5]);
-        case 2: return samp::fx(w(1));
-        case 3: return static_cast<uint32_t>(samp::key_of(w(1)));
-        case 4: return samp::fx_floor_f32(static_cast<int64_t>(x[1]));
-        case 5: return r.pass(w(6)) ? r.w(w(6)) : 0;
-        case 6: return static_cast<uint32_t>(r.lkey);
-        case 7: return samp::accept(w(1), w(2), x[3], w(4), x[5]);
-        case 8: {  // head_sample's writer.cpp: OutRow's A, Bv, sh, and weight()
-            const uint32_t bl = samp::bitlen(x[1] > x[2] ? x[1] : x[2]), s = bl > 24 ? bl - 24 : 0;
-            const uint64_t A = x[2] >> s, B = x[1] >> s;
-            const uint32_t ba = samp::bitlen(A), sh = ba > 3 ? ba - 3 : 0;
-            const int64_t v = static_cast<int64_t>(w(3) * A) - static_cast<int64_t>(w(4) * B);
-            return v > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(v) >> sh) : 0;
-        }
-        case 9: return samp::u2f(x[1] & 0xffffffu) | static_cast<uint64_t>(samp::u2f(static_cast<uint32_t>(x[1] >> 24))) << 32;
-        case 10: { uint32_t p[8]; for (int i = 0; i < 8; ++i) p[i] = w(1 + i); return samp::any_pass(p, static_cast<int32_t>(w(9))); }
-    }
-    return ~0ull;
-}
-int main() {
-    std::vector<uint64_t> x(WORDS);
-    while (fread(x.data(), 8, WORDS, stdin) == WORDS) { const uint64_t y = answer(x.data()); fwrite(&y, 8, 1, stdout); }
-}
-"""
-
-
 def asker(program):
     def ask(questions):
         data = b"".join(struct.pack(f"<{WORDS}Q", *(int(v) & M64 for v in q), *[0] * (WORDS - len(q))) for q in questions)
@@ -120,17 +80,6 @@ def rust(tmp_path_factory):
     return asker(d / "main")
 
 
-@pytest.fixture(scope="module")
-def cpp(tmp_path_factory):
-    cxx = shutil.which("g++") or shutil.which("clang++")
-    if cxx is None:
-        pytest.skip("no C++ compiler")
-    d = tmp_path_factory.mktemp("cpp")
-    (d / "main.cpp").write_text(CPP.replace("WORDS", str(WORDS)))
-    subprocess.run([cxx, "-std=c++20", "-O2", "-I", KERNELS, "-o", d / "main", d / "main.cpp"], check=True)
-    return asker(d / "main")
-
-
 # fp32 bits: zeros, the smallest numbers, borders of the shifts in fx, 1 and its neighbours, the largest, inf, NaN; each with both signs
 EDGES = [0, 1, 0x7FFFFF, 0x800000, 0x21800000, 0x33800000, 0x34FFFFFF, 0x35800000, 0x3F7FFFFF, 0x3F800000, 0x3F800001, 0x40E00000, 0x41000000,
          0x41C80000, 0x4AFFFFFF, 0x54000000, 0x7F7FFFFF, 0x7F800000, 0x7FC00000, 0x7FFFFFFF]
@@ -142,53 +91,67 @@ def some_bits(rng, n):
     return EDGES + S.f32_bits(rng.standard_normal(n) * rng.choice([1e-3, 1, 10, 1e6], n)).tolist() + rng.integers(0, 1 << 32, n).tolist()
 
 
-def same(rust, cpp, questions, python=None):
-    a, b = rust(questions), cpp(questions)
-    assert [(q, x, y) for q, x, y in zip(questions, a, b) if x != y] == []
-    if python is not None:
-        assert [(q, x, int(y) & M64) for q, x, y in zip(questions, a, python) if x != int(y) & M64] == []
-    return a
+def same(rust, questions, want):
+    got = rust(questions)
+    assert [(q, x, int(y) & M64) for q, x, y in zip(questions, got, want) if x != int(y) & M64] == []
+    return got
 
 
-def test_random_numbers(rust, cpp):
+def order(bits):
+    """samp.rs's order in Python: the numbers' order as an integer, -0 as +0, a positive NaN above all, a negative one below"""
+    bits = 0 if bits == 1 << 31 else bits
+    return -(bits & 0x7FFFFFFF) - 1 if bits >> 31 else bits
+
+
+def floor_bits(x):
+    """the bits of the largest fp32 number that isn't above x / 2^20"""
+    f = np.float32(x / 2**20)
+    exact = lambda f: int(np.float64(f) * 2**20) if abs(np.float64(f)) >= 16 else np.float64(f) * 2**20  # noqa: E731  # Python compares int and float exactly
+    while exact(f) > x:
+        f = np.nextafter(f, np.float32(-np.inf))
+    while exact(above := np.nextafter(f, np.float32(np.inf))) <= x:
+        f = above
+    return int(S.f32_bits([f])[0])
+
+
+def test_random_numbers(rust):
     rng = np.random.default_rng(1)
     keys = [(int(rng.integers(0, 1 << 63)) * 2 + 1, int(rng.integers(0, 1 << 20)), S.tag(*(int(rng.integers(0, n)) for n in (11, 12, 2, 64)))) for _ in range(3000)]
     keys += [(0, 0, 0), (M64, M32, M32)]
     parts = [(s & M32, s >> 32, p, t) for s, p, t in keys]
-    same(rust, cpp, [(0, *k) for k in parts], [S.hash32(*k) for k in keys])
+    same(rust, [(0, *k) for k in parts], [S.hash32(*k) for k in keys])
     sums = [int(rng.integers(1, 1 << int(rng.integers(2, 63)))) for _ in keys]
-    got = same(rust, cpp, [(1, *k, s) for k, s in zip(parts, sums)], [S.draw(*k, s) for k, s in zip(keys, sums)])
+    got = same(rust, [(1, *k, s) for k, s in zip(parts, sums)], [S.draw(*k, s) for k, s in zip(keys, sums)])
     assert all(x < s for x, s in zip(got, sums))
 
 
-def test_numbers_as_integers(rust, cpp):
+def test_numbers_as_integers(rust):
     rng = np.random.default_rng(2)
     x = some_bits(rng, 3000)
     assert any(b >> 31 and 0 < (b >> 23 & 255) <= 67 for b in x)  # above -2^-59: sampling.fx once had +1 instead of -1
-    same(rust, cpp, [(2, b) for b in x], S.fx(np.array(x, np.uint32)))
-    keys = same(rust, cpp, [(3, b) for b in x])
-    signed = lambda k: k - (k >> 31 << 32)  # noqa: E731
-    finite = [(b, signed(k)) for b, k in zip(x, keys) if b >> 23 & 255 != 255]
+    same(rust, [(2, b) for b in x], S.fx(np.array(x, np.uint32)))
+    keys = same(rust, [(3, b) for b in x], [order(b) & M32 for b in x])
+    finite = [(b, order(b)) for b in x if b >> 23 & 255 != 255]
     v = np.array([b for b, _ in finite], np.uint32).view(np.float32).astype(np.float64)
-    order = np.array([k for _, k in finite])
-    at = np.argsort(order, kind="stable")
-    assert (np.diff(v[at]) >= 0).all() and ((np.diff(v[at]) > 0) == (np.diff(order[at]) > 0)).all()
+    places = np.array([k for _, k in finite])
+    at = np.argsort(places, kind="stable")
+    assert (np.diff(v[at]) >= 0).all() and ((np.diff(v[at]) > 0) == (np.diff(places[at]) > 0)).all()
     rust([(12, k) for k in keys])
     n = [int(rng.integers(0, 1 << int(rng.integers(1, 62)))) * int(rng.choice([-1, 1])) for _ in range(3000)]
     n += [s * ((1 << b) + d) for b in range(62) for d in (-1, 0, 1) for s in (1, -1)]
-    got = np.array(same(rust, cpp, [(4, k) for k in n]), np.uint32).view(np.float32)
+    got = np.array(same(rust, [(4, k) for k in n], [floor_bits(k) for k in n]), np.uint32).view(np.float32)
     back, above = (np.asarray(f, np.float64) * 2**20 for f in (got, np.nextafter(got, np.float32(np.inf))))
     assert all(b <= k < a for b, a, k in zip(back.tolist(), above.tolist(), n))  # Python compares int and float exactly
 
 
-def test_integers_in_fp32(rust, cpp):
+def test_integers_in_fp32(rust):
     rng = np.random.default_rng(3)
     n = [0, 1, (1 << 24) - 1, 1 << 24, (1 << 48) - 1] + [int(rng.integers(0, 1 << int(rng.integers(1, 48)))) for _ in range(2000)]
     want = [int(S.f32_bits([k & 0xFFFFFF])[0]) | int(S.f32_bits([k >> 24])[0]) << 32 for k in n]
-    same(rust, cpp, [(9, k) for k in n], want)
+    same(rust, [(9, k) for k in n], want)
 
 
-def test_weights(rust, cpp):
+def test_weights(rust):
     rng = np.random.default_rng(4)
     kept = 0
     for p in PARAMS:
@@ -197,39 +160,37 @@ def test_weights(rust, cpp):
             m = int(S.f32_bits([top])[0])
             x = np.float32(top) - (rng.random(400) * 25 * p.temperature).astype(np.float32)
             b = [*S.f32_bits(x).tolist(), m, *some_bits(rng, 100)]
-            got = same(rust, cpp, [(5, m, c, last, lo, hi, k) for k in b], S.weights(np.array(b, np.uint32), m, p))
+            got = same(rust, [(5, m, c, last, lo, hi, k) for k in b], S.weights(np.array(b, np.uint32), m, p))
             kept += sum(k > 0 for k in got)
-            least = same(rust, cpp, [(6, m, c, last, lo, hi)])[0]
-            order = rust([(3, k) for k in b])
-            assert all(w == 0 or (k ^ 1 << 31) >= (least ^ 1 << 31) for w, k in zip(got, order))
+            least = order(floor_bits(int(S.fx(np.array([m], np.uint32))[0]) - (lo | hi << 32)))
+            same(rust, [(6, m, c, last, lo, hi)], [least & M32])
+            assert all(w == 0 or order(k) >= least for w, k in zip(got, b))
             assert got[len(x)] == 1 << 29
     assert kept > 5000
 
 
-def test_a_block_without_a_weight_is_found(rust, cpp):
+def test_a_block_without_a_weight_is_found(rust):
     rng = np.random.default_rng(5)
     x = some_bits(rng, 500)
     q = [(10, *(int(v) for v in rng.choice(x, 8)), int(rng.choice([0, 1, M32, 0x80000001, 0x7FFFFFFF, *x]))) for _ in range(6000)]
     signed = lambda k: k - (k >> 31 << 32)  # noqa: E731
-    key = dict(zip(x, map(signed, rust([(3, b) for b in x]))))
-    got = same(rust, cpp, q)
-    exact = [max(key[b] for b in w[1:9]) >= signed(w[9]) for w in q]
-    assert all(g or not e for g, e in zip(got, exact)) and 1000 < sum(got) < 5900  # it may let too many pass, never too few
+    got = same(rust, q, [max(map(order, w[1:9])) >= signed(w[9]) for w in q])
+    assert 1000 < sum(got) < 5900
 
 
-def test_accept_and_what_is_left(rust, cpp):
+def test_accept_and_what_is_left(rust):
     rng = np.random.default_rng(6)
     big = lambda n: int(rng.integers(1, 1 << int(rng.integers(1, n + 1))))  # noqa: E731
     q = [(big(32) - 1, big(29), big(47), big(29), big(47) if i % 3 else 0) for i in range(4000)]
     q += [(M32, 1 << 29, 1 << 47, 1 << 29, 1 << 47), (0, 0, 5, 1, 5), (0, 1, 1 << 47, 1 << 29, 1), (M32, 1 << 29, 1 << 29, 0, 0)]
     near = [(int((wp << 32) * sq // (wq * sp)), wp, sp, wq, sq) for _, wp, sp, wq, sq in q if sq]  # on both sides of the border
     q += [(u + d, *r) for u, *r in near for d in (-1, 0, 1) if 0 <= u + d <= M32]
-    got = same(rust, cpp, [(7, *k) for k in q], [S.accept_test(u, wp, sp, *((wq, sq) if sq else (None, None))) for u, wp, sp, wq, sq in q])
+    got = same(rust, [(7, *k) for k in q], [S.accept_test(u, wp, sp, *((wq, sq) if sq else (None, None))) for u, wp, sp, wq, sq in q])
     assert 500 < sum(got) < len(got) - 500
     r = [(big(47), big(47), big(29), big(29)) for _ in range(6000)] + [(1 << 47, 1 << 47, 1 << 29, 0), (1, 1, 1, 1), (1 << 29, 1 << 47, 1 << 29, 1 << 29)]
     # A weight isn't above its row's sum. Beyond that the result needs more than 32 bits, which can't occur
     r = [k for k in r if k[2] <= k[0] and k[3] <= k[1]]
-    same(rust, cpp, [(8, *k) for k in r], [S.residual_weights(np.array([p]), np.array([d]), a, b, 0)[0] for a, b, p, d in r])
+    same(rust, [(8, *k) for k in r], [S.residual_weights(np.array([p]), np.array([d]), a, b, 0)[0] for a, b, p, d in r])
     assert len(r) > 2000
 
 
@@ -251,14 +212,13 @@ def test_the_largest(rust):
     rng = np.random.default_rng(8)
     x = [*EDGES, 0x3F800000, 0x3F800000, 0xFFFFFFFF, 0xFFFFFFFF]
     q = [([int(v) for v in rng.choice(x, 8)], int(rng.integers(1, 9))) for _ in range(3000)]
-    key = {b: k - (k >> 31 << 32) for b, k in zip(x, rust([(3, b) for b in x]))}
-    want = [max(range(n), key=lambda i: (key[w[i]], -i)) for w, n in q]
+    want = [max(range(n), key=lambda i: (order(w[i]), -i)) for w, n in q]
     assert rust([(14, *w, n) for w, n in q]) == want
-    assert sum(len({key[b] for b in w[:n]}) < n for w, n in q) > 300  # some are equal
+    assert sum(len({order(b) for b in w[:n]}) < n for w, n in q) > 300  # some are equal
 
 
 def test_the_tags():
-    """the domains' numbers are those of sampling.py and samp.h, and so is the word's layout"""
+    """the domains' numbers are those of sampling.py, and so is the word's layout"""
     text = (KERNELS / "samp.rs").read_text()
     names = [n.strip() for n in re.search(r"pub enum For \{([^}]*)\}", text)[1].split(",")]
     assert names[0] == "Target = 1"

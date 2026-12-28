@@ -1,14 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of head_argmax in Rust (tt/fused/head_argmax/rust.py) and of the sampler's switch (tt/fused/sampler_rust.py): the
-switch, errors without the toolchain, what a program is made of and when it is used again, and that the check's own judge knows the law
-and notices an error. The kernel itself: tools/argmax_rust_check.py, on the simulator or a card."""
+"""No-device checks of head_argmax in Rust (tt/fused/head_argmax/rust.py): what a program is made of and when it is used again, and that the
+check's own judge knows the law and notices an error. The kernel itself: tools/argmax_rust_check.py, on the simulator or a card."""
 
-import os
 import re
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -18,48 +14,8 @@ ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
 from models.demos.blackhole.nc95.tools import argmax_rust_check as check  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import head_argmax, resid, rust_kept, sampler_rust  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import head_argmax, resid, rust_kept  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.head_argmax import rust  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def clean(monkeypatch):
-    monkeypatch.setattr(sampler_rust, "RAN", {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in sampler_rust.PARTS})
-    monkeypatch.delenv(sampler_rust.SWITCH, raising=False)
-
-
-def test_switch(monkeypatch):
-    assert sampler_rust.wanted() == () and not sampler_rust.select("argmax")
-    for v, parts in (("0", ()), ("1", sampler_rust.PARTS), ("argmax", ("argmax",))):
-        monkeypatch.setenv(sampler_rust.SWITCH, v)
-        assert sampler_rust.wanted() == parts and sampler_rust.select("argmax") == bool(parts)
-    assert not sampler_rust.select("argmax", "a form") and sampler_rust.RAN["argmax"] == {"rust": 2, "cpp": 3, "cpp_because": {"a form": 1}}
-    for v in ("", "yes", "argmax,", "argmax,other"):
-        monkeypatch.setenv(sampler_rust.SWITCH, v)
-        with pytest.raises(ValueError, match=sampler_rust.SWITCH):
-            sampler_rust.select("argmax")
-
-
-def test_missing_toolchain(monkeypatch, tmp_path):
-    for root in (None, str(tmp_path)):
-        monkeypatch.delenv("TT_METAL_RUST_TOOLCHAIN", raising=False)
-        if root:
-            monkeypatch.setenv("TT_METAL_RUST_TOOLCHAIN", root)
-        with pytest.raises(RuntimeError, match="TT_METAL_RUST_TOOLCHAIN"):
-            sampler_rust.helper()
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin" / "tt-rust-kernel").write_text("")
-    monkeypatch.setitem(sys.modules, "ttnn_rust", None)  # as if it can't be imported
-    with pytest.raises(RuntimeError, match="PYTHONPATH"):
-        sampler_rust.helper()
-
-
-def test_switch_off_needs_no_toolchain():
-    code = ("import sys; from models.demos.blackhole.nc95.tt.fused import head_argmax, sampler_rust\n"
-            "assert not sampler_rust.select('argmax') and 'ttnn_rust' not in sys.modules")
-    env = {k: v for k, v in os.environ.items() if k not in ("TT_METAL_RUST_TOOLCHAIN", sampler_rust.SWITCH)}
-    env["PYTHONPATH"] = ":".join(p for p in env.get("PYTHONPATH", "").split(":") if "toolchain" not in p)
-    subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
 # ---------------------------------------------------------------- the call and its program
@@ -88,8 +44,7 @@ class Tensor:
 @pytest.fixture
 def library(monkeypatch):
     lib, ran, address = Library(), [], iter(range(1000, 2000, 8))
-    monkeypatch.setenv(sampler_rust.SWITCH, "argmax")
-    monkeypatch.setattr(sampler_rust, "helper", lambda: lib)
+    monkeypatch.setattr(rust, "helper", lambda: lib)
     monkeypatch.setattr(rust, "PROGRAMS", rust_kept.Programs())
     monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: "on")
     monkeypatch.setattr(rust_kept.fp, "allocate", lambda shape, *a: Tensor(tuple(shape), next(address)))
@@ -103,13 +58,13 @@ def test_the_program(library):
     lg, tokens = Tensor((1, 1, 3, 131072), 8), Tensor((1, 1, 1, 131072), 16)
     out = head_argmax.run(lg, tokens)
     ((_, constants, _, cores, _),) = library.built
-    n = head_argmax.RUST_CORES
+    n = head_argmax.CORES
     assert constants == dict(ROWS=3, CORES=n) and [c for c, _ in cores] == [(i % 11, i // 11) for i in range(n)]
     assert [a["core"] for _, a in cores] == list(range(n)) and [a["merges"] for _, a in cores] == [True] + [False] * (n - 1)
     assert all(a["to"] == [(0, 1, i, [(1, 2)])] for i, (_, a) in enumerate(cores))  # its line to place i of the first core, by the NoC's coordinates
     (io, words), = library.ran
     assert io == [lg, tokens, out] and words == [8, 16, out.address]
-    assert out.shape == (1, 1, 3, 2) and out.topology == lg.topology and sampler_rust.RAN["argmax"]["rust"] == 1
+    assert out.shape == (1, 1, 3, 2) and out.topology == lg.topology
     # The same form with other tensors: the kept program with their addresses. Another number of rows or cores: another program
     again = head_argmax.run(Tensor((1, 1, 3, 131072), 24), tokens)
     assert len(library.built) == 1 and library.ran[-1][1] == [24, 16, again.address]
@@ -159,5 +114,5 @@ def test_judge():
     for row, column in ((0, 0), (0, 1), (5, 0), (0, 31), (31, 31)):
         other = want.copy()
         other[row, column] ^= 1
-        assert check.judge(want, {"cpp": want, "rust": other}) == ["rust"]
-    assert check.judge(want, {"cpp": want, "rust": want.copy()}) == []
+        assert check.judge(want, other) == 1
+    assert check.judge(want, want.copy()) == 0

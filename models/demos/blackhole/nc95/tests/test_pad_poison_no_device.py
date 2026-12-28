@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Padding audit tools off the cards: tools/pad_poison_gate (the fill ladder, the schedule of fills, the follow plan,
-the compare), the planted leak switch of gdp_step (NC95_GDP_LEAK_TEST)."""
+the compare), and its planted leak, which the served code knows nothing of."""
 
 from __future__ import annotations
 
@@ -209,16 +209,34 @@ def test_compare():
     assert PG.compare(a, sub)["diff"] == ["result/z"]
 
 
-def test_leak_switch_is_check_only():
-    src = open(os.path.join(ROOT, "tt/fused/gdp_step/kernels/reader.cpp")).read()
-    i = src.index("#ifndef GDP_LEAK_TEST")
-    assert "fill_words(zero_l1" in src[i : src.index("#endif", i)]
-    init = open(os.path.join(ROOT, "tt/fused/gdp_step/__init__.py")).read()
-    assert 'os.environ.get("NC95_GDP_LEAK_TEST", "0")' in init and '("GDP_LEAK_TEST", leak)' in init
-    assert "#elif GDP_LEAK_TEST == 2 || GDP_LEAK_TEST == 3" in src  # 2 / 3: the zero line from free DRAM / L1
-    assert "InterleavedAddrGen<GDP_LEAK_TEST == 2>" in src
-    assert "*([leak_at] if leak_at is not None else [])" in init and "fp.allocate([1, 1, 32, 32]" not in init
-    assert "NC95_GDP_LEAK_TEST" not in os.environ
+def test_the_planted_leak_is_the_gates_own(monkeypatch):
+    """nothing in tt/ knows of it; it runs before each GDP step while it is installed, and not after"""
+    for folder, _, files in os.walk(os.path.join(ROOT, "tt")):
+        for f in files:
+            if f.endswith((".py", ".rs", ".cpp", ".h")):
+                text = open(os.path.join(folder, f)).read().lower()
+                assert not any(x in text for x in ("planted_leak", "leak_test", "leak_dram", "pad_poison_gate")), (folder, f)
+    from models.demos.blackhole.nc95.tt.fused import gdp_step
+
+    log = []
+    monkeypatch.setattr(gdp_step, "run", lambda P, x, y=0: log.append(("step", P, x, y)) or "out")
+    real = gdp_step.run
+    leak = PG.Leak("DRAM")
+    monkeypatch.setattr(leak, "launch", lambda P: log.append(("leak", P)))
+    leak.install()
+    assert gdp_step.run("P", 1, y=2) == "out" and log == [("leak", "P"), ("step", "P", 1, 2)]
+    leak.remove()
+    assert gdp_step.run is real
+    assert os.path.isfile(os.path.join(ROOT, "tools/kernels", os.path.basename(PG.Leak.SOURCE)))
+
+
+def test_the_leak_stays_at_one_address(monkeypatch):
+    blocks = [[(0, 4096), (1 << 20, 1 << 22)], [(0, 1 << 26)]]
+    monkeypatch.setattr(PG, "free_blocks", lambda mesh, kind: blocks.pop(0))
+    leak = PG.Leak("DRAM")
+    at = leak.choose(None, None)
+    assert at % PG.PAGE == 0 and 1 << 20 <= at and at + PG.PAGE <= (1 << 20) + (1 << 22)
+    assert leak.choose(None, None) == at and len(blocks) == 1
 
 
 def test_block_runs():

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """No-device checks of spec_ctl and samp_ctl in Rust (tt/fused/{spec_ctl,samp_ctl}/rust.py): which tensors and numbers each call gives to
-the kernel, when a program is used again, that the places in the shared tensors are those of the C++ kernels, and that the check's inputs
+the kernel, when a program is used again, that both kernels have the places in the shared tensors that spec_ctl.Ctl reads, and that the check's inputs
 have the cases it is there for. The kernels themselves: tools/ctl_rust_check.py, on the simulator or a card."""
 
 import re
@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 ttnn = pytest.importorskip("ttnn")
 
@@ -33,8 +34,6 @@ class Tensor:
 @pytest.fixture
 def library(monkeypatch):
     lib, lib.ran = Library(), []
-    monkeypatch.setattr(sampler_rust, "RAN", {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in sampler_rust.PARTS})
-    monkeypatch.setenv(sampler_rust.SWITCH, "ctl")
     monkeypatch.setattr(sampler_rust, "helper", lambda: lib)
     monkeypatch.setattr(sampler_rust, "PROGRAMS", rust_kept.Programs())
     monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: "on")
@@ -77,7 +76,7 @@ def test_spec_ctl(library, address):
     c.advance(pair)
     assert len(library.built) == 1 and [words[-2:] for _, words in library.ran] == [[0, 0], [1, 0], [1, 1], [2, 0]]
     io, words = library.ran[0]
-    assert {t.address for t in io} == set(words[:-2]) and sampler_rust.RAN["ctl"] == {"rust": 4, "cpp": 0, "cpp_because": {}}
+    assert {t.address for t in io} == set(words[:-2])
 
 
 def test_samp_ctl(library, address):
@@ -111,13 +110,14 @@ def test_without_embeddings_and_other_decoders(library, address):
     assert len(library.built) == 3
 
 
-def test_the_places_are_those_of_the_cpp_kernels():
+def test_the_places_are_those_that_the_host_reads():
     text = {n: open(m.KERNEL).read() for n, m in (("spec", spec), ("samp", samp))}
-    cpp = {n: open(m.KERNEL.replace(".rs", ".cpp")).read() for n, m in (("spec", spec), ("samp", samp))}
+    c, rec = object.__new__(spec_ctl.Ctl), torch.arange(spec_ctl.REC_WORDS)
+    c.B, c.R, c.k = 4, 3, 2
     for n, t in text.items():
         of = {k: int(v) for k, v in re.findall(r"^const (\w+): u32 = (\d+);", t, re.M)}
         assert [of[k] for k in ("PICKED", "ACCEPTED", "PICKS")] == [31, 32, 48]
-        assert "dr[31]" in cpp[n] and "rc[32 + l]" in cpp[n] and "rc[48 + l * K + n]" in cpp[n]
+        assert c.acc(rec)[0] == of["ACCEPTED"] and c.picked(rec, 1)[0] == [of["PICKS"]] and c.B * c.k <= of["PICKED"]
         assert "#![forbid(unsafe_code)]" in t and '#[path = "../../kernels/samp.rs"]' in t
         assert not re.search(r"0x7f|1 << 31|>> 31", t, re.I)  # no second copy of the numbers' order
     of = {k: int(v) for k, v in re.findall(r"^const (\w+): u32 = (\d+);", text["samp"], re.M)}
@@ -148,10 +148,3 @@ def test_inputs():
     assert 0 < laws[:, 0].sum() < len(laws) and (laws < 1 << 32).all()
     drafts = [d for _ in range(50) for d in check.made_drafts(g, [[5, 6, 7]] * 4, 2)]
     assert [5, 6] in drafts and any(d[0] == 5 and d[1] != 6 for d in drafts) and any(d[0] != 5 for d in drafts) and any(check.NO_TOKEN in d for d in drafts)
-
-
-def test_judge():
-    a = {"x": np.zeros(4, np.int64), "y": np.arange(3)}
-    assert check.differ(a, {k: v.copy() for k, v in a.items()}) == []
-    assert check.differ(a, {**a, "y": np.array([0, 1, 3])}) == ["y"]
-    assert check.differ({"x": a["x"]}, a) == ["y"]

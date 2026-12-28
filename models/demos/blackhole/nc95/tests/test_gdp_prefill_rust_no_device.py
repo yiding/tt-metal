@@ -6,6 +6,7 @@ errors without the toolchain, how units are dealt, the kept programs, and that t
 it has to. The kernels themselves: that tool, on the simulator or a card."""
 
 import os
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -15,9 +16,11 @@ import torch
 
 ttnn = pytest.importorskip("ttnn")
 
+from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
+from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import MESH, Tensor  # noqa: E402
 from models.demos.blackhole.nc95.tools import gdp_prefill_rust_check as check  # noqa: E402
 from models.demos.blackhole.nc95.tools import gdp_prefill_rust_model as model  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import gdp_prefill  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import gdp_prefill, rust_kept  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.gdp_prefill import rust  # noqa: E402
 
 
@@ -89,29 +92,31 @@ def test_each_unit_once(rows):
     assert max(b - a for a, b in rust.runs(12 * 64, 110)) == 7
 
 
-def fake(real, *, bad=False):
-    """A program's descriptor with three cores, whose last arguments are the shared ones"""
-    words = {(0, y): [y, y + 1, 0, real, 0] for y in range(3)}
-    if bad:
-        words[0, 1][-1] = 9
-    kernel = lambda: SimpleNamespace(common_runtime_args=[1, 2], runtime_args={0: {y: list(words[0, y]) for y in range(3)}})  # noqa: E731
-    return SimpleNamespace(kernels=[kernel() for _ in range(3)], cbs=[], semaphores=[], custom_program_hash=5)
+@pytest.mark.parametrize("name", list(rust.SOURCES))
+def test_a_kept_program_gets_the_numbers_of_each_call(monkeypatch, name):
+    """the numbers of a call are shared ones, written once; the cores' own follow from the span's length and the heads"""
+    lib = Library()
+    monkeypatch.setattr(rust, "helper", lambda: lib)
+    monkeypatch.setattr(rust, "PROGRAMS", rust_kept.Programs())
+    monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: "on")
+    own = (lambda n: [dict(gate=row) for row in rust.gate_rows(8, n)]) if name == "pre" else None
+
+    def call(at, row0, real, front, rows=8, heads=12):
+        tensors = {n: Tensor((1, 1, 32 * rows, 64), at + 8 * i) for i, n in enumerate("abc")}
+        d = rust.program(name, tensors, dict(HEADS=heads), rows=rows, heads=heads, shared=dict(real=real, front=front, row0=row0), mesh=MESH, own=own)
+        assert lib.words(d) == [at, at + 8, at + 16, row0, real, front]
+        cores = list(lib.own(d).values())
+        assert [u for a in cores for u in range(a["first"], a["end"])] == list(range(rows * heads)) and all(a["rows"] == rows and a.keys() <= {"first", "end", "rows", "gate"} for a in cores)
+        return len(lib.built)
+
+    assert [call(0, 0, 256, 0), call(100, 64, 7, 0), call(100, 0, 256, 31), call(200, 0, 0, 0)] == [1] * 4
+    assert call(0, 0, 100, 0, rows=4) == 2 and call(0, 0, 256, 0, heads=6) == 3 and call(0, 8, 250, 0) == 3
 
 
-def test_a_kept_program_gets_the_numbers_of_each_call(monkeypatch):
-    monkeypatch.setattr(rust.ttnn, "ProgramDescriptor", lambda **kw: SimpleNamespace(**kw))
-    cores = [(0, y) for y in range(3)]
-    plan = rust.Plan(fake(64), [1, 2], [0, 64, 0], cores)
-    for addresses, shared in (([1, 2], [0, 64, 0]), ([3, 4], [64, 7, 0]), ([3, 4], [0, 64, 31]), ([5, 6], [0, 0, 0])):
-        d = plan.descriptor(addresses, shared)
-        assert d.custom_program_hash == 5
-        for k in d.kernels:
-            assert k.common_runtime_args == addresses
-            assert all(k.runtime_args[0][y] == [y, y + 1, *shared] for y in range(3))
-    with pytest.raises(AssertionError, match="last arguments"):
-        rust.Plan(fake(64, bad=True), [1, 2], [0, 64, 0], cores)
-    with pytest.raises(AssertionError):
-        rust.Plan(fake(64), [1, 3], [0, 64, 0], cores)
+def test_the_kernels_shared_numbers():
+    for n, source in rust.SOURCES.items():
+        found = re.search(r"\n    shared \{([^}]*)\}", open(source).read())[1]
+        assert tuple(re.findall(r"(\w+): u32", found)) == rust.SHARED, n
 
 
 def test_run_says_which_tokens_count(monkeypatch):

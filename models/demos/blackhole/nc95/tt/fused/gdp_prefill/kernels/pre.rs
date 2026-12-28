@@ -52,9 +52,10 @@ kernel! {
         p: Bf16, window: Bf16, tap0: Bf16, tap1: Bf16, tap2: Bf16, tap3: Bf16, logits: Bf16, consts: Fp32, next: Bf16,
         q: Bf16, k: Bf16, v: Bf16, g: Fp32, beta: Fp32
     }
-    // Units first to end - 1, and the gates of tile row `gate` (`rows`: none). rows: tile rows of the span. The last three are the same for all cores, and rust.py changes them in a program that it keeps:
-    // the span's first tile row in p, and the tokens of the span that count: front to real - 1. Those before front were there before, and the window has the last three of them.
-    args { first: u32, end: u32, gate: u32, rows: u32, row0: u32, real: u32, front: u32 }
+    // Units first to end - 1, and the gates of tile row `gate` (`rows`: none). rows: tile rows of the span
+    args { first: u32, end: u32, gate: u32, rows: u32 }
+    // What changes from call to call: the span's first tile row in p, and the tokens of the span that count: front to real - 1. Those before front were there before, and the window has the last three of them.
+    shared { row0: u32, real: u32, front: u32 }
 }
 
 /// Where channel i of a head is in a row of p, the window and the taps

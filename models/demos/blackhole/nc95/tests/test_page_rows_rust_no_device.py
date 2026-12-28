@@ -18,12 +18,13 @@ import pytest
 
 ttnn = pytest.importorskip("ttnn")
 
+from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
 from models.demos.blackhole.nc95.tools import page_rows_rust_check as check  # noqa: E402
 from models.demos.blackhole.nc95.tools import page_rows_rust_prompts as prompts  # noqa: E402
 from models.demos.blackhole.nc95.tools import page_rows_rust_time as timing  # noqa: E402
 from models.demos.blackhole.nc95.tt import fused as F  # noqa: E402
 from models.demos.blackhole.nc95.tt import paged  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import page_rows  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import page_rows, rust_kept  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.page_rows import rust  # noqa: E402
 
 KDIR = os.path.dirname(rust.KERNEL)
@@ -105,41 +106,13 @@ class Tensor:
 
 
 MESH = SimpleNamespace(id=lambda: 0, compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
-NAMES = ["core", "cores", "lane", "shift", "first"]
-
-
-class Library:
-    """ttnn_rust: a program with its words. A tensor's are its address and its pages"""
-
-    def __init__(self):
-        words = lambda t: ([2] * len(t), [w for x in t.values() for w in (x.buffer_address(), x.shape[-2])])  # noqa: E731
-        self.builds, self.names, self.safe_program = 0, NAMES, SimpleNamespace(tensor_args=lambda _, t: words(t))
-
-    def kernel(self, source, **constants):
-        return SimpleNamespace(KERNEL={"args": self.names}, constants=constants, Args=lambda **kw: [kw[n] for n in NAMES], part=lambda *a: a)
-
-    def fused(self, parts):
-        ((tensors, cores),) = parts
-        self.builds += 1
-        common = self.safe_program.tensor_args(None, tensors)[1]
-
-        def kernel():
-            words = {}
-            for (x, y), w in cores:
-                words.setdefault(x, {})[y] = list(w)
-            return SimpleNamespace(common_runtime_args=list(common), runtime_args=words)
-
-        return SimpleNamespace(kernels=[kernel() for _ in range(3)], cbs=[], semaphores=[], custom_program_hash=5)
-
 
 @pytest.fixture
 def library(monkeypatch):
     lib = Library()
     monkeypatch.setattr(rust, "helper", lambda: lib)
-    monkeypatch.setattr(rust, "PLANS", rust.fp.MeshCache())
-    monkeypatch.setattr(rust, "STATS", {"built": 0, "used_again": 0, "checked": 0})
-    monkeypatch.setattr(rust.fp, "plans_mode", lambda: "on")
-    monkeypatch.setattr(ttnn, "ProgramDescriptor", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(rust, "PROGRAMS", rust_kept.Programs())
+    monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: "on")
     monkeypatch.setattr(F, "grid_cores", lambda mesh, n: [SimpleNamespace(core=ttnn.CoreCoord(i % 11, i // 11), index=i) for i in range(min(n, 110))])
     return lib
 
@@ -160,34 +133,13 @@ def test_one_program_for_all_calls(library, monkeypatch):
         (io, d), to = ran.pop(), x if out is None else out
         assert y is to and io == [pv.table, x] + ([] if out is None else [out]) and to.topology == "own"
         n = cores or 110
-        for k in d.kernels:
-            assert k.common_runtime_args == [address, rows, 77, 32, to.address, to.shape[-2]]
-            assert [k.runtime_args[i % 11][i // 11] for i in range(n)] == [[i, n, lane, 11, first] for i in range(n)]
-        return library.builds
+        assert library.words(d) == [address, 77, to.address, n, lane, 11, first]
+        assert library.own(d) == {(i % 11, i // 11): dict(core=i) for i in range(n)}
+        return len(library.built)
 
     assert [call(8192), call(3, lane=2), call(1024, address=9), call(3, 1, Tensor(12, 900), 9), call(8192)] == [1] * 5
     assert call(64, cores=7) == 2 and call(64, width=32) == 3 and call(12) == 3
-    assert rust.STATS == {"built": 3, "used_again": 5, "checked": 0} and rust.RAN["cpp"] == 0
-
-
-def test_kept_program_modes(library, monkeypatch):
-    call = lambda rows: rust.program(Tensor(rows, 5), view(), Tensor(rows, 5), 0)  # noqa: E731
-    monkeypatch.setattr(rust.fp, "plans_mode", lambda: "off")
-    call(3), call(3)
-    assert library.builds == 2 and rust.STATS["built"] == 0
-    monkeypatch.setattr(rust.fp, "plans_mode", lambda: "check")
-    monkeypatch.setattr(rust.fp, "describe", lambda d: str([(k.common_runtime_args, k.runtime_args) for k in d.kernels]))
-    call(3), call(4)
-    assert rust.STATS == {"built": 1, "used_again": 1, "checked": 2}
-    monkeypatch.setattr(rust.Plan, "descriptor", lambda self, common, numbers: SimpleNamespace(kernels=self.kernels, custom_program_hash=5))  # forgets to write
-    with pytest.raises(RuntimeError, match="is not the one that a new build gives"):
-        call(8)
-
-
-def test_other_arguments_of_the_kernel_are_refused(library):
-    library.names = ["core", "cores", "shift", "lane", "first"]
-    with pytest.raises(RuntimeError, match="has the arguments"):
-        rust.program(Tensor(3, 5), view(), Tensor(3, 5), 0)
+    assert rust.PROGRAMS.stats == {"built": 3, "used_again": 5, "checked": 0} and rust.RAN["cpp"] == 0
 
 
 def test_switch_off_runs_the_cpp_kernel(library, monkeypatch):
@@ -196,7 +148,7 @@ def test_switch_off_runs_the_cpp_kernel(library, monkeypatch):
     for name, f in dict(core_ranges=lambda *a: "crs", reader=lambda source, *a: source, cb=lambda *a: "cb", program=lambda k, c: k).items():
         monkeypatch.setattr(F, name, f)
     page_rows.translate(Tensor(3, 5), view())
-    assert ran == [[page_rows.TRANSLATE]] and library.builds == 0 and rust.RAN["cpp"] == 1
+    assert ran == [[page_rows.TRANSLATE]] and not library.built and rust.RAN["cpp"] == 1
 
 
 # ---------------------------------------------------------------- the kernel's sources
@@ -206,7 +158,8 @@ def test_the_kernels_constants_and_arguments():
     c = {n: v for n, v in re.findall(r"^const (\w+): u32 = ([^;]+);", SOURCE, re.M)}
     assert int(c["K"]) == rust.K == check.K and c["PIECE"] == "K / PIECES" and rust.K // int(c["PIECES"]) == page_rows.CHUNK
     assert int(c["K"]) // int(c["PIECES"]) % int(c["TOGETHER"]) == 0
-    assert re.findall(r"(\w+): u32", re.search(r"args \{([^}]*)\}", SOURCE)[1]) == NAMES
+    names = lambda kind: re.findall(r"(\w+): u32", re.search(r"\n    " + kind + r" \{([^}]*)\}", SOURCE)[1])  # noqa: E731
+    assert names("args") == ["core"] and names("shared") == ["cores", "lane", "shift", "first"]  # so each launch writes four numbers, not some for each core
     assert re.search(r"constants \{ (\w+) \}", SOURCE)[1] == "TABLE" and 4 * rust.TABLE <= 1024  # of a stack of about 5 KB
 
 

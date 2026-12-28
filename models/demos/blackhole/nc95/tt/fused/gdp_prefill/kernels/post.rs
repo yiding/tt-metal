@@ -32,8 +32,10 @@ kernel! {
         out:    Out    = 4, Bf16, Compute => Writer, push 2, pop 2, depth 6;
     }
     tensors { o: Fp32, p: Bf16, weight: Fp32, out: Bf16 }
-    // Units first to end - 1. rows: tile rows of the span. The last three are the same for all cores, and rust.py changes them in a program that it keeps: the span's first tile row in p and out, and the tokens of the span that count: front to real - 1
-    args { first: u32, end: u32, rows: u32, row0: u32, real: u32, front: u32 }
+    // Units first to end - 1. rows: tile rows of the span
+    args { first: u32, end: u32, rows: u32 }
+    // What changes from call to call: the span's first tile row in p and out, and the tokens of the span that count: front to real - 1
+    shared { row0: u32, real: u32, front: u32 }
 }
 
 fn post(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {

@@ -8,8 +8,8 @@ Same tensors as the C++ kernels, so both can be mixed. The rows of tokens that d
 0 times silu(z), which is NaN if z is).
 
 The span's length is an argument, not a constant, so ttnn has one program for all lengths on the same cores. Here one is kept
-for each length, as the cores' runs follow from it, and used again: only its tensors' addresses and lengths change, and the
-numbers in SHARED, which are the same for all cores and the last arguments of each.
+for each length, as the cores' runs follow from it, and used again: only its tensors change, and the numbers in SHARED, which all
+cores share.
 
 It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH.
 """
@@ -20,6 +20,7 @@ import os
 
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused import rust_kept
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
@@ -29,8 +30,8 @@ SHARED = ("row0", "real", "front")
 # How many programs each path launched (or recorded into a trace) in this process, and why the C++ path ran with the
 # switch on: a job reads it to prove which kernel its numbers belong to.
 RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in SOURCES}
-PLANS, PLANS_MAX = fp.MeshCache(), 256
-STATS = {"built": 0, "used_again": 0, "checked": 0}
+PROGRAMS = rust_kept.Programs()
+STATS = PROGRAMS.stats
 
 
 def enabled() -> bool:
@@ -83,57 +84,6 @@ def runs(units: int, cores: int) -> list:
     return [(i * units // n, (i + 1) * units // n) for i in range(n)]
 
 
-class Plan:
-    """A program that was built once. From call to call only the tensors' addresses and numbers of pages change, which are the
-    common run-time arguments of its three kernels, and the numbers of SHARED, the last run-time arguments of each core."""
-
-    def __init__(self, desc, addresses, shared, cores):
-        self.kernels, self.cbs, self.semaphores = list(desc.kernels), desc.cbs, desc.semaphores
-        self.hash, self.shared = desc.custom_program_hash, list(shared)
-        views = [k.runtime_args for k in self.kernels]
-        self.words = [view[x][y] for view in views for x, y in cores]
-        assert len(self.kernels) == 3 and all(list(k.common_runtime_args) == addresses for k in self.kernels)
-        assert all(list(w)[-len(shared):] == self.shared for w in self.words), "the shared numbers aren't the last arguments"
-
-    def descriptor(self, addresses, shared):
-        for k in self.kernels:
-            k.common_runtime_args = addresses
-        for i, x in enumerate(shared):
-            if x != self.shared[i]:
-                self.shared[i] = None  # if a store fails, the words are not known: write them all next time
-                for w in self.words:
-                    w[i - len(shared)] = x
-                self.shared[i] = x
-        # A copy: what generic_op keeps doesn't change with the next call.
-        desc = ttnn.ProgramDescriptor(kernels=self.kernels, semaphores=self.semaphores, cbs=self.cbs)
-        desc.custom_program_hash = self.hash
-        return desc
-
-
-def planned(build, key, addresses, shared, cores, mesh):
-    """build()'s program for these addresses and shared numbers, from the plan under `key`, which has to hold all else that
-    the program depends on. QWEN38_FUSED_PLANS as for q38fn's plans: on (default), off, or check (each call's program is
-    compared with a new one)."""
-    mode = fp.plans_mode()
-    if mode == "off":
-        return build()
-    plan = PLANS.get(mesh, *key)
-    if plan is None:
-        if len(PLANS) >= PLANS_MAX:
-            PLANS.clear()
-        plan = PLANS.put(mesh, Plan(build(), addresses, shared, cores), *key)
-        STATS["built"] += 1
-    else:
-        STATS["used_again"] += 1
-    desc = plan.descriptor(addresses, shared)
-    if mode == "check":
-        new = build()
-        if (new.custom_program_hash, fp.describe(new)) != (desc.custom_program_hash, fp.describe(desc)):
-            raise RuntimeError(f"the planned program of {os.path.basename(str(key[0]))} is not the one that a new build gives: {key[1:8]} {shared}")
-        STATS["checked"] += 1
-    return desc
-
-
 def program(name: str, tensors: dict, form: dict, *, rows: int, heads: int, shared: dict, mesh, cores: int | None = None, own=None):
     """The ProgramDescriptor of kernels/NAME.rs with the constants `form`, on at most `cores` cores (default: all), for a span
     of `rows` tile rows. own(n): for each of n cores the arguments that it has besides its run of units."""
@@ -142,21 +92,19 @@ def program(name: str, tensors: dict, form: dict, *, rows: int, heads: int, shar
     rust = helper()
     k = rust.kernel(SOURCES[name], **form)
     units = rows * heads
-    at = [(int(w.core.x), int(w.core.y)) for w in F.grid_cores(mesh, min(units, cores or units))]
-    numbers = [int(shared[n]) for n in SHARED]
+    n = min(units, cores or units)
 
-    def build():
-        config = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
+    def of_cores():
+        at = [(int(w.core.x), int(w.core.y)) for w in F.grid_cores(mesh, n)]
         others = own(len(at)) if own else [{}] * len(at)
-        args = [(c, k.Args(first=first, end=end, rows=rows, **o, **shared)) for c, (first, end), o in zip(at, runs(units, len(at)), others)]
-        return rust.fused([k.part(tensors, args, compute=config)])
+        return ([(c, k.Args(first=first, end=end, rows=rows, **o)) for c, (first, end), o in zip(at, runs(units, len(at)), others)],)
 
-    # The library's checks of the tensors, in each call, and all that the program takes from them: the compile-time
-    # arguments (page sizes, layouts, places) and the addresses with the numbers of pages.
-    compile_time, addresses = rust.safe_program.tensor_args(k.KERNEL, tensors)
-    # rows by name: all arguments of the cores but SHARED follow from it, and no constant has it.
-    key = (SOURCES[name], len(at), rows, *k.constants.values(), *compile_time)
-    return planned(build, key, addresses, numbers, at, mesh)
+    def parts(of=None):
+        config = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True)
+        return [k.part(tensors, of, compute=config, shared={x: int(shared[x]) for x in SHARED})]
+
+    # rows by name: the cores and their arguments follow from it, and no constant has it.
+    return PROGRAMS.program(rust, mesh, (SOURCES[name], n, rows, *k.constants.values()), parts, of_cores)
 
 
 def unsupported_pre(*, heads: int, columns: int, width: int, rows: int, q_rows: int) -> str | None:

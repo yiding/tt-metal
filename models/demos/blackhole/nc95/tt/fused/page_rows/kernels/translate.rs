@@ -35,7 +35,8 @@ kernel! {
     }
     tensors { ids: Line<U32, K>, table: Line<I32, { TABLE }>, out: Line<U32, K> }
     // lane: its page of the table. shift: of the rows of a block. first: the output's page for the first one of `ids`, which can be the output itself.
-    args { core: u32, cores: u32, lane: u32, shift: u32, first: u32 }
+    args { core: u32 }
+    shared { cores: u32, lane: u32, shift: u32, first: u32 }
 }
 
 fn page_rows(mut k: Kernel, b: Buffers, t: Tensors, a: Args) {

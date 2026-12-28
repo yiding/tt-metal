@@ -170,8 +170,7 @@ class NC95DeviceBackend:
                 rec = [d for d in list(self.one or []) + [self.multi] if d is not None]
             self.serving = _open(m, self.states, decs, seg=seg, rollback=self.cache_mode != "off", record=rec,
                                  swaps=self.packed)
-        # the prefill segment: the model's rule (NC95Device.prefill_seg: NC95_PREFILL_SEG, else the largest segment
-        # whose worst-case transient fits the free DRAM after the states and decoders), as the n35_refs references
+        # the prefill segment: the model's rule (NC95Device.prefill_seg: 8192, or NC95_PREFILL_SEG), as the n35_refs references
         self.seg = self.serving["seg"] if self.serving is not None else (seg or m.prefill_seg())
         self.seg_info = getattr(m, "prefill_seg_info", None)
         self.stats = {"spec_b1": 0, "spec_multi": 0, "plain": 0, "prefill": 0, "hand_back": {}, "hand_back_errors": 0,

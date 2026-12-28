@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! moe_grouped's dispatch in safe Rust, step 3 of 3 (in place of dispatch_map.cpp, with the same pages). All cores derive the same plan from the chunks' numbers of pairs:
+//! moe_grouped's dispatch in safe Rust, step 3 of 3. All cores derive the same plan from the chunks' numbers of pairs:
 //!  - rounds: chunks in order, as many as surely fit in the sorted rows' `capacity`. Nearly always one. The caller launches as many rounds as there can be, the others are empty;
 //!  - in a round: the rows of expert e from tile row first[e] on, in the order of the tokens.
 //! Then each core writes a part:
@@ -49,7 +49,7 @@ kernel! {
         map: Line<U32, 16>, sorted: Line<U32, 32>, jobs: Line<U32, { JOBS_PAGE }>, rounds: Line<U32, 16>
     }
     // chunk: rows of a chunk. capacity: tile rows of a round.
-    // limit: the most tile rows of a job, or 0: as few as give each tile row of the round a core, or each two, 3 at most (gemm.rs; the C++ gemm always wants 2)
+    // limit: the most tile rows of a job, or 0: as few as give each tile row of the round a core, or each two, 3 at most (gemm.rs)
     args { core: u32 }
     shared { cores: u32, chunks: u32, chunk: u32, rows: u32, capacity: u32, rounds: u32, columns: u32, limit: u32 }
 }

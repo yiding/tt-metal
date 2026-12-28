@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! Which jobs a column of the product (gemm) gets. A job is up to `limit` tile rows of one expert. dispatch_map.cpp deals the full ones first, then the rest of each expert, the largest rests first, always to the
+//! Which jobs a column of the product (gemm) gets. A job is up to `limit` tile rows of one expert. The full ones are dealt first, then the rest of each expert, the largest rests first, always to the
 //! column with the least work, the first of equals; a job costs its tile rows + 3. Jobs of one kind cost the same, so they go up level by level: at each level every column that has just this much work gets
 //! the next one, in the order of the columns. So each column can be dealt alone, from the numbers of jobs of each kind.
 use super::*;
@@ -24,7 +24,7 @@ impl Limit {
 #[derive(Clone, Copy)]
 struct Group { end: u16, load: u16 }
 
-/// (expert, its first tile row in the sorted rows, rows), in the order of C++. `count` and `first`: rows and first tile row of each expert.
+/// (expert, its first tile row in the sorted rows, rows), in the order in which they are dealt. `count` and `first`: rows and first tile row of each expert.
 #[inline(always)]
 pub fn jobs(count: &[u16], first: &[u16], limit: Limit, column: u32, columns: u32, mut job: impl FnMut(u32, u32, u32)) {
     assert!(columns <= CHUNKS as u32);

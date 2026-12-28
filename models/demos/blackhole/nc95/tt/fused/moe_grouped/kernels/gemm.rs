@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! moe_grouped's product in safe Rust (in place of gemm_reader, gemm_compute and gemm_writer.cpp). A core has the jobs of one column (map.rs): each is one expert e and up to JOB tile rows of tokens. For each token
+//! moe_grouped's product in safe Rust. A core has the jobs of one column (map.rs): each is one expert e and up to JOB tile rows of tokens. For each token
 //!
 //!     h = bf16(relu(LIMIT tanh(bf16(latent * w1[e]) / LIMIT))^2),   its sorted row = weight[token, e] * (h * w2[e])
 //!
-//! All tile rows of a job go through the two products together: each tile of the weights is unpacked once and multiplied with a tile of each row. The sums go over the hidden columns in their order, as C++'s
-//! do, so the bits are the same. The reader reads one column of the weights at a time: with several on the way it wasn't faster on the cards, as all cores read from the same eight banks (note
+//! All tile rows of a job go through the two products together: each tile of the weights is unpacked once and multiplied with a tile of each row. The sums go over the hidden columns in their order, which
+//! settles the bits. The reader reads one column of the weights at a time: with several on the way it wasn't faster on the cards, as all cores read from the same eight banks (note
 //! "2026-12-27 - nc95 moe_grouped in rust").
 //!
-//! Rows without a token are 0 in all that is computed, and in the sorted rows. C++ leaves what is in L1 there and doesn't write them.
+//! Rows without a token are 0 in all that is computed, and in the sorted rows.
 #![forbid(unsafe_code)]
 use crate::safe::{*, sfpu::*};
 mod relu_square;

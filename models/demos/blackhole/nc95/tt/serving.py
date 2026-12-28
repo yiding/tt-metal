@@ -739,7 +739,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
 
     t0 = time.time()
     states = list(states)
-    seg = seg or m.prefill_seg()
+    seg = M.check_seg(seg or m.prefill_seg())
     m.serve_seg = seg
     m.release_traces()
     for F in serve_forms(m, seg):  # the per-form row masks and the host-draw buffers: allocated before any capture
@@ -773,7 +773,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             how = "resident (kept in place)" if keep["kept"] else "released"
             raise RuntimeError(f"nc95: prefill segment {seg} does not fit at max_ctx {m.max_ctx} x {m.lanes} lane(s): the "
                                f"serving warm ran out of DRAM with the embedding table {how} ({snap(m.mesh)}). "
-                               "Override: NC95_PREFILL_SEG=<rows> / auto") from e
+                               "A smaller segment needs less: NC95_PREFILL_SEG=4096 or auto") from e
         info["after_prefill"] = snap(m.mesh)
         info["dram_after_prefill_warm"] = R.dram_view(m.mesh)
         if emb is not None and not keep["kept"]:

@@ -23,13 +23,13 @@ from models.demos.blackhole.nc95.tt import runtime as R
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cases", nargs="*", default=["40:64"], help="n:F")
-    ap.add_argument("--experts", type=int, default=8)
+    ap.add_argument("--experts", type=int, default=32, help="a multiple of 32")
     ap.add_argument("--owned", type=int, default=3)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     import ttnn
-    from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG
+    from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, moe_grouped as MG, xlayout as XL
 
     E, K = a.experts, MG.TOP_K
     mesh = R.open_mesh(1)
@@ -40,8 +40,8 @@ def main():
         g = torch.Generator().manual_seed(a.seed)
         w1 = torch.randn(1, E, MG.LATENT, MG.HIDDEN, generator=g) * 0.05
         w2 = torch.randn(1, E, MG.HIDDEN, MG.LATENT, generator=g) * 0.05
-        d_w1 = dev(w1, ttnn.bfloat4_b, ttnn.TILE_LAYOUT)
-        d_w2 = dev(w2, ttnn.bfloat4_b, ttnn.TILE_LAYOUT)
+        d_w1 = XL.Banked(*XL.relayout(dev(w1, ttnn.bfloat4_b, ttnn.TILE_LAYOUT), 1, 1, 0))
+        d_w2 = XL.Banked(*XL.relayout(dev(w2, ttnn.bfloat4_b, ttnn.TILE_LAYOUT), 1, XI.Q, 0))
         owner = torch.zeros(1, 512, dtype=torch.int32)
         owner[0, :E] = 1
         d_owner = dev(owner, ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT)

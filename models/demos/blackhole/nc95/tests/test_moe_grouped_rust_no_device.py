@@ -1,15 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of moe_grouped's programs in Rust (tt/fused/moe_grouped/rust.py): the switch, the forms that take the C++
-path, errors without the toolchain, the kept programs and what they are kept under, the constants that Python and the kernels
-share, the rule of deal.rs, and that the check tools notice what they have to. The kernels themselves: those tools, on the
-simulator or a card."""
+"""No-device checks of moe_grouped's programs (tt/fused/moe_grouped): the forms that they are refused for, the kept programs and what
+they are kept under, the constants that Python and the kernels share, the rule of deal.rs, and that the check tools notice what they
+have to. The kernels themselves: those tools, on the simulator or a card."""
 
 import os
 import re
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -30,35 +27,16 @@ KERNELS = sorted(f for f in os.listdir(rust.KDIR) if f.endswith(".rs"))
 IDS = SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint32)  # what the model's router gives
 
 
-@pytest.fixture(autouse=True)
-def clean(monkeypatch):
-    monkeypatch.setattr(rust, "RAN", {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in rust.STEPS})
-    monkeypatch.delenv(rust.SWITCH, raising=False)
-
-
-def test_switch(monkeypatch):
-    assert rust.wanted() == () and not rust.select("dispatch", None)
-    for v in ("1", "dispatch"):
-        monkeypatch.setenv(rust.SWITCH, v)
-        assert "dispatch" in rust.wanted() and rust.select("dispatch", None)
-    assert not rust.select("dispatch", "another form")
-    assert rust.RAN["dispatch"] == {"rust": 2, "cpp": 2, "cpp_because": {"another form": 1}}
-    for v in ("yes", "dispatch,x", ""):
-        monkeypatch.setenv(rust.SWITCH, v)
-        with pytest.raises(ValueError):
-            rust.wanted()
-
-
 def geometry(tokens, **kw):
     return MG.geometry(tokens, **dict(local_experts=256, columns=110) | kw)
 
 
 def test_forms():
-    why = lambda geo, x=IDS, limit=2, words=MG.SCHED_WORDS, k=MG.TOP_K, cores=110: rust.unsupported_dispatch(x, geo, limit, words, k, cores)  # noqa: E731
+    why = lambda geo, x=IDS, limit=2, cores=110: rust.unsupported_dispatch(x, geo, limit, cores)  # noqa: E731
     assert len(check.FORMS) == 21 and not any(why(geometry(n)) or why(geometry(n), limit=0) for n in check.FORMS)
     assert why(geometry(1024), SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint16)) is None
     ok = geometry(1024)
-    for kw in (dict(limit=-1), dict(limit=5), dict(words=1024), dict(k=8), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
+    for kw in (dict(limit=-1), dict(limit=5), dict(cores=ok.cores - 1), dict(x=SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint16)),
                dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.int32)), dict(x=SimpleNamespace(layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16))):
         assert why(ok, **kw), kw
     assert why(geometry(1024, local_experts=264)) and why(geometry(1024, local_experts=512)) and why(geometry(16384)) and why(geometry(8192, columns=10))
@@ -66,36 +44,59 @@ def test_forms():
 
 
 def test_combine_forms():
-    row = lambda **kw: SimpleNamespace(**dict(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32) | kw)  # noqa: E731
-    why = lambda *t, k=MG.TOP_K, latent=MG.LATENT: rust.unsupported_combine(t, k, latent)  # noqa: E731
+    row = lambda **kw: SimpleNamespace(**dict(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32, shape=(1, 1, 64, MG.LATENT)) | kw)  # noqa: E731
+    why = lambda *t: rust.unsupported_combine(t)  # noqa: E731
     assert why(row(), row()) is None
-    assert why(row(), row(), k=8) and why(row(), row(), latent=1024) and why(row(dtype=ttnn.bfloat16), row()) and why(row(), row(layout=ttnn.TILE_LAYOUT))
+    assert why(row(), row(shape=(1, 1, 64, 1024))) and why(row(dtype=ttnn.bfloat16), row()) and why(row(), row(layout=ttnn.TILE_LAYOUT))
 
 
-def test_gemm_forms(monkeypatch):
+def test_gemm_forms():
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     lat = SimpleNamespace(dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     rl = SimpleNamespace(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
     w = lambda KT, NT, KS, **kw: XL.Banked(None, XL.Layout(**dict(E=256, KT=KT, NT=NT, BW=1, KS=KS, order=0) | kw))  # noqa: E731
     w1, w2 = w(24, 128, 1), w(128, 24, 4)
-    ok = dict(lat_rm=lat, routing=rl, w1=w1, w2=w2, geo=geometry(1024), sched_words=MG.SCHED_WORDS, clamp=16.0, hifi3=True)
+    ok = dict(lat_rm=lat, routing=rl, w1=w1, w2=w2, geo=geometry(1024), clamp=16.0)
     assert rust.unsupported_gemm(**ok) is None and all(rust.unsupported_gemm(**ok | dict(geo=geometry(n))) is None for n in check.FORMS)
-    for kw in (dict(w1=w1.t), dict(w2=w(128, 24, 1)), dict(w1=w(24, 128, 1, BW=2)), dict(w2=w(128, 24, 4, order=1)), dict(lat_rm=rl), dict(routing=lat), dict(clamp=8.0), dict(hifi3=False),
-               dict(sched_words=1024), dict(geo=geometry(1024, local_experts=16)), dict(geo=geometry(1024, columns=120))):
+    for kw in (dict(w1=w1.t), dict(w2=w(128, 24, 1)), dict(w1=w(24, 128, 1, BW=2)), dict(w2=w(128, 24, 4, order=1)), dict(lat_rm=rl), dict(routing=lat), dict(clamp=8.0),
+               dict(geo=geometry(1024, local_experts=16)), dict(geo=geometry(1024, columns=120))):
         assert rust.unsupported_gemm(**ok | kw), kw
 
 
-def test_jobs_are_as_long_as_the_gemm_takes_them(monkeypatch):
-    """For the Rust gemm map.rs chooses, for the C++ one the limit is RMAX, as before, whatever the size. The C++ dispatch gets one limit for all."""
+def test_a_form_without_a_kernel_is_an_error(monkeypatch):
+    """before anything is launched, with the form's name; the server's forms go through, and map.rs chooses the length of a job"""
     got = []
     monkeypatch.setattr(MG.F, "grid_cores", lambda mesh, n=None: [None] * (n or 110))
     monkeypatch.setattr(rust, "dispatch", lambda idx, owner, geo, limit: got.append(limit) or (1, 2, 3, 4))
+    monkeypatch.setattr(rust, "gemm", lambda *a: got.append("gemm"))
+    monkeypatch.setattr(rust, "combine", lambda *a: got.append("combine"))
     idx = SimpleNamespace(**vars(IDS), device=lambda: "mesh")
-    for v in ("1", "dispatch,gemm", "dispatch", "dispatch,combine"):
-        monkeypatch.setenv(rust.SWITCH, v)
-        MG.dispatch(idx, None, geometry(1024))
-    assert got == [0, 0, 2, 2] and MG.RMAX == 2 and rust.JOB == 3
+    for rows in (32, 1024, 8192):
+        assert MG.dispatch(idx, None, geometry(rows)).passes == 4
+    assert got == [0, 0, 0]
+    with pytest.raises(ValueError, match="moe_grouped: there is no kernel for this form: 16384 rows in chunks of"):
+        MG.dispatch(idx, None, geometry(16384))
+    row = SimpleNamespace(dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, shape=(1, 1, 64, MG.LATENT))
+    with pytest.raises(ValueError, match="moe_grouped: .* weights that aren't in banks"):
+        MG.gemm(row, MG.Dispatch(geometry(64), 1, 2, 3, 4), None, "w1", "w2", None, pass_index=0, clamp=16.0)
+    with pytest.raises(ValueError, match="moe_grouped: .* rows of 768 numbers"):
+        MG.combine(row, MG.Dispatch(geometry(64), 1, 2, 3, 4), row, pass_index=0)
+    assert got == [0, 0, 0]
+
+
+def test_a_prompts_pieces_have_a_kernel(monkeypatch):
+    """the model refuses larger ones at the open, by the same limit"""
+    from models.demos.blackhole.nc95.tt import model as M
+
+    assert M.PREFILL_SEG_FIXED == max(check.FORMS) == 8192 and M.check_seg(8192) == 8192 and M.check_seg(4096) == 4096
+    for seg in (16384, 8224, -32):
+        with pytest.raises(ValueError, match=f"a prefill segment of {seg} rows: .* at most 8192 rows"):
+            M.check_seg(seg)
+    m = object.__new__(M.NC95Device)
+    monkeypatch.setattr(M, "PREFILL_SEG", 16384)
+    with pytest.raises(ValueError, match="16384 rows"):
+        m.prefill_seg()
 
 
 def test_the_limit_that_map_chooses():
@@ -105,9 +106,9 @@ def test_the_limit_that_map_chooses():
     ids, owned, _ = case()
     for real, columns in ((64, 110), (64, 30), (64, 9)):  # the model of the check tool has it from another form of the rule
         geo = geometry(real, columns=columns)
-        page = check.model(ids, owned, geo, 0, MG.SCHED_WORDS)["jobs"][0]
+        page = check.model(ids, owned, geo, 0, rust.JOBS_PAGE)["jobs"][0]
         n = int(page[:, 1].sum())
-        assert (page == check.model(ids, owned, geo, rust.chosen(n, columns), MG.SCHED_WORDS)["jobs"][0]).all()
+        assert (page == check.model(ids, owned, geo, rust.chosen(n, columns), rust.JOBS_PAGE)["jobs"][0]).all()
 
 
 def test_no_column_has_more_jobs_than_most_jobs():
@@ -122,32 +123,52 @@ def test_no_column_has_more_jobs_than_most_jobs():
         assert max(map(len, jobs)) <= rust.most_jobs(geo, limit), i
 
 
-def test_the_rule_for_the_product_is_the_sum_of_the_layers():
-    run = lambda rows, cpp, rs: {"rows": rows, "us": {a: {"median": x} for a, x in (("cpp", cpp), ("rust", rs), ("rust2", rs), ("cpp2", cpp + 1.0))}}  # noqa: E731
-    runs = [run(256, 100.0, 104.0), run(256, 100.0, 97.0), run(32, 100.0, 102.0)]
-    assert product.over(runs, [256]) == [] and product.over(runs, [256, 32]) == [[32, 100.5, 102.0]]
+def test_the_limit_of_map():
+    run = lambda name, rows, us: {"program": name, "rows": rows, "layer": 2, "us of a launch": us}  # noqa: E731
+    runs = [run("map", 8192, 440.0), run("map", 1024, 500.0), run("gemm", 8192, 9000.0)]
+    assert timing.over(runs, 450) == [] and timing.over([*runs, run("map", 8192, 451.0)], 450) == [[8192, 2, 451.0]]
 
 
 def test_gemm_notices():
     tokens = np.array([5, 9, check.NONE, check.NONE])  # the last row is of no expert
-    cpp = np.arange(1, 4 * 768 + 1).reshape(4, 768)
-    ok = cpp.copy()
+    ok = np.arange(1, 4 * 768 + 1).reshape(4, 768)
     ok[2], ok[3] = 0, check.OLD
-    assert not product.differences(cpp, ok, tokens, 3)
-    for at, what in (((1, 767), "other bits"), ((2, 3), "rows without a token"), ((3, 0), "rows of no expert")):
+    assert not product.differences(ok, tokens, 3)
+    for at, value, what in (((2, 3), 1, "rows without a token"), ((3, 0), 0, "rows of no expert"), (1, check.OLD, "rows not written")):
         other = ok.copy()
-        other[at] ^= 1
-        assert product.differences(cpp, other, tokens, 3) == {what: 1}
-    assert "nothing to compare" in product.differences(cpp * 0, cpp * 0, tokens, 3)
+        other[at] = value
+        assert product.differences(other, tokens, 3) == {what: 1}
+    assert "nothing to compare" in product.differences(ok * 0, tokens, 3)
     x = product.latent(64, 1).float()
     assert torch.isfinite(x).all() and x[3::8].abs().max() > 1e30 and 100 < x[7::8].abs().max() <= 128 and x[7::8].abs().min() < 1e-36
 
 
-def test_one_step_alone(monkeypatch):
-    monkeypatch.setenv(rust.SWITCH, "combine")
-    assert rust.wanted() == ("combine",) and rust.select("combine", None) and not rust.select("dispatch", None)
-    monkeypatch.setenv(rust.SWITCH, "1")
-    assert rust.wanted() == rust.STEPS
+def test_the_whole_against_float64():
+    """the reference against a slow form, and what its judge notices"""
+    g = torch.Generator().manual_seed(0)
+    lat, w1, w2 = (torch.randn(5, 6, generator=g) * 2).bfloat16(), torch.randn(routed.FEW, 6, 7, generator=g), torch.randn(routed.FEW, 7, 4, generator=g)
+    experts, weight = np.arange(3, 3 + 2 * routed.FEW), torch.rand(5, 2 * routed.FEW, generator=g)
+    ids = torch.stack([torch.randperm(24, generator=g)[:10] for _ in range(5)])
+    want = torch.zeros(5, 4, dtype=torch.float64)
+    for t in range(5):
+        for e in ids[t].tolist():
+            if 3 <= e < 3 + 2 * routed.FEW:
+                i = e - 3
+                h = torch.tensor([sum(float(a) * float(b) for a, b in zip(lat[t], w1[i % routed.FEW][:, n])) for n in range(7)], dtype=torch.float64).float().bfloat16().double()
+                h = (torch.relu(16 * torch.tanh(h / 16)) ** 2).float().bfloat16().double()
+                want[t] += float(weight[t, i]) * (h @ w2[i % routed.FEW].double())
+    got = routed.reference(lat, ids, weight, experts, w1, w2)
+    assert torch.allclose(got, want, rtol=1e-12, atol=1e-12) and want.abs().max() > 0.1
+    ref = torch.cat([want, torch.zeros(3, 4, dtype=torch.float64)])[None]
+    ok = ref.float()
+    assert not routed.differences(ok, ref, 5)
+    swapped = ok.clone()
+    swapped[0, :2] = ok[0, [1, 0]]
+    assert list(routed.differences(swapped, ref, 5)) == ["error"]
+    pad, nan = ok.clone(), ok.clone()
+    pad[0, 6, 1], nan[0, 2, 2] = -0.0, float("nan")
+    assert routed.differences(pad, ref, 5) == {"rows that don't count": 1} and {"not finite", "error"} == set(routed.differences(nan, ref, 5))
+    assert "all 0" in routed.differences(ok * 0, ref * 0, 5)
 
 
 def test_combine_gives_the_kernel_the_sizes_of_its_tensors(monkeypatch):
@@ -164,28 +185,6 @@ def test_combine_gives_the_kernel_the_sizes_of_its_tensors(monkeypatch):
     (name, tensors, constants_, numbers, cores, mesh), (io, _) = got
     assert name == "combine" and constants_ == {} and mesh == "mesh" and len(cores) == 7 and io == [sorted_, map_, rounds, out]
     assert numbers == dict(cores=7, round=2, rounds=3, rows=256, sorted=1888) and tensors == dict(sorted=sorted_, map=map_, rounds=rounds, out=out)
-
-
-def test_missing_toolchain(monkeypatch, tmp_path):
-    for root in (None, str(tmp_path)):
-        monkeypatch.delenv("TT_METAL_RUST_TOOLCHAIN", raising=False)
-        if root:
-            monkeypatch.setenv("TT_METAL_RUST_TOOLCHAIN", root)
-        with pytest.raises(RuntimeError, match="TT_METAL_RUST_TOOLCHAIN"):
-            rust.helper()
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin" / "tt-rust-kernel").write_text("")
-    monkeypatch.setitem(sys.modules, "ttnn_rust", None)  # as if it can't be imported
-    with pytest.raises(RuntimeError, match="PYTHONPATH"):
-        rust.helper()
-
-
-def test_switch_off_needs_no_toolchain():
-    code = ("import sys; from models.demos.blackhole.nc95.tt.fused.moe_grouped import rust\n"
-            "assert not rust.select('dispatch', None) and 'ttnn_rust' not in sys.modules")
-    env = {k: v for k, v in os.environ.items() if k not in ("TT_METAL_RUST_TOOLCHAIN", rust.SWITCH)}
-    env["PYTHONPATH"] = ":".join(p for p in env.get("PYTHONPATH", "").split(":") if "toolchain" not in p)
-    subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
 # ---------------------------------------------------------------- kept programs
@@ -298,11 +297,11 @@ def test_the_kernels_constants():
     p, m = constants("pages.rs"), constants("map.rs")
     assert [int(p[n]) for n in ("SLOTS", "EXPERTS", "CHUNKS", "RUNS")] == [rust.SLOTS, rust.EXPERTS, rust.CHUNKS, rust.RUNS]
     assert int(p["CHUNK_TILES"]) * 32 == rust.CHUNK and p["LIST"] == "CHUNK as u32 * SLOTS" and rust.LIST == rust.CHUNK * rust.SLOTS
-    assert [int(m[n]) for n in ("JOBS_PAGE", "MOST")] == [rust.JOBS_PAGE, rust.MOST] and rust.JOBS_PAGE == MG.SCHED_WORDS
+    assert [int(m[n]) for n in ("JOBS_PAGE", "MOST")] == [rust.JOBS_PAGE, rust.MOST]
     c = constants("combine.rs")
-    assert [int(c[n]) for n in ("K", "LATENT")] == [rust.SLOTS, rust.LATENT] == [MG.TOP_K, MG.LATENT] and c["NONE"] == "u32::MAX" and MG.UNOWNED == 0xFFFFFFFF
+    assert [int(c[n]) for n in ("K", "LATENT")] == [rust.SLOTS, rust.LATENT] == [MG.TOP_K, MG.LATENT] and c["NONE"] == "u32::MAX"
     g, r = constants("gemm.rs"), constants("relu_square.rs")
-    assert [int(g[n]) for n in ("LATENT", "HIDDEN", "JOB", "JOBS_PAGE", "MOST")] == [MG.LATENT_TILES, MG.HIDDEN_TILES, rust.JOB, rust.JOBS_PAGE, rust.MOST] and float(r["LIMIT"]) == rust.LIMIT
+    assert [int(g[n]) for n in ("LATENT", "HIDDEN", "JOB", "JOBS_PAGE", "MOST")] == [MG.LATENT // 32, MG.HIDDEN // 32, rust.JOB, rust.JOBS_PAGE, rust.MOST] and float(r["LIMIT"]) == rust.LIMIT
     assert f"a.capacity < {rust.CAPACITY}" in open(os.path.join(rust.KDIR, "map.rs")).read()
 
 
@@ -371,7 +370,7 @@ def test_routes_and_model(kind):
     """the model's pages against a slow form"""
     ids, owned, geo = case(kind=kind)
     assert all(len(set(r)) == 10 for r in ids.tolist())
-    m = check.model(ids, owned, geo, 2, MG.SCHED_WORDS)
+    m = check.model(ids, owned, geo, 2, rust.JOBS_PAGE)
     rows, tokens = m["row map"][0], m["sorted tokens"][0]
     lists = {e: [t for t in range(geo.tokens) if e in ids[t]] for e in owned}
     at = 0
@@ -388,7 +387,7 @@ def test_routes_and_model(kind):
 
 def test_the_check_notices():
     ids, owned, geo = case()
-    want = check.model(ids, owned, geo, 2, MG.SCHED_WORDS)
+    want = check.model(ids, owned, geo, 2, rust.JOBS_PAGE)
     pages = lambda: [np.where(want[n][1][:, None], want[n][0], check.OLD) for n in check.NAMES]  # noqa: E731
     assert not check.judge(pages(), want, True)
     for i, name in enumerate(check.NAMES):
@@ -398,7 +397,7 @@ def test_the_check_notices():
     got = pages()
     got[1][-1, 3] = 0  # a page that no expert has
     assert check.judge(got, want, True) == {"sorted tokens, unused pages": 1} and not check.judge(got, want, False)
-    assert check.judge([want[n][0] for n in check.NAMES], check.model(ids, owned, geo, 2, MG.SCHED_WORDS, wrong=True), False)
+    assert check.judge([want[n][0] for n in check.NAMES], check.model(ids, owned, geo, 2, rust.JOBS_PAGE, wrong=True), False)
 
 
 def test_combine_total():
@@ -428,38 +427,21 @@ def test_combine_notices():
     got[20, 5] = 2
     assert combine.judge(got, want, 1) == {"others": 1}
     good = np.concatenate([w[2] for w in want])
-    assert combine.planted(good, good, want) == {"rows": 0}
+    assert combine.planted(good, want) == {"rows": 0}
     for row, what in ((17, "rows"), (9, "not as planted")):
         bad = good.copy()
         bad[row, 0] += 1
-        assert what in combine.planted(bad, good, want)
+        assert what in combine.planted(bad, want)
 
 
-def test_routed_notices():
-    x = torch.randn(2, 64, 768)
-    x[:, 40:] = 0
-    assert not routed.differences(x, x.clone(), 40)
-    for at, value, what in (((1, 3, 5), None, "other bits"), ((0, 50, 1), -0.0, "rows that don't count"), ((0, 0, 0), float("nan"), "not finite")):
-        y = x.clone()
-        y[at] = torch.nextafter(y[at], torch.tensor(9.0)) if value is None else value  # the next number: one bit or more
-        assert what in routed.differences(x, y, 40)
-    zero = torch.zeros(1, 32, 768)
-    assert routed.differences(zero, zero, 32) == {"all 0": 1}
+def test_the_time_of_a_program():
+    """two traces of one program: their mean, and their difference as the noise"""
+    def measure(b, arms, calls, reps):
+        assert list(arms) == ["one", "two"] and arms["one"] is arms["two"]
+        return {"us": {"one": {"median": 10.0}, "two": {"median": 10.5}}, "new_programs": 0}
 
-
-def test_times_are_compared():
-    us = lambda **kw: {"us": {a: {"median": x} for a, x in kw.items()}}  # noqa: E731
-    r = timing.compared(us(cpp=10.0, rust=12.0, rust2=12.5, cpp2=10.2))
-    assert (r["cpp"], r["rust"], r["noise"]) == (10.1, 12.25, 0.5)
-
-
-def test_the_rule_is_for_the_sum_of_dispatch():
-    def run(program, cpp, rust, rows=256):
-        return {"rows": rows, "layer": 2, "program": program} | timing.compared({"us": {a: {"median": x} for a, x in (("cpp", cpp), ("rust", rust), ("rust2", rust), ("cpp2", cpp + 0.1))}})
-
-    runs = lambda map_, rows=256: [run("count", 30.0, 26.0, rows), run("expert", 32.0, 78.0, rows), run("map", 460.0, map_, rows)]  # noqa: E731
-    assert timing.longer(runs(167.0)[1]) and timing.over(runs(167.0), 450.0) == []
-    assert timing.over(runs(419.0), 450.0) == [["dispatch", 256, 2, 522.15, 523.0]] and timing.over(runs(418.2), 450.0) == []  # the noise of the sum is 0.3
-    assert [x[0] for x in timing.over(runs(410.0, 8192), 400.0)] == ["map"]
-    assert timing.over([run("combine", 60.0, 61.0)], 450.0) == [["combine", 256, 2, 60.05, 61.0]]
-    assert timing.over([{"rows": 256, "layer": 2, "program": "gemm", "us": {}}], 450.0) == []
+    was, timing.measure = timing.measure, measure
+    try:
+        assert timing.twice(None, ("io", "d"), 10, 3) == {"us": {"one": {"median": 10.0}, "two": {"median": 10.5}}, "new_programs": 0, "us of a launch": 10.25, "noise": 0.5}
+    finally:
+        timing.measure = was

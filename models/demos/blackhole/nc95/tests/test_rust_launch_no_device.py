@@ -63,7 +63,7 @@ def test_the_launchers_own_toolchain():
     root = env["TT_METAL_RUST_TOOLCHAIN"]
     assert "tensix-lang 7c41e62," in Path(root, "VERSION").read_text()
     assert f"; kernels in Rust (toolchain {root});" in summary and env["PYTHONPATH"].split(":")[-1] == f"{root}/python"
-    assert not [k for k in env if k.startswith("NC95_") and "_RUST" in k and k != "NC95_MOE_GROUPED_RUST"]  # no switch for a kernel that has one version
+    assert not [k for k in env if k.startswith("NC95_") and "_RUST" in k]  # no switch for a kernel that has one version
 
 
 def test_another_toolchain(toolchain):

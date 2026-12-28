@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! moe_grouped's dispatch in safe Rust, step 2 of 3 (in place of dispatch_expert.cpp). Core i has the experts i, i + cores, ...: from all chunks' `hist` it makes the expert's page of `runs`, so that no core
+//! moe_grouped's dispatch in safe Rust, step 2 of 3. Core i has the experts i, i + cores, ...: from all chunks' `hist` it makes the expert's page of `runs`, so that no core
 //! of map.rs has to read all of `hist`.
 //!
 //! Only the call's chunks are read. All cores together read each of them 256 times, and a bank gives about 80 of these small pieces in 1 us: reading the last chunk again to fill a block of 32 made 256 rows

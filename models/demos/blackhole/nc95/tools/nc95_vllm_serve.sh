@@ -66,10 +66,6 @@
 #   version, so a launch without a toolchain, or with one that lacks something they use, stops here (exit 2), not at the
 #   open. Its python/ goes last on PYTHONPATH.
 #
-# NC95_MOE_GROUPED_RUST* (dispatch,gemm,combine: default; 0: the C++ kernels, the way back; or another list of these steps in
-#   this order; 1: all) runs the sorting of a prompt's rows by expert (dispatch), the experts' product (gemm) and the sum of
-#   each row's ten experts (combine) in safe Rust (tt/fused/moe_grouped/rust.py). Bit for bit the same results.
-#
 # NC95_SMALL_RUST* (0: default, the C++ kernels; 1: all three; or a list of slots, tile_rows and keep_front, see
 #   tt/fused/small_rust.py) runs the three kernels that exist in both languages in safe Rust: the copies of the expert
 #   cache (slots) and two that write a prompt's rows to a cache of tiles. The same bytes; a launch takes a few us longer
@@ -181,13 +177,6 @@ else
     echo "nc95_vllm_serve.sh: NC95_SMALL_RUST must be 0, 1 or a list of slots,tile_rows,keep_front, got '$NC95_SMALL_RUST'" >&2
     exit 2
 fi
-export NC95_MOE_GROUPED_RUST="${NC95_MOE_GROUPED_RUST:-dispatch,gemm,combine}"
-case "$NC95_MOE_GROUPED_RUST" in
-    0) kernels_note+=", the MoE of prompts in C++ (NC95_MOE_GROUPED_RUST=0)" ;;
-    1 | dispatch,gemm,combine) ;;
-    dispatch | gemm | combine | dispatch,gemm | dispatch,combine | gemm,combine) kernels_note+=", of the MoE of prompts only $NC95_MOE_GROUPED_RUST" ;;
-    *) echo "nc95_vllm_serve.sh: NC95_MOE_GROUPED_RUST must be 0, 1 or a list of dispatch,gemm,combine in this order, got '$NC95_MOE_GROUPED_RUST'" >&2; exit 2 ;;
-esac
 
 export TT_METAL_SHARE_KERNEL_CACHE="${TT_METAL_SHARE_KERNEL_CACHE:-1}"
 if [[ "$TT_METAL_SHARE_KERNEL_CACHE" != 0 && "$TT_METAL_SHARE_KERNEL_CACHE" != 1 ]]; then
@@ -438,7 +427,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
 if ((max_num_seqs > 2)); then v1_note="max_num_seqs 2-4 slow the other requests' steps too"
 else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
 if [[ "$NC95_KV_PAGED" == 0 ]]; then kernels_note+="; DSA selection by the ops (NC95_KV_PAGED=0: the kernel needs the paged pool)"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $kernels_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-8192}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $kernels_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

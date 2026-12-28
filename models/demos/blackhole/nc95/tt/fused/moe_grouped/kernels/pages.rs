@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //! What count.rs, expert.rs and map.rs write for each other, and how many pages may be under way. The formats are the same for all sizes of a prompt: a core
-//! gets a chunk of 32, 64 or 96 rows, and there are up to 110 chunks. The pages for the other programs are those of the C++ kernels.
+//! gets a chunk of 32, 64 or 96 rows, and there are up to 110 chunks.
 use crate::safe::*;
 
 /// Experts of a token

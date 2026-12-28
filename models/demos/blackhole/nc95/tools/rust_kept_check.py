@@ -171,8 +171,8 @@ def dispatches(b, G, sizes):
         geo = b.geometry(rows, rows - 5)
         ids = G.check.routes("mixed", rows, b.owned, b.rng)
         calls.append((geo, ids, b.ids(ids, geo.tokens, True)))
-    outs = [b.dispatch("rust", x, geo) for geo, _, x in calls]
-    bad = [G.check.judge([b.read(y) for y in out], G.check.model(ids, b.owned, geo, b.limit, b.MG.SCHED_WORDS), False) for (geo, ids, _), out in zip(calls, outs)]
+    outs = [b.dispatch(x, geo) for geo, _, x in calls]
+    bad = [G.check.judge([b.read(y) for y in out], G.check.model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE), False) for (geo, ids, _), out in zip(calls, outs)]
     b.free([*(x for _, _, x in calls), *(y for out in outs for y in out)])
     return {"sizes": sizes, "bad": bad, "ok": not any(bad)}
 

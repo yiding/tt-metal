@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! moe_grouped's combine in safe Rust (NC95_MOE_GROUPED_RUST; in place of combine_*.cpp): for each token the sum of its slots' rows of the sorted buffer, in the order of the slots, in fp32.
+//! moe_grouped's combine in safe Rust: for each token the sum of its slots' rows of the sorted buffer, in the order of the slots, in fp32.
 //!
-//! The rows of a round are dealt in units of 8 tokens. Only the slots that this card has are read and added, each row in a tile of its own. C++ adds zeros for the others, which makes a sum of nothing but -0 a +0.
+//! The rows of a round are dealt in units of 8 tokens. Only the slots that this card has are read and added, each row in a tile of its own. The sum is that of all K slots with zeros for the others, which makes a sum of nothing but -0 a +0.
 //! So a token with fewer slots than K gets one zero added, before the second slot. Then the bits are the same, but for the sign
 //! of a zero where a sum on the way underflows (below about 1.2e-38), which is accepted.
 //!

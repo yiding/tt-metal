@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! moe_grouped's dispatch in safe Rust, step 1 of 3 (NC95_MOE_GROUPED_RUST; in place of dispatch_count.cpp). Core i has chunk i of the rows. It counts the pairs (token, slot) of each of the card's
+//! moe_grouped's dispatch in safe Rust, step 1 of 3. Core i has chunk i of the rows. It counts the pairs (token, slot) of each of the card's
 //! experts and sorts them by expert, in the order of the tokens. Rows from `real` on count nothing. Cores without a chunk do nothing.
 //!
 //! The number of rows and what follows from it are arguments: nothing that is compiled depends on the size.

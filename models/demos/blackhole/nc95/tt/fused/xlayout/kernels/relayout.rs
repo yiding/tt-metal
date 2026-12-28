@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! xlayout's relayout in safe Rust: the weights of all experts from interleaved tiles to the banked layout, in which each unit that the experts' kernels read is one piece in a bank. xlayout.h says what a unit is.
+//! xlayout's relayout in safe Rust: the weights of all experts from interleaved tiles to the banked layout, in which each unit that the experts' kernels read is one piece in a bank. ../__init__.py says what a unit is.
 //! The reader collects the tiles of a unit while the writer writes the one before.
 #![forbid(unsafe_code)]
 use crate::safe::*;

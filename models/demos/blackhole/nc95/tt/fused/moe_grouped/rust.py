@@ -1,17 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""moe_grouped's programs in safe Rust, for routed() with NC95_MOE_GROUPED_RUST (default 0, the server's
-dispatch,gemm,combine): the dispatch (kernels/count.rs, expert.rs and map.rs), gemm.rs and combine.rs, with the C++ kernels' pages,
-so that each step can be the one or the other. gemm.rs wants the dispatch in Rust too, which knows the best length of a job.
+"""moe_grouped's programs (safe Rust): the dispatch (kernels/count.rs, expert.rs and map.rs), gemm.rs and combine.rs.
 
 One program serves all sizes of a prompt (count.rs: one for each width of the ids): rows, chunks, capacity and rounds are
 run-time arguments, as are the page counts of the tensors, and all programs have the same cores.
 
 A program is kept and used again (the library's `kept`): a call writes its tensors and its numbers, which are arguments that all
 cores share. What it is kept under: the kernel, its constants and its cores, never a size.
-
-It needs tt-metal's Rust toolchain: TT_METAL_RUST_TOOLCHAIN=DIR and DIR/python in PYTHONPATH. The toolchain f57164a or later (shared arguments).
 """
 
 from __future__ import annotations
@@ -21,14 +17,10 @@ import os
 
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
-SWITCH = "NC95_MOE_GROUPED_RUST"
-STEPS = ("dispatch", "gemm", "combine")
-# How many calls of each step each path launched (or recorded into a trace) in this process, and why the C++ path ran with
-# the switch on: a job reads it to prove which kernel its numbers belong to.
-RAN = {n: {"rust": 0, "cpp": 0, "cpp_because": {}} for n in STEPS}
 PLANS, PLANS_MAX = fp.MeshCache(), 256
 STATS = {"built": 0, "used_again": 0, "checked": 0}
 # kernels/pages.rs and map.rs
@@ -36,45 +28,6 @@ SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 
 LATENT = 768  # combine.rs, gemm.rs
 JOB, LIMIT = 3, 16.0  # gemm.rs: tile rows of a job at most, and relu_square.rs
 IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (ttnn.topk) gives uint32
-
-
-def wanted() -> tuple:
-    """The steps that the switch names: 0 (default) none, 1 all, or a list, as the server's `dispatch,gemm,combine`"""
-    v = os.environ.get(SWITCH, "0")
-    if v in ("0", "1"):
-        return STEPS if v == "1" else ()
-    names = tuple(v.split(","))
-    if set(names) - set(STEPS):
-        raise ValueError(f"{SWITCH}={v!r}: 0 (default, the C++ kernels), 1, or a list of {', '.join(STEPS)} (the server's: dispatch,gemm,combine)")
-    return names
-
-
-def select(step: str, why: str | None) -> bool:
-    """Whether this call of the step runs the Rust kernels; counts it in RAN. why: what the form has that they don't."""
-    ran = RAN[step]
-    if step not in wanted():
-        ran["cpp"] += 1
-        return False
-    if why:
-        ran["cpp"] += 1
-        ran["cpp_because"][why] = ran["cpp_because"].get(why, 0) + 1
-        return False
-    ran["rust"] += 1
-    return True
-
-
-def helper():
-    """The module ttnn_rust of the toolchain. Imported only here, so with the switch off nothing needs it."""
-    root = os.environ.get("TT_METAL_RUST_TOOLCHAIN")
-    if not root or not os.path.isfile(os.path.join(root, "bin", "tt-rust-kernel")):
-        raise RuntimeError(f"{SWITCH} needs TT_METAL_RUST_TOOLCHAIN to be tt-metal's toolchain for Rust kernels "
-                           f"(a folder with bin/tt-rust-kernel), it is {root!r}")
-    try:
-        import ttnn_rust
-    except ImportError as e:
-        raise RuntimeError(f"{SWITCH} needs the toolchain's Python module ttnn_rust: put {root}/python into "
-                           f"PYTHONPATH ({e})") from e
-    return ttnn_rust
 
 
 def program(name: str, tensors: dict, constants: dict, numbers: dict, cores, mesh, compute=None):
@@ -154,12 +107,10 @@ def most_jobs(geo, limit: int) -> int:
     return max(tiles // job for job, tiles in ends.items()) // geo.columns + geo.local_experts // geo.columns + 3
 
 
-def unsupported_dispatch(idx, geo, limit: int, sched_words: int, top_k: int, cores: int) -> str | None:
-    """Why this form takes the C++ path, or None. cores: of the grid"""
+def unsupported_dispatch(idx, geo, limit: int, cores: int) -> str | None:
+    """What there is no kernel for, or None. cores: of the grid"""
     if idx.layout != ttnn.TILE_LAYOUT or idx.dtype not in IDS:
         return f"ids in {idx.dtype}, {idx.layout}"
-    if top_k != SLOTS or sched_words != JOBS_PAGE:
-        return f"top {top_k}, {sched_words} numbers for a column"
     if not 0 <= limit <= 4 or geo.columns > CHUNKS:
         return f"jobs of {limit} tile rows for {geo.columns} columns"
     if geo.local_experts % 16 or not 0 < geo.local_experts <= 256:
@@ -172,7 +123,7 @@ def unsupported_dispatch(idx, geo, limit: int, sched_words: int, top_k: int, cor
 
 
 def dispatch(idx, owner, geo, limit: int, cores: int | None = None):
-    """As moe_grouped.dispatch: (row map, sorted tokens, jobs, rounds), the same pages if the limit is the same. limit: of a job's tile rows, 0: map.rs chooses.
+    """(row map, sorted tokens, jobs, rounds), the tensors of moe_grouped.Dispatch. limit: of a job's tile rows, 0: map.rs chooses.
     cores: fewer than all, for tests, at least one for each chunk"""
     from models.demos.blackhole.nc95.tt import fused as F
 
@@ -201,8 +152,8 @@ def dispatch(idx, owner, geo, limit: int, cores: int | None = None):
 # ---------------------------------------------------------------- the experts' product
 
 
-def unsupported_gemm(lat_rm, routing, w1, w2, geo, sched_words: int, clamp: float, hifi3: bool) -> str | None:
-    """Why this form takes the C++ path, or None. w1, w2: as moe_grouped.gemm has them, in banks or not"""
+def unsupported_gemm(lat_rm, routing, w1, w2, geo, clamp: float) -> str | None:
+    """What there is no kernel for, or None. w1, w2: as moe_grouped.gemm has them"""
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     if not (isinstance(w1, XL.Banked) and isinstance(w2, XL.Banked)):
@@ -212,15 +163,15 @@ def unsupported_gemm(lat_rm, routing, w1, w2, geo, sched_words: int, clamp: floa
         return f"weights in the banks as {a}, {b}"
     if (lat_rm.dtype, lat_rm.layout) != (ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT) or (routing.dtype, routing.layout) != (ttnn.float32, ttnn.TILE_LAYOUT):
         return f"latent rows in {lat_rm.dtype}, routing weights in {routing.dtype}"
-    if clamp != LIMIT or not hifi3 or sched_words != JOBS_PAGE:
-        return f"limit {clamp}, {'' if hifi3 else 'not '}HiFi3, {sched_words} numbers for a column"
+    if clamp != LIMIT:
+        return f"limit {clamp}"
     if geo.local_experts % 32 or geo.columns > CHUNKS:
         return f"{geo.local_experts} experts, {geo.columns} columns"
     return None
 
 
 def gemm(lat_rm, d, routing, w1, w2, out_sorted, round_: int):
-    """As moe_grouped.gemm: the sorted rows of this round. A core for each column of jobs"""
+    """The sorted rows of this round. A core for each column of jobs"""
     from models.demos.blackhole.nc95.tt import fused as F
 
     mesh, geo = lat_rm.device(), d.geo
@@ -234,18 +185,16 @@ def gemm(lat_rm, d, routing, w1, w2, out_sorted, round_: int):
 # ---------------------------------------------------------------- combine
 
 
-def unsupported_combine(tensors, top_k: int, latent: int) -> str | None:
-    """Why this form takes the C++ path, or None. tensors: sorted rows and out"""
-    if top_k != SLOTS or latent != LATENT:
-        return f"top {top_k}, rows of {latent} numbers"
+def unsupported_combine(tensors) -> str | None:
+    """What there is no kernel for, or None. tensors: sorted rows and out"""
     for t in tensors:
-        if t.layout != ttnn.ROW_MAJOR_LAYOUT or t.dtype != ttnn.float32:
-            return f"rows in {t.dtype}, {t.layout}"
+        if t.layout != ttnn.ROW_MAJOR_LAYOUT or t.dtype != ttnn.float32 or int(t.shape[-1]) != LATENT:
+            return f"rows of {t.shape[-1]} numbers in {t.dtype}, {t.layout}"
     return None
 
 
 def combine(sorted_, row_map, rounds, out, round_: int, cores: int | None = None):
-    """As moe_grouped.combine: the rows of this round of out. cores: fewer than all, for tests"""
+    """The rows of this round of out. cores: fewer than all, for tests"""
     from models.demos.blackhole.nc95.tt import fused as F
 
     mesh, at, rows = out.device(), grid(out.device(), cores), int(out.shape[-2])

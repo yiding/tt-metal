@@ -52,8 +52,9 @@ RESID_PREFILL = os.environ.get("NC95_RESID_PREFILL", "1") != "0"
 # amortize the per-call weight reads (routed experts, linears' interleaved copies) over more rows (8k prefill: 2048 ->
 # 4096 -8.6%, -> 8192 -14%). N33: fixed at PREFILL_SEG_FIXED (8192) in every config (fixed-shapes policy); the serving
 # open checks that its worst-case transient fits PREFILL_SEG_FRAC of the largest free block (with the device embedding
-# released if that is larger) and fails loudly otherwise. Overrides: NC95_PREFILL_SEG=<rows> fixes another size;
+# released if that is larger) and fails loudly otherwise. Overrides: NC95_PREFILL_SEG=<rows> fixes a smaller size;
 # NC95_PREFILL_SEG=auto = the N26 free-DRAM choice (largest of PREFILL_SEG_CHOICES that fits, else PREFILL_SEG_MIN).
+# More than 8192 is refused (check_seg): the grouped experts' dispatch has room for about 9,500 rows in a pass.
 PREFILL_SEG_FIXED = 8192
 _SEG_ENV = os.environ.get("NC95_PREFILL_SEG", "")
 PREFILL_SEG_AUTO = _SEG_ENV == "auto"
@@ -64,6 +65,16 @@ PREFILL_SEG_MIN = 2048
 # stream write (Python references kept them alive across the next layer: ~600 MB of the seg-8192 peak). Bitwise.
 PREFILL_FREE = os.environ.get("NC95_PREFILL_FREE", "1") != "0"  # always allowed (the 262k / 2x131k configs' segment before N26)
 PREFILL_SEG_CHOICES = (8192, 4096)
+
+
+def check_seg(seg: int) -> int:
+    """the segment, if the kernels have it"""
+    if not 0 < seg <= PREFILL_SEG_FIXED:
+        raise ValueError(f"nc95: a prefill segment of {seg} rows: a prompt goes through the model in pieces of at most {PREFILL_SEG_FIXED} rows "
+                         f"(NC95_PREFILL_SEG={_SEG_ENV or 'not set'})")
+    return seg
+
+
 # fraction of the largest free block a segment's worst-case transient may take: the rest absorbs fragmentation (262k
 # seg 4096 died at an ~0.8 GB need with 1.09 GB free: 324 MB free but no 101 MB block) and the program-cache growth
 PREFILL_SEG_FRAC = float(os.environ.get("NC95_PREFILL_SEG_FRAC", "0.6"))
@@ -996,7 +1007,7 @@ class NC95Device:
         PREFILL_SEG_CHOICES whose worst-case transient at max_ctx fits PREFILL_SEG_FRAC of the largest free DRAM block,
         else PREFILL_SEG_MIN. Call it (or prefill) after the state, decoders and lanes buffers are allocated."""
         if PREFILL_SEG:
-            return PREFILL_SEG
+            return check_seg(PREFILL_SEG)
         if getattr(self, "_prefill_seg", None) is None:  # NC95_PREFILL_SEG=auto
             v = R.dram_view(self.mesh)
             budget = PREFILL_SEG_FRAC * v["largest_free_gb"] * 1e3

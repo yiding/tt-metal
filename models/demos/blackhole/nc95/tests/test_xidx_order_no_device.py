@@ -16,14 +16,10 @@ def _cells(n, width):
     return [SimpleNamespace(x=i % width, y=i // width) for i in range(n)]
 
 
-WIDE = pytest.mark.parametrize("wide", [rust.WHOLE, rust.HALF])
-
-
-@WIDE
-def test_order_is_a_permutation_of_the_same_cores(wide):
+def test_order_is_a_permutation_of_the_same_cores():
     cs = _cells(96, 11)
-    out = rust.ordered(cs, wide)
-    assert sorted(rust.CORE_ORDERS[wide]) == list(range(96)) and out == [cs[w] for w in rust.CORE_ORDERS[wide]] and out != cs
+    out = rust.ordered(cs)
+    assert sorted(rust.CORE_ORDER) == list(range(96)) and out == [cs[w] for w in rust.CORE_ORDER] and out != cs
 
 
 @pytest.mark.parametrize("n,width", [(96, 12), (96, 8), (64, 11)])
@@ -43,28 +39,18 @@ def test_the_parts_of_the_search():
     """what the search counts is what core_args gives out"""
     parts = S.served_parts()
     units = [r for reads in parts.reads for r in reads]
-    assert [sum(1 for p, b, _ in units if (p, b) == (q, bank)) for q in (0, 1) for bank in range(8)] == [16] * 8 + [12] * 8
-    # h goes to the 24 cores of the quarter, of which the sender is one
-    assert sum(n for *_, n in parts.sends) == (64 * 24 - 64) * 8 * 2048 + 72 * 4096
-    assert [i for i, reads in enumerate(parts.reads) if len(reads) == 3] == [i for i in range(96) if i % 24 < 16]
-
-
-def test_the_parts_of_the_search_with_half_experts():
-    parts = S.served_parts(rust.HALF)
-    units = [r for reads in parts.reads for r in reads]
     assert [sum(1 for p, b, _ in units if (p, b) == (q, bank)) for q in (0, 1) for bank in range(8)] == [8] * 8 + [12] * 8
-    # half of the bytes that a whole expert has, and h goes once around in place of twice
-    assert 2 * sum(n for *_, n in units) == sum(n for reads in S.served_parts().reads for *_, n in reads)
+    # h goes to the 24 cores of the quarter, of which the sender is one
     assert sum(n for *_, n in parts.sends) == (64 * 24 - 64) * 4 * 2048 + 72 * 4096
+    assert [i for i, reads in enumerate(parts.reads) if len(reads) == 2] == [i for i in range(96) if i % 24 < 16]
 
 
-@WIDE
-def test_the_table_is_searched_for_the_parts_as_they_are(wide):
+def test_the_table_is_searched_for_the_parts_as_they_are():
     """If this fails after a change of what a part does: search again (tools/xidx_order_search.py), then measure on the cards. The kernel
     once had a table that was made for other parts, and nobody noticed."""
-    parts = S.served_parts(wide)
+    parts = S.served_parts()
     found = [S.busiest(parts, S.find(parts, seed)) for seed in range(2)]
-    w1, w2, _ = S.busiest(parts, rust.CORE_ORDERS[wide])
+    w1, w2, _ = S.busiest(parts, rust.CORE_ORDER)
     assert w1 + w2 <= min(a + b for a, b, _ in found) + 1e-9, ((w1, w2), found)
 
 

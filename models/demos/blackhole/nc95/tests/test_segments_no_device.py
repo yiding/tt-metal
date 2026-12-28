@@ -405,9 +405,9 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
     moe = MO.MoELayer.__new__(MO.MoELayer)
     moe.ops, moe.k, moe.scale = ops, 10, 3.16
     moe.gate, moe.down, moe.up, moe.sw1, moe.sw2 = "gate", "down", "up", "sw1", "sw2"
-    moe.bias_rep, moe.no_offset, moe.lnorm_rep = "bias", "off", "lnorm"
+    moe.bias_rep, moe.lnorm_rep = "bias", "lnorm"
     moe.d = SimpleNamespace(relu2_clamp=16.0, n_experts=512)
-    monkeypatch.setattr(MO.moe_route, "run", lambda logits, b, o, k, e_local, scale, remap=None: (
+    monkeypatch.setattr(MO.moe_route, "run", lambda logits, b, k, scale, remap=None: (
         log.op(f"route:{logits.name}:remap={remap}"), "ids", "w")[1:])
     moe.experts_slots = lambda lat, ids, w, rows=False, weights=None: log.op(
         f"experts:{lat.name}:rows={rows}" + ("" if weights is None else f":weights={weights}"),

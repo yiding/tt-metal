@@ -120,7 +120,7 @@ class UnusedRows:
 
     def planted(self, place, out_sorted, d, out):
         self.launch("rows_leak", dict(sorted=out_sorted, tokens=d.sorted_tokens, out=out), dict(TOKENS=int(place == "tokens")),
-                    dict(page=d.geo.cap_rows - 1, tokens=d.geo.max_passes * d.geo.cap_tiles - 1, row=d.geo.tokens - 1), [(0, 0)])
+                    dict(page=d.geo.cap_rows - 1, tokens=d.geo.cap_tiles - 1, row=d.geo.tokens - 1), [(0, 0)])
         self.stats["leaks"] += 1
 
     def counted(self, mesh):
@@ -140,7 +140,7 @@ class UnusedRows:
         cores, g = rust.grid(x.device()), d.geo
         assert len(cores) <= CORES
         self.launch("rows_count", dict(of=x, jobs=d.schedule, counts=self.counted(x.device())), dict(TOKENS=int(place == "tokens")),
-                    dict(cores=len(cores), columns=g.columns, rounds=g.max_passes, capacity=g.cap_tiles, first=PLACES.index(place) * CORES), cores)
+                    dict(cores=len(cores), columns=g.columns, capacity=g.cap_tiles, first=PLACES.index(place) * CORES), cores)
 
     def count_buffers(self, mesh, rows):
         import ttnn
@@ -187,25 +187,24 @@ class UnusedRows:
                 self.fill(tensors["sorted"], "token fills")
             return dispatched(name, tensors, *a, **kw)
 
-        def gemm_(lat, d, rl, w1, w2, out_sorted, *, pass_index, clamp):
-            if self.value is not None and pass_index == 0:
+        def gemm_(lat, d, rl, w1, w2, out_sorted, *, clamp):
+            if self.value is not None:
                 self.fill(out_sorted, "sorted fills")
-            got = gemm(lat, d, rl, w1, w2, out_sorted, pass_index=pass_index, clamp=clamp)
-            if self.value is not None and pass_index == d.geo.max_passes - 1:  # the last page again, which no expert ever has
+            got = gemm(lat, d, rl, w1, w2, out_sorted, clamp=clamp)
+            if self.value is not None:  # the last page again, which no expert ever has
                 if self.leak == "sorted":
                     self.fill(out_sorted, "sorted fills", first=d.geo.cap_rows - 1)
-                if self.leak == "tokens":  # of all rounds' pages; the planted read looks at this one
-                    self.fill(d.sorted_tokens, "token fills", first=d.geo.max_passes * d.geo.cap_tiles - 1)
+                if self.leak == "tokens":
+                    self.fill(d.sorted_tokens, "token fills", first=d.geo.cap_tiles - 1)
             return got
 
-        def combine_(out_sorted, d, out, *, pass_index):
-            combine(out_sorted, d, out, pass_index=pass_index)
-            if pass_index == d.geo.max_passes - 1:
-                for place in ("sorted", "tokens"):
-                    if place in self.read or place == self.leak:
-                        self.planted(place, out_sorted, d, out)
-                self.count_rows("sorted", out_sorted, d)
-                self.count_rows("tokens", d.sorted_tokens, d)
+        def combine_(out_sorted, d, out):
+            combine(out_sorted, d, out)
+            for place in ("sorted", "tokens"):
+                if place in self.read or place == self.leak:
+                    self.planted(place, out_sorted, d, out)
+            self.count_rows("sorted", out_sorted, d)
+            self.count_rows("tokens", d.sorted_tokens, d)
 
         def run_(lat, *a, **kw):
             mesh, rows = lat.device(), int(lat.shape[-2])

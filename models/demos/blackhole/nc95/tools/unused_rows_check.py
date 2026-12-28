@@ -17,7 +17,7 @@ import sys
 import numpy as np
 import torch
 
-from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import Bench, routes
+from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import EXPERTS, Bench, routes
 from models.demos.blackhole.nc95.tools.moe_grouped_rust_time import weights
 from models.demos.blackhole.nc95.tools.unused_rows import UnusedRows, wrong
 from models.demos.blackhole.nc95.tt import runtime as R
@@ -25,14 +25,6 @@ from models.demos.blackhole.nc95.tt import runtime as R
 NAN, INF = float("nan"), float("inf")
 NONE = 0xFFFFFFFF
 CASES = {"nan": (NAN, None), "inf": (INF, None), "3e38": (3e38, None), "sorted": (NAN, "sorted"), "tokens": (NAN, "tokens")}
-
-
-def unused(schedule, rounds, capacity):
-    """schedule [rounds * columns, ..]: the tile rows of a column's jobs are number 1. The rounds with tokens, the first tile row of the sorted rows behind the last
-    one's (they all write to the same ones), and which pages of sorted tokens (each round has its own) no expert has"""
-    tiles = schedule[:, 1].astype(np.int64).reshape(rounds, -1).sum(1)
-    last = tiles[tiles > 0][-1:]
-    return int((tiles > 0).sum()), int(last[0]) if len(last) else 0, (np.arange(capacity) >= tiles[:, None]).reshape(-1)
 
 
 def judge(name, base, got, tail, tokens, counts):
@@ -54,43 +46,38 @@ def judge(name, base, got, tail, tokens, counts):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sizes", type=int, nargs="*", default=[8192, 1024, 256, 32])
-    ap.add_argument("--experts", type=int, default=512)
-    ap.add_argument("--whole", action="store_true", help="whole experts, not halves of their hidden columns")
     ap.add_argument("--cases", nargs="*", default=list(CASES), choices=list(CASES))
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     mesh, res = R.open_mesh(1), {"args": vars(a), "runs": [], "ok": False}
     try:
-        b = Bench(mesh, 0, a.experts)
-        t, MG, w = b.ttnn, b.MG, weights(b, half=not a.whole)
+        b = Bench(mesh, 0)
+        t, MG, w = b.ttnn, b.MG, weights(b)
         bits = lambda x: t.to_torch(x).contiguous().view(torch.int32).numpy().reshape(-1, 768)  # noqa: E731
         for rows in a.sizes:
             g = torch.Generator().manual_seed(rows)
             lat = t.from_torch(torch.randn(1, 1, rows, 768, generator=g).bfloat16(), dtype=t.bfloat16, layout=t.TILE_LAYOUT, device=mesh)
-            rl = t.from_torch(torch.rand(1, 1, rows, b.E, generator=g) * 0.5 + 0.05, dtype=t.float32, layout=t.TILE_LAYOUT, device=mesh)
-            x = torch.from_numpy(routes("mixed", rows, b.owned, np.random.default_rng(rows))).to(torch.int32).view(1, 1, rows, 10)
+            rl = t.from_torch(torch.rand(1, 1, rows, EXPERTS, generator=g) * 0.5 + 0.05, dtype=t.float32, layout=t.TILE_LAYOUT, device=mesh)
+            x = torch.from_numpy(routes("mixed", rows, np.random.default_rng(rows))).to(torch.int32).view(1, 1, rows, 10)
             x = t.from_torch(x, dtype=t.uint32, layout=t.TILE_LAYOUT, device=mesh)
-
-            rounds = set()
 
             def call(value, leak):
                 plant, keep = UnusedRows(value, ("sorted", "tokens") if value is not None else (), leak).install(), {}
                 try:
-                    o = MG.routed(lat, x, rl, b.owner, *w, clamp=16.0, keep=keep)  # noqa: B023
+                    o = MG.routed(lat, x, rl, *w, clamp=16.0, keep=keep)  # noqa: B023
                 finally:
                     plant.remove()
                 d = keep["dispatch"]
-                n, first, pages = unused(b.read(d.schedule), d.geo.max_passes, d.geo.cap_tiles)
-                rounds.add(n)  # noqa: B023
+                used = int(b.read(d.schedule)[:, 1].sum())  # the tile rows of all columns' jobs
                 counts = plant.counts()
                 t.deallocate(plant.tensor)
-                out = bits(o), bits(keep["sorted"])[first * 32 :], b.read(d.sorted_tokens)[pages], counts
-                b.free([o, keep["sorted"], d.row_map, d.sorted_tokens, d.schedule, d.passes])
+                out = bits(o), bits(keep["sorted"])[used * 32 :], b.read(d.sorted_tokens)[used:], counts
+                b.free([o, keep["sorted"], d.row_map, d.sorted_tokens, d.schedule])
                 return out
 
             base, *_ = call(None, None)
             bad = {name: why for name in a.cases if (why := judge(name, base, *call(*CASES[name])))}
-            r = {"rows": rows, "rounds": sorted(rounds), "cases": a.cases, "finite": bool(np.isfinite(base.view(np.float32)).all()), "bad": bad}
+            r = {"rows": rows, "cases": a.cases, "finite": bool(np.isfinite(base.view(np.float32)).all()), "bad": bad}
             res["runs"].append(r)
             print("UNUSED", json.dumps(r), flush=True)
             b.free([lat, rl, x])

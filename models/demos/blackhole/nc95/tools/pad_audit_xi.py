@@ -167,7 +167,7 @@ def main():
         if "xidx" in a.cases:
             from models.demos.blackhole.nc95.tt.fused import experts_idx
 
-            k, H, L, clamp, E = 10, 4096, 768, 16.0, 8
+            k, H, L, clamp, E = 10, 2048, 768, 16.0, 8
             w1 = ttnn.from_torch(torch.randn(1, E, L, H, generator=g) * 0.05, dtype=ttnn.bfloat4_b, **kw)
             w2 = ttnn.from_torch(torch.randn(1, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b, **kw)
             w1, w2 = banked_experts(w1, w2)
@@ -199,7 +199,7 @@ def main():
         if "xidx_iso" in a.cases:
             from models.demos.blackhole.nc95.tt.fused import experts_idx
 
-            k, H, L, clamp, E = 10, 4096, 768, 16.0, 8
+            k, H, L, clamp, E = 10, 2048, 768, 16.0, 8
             w1 = ttnn.from_torch(torch.randn(1, E, L, H, generator=g) * 0.05, dtype=ttnn.bfloat4_b, **kw)
             w2 = ttnn.from_torch(torch.randn(1, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b, **kw)
             w1, w2 = banked_experts(w1, w2)
@@ -226,21 +226,20 @@ def main():
         if "route" in a.cases:
             from models.demos.blackhole.nc95.tt.fused import moe_route as MR
 
-            EA, k, e_local = 512, 10, 256
+            EA, k = 512, 10
             bias = MR.replicate_rows(torch.randn(EA, generator=g) * 0.1, mesh)
-            off = MR.card_offsets(mesh, 1, e_local)
             for T in (1, 3, 12):
                 lg_h = torch.randn(1, 1, T, EA, generator=g) * 2
 
                 def run(v, control, T=T, lg_h=lg_h):
                     lh = lg_h.clone()
-                    if control:  # all of row 0's logits (one planted logit need not be picked: group-limited routing,
-                        lh[0, 0, 0, :] = v  # and this card's ids / ws hold its own experts only)
+                    if control:  # all of row 0's logits (one planted logit need not be picked)
+                        lh[0, 0, 0, :] = v
                     lg = ttnn.from_torch(lh, dtype=ttnn.float32, **kw)
                     if v is not None and not control:
                         pad_fill(lg, v)
                     dirty_l1(0.0 if v is None or control else v)
-                    ids, ws = MR.run(lg, bias, off, k=k, e_local=e_local, scale=2.5)
+                    ids, ws = MR.run(lg, bias, k=k, scale=2.5)
                     return [host(ids).reshape(-1).to(torch.int32), host(ws).reshape(-1).float()]
                 check("route", run, 3, {"rows": T})
 

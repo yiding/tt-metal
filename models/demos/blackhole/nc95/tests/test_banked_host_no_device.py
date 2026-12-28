@@ -38,7 +38,7 @@ def test_layout_math_equals_xlayout():
             for kt in range(lay.KT):
                 for n in range(0, lay.NT, max(1, lay.NT // 7)):
                     assert lay.tile(e, kt, n) == ref.tile(e, kt, n)
-    assert bh.W2_Q == __import__("models.demos.blackhole.nc95.tt.fused.experts_idx", fromlist=["Q"]).Q
+    assert bh.half_layout("w2").KS == bh.W2_Q // bh.CARDS == 2
 
 
 @pytest.mark.parametrize("lay", LAYOUTS, ids=str)
@@ -206,7 +206,7 @@ def test_half_layouts_are_what_the_expert_kernels_take():
     from models.demos.blackhole.nc95.tt.fused.experts_idx import rust
 
     w1, w2 = bh.half_layout("w1"), bh.half_layout("w2")
-    assert (w1.NT, w2.KT, w2.KT // w2.KS) == (rust.HALF, rust.HALF, rust.PIECE) and (w1.BW, w1.KS, w1.order, w2.BW, w2.order) == (1, 1, 0, 1, 0)
+    assert (w1.NT, w2.KT, w2.KT // w2.KS) == (rust.HIDDEN * rust.QUARTERS, rust.HIDDEN * rust.QUARTERS, rust.PIECE) and (w1.BW, w1.KS, w1.order, w2.BW, w2.order) == (1, 1, 0, 1, 0)
 
 
 @pytest.mark.parametrize("kind", ["w1", "w2"])

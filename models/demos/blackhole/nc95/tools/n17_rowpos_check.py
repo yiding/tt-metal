@@ -25,7 +25,7 @@ from models.demos.blackhole.nc95.tt import runtime as R
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, nargs="*", default=[3])
-    ap.add_argument("--experts", type=int, default=16, help="local experts of the card (global 0..E-1 + one other card)")
+    ap.add_argument("--experts", type=int, default=16, help="experts with weights of their own, a divisor of 512; the others repeat them")
     ap.add_argument("--parts", nargs="*", default=["route", "experts", "norm"])
     ap.add_argument("--same", type=int, nargs="*", default=[],
                     help="also: one row's data repeated on all of T rows (T in this list) through moe_route, resid.norm "
@@ -41,7 +41,7 @@ def main():
     from models.demos.blackhole.nc95.tt.fused import experts_idx, ln, moe_route, resid
 
     g = torch.Generator().manual_seed(a.seed)
-    k, H, L, clamp, EA = 10, 4096, 768, 16.0, 512
+    k, H, L, clamp, EA = 10, 2048, 768, 16.0, 512
     E = a.experts
     DR = ttnn.DRAM_MEMORY_CONFIG
     res = {"args": vars(a), "runs": []}
@@ -85,18 +85,12 @@ def main():
                              layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DR)
         w2 = ttnn.from_torch(torch.randn(1, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b,
                              layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DR)
-        w1, w2 = banked_experts(w1, w2)
+        w1, w2 = banked_experts(*(ttnn.concat([w] * (EA // E), dim=1) for w in (w1, w2)))
         bias = moe_route.replicate_rows(torch.randn(EA, generator=g) * 0.1, mesh)
-        off = moe_route.card_offsets(mesh, 1, E)
         nw = resid.replicate_rows(1 + 0.1 * torch.randn(L, generator=g), mesh)
         for Rr in a.rows:
             r = {"rows": Rr}
-            # routing logits: the first E experts (this card) get a boost so that about half the slots are on-card
-            def logits(n):
-                x = torch.randn(n, EA, generator=g)
-                x[:, :E] += 1.0
-                return x
-            lg_a, lg_b = logits(Rr), logits(Rr)
+            lg_a, lg_b = torch.randn(Rr, EA, generator=g), torch.randn(Rr, EA, generator=g)
             lat_a = torch.randn(Rr, L, generator=g)
             lat_b = torch.randn(Rr, L, generator=g)
             acc_a = torch.randn(Rr, L, generator=g) * 2
@@ -105,12 +99,12 @@ def main():
                 outs = []
                 for lg in (lg_a, torch.cat([lg_b, lg_a])):
                     dirty_l1()
-                    ids, ws = moe_route.run(dev(lg, ttnn.float32), bias, off, k=k, e_local=E, scale=2.5)
+                    ids, ws = moe_route.run(dev(lg, ttnn.float32), bias, k=k, scale=2.5)
                     outs.append((ttnn.to_torch(ids).to(torch.int64).flatten(), host(ws).flatten(), ids, ws))
                 (ia, sa, ids_a, ws_a), (ib, sb, ids_b, ws_b) = outs
                 S = Rr * k
                 r["route"] = {"ids_eq": bool(torch.equal(ia, ib[S:])),
-                              "ws_eq": bool(torch.equal(sa, sb[S:])), "on_card": int((sa != 0).sum())}
+                              "ws_eq": bool(torch.equal(sa, sb[S:])), "slots": int((sa != 0).sum())}
                 print("route", Rr, r["route"], flush=True)
             if "experts" in a.parts:
                 xo = []
@@ -141,8 +135,7 @@ def main():
         for T in a.same:
             r = {"same_rows": T}
             lg = torch.randn(1, EA, generator=g)
-            lg[:, :E] += 1.0
-            ids, ws = moe_route.run(dev(lg.expand(T, EA).contiguous(), ttnn.float32), bias, off, k=k, e_local=E, scale=2.5)
+            ids, ws = moe_route.run(dev(lg.expand(T, EA).contiguous(), ttnn.float32), bias, k=k, scale=2.5)
             ih, wh = ttnn.to_torch(ids).to(torch.int64).reshape(T, k), host(ws).reshape(T, k)
             r["route"] = [bool(torch.equal(ih[i], ih[0]) and torch.equal(wh[i], wh[0])) for i in range(T)]
             x = (torch.randn(1, L, generator=g) * torch.exp(torch.randn(1, L, generator=g))).expand(T, L).contiguous()

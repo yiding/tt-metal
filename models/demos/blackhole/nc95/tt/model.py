@@ -1078,7 +1078,7 @@ class NC95Device:
     def make_constants(self) -> dict:
         """N52: allocate the lazily made device constants up front: the rows form's bf16 norm copies (resid._nw_bf16,
         one per norm read; the serving warm runs the block cover only, so the first long prompt made the rest: 84 x
-        196,608 B/card at 6951871c) and the fused experts' owner masks (one per MoE layer). Called by
+        196,608 B/card at 6951871c). Called by
         serving.open_serving before the prefill warm, so the fit check counts them and nothing the first served
         prompt allocates outlives it (they used to land in the gaps the prefill peak left: largest free 0.699 ->
         0.397 GB/card). Idempotent. Returns the counts and the DRAM MB/card they took."""
@@ -1088,14 +1088,8 @@ class NC95Device:
             for nw in self.rows_norms():
                 resid._nw_bf16(nw)
                 n_nw += 1
-        mods = [L["ffn_mod"] for L in self.layers.values() if L["ffn"] == "moe"]
-        if self.mtp is not None:
-            mods.append(self.mtp["moe"])
-        for mod in mods:
-            mod.owner()
         v1 = R.dram_view(self.mesh)
-        return {"norm_reads": n_nw, "moe_owners": len(mods),
-                "mb_per_card": round((v1["allocated_gb"] - v0["allocated_gb"]) * 1e3, 3)}
+        return {"norm_reads": n_nw, "mb_per_card": round((v1["allocated_gb"] - v0["allocated_gb"]) * 1e3, 3)}
 
     def _forward_fused_resid(self, S, st, pos, trace=None, free=False):
         """forward_x's blocks with each stream write fused with the reads after it (tt/fused/resid); the same math as

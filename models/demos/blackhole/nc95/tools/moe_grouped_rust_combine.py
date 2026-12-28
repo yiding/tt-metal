@@ -3,17 +3,15 @@
 
 """moe_grouped's combine (kernels/combine.rs) against a sum on the host, on the simulator or a card.
 
---sizes are rows of a form, one after the other, so that the one program is seen with what other sizes left. The row map and the
-rounds are those of moe_grouped_rust_check's model for its kinds of routes, and `all`: every slot of a token is on this card.
---capacity: rows of the sorted buffer for each token, a small one needs a second round. All rounds run, each with sorted rows of its own.
+--sizes are rows of a form, one after the other, so that the one program is seen with what other sizes left. The row map
+is that of moe_grouped_rust_check's model for its kinds of routes.
 
 The sorted rows are random, 1 of 16 numbers is 0 or -0 and a few are very large or very small. Rows that no token has hold NaN or 3e38.
-For each round, all numbers of all rows, bit for bit:
+All numbers of all rows, bit for bit:
 
-  plain        the sum on the host, one slot after the other in fp32
+  plain        the sum on the host, one slot after the other in fp32; tokens that don't count are 0
   again        the same with rubbish in free L1 before
   few          the same with 1 or 3 cores
-  others       rows that belong to another round are as before
   trace        (--trace) calls of all sizes recorded, then replayed with other tokens and rows
 
 One program serves all of it (`few` has its own). --expect-diff: with TT_METAL_RUST_FLAGS=--wrong, only the planted errors.
@@ -34,12 +32,6 @@ from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import FORMS, NONE
 from models.demos.blackhole.nc95.tt import runtime as R
 
 LATENT, UNIT = 768, 8
-KINDS = (*ROUTES, "all")
-
-
-def tokens(kind, rows, owned, rng):
-    """[rows, 10] ids"""
-    return np.stack([rng.choice(owned, 10, replace=False) for _ in range(rows)]) if kind == "all" else routes(kind, rows, owned, rng)
 
 
 def values(rows, used, rng):
@@ -55,7 +47,7 @@ def values(rows, used, rng):
 
 
 def total(rows, sorted_):
-    """The host's sum: rows [n, 10] of the row map. A slot that the card doesn't have adds +0."""
+    """The host's sum: rows [n, 10] of the row map. A token without slots has 0."""
     out = None
     for j in range(10):
         have = rows[:, j] != NONE
@@ -78,51 +70,38 @@ class Combine:
         return t.from_torch(x.view(1, 1, *x.shape), dtype=dtype, layout=t.ROW_MAJOR_LAYOUT, **({} if host else {"device": self.b.mesh}))
 
     def inputs(self, rows, real, kind, rng, host=False):
-        """(geometry, what is on the host, the tensors)"""
+        """(geometry, the host's sum, the tensors)"""
         b, geo = self.b, self.b.geometry(rows, real)
-        m = model(tokens(kind, rows, b.owned, rng), b.owned, geo, b.limit, b.rust.JOBS_PAGE)
-        map_, rounds = m["row map"][0], m["rounds"][0]
-        used = m["sorted tokens"][0].reshape(geo.max_passes, geo.cap_rows) != NONE
-        sorted_ = [values(geo.cap_rows, used[k], rng) for k in range(geo.max_passes)]
-        t = self.t
-        on = [self.tensor(map_.astype(np.uint32), t.uint32, host), self.tensor(rounds.astype(np.uint32), t.uint32, host), *(self.tensor(x, t.float32, host) for x in sorted_)]
-        want = [(int(a), int(e), total(map_[a:e], x) if e > a else np.zeros((0, LATENT), np.float32)) for (a, e), x in zip(rounds[:, :2], sorted_)]
-        return geo, want, on
+        m = model(routes(kind, rows, rng), geo, b.limit, b.rust.JOBS_PAGE)
+        map_, sorted_ = m["row map"], values(geo.cap_rows, m["sorted tokens"].reshape(-1) != NONE, rng)
+        return geo, total(map_, sorted_), [self.tensor(map_.astype(np.uint32), self.t.uint32, host), self.tensor(sorted_, self.t.float32, host)]
 
     def out(self, rows, host=False):
         return self.tensor(np.full((rows, LATENT), OLD, np.uint32).view(np.float32), self.t.float32, host)
 
-    def run(self, geo, on, out, k, cores=None):
-        map_, rounds, *sorted_ = on
+    def run(self, geo, on, out, cores=None):
+        map_, sorted_ = on
         if cores:
-            return self.b.rust.combine(sorted_[k], map_, rounds, out, k, cores=cores)
-        self.b.MG.combine(sorted_[k], self.b.MG.Dispatch(geo, map_, None, None, rounds), out, pass_index=k)
+            return self.b.rust.combine(sorted_, map_, out, cores=cores)
+        self.b.MG.combine(sorted_, self.b.MG.Dispatch(geo, map_, None, None), out)
 
     def read(self, x):
         return self.t.to_torch(x).view(-1, LATENT).numpy()
 
 
-def judge(got, want, done):
-    """what is wrong: {name: numbers}. want: the rounds; done: how many of them ran"""
-    bad, seen = {}, np.zeros(len(got), bool)
-    for k, (a, e, x) in enumerate(want[:done]):
-        seen[a:e] = True
-        if n := int((bits(got[a:e]) != bits(x)).sum()):
-            bad[f"round {k}"] = n
-    if n := int((bits(got[~seen]) != OLD).sum()):
-        bad["others"] = n
-    return bad
+def judge(got, want):
+    """how many numbers are wrong"""
+    return int((bits(got) != bits(want)).sum())
 
 
 def planted(got, want):
-    """--wrong exchanges two of a token's slots in the first unit of a round: other bits there, and nowhere else"""
-    rows = np.concatenate([a + np.nonzero((bits(got[a:e]) != bits(x)).any(1))[0] for a, e, x in want])
-    first = np.concatenate([np.arange(a, min(a + UNIT, e)) for a, e, _ in want])
-    return {"rows": len(rows)} if set(rows.tolist()) <= set(first.tolist()) else {"not as planted": rows.tolist()[:20]}
+    """--wrong exchanges two of a token's slots in the first unit: other bits there, and nowhere else"""
+    rows = np.nonzero((bits(got) != bits(want)).any(1))[0]
+    return {"rows": len(rows)} if (rows < UNIT).all() else {"not as planted": rows.tolist()[:20]}
 
 
 def traced(c, sizes, kinds, rng):
-    """One trace with the first round of each size; the replay gets other tokens and rows, and rubbish in the outputs. No program is built for it."""
+    """One trace with all sizes; the replay gets other tokens and rows, and rubbish in the outputs. No program is built for it."""
     t, b, calls = c.t, c.b, []
     for i, rows in enumerate(sizes):
         geo, _, on = c.inputs(rows, rows - 3, kinds[i % len(kinds)], rng)
@@ -130,7 +109,7 @@ def traced(c, sizes, kinds, rng):
     n = b.mesh.num_program_cache_entries()
     tid = t.begin_trace_capture(b.mesh, cq_id=0)
     for geo, on, out, _ in calls:
-        c.run(geo, on, out, 0)
+        c.run(geo, on, out)
     t.end_trace_capture(b.mesh, tid, cq_id=0)
     bad = {}
     for turn in range(2):
@@ -142,7 +121,7 @@ def traced(c, sizes, kinds, rng):
                 t.copy_host_to_device_tensor(x, y)
         t.execute_trace(b.mesh, tid, cq_id=0, blocking=True)
         for i, ((geo, _, out, _), want) in enumerate(zip(calls, wants)):
-            if x := judge(c.read(out), want, 1):
+            if x := judge(c.read(out), want):
                 bad[f"turn {turn}, call {i}, {geo.rows} rows"] = x
     new = b.mesh.num_program_cache_entries() - n
     t.release_trace(b.mesh, tid)
@@ -154,9 +133,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sizes", type=int, nargs="*", default=FORMS)
     ap.add_argument("--real", type=int, nargs="*", default=None, help="tokens that count (default 1, 33 and form - 1)")
-    ap.add_argument("--routes", nargs="*", default=["mixed"], choices=KINDS)
-    ap.add_argument("--experts", type=int, default=256, help="of this card")
-    ap.add_argument("--capacity", type=float, default=0, help="rows of the sorted buffer for each token (default: the module's, 6)")
+    ap.add_argument("--routes", nargs="*", default=["mixed"], choices=ROUTES)
     ap.add_argument("--arms", nargs="*", default=["plain", "again", "few"], choices=["plain", "again", "few"])
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
@@ -166,26 +143,19 @@ def main():
     mesh = R.open_mesh(1, trace_region_size=32 << 20) if a.trace else R.open_mesh(1)
     res, t0, numbers = {"args": vars(a), "cases": [], "ok": False}, time.time(), 0
     try:
-        b = Bench(mesh, a.seed, a.experts)
+        b = Bench(mesh, a.seed)
         c = Combine(b)
-        if a.capacity:
-            b.MG.CAPACITY_FACTOR = a.capacity
         entries, added, noticed = mesh.num_program_cache_entries, {"all": 0, "few": 0}, 0
         for rows in a.sizes:
             for real in [r for r in a.real or sorted({1, 33, rows - 1}) if r <= rows]:
                 for kind in a.routes:
-                    if kind == "once" and real > b.E:
-                        continue
                     geo, want, on = c.inputs(rows, real, kind, b.rng)
-                    case = {"rows": rows, "real": real, "routes": kind, "rounds used": sum(e > s for s, e, _ in want), "of": geo.max_passes, "bad": {}}
+                    case = {"rows": rows, "real": real, "routes": kind, "bad": {}}
                     for arm in a.arms:
                         if arm in ("again", "few"):
                             b.dirty()
                         out, n = c.out(rows), entries()
-                        for k in range(geo.max_passes):
-                            c.run(geo, on, out, k, (1 if rows <= 256 else 3) if arm == "few" else None)
-                            if k + 1 < geo.max_passes and (bad := judge(c.read(out), want, k + 1)) and not a.expect_diff:
-                                case["bad"][f"{arm}, after round {k}"] = bad
+                        c.run(geo, on, out, (1 if rows <= 256 else 3) if arm == "few" else None)
                         added["few" if arm == "few" else "all"] += entries() - n
                         got = c.read(out).copy()
                         b.free([out])
@@ -195,7 +165,7 @@ def main():
                             noticed += seen.get("rows", 0)
                             if "rows" not in seen:
                                 case["bad"][arm] = seen
-                        elif bad := judge(got, want, geo.max_passes):
+                        elif bad := judge(got, want):
                             case["bad"][arm] = bad
                     b.free(on)
                     res["cases"].append(case)

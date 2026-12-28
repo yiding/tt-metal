@@ -10,6 +10,7 @@ import sys
 
 import torch
 
+from models.demos.blackhole.nc95.tools.common import banked_experts
 from models.demos.blackhole.nc95.tools.rs_xidx_check import H, K, L, case_ids
 
 rows, groups, calls = map(int, sys.argv[1:4])
@@ -19,12 +20,11 @@ mesh = R.open_mesh(1)
 import ttnn  # noqa: E402
 
 from models.demos.blackhole.nc95.tt.fused import experts_idx  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import xlayout as XL  # noqa: E402
 
 kw = dict(device=mesh, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-w1 = ttnn.rand([1, 64, L, H], dtype=ttnn.bfloat4_b, seed=1, **kw)
-w2 = ttnn.rand([1, 64, H, L], dtype=ttnn.bfloat4_b, seed=2, **kw)
-w1, w2 = XL.Banked(*XL.relayout(w1, 1, 1, 0)), XL.Banked(*XL.relayout(w2, 1, experts_idx.Q, 0))
+w1 = ttnn.rand([1, 64, L, H // 2], dtype=ttnn.bfloat4_b, seed=1, **kw)
+w2 = ttnn.rand([1, 64, H // 2, L], dtype=ttnn.bfloat4_b, seed=2, **kw)
+w1, w2 = banked_experts(w1, w2)
 ids, ws = case_ids(rows, groups, "miss", 64, random.Random(0))
 lat = ttnn.from_torch(torch.randn(1, 1, rows, L), dtype=ttnn.bfloat16, **kw)
 ids = ttnn.from_torch(ids.view(1, 1, 1, -1), dtype=ttnn.uint16, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)

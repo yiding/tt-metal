@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import os
 
-import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt import banked_host as BH
@@ -102,7 +101,6 @@ class MoELayer:
         self.bias = _vec(ops.mesh, ck.f32(prefix + "router_biases"))
         self.lnorm = _vec(ops.mesh, ck.f32(prefix + "routed_expert_norm.weight"))
         self.bias_rep = moe_route.replicate_rows(ck.f32(prefix + "router_biases"), ops.mesh)
-        self.no_offset = moe_route.card_offsets(ops.mesh, ops.tp, 0)  # the first expert that a card has: 0 on both
         if SMALL_FUSED:
             self.lnorm_rep = resid.replicate_rows(ck.f32(prefix + "routed_expert_norm.weight"), ops.mesh)
         # N38 expert cache (tt/cache_path.CachePath sets them on the cached layers; None: the cache off / resident)
@@ -145,7 +143,7 @@ class MoELayer:
         [1, 1, k*T, 1]), the slots of row t from t*k on."""
         ops = self.ops
         logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=getattr(self, "_xsh", None))
-        return moe_route.run(logits, self.bias_rep, self.no_offset, k=self.k, e_local=self.d.n_experts, scale=self.scale)
+        return moe_route.run(logits, self.bias_rep, k=self.k, scale=self.scale)
 
     def experts_slots(self, lat, ids, w, rows=False, weights=None):
         """The routed experts of up to 16 rows. lat bf16 [1, 1, c, 768]; ids uint16 row-major [1, 1, 1, S], w fp32 [1, 1, S, 1]: the
@@ -176,18 +174,10 @@ class MoELayer:
         """The routed experts of a prompt's rows with the moe_grouped kernels (N7 #2). lat bf16 [1, 1, T, 768], routing fp32
         [1, 1, T, 512], idx [1, 1, T, k]. Returns fp32 [1, 1, T, 768], this card's part of the sum."""
         w1, w2 = self.cache.stream_weights(self) if self.streamed else (self.w1, self.w2)  # N38 S5: queue 0 waits for the upload
-        out = moe_grouped.routed(lat, idx, routing, self.owner(), w1, w2, clamp=self.d.relu2_clamp, real=real)
+        out = moe_grouped.routed(lat, idx, routing, w1, w2, clamp=self.d.relu2_clamp, real=real)
         if self.streamed:
             self.cache.stream_done(self)  # the buffer is free behind this layer's experts: the next upload into it
         return out
-
-    def owner(self):
-        """moe_grouped's mask of the card's experts, uint16 [1, 512]: all; made once (N52: at serving open via
-        NC95Device.make_constants, so the first prompt allocates nothing that outlives it)"""
-        if getattr(self, "_mg_owner", None) is None:
-            self._mg_owner = ttnn.from_torch(torch.ones(1, self.d.n_experts, dtype=torch.int32), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT,
-                                             device=self.ops.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.ops.mesh))
-        return self._mg_owner
 
     def __call__(self, xs, xf, parts=False, real=None):
         """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced).
@@ -225,8 +215,7 @@ class MoELayer:
         try:
             lat = ops.linear(xs, self.down, xs=self._xsh)
             logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=self._xsh)
-            ids, w = moe_route.run(logits, self.bias_rep, self.no_offset, k=self.k, e_local=self.d.n_experts, scale=self.scale,
-                                   remap=cache.remap(self, T, lat))
+            ids, w = moe_route.run(logits, self.bias_rep, k=self.k, scale=self.scale, remap=cache.remap(self, T, lat))
         finally:
             if self._xsh is not None:
                 ttnn.deallocate(self._xsh)

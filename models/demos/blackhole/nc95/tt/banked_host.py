@@ -43,7 +43,7 @@ CARD_EXPERTS = 256  # of a file
 ALL_EXPERTS = 512  # half experts of a layer that a card has
 FORMAT = "nc95-banked-v1"
 ROOT = "/data/models/nc95-cache/banked"
-W2_Q = 4  # experts_idx.Q: w2 k quarters (KS)
+W2_Q = 4  # w2's k quarters in a file (KS); a card's half has half as many
 CARDS = 2
 HALF_HID = HID // CARDS
 IOV_MAX = 1024  # buffers of one preadv
@@ -100,7 +100,7 @@ class Layout:
 
 
 def matrix_layout(kind: str, E: int = CARD_EXPERTS) -> Layout:
-    """The layouts ``MoELayer`` banks (``relayout(w1, 1, 1, 0)``, ``relayout(w2, 1, experts_idx.Q, 0)``)."""
+    """The layouts of a file, with whole experts."""
 
     if kind == "w1":
         return Layout(E, LAT // 32, HID // 32, 1, 1, 0)

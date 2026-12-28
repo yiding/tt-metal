@@ -74,7 +74,7 @@ def main():
                             layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard, memory_config=plan.weight_memory_config())
         nw = ttnn.from_torch(1 + 0.1 * torch.randn(1, 1, 32, a.N, generator=g), dtype=FP32, layout=ttnn.TILE_LAYOUT,
                              device=mesh, mesh_mapper=rep, memory_config=DR)
-        L, Hx, E, kx = 768, 4096, a.experts, 10
+        L, Hx, E, kx = 768, 2048, a.experts, 10
         if a.form == "xidx":
             w1 = ttnn.from_torch(torch.randn(2, E, L, Hx, generator=g) * 0.05, dtype=ttnn.bfloat4_b,
                                  layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard, memory_config=DR)

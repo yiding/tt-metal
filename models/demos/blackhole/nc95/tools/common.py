@@ -74,8 +74,7 @@ def serve_open(m, states, decoders=(), seg=None, out=None, rollback=False):
 
 
 def banked_experts(w1, w2):
-    """experts' weights [n, E, L, H] and [n, E, H, L] in the layout that experts_idx reads"""
-    from models.demos.blackhole.nc95.tt.fused import experts_idx
+    """experts' weights [n, E, 768, 2048] and [n, E, 2048, 768], a card's half of the hidden columns, in the layout that experts_idx and moe_grouped read"""
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
-    return XL.Banked(*XL.relayout(w1, 1, 1, 0)), XL.Banked(*XL.relayout(w2, 1, experts_idx.Q, 0))
+    return XL.Banked(*XL.relayout(w1, 1, 1, 0)), XL.Banked(*XL.relayout(w2, 1, 2, 0))

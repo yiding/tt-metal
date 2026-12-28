@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //! For checks (tools/unused_rows.py): looks at every number of moe_grouped's sorted rows (TOKENS = 0) or sorted tokens (1) behind the last expert's, and adds up how many there are and how many aren't
-//! 0, or "none". The sorted rows are as the last round with tokens left them, or the first one, if none has any; each round has its own tokens.
+//! 0, or "none".
 #![forbid(unsafe_code)]
 use crate::safe::*;
 
@@ -26,8 +26,8 @@ kernel! {
     }
     tensors { of: <Pages<TOKENS> as Of>::Page, jobs: Line<U32, { JOBS_PAGE }>, counts: Line<U32, 16> }
     args { core: u32 }
-    // capacity: tile rows of a round. first: this place's first page of counts
-    shared { cores: u32, columns: u32, rounds: u32, capacity: u32, first: u32 }
+    // capacity: tile rows of the sorted rows. first: this place's first page of counts
+    shared { cores: u32, columns: u32, capacity: u32, first: u32 }
 }
 
 /// How many numbers of a page are wrong
@@ -53,18 +53,14 @@ impl Look for Pages<1> {
 
 fn rows_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| {
-        let pages = if TOKENS != 0 { a.rounds * a.capacity } else { a.capacity * 32 };
-        assert!(a.core < a.cores && t.of.pages() == pages && t.jobs.pages() == a.rounds * a.columns);
-        let (mut seen, mut wrong, mut last) = (0, 0, 0);
-        for round in 0..a.rounds {
-            dm.reads(|r| r.page(b.jobs.tx.reserve(r), &t.jobs, round * a.columns)).push();
-            let used = b.jobs.rx.wait(dm).numbers(dm).get(USED).value();
-            assert!(used <= a.capacity);
-            if TOKENS != 0 {
-                for page in (round * a.capacity + used + a.core..(round + 1) * a.capacity).step_by(a.cores as usize) { wrong += <Pages<TOKENS> as Look>::wrong(dm, &mut b, &t.of, page); seen += <Pages<TOKENS> as Look>::NUMBERS }
-            } else if used > 0 { last = used }
-        }
-        if TOKENS == 0 { for page in (last * 32 + a.core..pages).step_by(a.cores as usize) { wrong += <Pages<TOKENS> as Look>::wrong(dm, &mut b, &t.of, page); seen += <Pages<TOKENS> as Look>::NUMBERS } }
+        let pages = if TOKENS != 0 { a.capacity } else { a.capacity * 32 };
+        assert!(a.core < a.cores && t.of.pages() == pages && t.jobs.pages() == a.columns);
+        let (mut seen, mut wrong) = (0, 0);
+        dm.reads(|r| r.page(b.jobs.tx.reserve(r), &t.jobs, 0)).push();
+        let used = b.jobs.rx.wait(dm).numbers(dm).get(USED).value();
+        assert!(used <= a.capacity);
+        let first = if TOKENS != 0 { used } else { used * 32 };
+        for page in (first + a.core..pages).step_by(a.cores as usize) { wrong += <Pages<TOKENS> as Look>::wrong(dm, &mut b, &t.of, page); seen += <Pages<TOKENS> as Look>::NUMBERS }
         dm.reads(|r| r.page(b.before.tx.reserve(r), &t.counts, a.first + a.core)).push();
         let before = b.before.rx.wait(dm);
         let more = [1, seen, wrong];

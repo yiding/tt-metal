@@ -30,7 +30,7 @@ def main():
     from models.demos.blackhole.nc95.tt.fused import ln, moe_route, resid
 
     g = torch.Generator().manual_seed(3)
-    E, k, EA, L, D2 = 16, 10, 512, 768, 1024
+    k, EA, L, D2 = 10, 512, 768, 1024
     DR = ttnn.DRAM_MEMORY_CONFIG
     res = {"args": vars(a), "us": {}}
 
@@ -40,7 +40,6 @@ def main():
 
     try:
         bias = moe_route.replicate_rows(torch.randn(EA, generator=g) * 0.1, mesh)
-        off = moe_route.card_offsets(mesh, 1, E)
         nw = resid.replicate_rows(1 + 0.1 * torch.randn(L, generator=g), mesh)
         lw = resid.replicate_rows(1 + 0.1 * torch.randn(D2, generator=g), mesh)
         lb = resid.replicate_rows(0.1 * torch.randn(D2, generator=g), mesh)
@@ -49,7 +48,7 @@ def main():
             x = dev(torch.randn(T, L, generator=g))
             xl = dev(torch.randn(T, D2, generator=g))
             ops = {
-                "moe_route": lambda: moe_route.run(lg, bias, off, k=k, e_local=E, scale=2.5),
+                "moe_route": lambda: moe_route.run(lg, bias, k=k, scale=2.5),
                 "resid_norm": lambda: resid.norm(x, nw),
                 "ln": lambda: ln.run(xl, lw, lb, 1e-6),
             }

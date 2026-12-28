@@ -5,7 +5,7 @@
 in DRAM except the per-state prefill hidden st["h_last"] (re-made by every prefill, by design until residency).
 
 The first served cycle used to leave ~16.9 MB/card behind (N52 block probe bp1, 2026-12-25): the rows form's bf16 norm
-copies (tt/fused/resid._nw_bf16, 84 at 6951871c) and the fused experts' owner masks (tt/moe.MoELayer.owner, 25),
+copies (tt/fused/resid._nw_bf16, 84 at 6951871c) and 25 constants of the MoE layers, which are gone since,
 made lazily at the first long prompt because the serving warm runs the block cover only; they landed in the gaps the
 prefill peak left (largest free block 0.699 -> 0.397 GB/card). NC95Device.make_constants now makes them at open.
 

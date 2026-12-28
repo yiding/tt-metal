@@ -1,47 +1,43 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-//! The experts of a MoE layer, on 96 cores. For each row of latents and each of its K experts ("slot"; the ones with weight 0 are not here):
+//! The experts of a MoE layer, on 96 cores. For each row of latents and each of its K experts ("slot"; one with weight 0 doesn't count, the expert cache doesn't have it):
 //!
 //!     h = bf16(relu(CLAMP tanh(bf16(latent * w1) / CLAMP))^2),   result[row] = sum over its experts of weight * (h * w2)
 //!
-//! A card has either some of the experts, or of every expert half of the hidden columns (WIDE). Then the result is this half's part of the sum.
+//! Each of two cards has half of the hidden columns of every expert, so the result is this half's part of the sum.
 //!
 //! Every core has a column of the result and a quarter of the card's hidden columns as its part of w2. The first 16 cores of each quarter
-//! also have two of its hidden columns, or one if experts are halves: they compute one after the other, for all slots, and send each to all cores of the quarter.
+//! also have one of its hidden columns: they compute it for all slots, and send it to all cores of the quarter.
 //!
-//! DRAM bounds the time. So the reader does nothing but read, one part of one expert's weights at a time, always the next one that has room: first the core's hidden columns, then its part
-//! of w2. What it has to fill in for the end is done while a read is under way, but see `FILL_FIRST`. The order of the cores (../__init__.py) and `column` keep the banks and the NoC's links evenly busy.
+//! DRAM bounds the time. So the reader does nothing but read, one part of one expert's weights at a time, always the next one that has room: first the core's hidden column, then its part
+//! of w2. What it has to fill in for the end is done while a read is under way, but see `FILL_FIRST`. The order of the cores (../rust.py) keeps the banks and the NoC's links evenly busy.
 //!
-//! The slots of an expert follow each other in h, and there are no gaps for slots of the other card, so fewer tiles go through relu^2, over the NoC and through the second product.
+//! The slots of an expert follow each other in h, and there are no gaps for slots that don't count, so fewer tiles go through relu^2, over the NoC and through the second product.
 //! Nothing old gets into a product: the latents' rows after the last one, and the rows of a column's last tile that no slot has, are 0.
 //! Each sum has its order from the slot's rank and the quarter, so a row doesn't depend on other rows, on where its slots are in h, or on when something arrives.
 #![forbid(unsafe_code)]
 use crate::safe::{*, sfpu::*};
 
-/// Experts of a row, tiles of a latent, quarters, hidden columns (tiles) in a quarter, and the experts that a card can have.
+/// Experts of a row, tiles of a latent, quarters, hidden columns (tiles) in a quarter, each on a core of its own, and the experts (or slots of the cache) that a card can have.
 const K: u32 = 10;
 const LATENT: u32 = 24;
 const QUARTERS: u32 = 4;
-const HIDDEN: u32 = WIDE / QUARTERS;
-const EXPERTS: usize = (256 * 128 / WIDE) as usize;
-/// Cores of a quarter that have hidden columns, and how many each has: two are a pair, one is called so too.
-const PAIRS: u32 = 16;
-const COLUMNS: u32 = HIDDEN / PAIRS;
-/// Tiles of w2 that are in one piece in DRAM: a column of the result and 32 hidden tiles. With halves a quarter is half of a piece.
+const HIDDEN: u32 = 16;
+const EXPERTS: usize = 512;
+/// Tiles of w2 that are in one piece in DRAM: a column of the result and 32 hidden tiles, two quarters. An expert has PIECES for each column.
 const PIECE: u32 = 32;
+const PIECES: u32 = HIDDEN * QUARTERS / PIECE;
 const SLOTS: u32 = ROWS * K;
 /// Tiles for one hidden column of all slots.
 const TILES: u32 = SLOTS.div_ceil(32);
 /// The SFPU computes with four rows together. Those after the last one count as rows without an expert, so nothing old gets into a sum.
 const LIVE: u32 = ROWS.next_multiple_of(4);
 /// Whether the reader fills W before its first weight read and not while it reads. Weight reads that start while the latents are still on their way slow both down, and the cores with hidden
-/// columns then don't keep step. Measured on the cards, us per call of filling first at 3, 6, 9 and 12 rows: 0, -13, -13, +3. The bits are the same. With halves it pays only at 3 rows (-4).
-const FILL_FIRST: bool = if WIDE == 64 { ROWS < 6 } else { matches!(ROWS, 6 | 9) };
+/// columns then don't keep step. Measured on the cards at 3, 6, 9 and 12 rows: filling first pays only at 3 rows (-4 us per call). The bits are the same.
+const FILL_FIRST: bool = ROWS < 6;
 /// The 32 cores without hidden columns have time: they need their first part of w2 only when all of h is here. If they read at once, they are in the way of the 64 others, for whom all wait.
-/// HOLD: they read one part of w2 (of halves two, as many bytes) at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards. With halves: HOLD always, HOLD_ROUTE
-/// from 6 rows on.
-const HOLD: bool = WIDE == 64 || matches!(ROWS, 3 | 12);
-const HOLD_ROUTE: bool = if WIDE == 64 { ROWS >= 6 } else { ROWS == 3 };
+/// So they read the first two parts of w2 at once and the others when h is here. HOLD_ROUTE: they ask for the route when the first tile of h is here. Chosen by the number of rows, as measured on the cards.
+const HOLD_ROUTE: bool = ROWS >= 6;
 /// Rows of `ranked` and `weights` that get a number: all of a tile. No product reads those from LIVE on, they are 0, and so in `partial` and `out`. They are filled while the cores wait anyway.
 const FILLED: u32 = 32;
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
@@ -49,8 +45,8 @@ const BANKS: u32 = 8;
 
 kernel! {
     experts_idx
-    // FORM: see `Form`. CLAMP is an f32. WIDE: the hidden tiles that the card has of each expert, 128 (all) or 64.
-    constants { ROWS, FORM, CLAMP, WIDE }
+    // FORM: see `Form`. CLAMP is an f32.
+    constants { ROWS, FORM, CLAMP }
     buffers {
         ids:      Ids      = 0,  Live<U16>,  Reader  => Reader,  push 1, pop 1, depth 1;
         slots:    SlotW    = 1,  Fp32,       Reader  => Reader,  push TILES, pop TILES, depth TILES;
@@ -81,7 +77,7 @@ kernel! {
         send_partial: Partials, scattered by Writer: Partial;
     }
     tensors { latent: Bf16, w1: Bfp4, w2: Bfp4, ids: Line<U16, SLOTS>, weights: Fp32, staging: <Form<FORM> as Output_>::Format, out: <Form<FORM> as Output_>::Out }
-    args { columns: Option<Columns>, column: u32, quarter: u32, role: Role }
+    args { own: Option<HiddenColumn>, column: u32, quarter: u32, role: Role }
 }
 link! {
     /// See `place`.
@@ -89,26 +85,19 @@ link! {
     Partials = semaphore 1 in parts { 15: Live<Fp32>, QUARTERS - 1 };
 }
 arguments! {
-    /// A pair of hidden columns (see COLUMNS), counted through all quarters, and the cores of the quarter, which get them: the s-th tile that this core sends goes to tile s * PAIRS + pair % PAIRS.
-    pub struct Columns { pair: u32, to: Places<Hidden> }
+    /// A hidden column, counted through all quarters, and the cores of the quarter, which get it: the s-th tile that this core sends goes to tile s * HIDDEN + column % HIDDEN.
+    pub struct HiddenColumn { hidden: u32, to: Places<Hidden> }
     /// The core of the first quarter adds up the four parts of a column.
     pub enum Role { Owner { partials: Takes<Partials>, first_page: u32, gather: Option<Gather> }, Helper(Places<Partials>) }
     /// Where the rows also go: pages of `staging` from `first_page` on, in L1 of a core that sends them to the other card, and its semaphore (../../line_gather).
     pub struct Gather { first_page: u32, ready: Raise<4> }
 }
 
-/// The hidden column that a pair has first (turn 0) or second. The 64 cores of the pairs then read from all banks at any time: half of them start with the odd column.
-const fn column(pair: u32, turn: u32) -> u32 { if COLUMNS == 1 { pair } else { 2 * pair + (turn ^ pair >> 2 & 1) } }
-/// Where a tile of h is, of a hidden column of the quarter and slots 32 * tile to 32 * tile + 31, if each column has `tiles`. A core sends all tiles of its first column, then those of the second.
-/// So what a call doesn't need of the room for TILES is at the end.
+/// Where a tile of h is, of a hidden column of the quarter and slots 32 * tile to 32 * tile + 31. What a call doesn't need of the room for TILES is at the end.
 #[inline(always)]
-const fn place(of: u32, tile: u32, tiles: u32) -> u32 {
-    let pair = of / COLUMNS;
-    let turn = if of == column(pair, 0) { 0 } else { 1 };
-    (turn * tiles + tile) * PAIRS + pair
-}
+const fn place(of: u32, tile: u32) -> u32 { tile * HIDDEN + of }
 
-/// What a call computes, for all processors: how many slots are here and how many different experts they have ("groups"), the first slot of each group and the end of the last one, and the
+/// What a call computes, for all processors: how many slots count and how many different experts they have ("groups"), the first slot of each group and the end of the last one, and the
 /// slots, group after group.
 struct Route<F>(F);
 const FIRST: u32 = 2;
@@ -131,7 +120,7 @@ fn plan(ids: &View<Live<U16>>, weight: impl Fn(u32) -> Element<Fp32>, experts: &
     let (mut group_of, mut of_slot) = ([NONE; EXPERTS], [NONE; SLOTS as usize]);
     let (mut counts, mut groups) = ([0u8; SLOTS as usize], 0u8);
     for s in 0..SLOTS as usize {
-        // As bits: only +0 says that the expert is not here.
+        // As bits: only +0 says that the slot doesn't count.
         if weight(s as u32).value().to_bits() == 0 { continue }
         let expert = ids.get(s as u32 / 16, s as u32 % 16).value() as usize;
         let mut g = group_of[expert];
@@ -238,10 +227,10 @@ fn square(c: &mut Trisc, from: &mut Consumer<Compact>, to: &mut Producer<Squares
 
 fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| {
-        let blank = a.columns.is_some().then(|| { let [tile] = b.blank.tx.room::<1>(dm).block().tiles(); Filled::of([tile.fill(Element::new(0.0))]).push(); b.blank.rx.wait(dm) });
+        let blank = a.own.is_some().then(|| { let [tile] = b.blank.tx.room::<1>(dm).block().tiles(); Filled::of([tile.fill(Element::new(0.0))]).push(); b.blank.rx.wait(dm) });
         // How much of h is here says only when to read. All its tiles are announced in every call, those without slots too, and their senders wait for nothing from the cores that wait here.
         let hidden = b.get_hidden.announced();
-        if HOLD_ROUTE && a.columns.is_none() { hidden.wait_for(dm, 1) }
+        if HOLD_ROUTE && a.own.is_none() { hidden.wait_for(dm, 1) }
         dm.scope(|s| {
             // The latents don't depend on the route, so they are asked for with it. The rows after the last one are copies of a tile of 0.
             let route = s.start_reads(|r| (r.line(b.ids.tx.reserve(r), &t.ids, 0), r.pages(b.slots.tx.reserve(r), &t.weights, |i| i)));
@@ -266,16 +255,11 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 latent.poll();
                 if let Some(slot) = left.next() { fill(slot) }
             };
-            if let Some(Columns { pair, .. }) = a.columns {
-                let mut to = b.w1.tx.blocks(s);
-                for turn in 0..COLUMNS { read_parts(s, &mut to, &t.w1, part(column(pair, turn), WIDE, LATENT, 0), experts, &mut idle) }
-            }
-            // A quarter of the hidden columns is a piece or a part of one.
-            const PIECES: u32 = WIDE / PIECE;
+            if let Some(HiddenColumn { hidden, .. }) = a.own { read_parts(s, &mut b.w1.tx.blocks(s), &t.w1, part(hidden, HIDDEN * QUARTERS, LATENT, 0), experts, &mut idle) }
             let hidden_from = a.quarter * HIDDEN;
             let mine = || part(a.column * PIECES + hidden_from / PIECE, LATENT * PIECES, PIECE, hidden_from % PIECE);
             let (mut to, mut experts) = (b.w2.tx.blocks(s), experts);
-            if HOLD && a.columns.is_none() && let Some((first, others)) = experts.split_at_checked((PIECE / HIDDEN) as usize) {
+            if a.own.is_none() && let Some((first, others)) = experts.split_at_checked(2) {
                 read_parts(s, &mut to, &t.w2, mine(), first, &mut idle);
                 while !hidden.poll(s, Hidden::COUNT) { idle() }
                 experts = others;
@@ -292,34 +276,32 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let plan = b.plan.rx.wait(&c.on);
         let number = |on: &On<Compute>, i| plan.number_at(on, i);
         let (slots, groups) = (number(&c.on, 0), number(&c.on, 1));
-        if a.columns.is_some() {
+        if a.own.is_some() {
             let latent = b.latent.rx.wait(&c.on);
-            for _ in 0..COLUMNS {
-                let mut tile = 0;
-                for g in 0..groups {
-                    let w = b.w1.rx.wait(&c.on);
-                    c.dst.section(|[x]| {
-                        let (mut matmul, mut sum) = (c.unpack.matmul::<Latent, W1>(), FpuSum::from(x));
-                        for n in 0..LATENT { sum = matmul.tile(sum, &latent, n, &w, n).into() }
-                        sum.into()
-                    }, |[x]| c.pack.tile(x, b.product.tx.reserve(&c.on))).push();
-                    drop(w);
-                    // The writer has all slots of the next tiles now.
-                    let end = number(&c.on, FIRST + g + 1);
-                    while 32 * tile + 32 <= end || end == slots && 32 * tile < end { square(c, &mut b.compact.rx, &mut b.squares.tx); tile += 1 }
-                }
+            let mut tile = 0;
+            for g in 0..groups {
+                let w = b.w1.rx.wait(&c.on);
+                c.dst.section(|[x]| {
+                    let (mut matmul, mut sum) = (c.unpack.matmul::<Latent, W1>(), FpuSum::from(x));
+                    for n in 0..LATENT { sum = matmul.tile(sum, &latent, n, &w, n).into() }
+                    sum.into()
+                }, |[x]| c.pack.tile(x, b.product.tx.reserve(&c.on))).push();
+                drop(w);
+                // The writer has all slots of the next tiles now.
+                let end = number(&c.on, FIRST + g + 1);
+                while 32 * tile + 32 <= end || end == slots && 32 * tile < end { square(c, &mut b.compact.rx, &mut b.squares.tx); tile += 1 }
             }
         }
         {
             let hidden = b.hidden.rx.wait(&c.on);
-            let (mut start, tiles) = (0, slots.div_ceil(32));
+            let mut start = 0;
             for g in 0..groups {
                 let end = number(&c.on, FIRST + g + 1);
                 let w = b.w2.rx.wait(&c.on);
                 for tile in start / 32..end.div_ceil(32) {
                     c.dst.section(|[x]| {
                         let (mut matmul, mut sum) = (c.unpack.matmul::<Hidden_, W2>(), FpuSum::from(x));
-                        for n in 0..HIDDEN { sum = matmul.tile(sum, &hidden, place(n, tile, tiles), &w, n).into() }
+                        for n in 0..HIDDEN { sum = matmul.tile(sum, &hidden, place(n, tile), &w, n).into() }
                         sum.into()
                     }, |[x]| c.pack.tile(x, b.second.tx.reserve(&c.on))).push();
                 }
@@ -366,35 +348,33 @@ fn experts_idx(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let route = route.numbers(s);
             let route = Route(|i| route.get(i).value());
             let (slots, groups) = (route.slots(), route.groups());
-            // Rows of experts that are not here count as 0. They are filled in while this waits for something.
+            // Rows of slots that don't count are 0. They are filled in while this waits for something.
             let mut here = [0u32; (FILLED * K).div_ceil(32) as usize];
             for i in 0..slots { let (row, rank) = route.slot(i); let slot = row * K + rank; here[slot as usize / 32] |= 1 << slot % 32 }
             let mut absent = (0..FILLED * K).filter(|&i| here[i as usize / 32] >> i % 32 & 1 == 0);
             let mut ranked = b.ranked.tx.reserve(s).by_rows();
 
-            if let Some(Columns { to, .. }) = a.columns {
+            if let Some(HiddenColumn { to, .. }) = a.own {
                 let (mut compact, mut steps) = (b.compact.tx.blocks(s), b.send_hidden.steps(s, to));
-                let mut left = COLUMNS * slots.div_ceil(32);
-                for _ in 0..COLUMNS {
-                    let (mut to, mut i) = (None, 0);
-                    // The last tile's rows without a slot
-                    let mut empty = slots..slots.next_multiple_of(32);
-                    for g in 0..groups {
-                        while !b.product.rx.ready(s) {
-                            if b.squares.rx.ready(s) { steps.send(s, &b.squares.rx.wait(s)); left -= 1 }
-                            else if i / 32 == slots / 32 && (to.is_some() || compact.ready()) && let Some(row) = empty.next() {
-                                to.get_or_insert_with(|| compact.next(s).by_rows()).fill_row(0, row % 32, Element::new(0.0))
-                            } else if let Some(i) = absent.next() { ranked.fill_row(i % K, i / K, Element::new(0.0)) }
-                        }
-                        let product = b.product.rx.wait(s);
-                        let product = product.view(s, 0);
-                        while i < route.first(g + 1) {
-                            let mut rows = to.take().unwrap_or_else(|| compact.next(s).by_rows());
-                            rows.copy_row(0, i % 32, &product, route.slot(i).0);
-                            i += 1;
-                            if i == slots { for row in empty.by_ref() { rows.fill_row(0, row % 32, Element::new(0.0)) } }
-                            if i % 32 == 0 || i == slots { rows.done().push() } else { to = Some(rows) }
-                        }
+                let mut left = slots.div_ceil(32);
+                let (mut to, mut i) = (None, 0);
+                // The last tile's rows without a slot
+                let mut empty = slots..slots.next_multiple_of(32);
+                for g in 0..groups {
+                    while !b.product.rx.ready(s) {
+                        if b.squares.rx.ready(s) { steps.send(s, &b.squares.rx.wait(s)); left -= 1 }
+                        else if i / 32 == slots / 32 && (to.is_some() || compact.ready()) && let Some(row) = empty.next() {
+                            to.get_or_insert_with(|| compact.next(s).by_rows()).fill_row(0, row % 32, Element::new(0.0))
+                        } else if let Some(i) = absent.next() { ranked.fill_row(i % K, i / K, Element::new(0.0)) }
+                    }
+                    let product = b.product.rx.wait(s);
+                    let product = product.view(s, 0);
+                    while i < route.first(g + 1) {
+                        let mut rows = to.take().unwrap_or_else(|| compact.next(s).by_rows());
+                        rows.copy_row(0, i % 32, &product, route.slot(i).0);
+                        i += 1;
+                        if i == slots { for row in empty.by_ref() { rows.fill_row(0, row % 32, Element::new(0.0)) } }
+                        if i % 32 == 0 || i == slots { rows.done().push() } else { to = Some(rows) }
                     }
                 }
                 for _ in 0..left { steps.send(s, &b.squares.rx.wait(s)) }

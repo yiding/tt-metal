@@ -88,8 +88,8 @@ def counts(b, G, forms):
     make = lambda pages, words, dtype: F.allocate((1, 1, pages, words), dtype, t.ROW_MAJOR_LAYOUT, b.mesh)  # noqa: E731
     for rows in forms:
         geo = b.geometry(rows, rows - 5)
-        ids = b.ids(G.check.routes("mixed", rows, b.owned, b.rng), geo.tokens, True)
-        out.append((dict(ids=ids, owner=b.owner, hist=make(geo.cores, b.E + 16, t.uint32), lists=make(geo.cores, rust.LIST, t.uint16)),
+        ids = b.ids(G.check.routes("mixed", rows, b.rng), geo.tokens, True)
+        out.append((dict(ids=ids, hist=make(geo.cores, rust.EXPERTS, t.uint32), lists=make(geo.cores, rust.LIST, t.uint16)),
                     dict(chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, real=geo.tokens)))
     return out
 
@@ -97,7 +97,7 @@ def counts(b, G, forms):
 def count(b, G, call, other=False):
     tensors, sizes = call
     sizes = {**sizes, "real": sizes["real"] - 7} if other else sizes
-    G.F.run([*tensors.values()], b.rust.program("count", tensors, dict(LOCAL=b.E, BYTES=4), sizes, b.rust.grid(b.mesh), b.mesh))
+    G.F.run([*tensors.values()], b.rust.program("count", tensors, dict(BYTES=4), sizes, b.rust.grid(b.mesh), b.mesh))
 
 
 def pages(b, calls):
@@ -136,7 +136,7 @@ def twice(b, G, forms, control):
     for i, c in enumerate(calls):
         count(b, G, c, other=control and i == 1)
     bad = differ(pages(b, calls), want)
-    b.free([x for c in calls for n, x in c[0].items() if n != "owner"])
+    b.free([x for c in calls for x in c[0].values()])
     return {"forms": forms, "other words": bad, "ok": [n > 0 for n in bad] == [control and i == 1 for i in range(len(bad))]}
 
 
@@ -151,7 +151,7 @@ def recorded(b, G, forms):
     bad = []
     for _ in range(2):
         for tensors, sizes in calls:
-            ids = G.check.routes("mixed", sizes["rows"], b.owned, b.rng)
+            ids = G.check.routes("mixed", sizes["rows"], b.rng)
             t.copy_host_to_device_tensor(b.ids(ids, sizes["real"], True, host=True), tensors["ids"])
         want = one_by_one(b, G, calls)  # from Python, so the kept program changes; and once more for tensors that the recording doesn't have
         one_by_one(b, G, more)
@@ -159,7 +159,7 @@ def recorded(b, G, forms):
         t.execute_trace(b.mesh, tid, cq_id=0, blocking=True)
         bad += differ(pages(b, calls), want)
     t.release_trace(b.mesh, tid)
-    b.free([x for c in calls + more for m, x in c[0].items() if m != "owner"])
+    b.free([x for c in calls + more for x in c[0].values()])
     new = b.mesh.num_program_cache_entries() - n
     return {"forms": forms, "other words": bad, "new programs": new, "ok": not any(bad) and not new}
 
@@ -169,10 +169,10 @@ def dispatches(b, G, sizes):
     calls = []
     for rows in sizes:
         geo = b.geometry(rows, rows - 5)
-        ids = G.check.routes("mixed", rows, b.owned, b.rng)
+        ids = G.check.routes("mixed", rows, b.rng)
         calls.append((geo, ids, b.ids(ids, geo.tokens, True)))
     outs = [b.dispatch(x, geo) for geo, _, x in calls]
-    bad = [G.check.judge([b.read(y) for y in out], G.check.model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE), False) for (geo, ids, _), out in zip(calls, outs)]
+    bad = [G.check.judge([b.read(y) for y in out], G.check.model(ids, geo, b.limit, b.rust.JOBS_PAGE)) for (geo, ids, _), out in zip(calls, outs)]
     b.free([*(x for _, _, x in calls), *(y for out in outs for y in out)])
     return {"sizes": sizes, "bad": bad, "ok": not any(bad)}
 
@@ -222,7 +222,7 @@ def main():
     mesh = R.open_mesh(1, trace_region_size=32 << 20)
     res, watch = {"args": vars(a), "ok": False}, Watch()
     try:
-        G, b = SimpleNamespace(F=F, check=check), check.Bench(mesh, a.seed, 256)
+        G, b = SimpleNamespace(F=F, check=check), check.Bench(mesh, a.seed)
         watch.install(ttnn, b.rust.helper().safe_program.Kept)
         parts = {"twice": lambda: twice(b, G, a.forms, a.control)}
         if not a.control:

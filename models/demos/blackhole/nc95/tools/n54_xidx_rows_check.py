@@ -34,7 +34,7 @@ def main():
     from models.demos.blackhole.nc95.tt.fused import experts_idx
 
     g = torch.Generator().manual_seed(a.seed)
-    k, H, L, clamp, E = 10, 4096, 768, 16.0, a.experts
+    k, H, L, clamp, E = 10, 2048, 768, 16.0, a.experts
     kw = dict(layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     w1 = ttnn.from_torch(torch.randn(1, E, L, H, generator=g) * 0.05, dtype=ttnn.bfloat4_b, **kw)
     w2 = ttnn.from_torch(torch.randn(1, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b, **kw)

@@ -11,27 +11,16 @@ open_serving, and a scan of tt/ for lazy caches, each of which must be made at o
 import inspect
 import re
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tt import model as M  # noqa: E402
-from models.demos.blackhole.nc95.tt import moe as MOE  # noqa: E402
 from models.demos.blackhole.nc95.tt import serving as S  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import resid  # noqa: E402
 
 TT = Path(M.__file__).parent
-
-
-class _Owner:
-    def __init__(self):
-        self.made = 0
-
-    def owner(self):
-        self.made += 1
-        return "owner"
 
 
 def _model(mtp=True):
@@ -46,14 +35,13 @@ def _model(mtp=True):
              "conn_f_h": {"read": f"f{bi}"}}
         if ffn != "none":
             L["ffn_norm_r"] = f"ffn{bi}"
-            L["ffn_mod"] = _Owner() if ffn == "moe" else object()
+            L["ffn_mod"] = object()
         if ffn == "moe":
             L["short_read_h"], L["short_norm_r"] = f"s{bi}", f"short{bi}"
         m.layers[bi] = L
     m.mtp = None
     if mtp:
         m.mtp = {k + "_r": "mtp_" + k for k in ("norm_e", "norm_h", "norm", "attn_norm", "short_norm", "ffn_norm")}
-        m.mtp["moe"] = _Owner()
     return m
 
 
@@ -85,7 +73,7 @@ def test_rows_norms_match_the_forward_reads():
     assert mtp_keys and mtp_keys <= covered, (mtp_keys, covered)
 
 
-def test_make_constants_makes_every_copy_and_owner(monkeypatch):
+def test_make_constants_makes_every_copy(monkeypatch):
     m = _model()
     made = []
     monkeypatch.setattr(resid, "_nw_bf16", lambda nw: made.append(nw))
@@ -94,11 +82,9 @@ def test_make_constants_makes_every_copy_and_owner(monkeypatch):
     monkeypatch.setattr(M, "RESID_PREFILL", True)
     rec = m.make_constants()
     assert made == m.rows_norms()
-    owners = [L["ffn_mod"] for L in m.layers.values() if L["ffn"] == "moe"] + [m.mtp["moe"]]
-    assert all(o.made == 1 for o in owners)
-    assert rec["norm_reads"] == len(made) and rec["moe_owners"] == len(owners) == 3
+    assert rec["norm_reads"] == len(made)
     made.clear()
-    monkeypatch.setattr(M, "RESID_PREFILL", False)  # no rows form in prefill: no bf16 copies, owners still
+    monkeypatch.setattr(M, "RESID_PREFILL", False)  # no rows form in prefill: no bf16 copies
     assert m.make_constants()["norm_reads"] == 0 and not made
 
 
@@ -113,18 +99,6 @@ def test_nw_bf16_cache_hits_after_make(monkeypatch):
     for nw in (a, b, a, b, a):
         resid._nw_bf16(nw)
     assert casts == [a, b]
-
-
-def test_moe_owner_made_once(monkeypatch):
-    made = []
-    monkeypatch.setattr(MOE.ttnn, "from_torch", lambda t, **kw: made.append(t.clone()) or "owner")
-    mod = object.__new__(MOE.MoELayer)
-    mod.ops = SimpleNamespace(tp=2, mesh=None)
-    mod.d = SimpleNamespace(n_experts=8)
-    monkeypatch.setattr(MOE.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
-    assert mod.owner() == "owner" and mod.owner() == "owner" and len(made) == 1
-    assert made[0].tolist() == [[1] * 8]  # every card has half of all experts
-    assert "self.owner()" in inspect.getsource(MOE.MoELayer.experts_grouped)
 
 
 def test_open_serving_makes_constants_first():
@@ -149,7 +123,6 @@ LAZY = {
     ("tt/fused/resid/__init__.py", "_NOC"): "host NoC map (the probe tensor is deallocated)",
     ("tt/fused/resid/__init__.py", "_BF16_NW"): "NC95Device.make_constants (serving open)",
     # attributes
-    ("tt/moe.py", "_mg_owner"): "NC95Device.make_constants (serving open)",
     ("tt/moe.py", "_xsh"): "read only (set by the DS setup at load)",
     ("tt/model.py", "_budget_mb"): "host numbers",
     ("tt/residency.py", "_OFFSET"): "host number per mesh (the probe tensor is deallocated); serving.open_serving",

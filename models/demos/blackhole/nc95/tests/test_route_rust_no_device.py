@@ -21,7 +21,7 @@ def test_forms(monkeypatch):
     assert all(rust.unsupported(**dict(form, rows=n)) is None for n in range(1, 17))
     assert all(rust.unsupported(**dict(form, **x)) for x in (dict(k=8), dict(experts=256), dict(rows=0), dict(rows=17)))
     monkeypatch.setattr(rust, "run", lambda *a, **k: "ran")
-    call = lambda rows: moe_route.run(SimpleNamespace(shape=[1, 1, rows, 512]), None, None, k=10, e_local=256, scale=3.16)  # noqa: E731
+    call = lambda rows: moe_route.run(SimpleNamespace(shape=[1, 1, rows, 512]), None, k=10, scale=3.16)  # noqa: E731
     assert call(3) == "ran"
     with pytest.raises(ValueError, match="moe_route: there is no kernel for this form: 17 rows"):
         call(17)
@@ -66,12 +66,12 @@ def test_a_kept_program_for_each_form(monkeypatch):
     monkeypatch.setattr(resid, "cores_for", lambda mesh, n: [ttnn.CoreCoord(i % 11, i // 11) for i in range(n)])
 
     def call(at, entry=0, remap=True, rows=3):
-        t = [Tensor((1, 1, rows, 512), at + 8 * i) for i in range(8)]
-        r = SimpleNamespace(table=t[5], lat=t[6], record=t[7], row=entry) if remap else None
-        d = rust.program(*t[:5], e_local=16, scale=1.0, remap=r, mesh=MESH)
+        t = [Tensor((1, 1, rows, 512), at + 8 * i) for i in range(7)]
+        r = SimpleNamespace(table=t[4], lat=t[5], record=t[6], row=entry) if remap else None
+        d = rust.program(*t[:4], scale=1.0, remap=r, mesh=MESH)
         a = [x.address for x in t]
-        first, table, lat, record = (0, *a[5:]) if remap else (a[2], 0, 0, 0)
-        assert lib.words(d, 0) == a[:2] and lib.words(d, 1) == [first, table, lat, a[3], a[4], record]
+        table, lat, record = a[4:] if remap else (0, 0, 0)
+        assert lib.words(d, 0) == a[:2] and lib.words(d, 1) == [table, lat, a[2], a[3], record]
         assert len(lib.own(d, 0)) == 16 * len(rust.shares(rows)) and [x.entry for x in lib.own(d, 1).values()] == [entry] * rows
         return len(lib.built)
 
@@ -84,7 +84,7 @@ def test_the_checks_expected_outputs():
     T, g = 3, torch.Generator().manual_seed(1)
     experts = torch.stack([torch.randperm(512, generator=g)[:10] for _ in range(T)])
     w, lat = torch.rand(T, 10, generator=g), torch.randn(T, 768, generator=g).bfloat16()
-    table = check.tables(2)[1, 1]
+    table = check.tables()[1]
     out = check.whole(experts, w.view(torch.int32), table[experts].long(), lat)
     ids, ws, lt = moe_route.unpack_record(check.signed(out["record"]), T, 10, 768)
     assert len(out["record"]) == moe_route.record_words(T, 10, 768)

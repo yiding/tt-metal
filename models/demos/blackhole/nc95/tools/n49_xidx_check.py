@@ -42,7 +42,7 @@ def main():
     DR = ttnn.DRAM_MEMORY_CONFIG
     g = torch.Generator().manual_seed(a.seed)
     shard = ttnn.ShardTensorToMesh(mesh, dim=0)
-    L, H, N, E, k = 768, 4096, 3072, a.experts, a.k
+    L, H, N, E, k = 768, 2048, 3072, a.experts, a.k
     res = {"args": vars(a), "runs": [], "l1": []}
     ok = True
 

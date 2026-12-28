@@ -11,7 +11,7 @@ their difference is the noise. A launch includes what the device needs to start 
   gemm      the product, with how the jobs are dealt
   combine
 
-The routes are those of the model: --dump has the ids of a prompt for each layer, and card 0 has the experts 0 to 255. The
+The routes are those of the model: --dump has the ids of a prompt for each layer. The
 weights are random, which takes the same time. Without --dump the routes are random too, for the simulator.
 The job fails if map takes more than --stop us at 8192 rows, if a page of the dispatch isn't the model's or if a replay makes a program.
 Two versions of a kernel are compared by running this from two folders, in turns.
@@ -29,7 +29,7 @@ import numpy as np
 import torch
 
 from models.demos.blackhole.nc95.tools.common import load_avg
-from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import Bench, judge, model, routes
+from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import EXPERTS, Bench, judge, model, routes
 from models.demos.blackhole.nc95.tt import runtime as R
 
 PROGRAMS = ("count", "expert", "map")
@@ -92,21 +92,16 @@ def over(runs, stop):
     return [[r["rows"], r["layer"], r["us of a launch"]] for r in runs if r["program"] == "map" and r["rows"] == 8192 and r["us of a launch"] > stop]
 
 
-def weights(b, half=False, zeros=False):
-    """w1 and w2 of all experts, in the order of the banks as served: a few random experts, repeated. half: the first half of their hidden columns;
-    zeros: all columns, and those of the second half are 0"""
-    from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, xlayout as XL
+def weights(b):
+    """w1 and w2 of all experts, in the order of the banks as served: a few random experts, repeated, and of these the first half of their hidden columns"""
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     t, MG, g, out = b.ttnn, b.MG, torch.Generator().manual_seed(1), []
-    for dim, shape, q in ((3, (MG.LATENT, MG.HIDDEN), 1), (2, (MG.HIDDEN, MG.LATENT), XI.Q)):
-        x = torch.randn(1, 8, *shape, generator=g) * 0.02
-        if half or zeros:
-            x = x.narrow(dim, 0, MG.HIDDEN // 2).contiguous()
-        if zeros:
-            x = torch.cat([x, x * 0], dim)
+    for dim, shape, q in ((3, (MG.LATENT, 2 * MG.HIDDEN), 1), (2, (2 * MG.HIDDEN, MG.LATENT), 2)):
+        x = (torch.randn(1, 8, *shape, generator=g) * 0.02).narrow(dim, 0, MG.HIDDEN).contiguous()
         few = t.from_torch(x, dtype=t.bfloat4_b, layout=t.TILE_LAYOUT, device=b.mesh)
-        all_ = few if b.E == 8 else t.concat([few] * (b.E // 8), dim=1)
-        out.append(XL.Banked(*XL.relayout(all_, 1, max(q // 2, 1) if half else q, 0)))
+        all_ = t.concat([few] * (EXPERTS // 8), dim=1)
+        out.append(XL.Banked(*XL.relayout(all_, 1, q, 0)))
         t.deallocate(all_)
     return out
 
@@ -117,7 +112,6 @@ def main():
     ap.add_argument("--layers", type=int, nargs="*", default=[2, 12, 22])
     ap.add_argument("--sizes", type=int, nargs="*", default=[8192, 2048, 1024, 256, 32], help="rows")
     ap.add_argument("--programs", nargs="*", default=["dispatch", "gemm", "combine"], choices=["dispatch", "gemm", "combine"])
-    ap.add_argument("--experts", type=int, default=256)
     ap.add_argument("--calls", type=int, default=100)
     ap.add_argument("--gemm-calls", type=int, default=10)
     ap.add_argument("--reps", type=int, default=20)
@@ -127,11 +121,9 @@ def main():
     mesh = R.open_mesh(1, trace_region_size=96 << 20)
     res = {"args": vars(a), "runs": [], "ok": False}
     try:
-        b = Bench(mesh, 0, a.experts)
+        b = Bench(mesh, 0)
         t, MG, rec = b.ttnn, b.MG, Recorder(b)
         ids_of = torch.load(a.dump, map_location="cpu", weights_only=False)["prompt_ids"].long().numpy() & 511 if a.dump else None
-        if a.dump:
-            b.own(np.arange(a.experts))
         w = weights(b) if "gemm" in a.programs else None
 
         def note(r):
@@ -142,10 +134,10 @@ def main():
             for layer in a.layers if a.dump else [0]:
                 real = min(rows, len(ids_of)) if a.dump else rows
                 ids = np.zeros((rows, 10), np.int64)
-                ids[:real] = ids_of[:real, layer] if a.dump else routes("mixed", rows, b.owned, b.rng)
+                ids[:real] = ids_of[:real, layer] if a.dump else routes("mixed", rows, b.rng)
                 geo, x = b.geometry(rows, real), b.ids(ids, real, False)
                 launched, pages = rec.record(lambda: b.dispatch(x, geo))
-                bad = judge([b.read(y) for y in pages], model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE), False)
+                bad = judge([b.read(y) for y in pages], model(ids, geo, b.limit, b.rust.JOBS_PAGE))
                 head = {"rows": rows, "tokens": real, "layer": layer, "bad": bad}
                 if "dispatch" in a.programs:
                     for name, program in zip(PROGRAMS, launched, strict=True):
@@ -154,15 +146,15 @@ def main():
                 sorted_ = MG.F.allocate((1, 1, geo.cap_rows, MG.LATENT), t.float32, t.ROW_MAJOR_LAYOUT, mesh)
                 if "gemm" in a.programs:
                     lat = t.from_torch(torch.randn(1, 1, rows, MG.LATENT).bfloat16(), dtype=t.bfloat16, layout=t.ROW_MAJOR_LAYOUT, device=mesh)
-                    rl = t.from_torch(torch.rand(1, 1, rows, b.E), dtype=t.float32, layout=t.TILE_LAYOUT, device=mesh)
-                    (one,), _ = rec.record(lambda: MG.gemm(lat, d, rl, *w, sorted_, pass_index=0, clamp=16.0))
-                    jobs = b.read(d.schedule)[: geo.columns]
+                    rl = t.from_torch(torch.rand(1, 1, rows, EXPERTS), dtype=t.float32, layout=t.TILE_LAYOUT, device=mesh)
+                    (one,), _ = rec.record(lambda: MG.gemm(lat, d, rl, *w, sorted_, clamp=16.0))
+                    jobs = b.read(d.schedule)
                     work = {"jobs": int(jobs[:, 0].sum()), "tile rows": int(jobs[:, 1].sum()), "most jobs of a core": int(jobs[:, 0].max()), "most tile rows": int(jobs[:, 1].max())}
                     note(head | {"program": "gemm"} | work | twice(b, one, a.gemm_calls, a.reps))
                     b.free([lat, rl])
                 if "combine" in a.programs:
                     out = MG.F.allocate((1, 1, geo.rows, MG.LATENT), t.float32, t.ROW_MAJOR_LAYOUT, mesh)
-                    (one,), _ = rec.record(lambda: MG.combine(sorted_, d, out, pass_index=0))
+                    (one,), _ = rec.record(lambda: MG.combine(sorted_, d, out))
                     note(head | {"program": "combine"} | twice(b, one, a.calls, a.reps))
                     t.deallocate(out)
                 rec.free()

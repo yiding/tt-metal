@@ -5,7 +5,7 @@
 //!     h = bf16(relu(LIMIT tanh(bf16(latent * w1[e]) / LIMIT))^2),   its sorted row = weight[token, e] * (h * w2[e])
 //!
 //! All tile rows of a job go through the two products together: each tile of the weights is read once. It is unpacked once for up to GROUP rows and multiplied with a tile of each. The sums go over the hidden columns in their order, which
-//! settles the bits. A card has either some of the experts, or of each one half of the hidden columns (WIDE); then its rows are this half's part of the sum. The reader reads one column of the weights at a time: with several on the way it wasn't faster on the cards, as all cores read from the same eight banks (note
+//! settles the bits. Each of two cards has half of the hidden columns of every expert, so the rows are this half's part of the sum. The reader reads one column of the weights at a time: with several on the way it wasn't faster on the cards, as all cores read from the same eight banks (note
 //! "2026-12-27 - nc95 moe_grouped in rust").
 //!
 //! Rows without a token are 0 in all that is computed, and in the sorted rows.
@@ -16,12 +16,13 @@ mod relu_square;
 use relu_square::*;
 
 const LATENT: u32 = 24;
-/// The hidden tiles that the card has of each expert: all 128, or half of them
-const HIDDEN: u32 = WIDE;
+const EXPERTS: u32 = 512;
+/// The hidden tiles that the card has of each expert
+const HIDDEN: u32 = 64;
 /// The most tile rows that are computed together: with a place for the routing weights Dst has no room for more
 const GROUP: u32 = 3;
-/// The most tile rows of a job, as in rust.py: h of all of them is in L1, so half of the hidden columns allows more
-const JOB: u32 = if HIDDEN == 64 { 5 } else { 3 };
+/// The most tile rows of a job, as in pages.rs: h of all of them is in L1
+const JOB: u32 = 5;
 /// Banks of DRAM, over which each expert's columns go. w1 has a column in one piece, w2 in pieces of `PIECE` tiles.
 const BANKS: u32 = 8;
 const PIECE: u32 = 32;
@@ -34,7 +35,7 @@ const ROUTES: u32 = 8;
 const JOBS_PAGE: u32 = 784;
 const MOST: u32 = 64;
 const WORDS: u32 = (2 + 2 * MOST).next_multiple_of(8);
-/// The tile rows of all experts in the round: in a page of jobs, as in map.rs, and in `plan`
+/// The tile rows of all experts: in a page of jobs, as in map.rs, and in `plan`
 const USED: u32 = JOBS_PAGE - 1;
 const PLAN_USED: u32 = 1 + 2 * MOST;
 /// In the sorted tokens: nothing
@@ -42,8 +43,7 @@ const NONE: u32 = u32::MAX;
 
 kernel! {
     moe_gemm
-    // LOCAL: the card's experts. WIDE: see HIDDEN
-    constants { LOCAL, WIDE }
+    constants { }
     buffers {
         jobs:    Jobs    = 0,  Line<U32, { JOBS_PAGE }>, Reader => Reader, push 1, pop 1, depth 1;
         // How many jobs, then first sorted row and rows of each
@@ -67,8 +67,8 @@ kernel! {
     }
     tensors { latent: Line<Bf16, { LATENT * 32 }>, jobs: Line<U32, { JOBS_PAGE }>, tokens: Line<U32, 32>, routing: Fp32, w1: Bfp4, w2: Bfp4, sorted: Line<Fp32, { LATENT * 32 }> }
     args { core: u32 }
-    // rows: of the prompt's form. capacity: tile rows of a round
-    shared { columns: u32, round: u32, rounds: u32, rows: u32, capacity: u32 }
+    // rows: of the prompt's form. capacity: tile rows of the sorted rows
+    shared { columns: u32, rows: u32, capacity: u32 }
 }
 
 /// With TT_LANG_ROWS the library looks at each load and store, and the constants would need a register too many between them: they are made again for each part, the same numbers.
@@ -82,9 +82,9 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     let place = |n: u32| (n + HIDDEN - a.core % HIDDEN) % HIDDEN;
 
     k.reader(|dm| {
-        assert!(a.core < a.columns && a.round < a.rounds && a.rows % 32 == 0);
-        assert!(t.latent.pages() == a.rows && t.jobs.pages() == a.rounds * a.columns && t.tokens.pages() == a.rounds * a.capacity && t.sorted.pages() == a.capacity * 32 && t.routing.pages() == a.rows / 32 * (LOCAL / 32));
-        dm.reads(|r| r.page(b.jobs.tx.reserve(r), &t.jobs, a.round * a.columns + a.core)).push();
+        assert!(a.core < a.columns && a.rows % 32 == 0);
+        assert!(t.latent.pages() == a.rows && t.jobs.pages() == a.columns && t.tokens.pages() == a.capacity && t.sorted.pages() == a.capacity * 32 && t.routing.pages() == a.rows / 32 * (EXPERTS / 32));
+        dm.reads(|r| r.page(b.jobs.tx.reserve(r), &t.jobs, a.core)).push();
         let jobs = b.jobs.rx.wait(dm);
         let job_number = |dm: &On<Reader>, i: u32| jobs.numbers(dm).get(i);
         let count = job_number(dm, 0).value();
@@ -93,8 +93,8 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         for job in 0..count {
             let [expert, first, rows] = [0, 1, 2].map(|i| job_number(dm, 2 + 3 * job + i).value());
             let tiles = rows.div_ceil(32);
-            assert!(expert < LOCAL && tiles > 0 && tiles <= JOB);
-            dm.reads(|r| r.pages(b.tokens.tx.reserve(r), &t.tokens, |i| a.round * a.capacity + first + Ord::min(i, tiles - 1))).push();
+            assert!(expert < EXPERTS && tiles > 0 && tiles <= JOB);
+            dm.reads(|r| r.pages(b.tokens.tx.reserve(r), &t.tokens, |i| first + Ord::min(i, tiles - 1))).push();
             let tokens = b.tokens.rx.wait(dm);
             let token = |dm: &On<Reader>, tile: u32, i: u32| if tile * 32 + i < rows { tokens.lines(dm).get(tile, i).value() } else { NONE };
             for tile in 0..tiles { dm.reads(|r| r.pages_or_zeros(b.lines.tx.reserve(r), &t.latent, |i| { let token = token(r, tile, i); (token != NONE).then_some(token) })).push() }
@@ -109,7 +109,7 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     // For rows without a token the first one's is read again, and not used.
                     dm.reads(|r| r.tiles(b.routes.tx.reserve(r), |x, i| {
                         let token = token(r, tile, if token(r, tile, at + i) == NONE { 0 } else { at + i });
-                        r.some_rows(x, token % 16, t.routing.rows_at::<1>(token / 32 * (LOCAL / 32) + expert / 32, token % 32))
+                        r.some_rows(x, token % 16, t.routing.rows_at::<1>(token / 32 * (EXPERTS / 32) + expert / 32, token % 32))
                     })).push();
                     let routes = b.routes.rx.wait(dm);
                     for i in at..at + ROUTES { weights.fill_row(0, i, match token(dm, tile, i) { NONE => Element::new(0.0), token => routes.view(dm, i - at).get(token % 16, expert % 32) }) }
@@ -178,9 +178,9 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let plan = b.plan2.rx.wait(dm);
         b.zeros.tx.reserve(dm).numbers(|_| Element::new(0.0)).push();
         let zeros = b.zeros.rx.wait(dm);
-        // This core's part of the rows behind the last expert's. A round without tokens writes nothing: they are as the round before left them.
+        // This core's part of the rows behind the last expert's.
         let used = plan.numbers(dm).get(PLAN_USED).value() * 32;
-        let mut rest = (if used == 0 && a.round > 0 { a.capacity * 32 } else { used + a.core }..a.capacity * 32).step_by(a.columns as usize);
+        let mut rest = (used + a.core..a.capacity * 32).step_by(a.columns as usize);
         for job in 0..plan.numbers(dm).get(0).value() {
             let [first, rows] = [1, 2].map(|i| plan.numbers(dm).get(2 * job + i).value());
             // TT_METAL_RUST_FLAGS=--wrong: the first job's first two rows change places, for the check.

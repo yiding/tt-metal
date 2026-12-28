@@ -14,7 +14,7 @@ per clock, 86.4 GB/s at 1.35 GHz. For this p150: the DRAM tiles of NoC 0's worke
 off, 16 for dispatch. From tools/xfwd_links.py (q38fn/nc95-prof), which had it first. No DRAM and no time is in it,
 so it finds candidates; whether one is faster only the cards can say.
 
-    python xidx_order_search.py --seeds 100 --processes 4 [--wide 64]     about 1.3 s per seed
+    python xidx_order_search.py --seeds 100 --processes 4     about 1.3 s per seed
 
 Of the seeds with the least busiest links it takes the one whose exchange (h to the quarter's cores, partial sums to the
 column's owner, 12 rows, NoC 1) loads its busiest link least.
@@ -50,20 +50,19 @@ def _parts(columns, w2_unit, sends, w2_bytes=W2_BYTES) -> Parts:
     return Parts(reads, [(a, b, n) for a, b, n in sends if a != b])
 
 
-def served_parts(wide: int = 128) -> Parts:
+def served_parts() -> Parts:
     """From the arguments that rust.core_args gives the cores, with the parts' numbers in place of the cores' coordinates.
-    What the kernel does with them is in kernels/experts_idx.rs: the columns 2 * pair and 2 * pair + 1 of w1, and part
-    column * QUARTERS + quarter of w2. wide 64 (each card has half of every expert): column `pair`, and half of a piece of w2,
+    What the kernel does with them is in kernels/experts_idx.rs: column `hidden` of w1, and half of a piece of w2,
     piece column * 2 + quarter // 2."""
     from models.demos.blackhole.nc95.tt.fused.experts_idx import rust
 
     made = lambda **k: SimpleNamespace(**k)  # noqa: E731
-    kernel = SimpleNamespace(Columns=made, Gather=made, Args=made, Role=SimpleNamespace(Owner=made, Helper=lambda to: made(to=to)))
-    args = rust.core_args(kernel, list(range(CORES)), rows=ROWS, wide=wide)
-    n, pieces = wide // 64, wide // 32
-    sends = [(i, to, tiles * H_TILE) for i, a in enumerate(args) if a.columns for _, tiles, _, cores in a.columns.to for to in cores]
+    kernel = SimpleNamespace(HiddenColumn=made, Gather=made, Args=made, Role=SimpleNamespace(Owner=made, Helper=lambda to: made(to=to)))
+    args = rust.core_args(kernel, list(range(CORES)), rows=ROWS)
+    pieces = rust.HIDDEN * rust.QUARTERS // rust.PIECE
+    sends = [(i, to, tiles * H_TILE) for i, a in enumerate(args) if a.own for _, tiles, _, cores in a.own.to for to in cores]
     sends += [(i, to, tiles * PARTIAL_TILE) for i, a in enumerate(args) if a.quarter for _, tiles, _, cores in a.role.to for to in cores]
-    return _parts([[n * a.columns.pair + i for i in range(n)] if a.columns else [] for a in args],
+    return _parts([[a.own.hidden] if a.own else [] for a in args],
                   [a.column * pieces + a.quarter * pieces // QUARTERS for a in args], sends, W2_BYTES * pieces // QUARTERS)
 
 
@@ -136,9 +135,8 @@ def find(parts: Parts, seed: int = 0, steps: int = 40000) -> tuple:
     return tuple(order)
 
 
-def _job(x):
-    wide, seed = x
-    return seed, find(served_parts(wide), seed)
+def _job(seed):
+    return seed, find(served_parts(), seed)
 
 
 def main(argv=None) -> int:
@@ -147,13 +145,12 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=100)
     ap.add_argument("--processes", type=int, default=2)
-    ap.add_argument("--wide", type=int, default=128, choices=(128, 64), help="hidden tiles of an expert that a card has")
     a = ap.parse_args(argv)
-    parts, show = served_parts(a.wide), lambda name, o: print(f"{name:12s} w1 %.2f  w2 %.2f us per expert, exchange %.1f us per call" % busiest(parts, o))
+    parts, show = served_parts(), lambda name, o: print(f"{name:12s} w1 %.2f  w2 %.2f us per expert, exchange %.1f us per call" % busiest(parts, o))
     show("row by row", range(CORES))
-    show("as it is", rust.CORE_ORDERS[a.wide])
+    show("as it is", rust.CORE_ORDER)
     with ProcessPoolExecutor(a.processes) as pool:
-        found = [(busiest(parts, o), seed, o) for seed, o in pool.map(_job, [(a.wide, seed) for seed in range(a.seeds)])]
+        found = [(busiest(parts, o), seed, o) for seed, o in pool.map(_job, range(a.seeds))]
     least = min(w1 + w2 for (w1, w2, _), *_ in found)
     best = sorted((x for x in found if x[0][0] + x[0][1] <= least + 1e-9), key=lambda x: (x[0][2], x[1]))
     print(f"{len(best)} of {a.seeds} seeds have the least busiest links; their exchange {best[0][0][2]:.1f} to {best[-1][0][2]:.1f}")

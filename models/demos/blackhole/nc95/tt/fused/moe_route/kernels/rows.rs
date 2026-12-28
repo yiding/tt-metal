@@ -22,9 +22,9 @@ arguments! {
 }
 kernel! {
     route_rows
-    // LOCAL: the experts of this card. SCALE: the bits of a float. LAT: tiles of the down projection. RECORD: words of the record's page. TABLE: entries of a row of the table.
+    // SCALE: the bits of a float. LAT: tiles of the down projection. RECORD: words of the record's page. TABLE: entries of a row of the table.
     // The last four are only for REMAP.
-    constants { ROWS, LOCAL, SCALE, REMAP, LAT, RECORD, TABLE }
+    constants { ROWS, SCALE, REMAP, LAT, RECORD, TABLE }
     buffers {
         lists:   Lists   = 16, TenBest, ByReaders => Reader, push TILES, pop TILES, depth TILES;
         lists2:  Lists2  = 17, TenBest, ByWriters => Reader, push TILES, pop TILES, depth TILES;
@@ -33,7 +33,6 @@ kernel! {
         weights: Weights = 1, Live<Fp32>, Compute => Writer, push 1, pop 1, depth 1;
         // The experts, from the place on that fits their place in the record
         best:    Best    = 2, Line<U32, 16>, Reader => Writer, push 1, pop 1, depth 1;
-        first:   First   = 3, Line<U32, 8>, Writer => Writer, push 1, pop 1, depth 1;
         table:   Table   = 4, Line<U16, TABLE>, Writer => Writer, push 1, pop 1, depth 1;
         // The outputs' part of this row
         ids:     Ids     = 5, Line<U16, 64>, Writer => Writer, push 1, pop 1, depth 1;
@@ -42,7 +41,7 @@ kernel! {
         lat:     Lat     = 8, Live<Bf16>, Reader => Reader, push LAT, pop LAT, depth LAT;
     }
     links { by_readers: ByReaders, received by Reader: Lists; by_writers: ByWriters, received by Reader: Lists2; }
-    tensors { first: Line<U32, 8>, table: Line<U16, TABLE>, lat: Bf16, ids: Line<U16, SLOTS>, weights: Fp32, record: Line<U32, RECORD> }
+    tensors { table: Line<U16, TABLE>, lat: Bf16, ids: Line<U16, SLOTS>, weights: Fp32, record: Line<U32, RECORD> }
     // entry: the row of the table
     args { row: u32, entry: u32, from: From }
 }
@@ -85,9 +84,7 @@ fn route_rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         }, |[x]| c.pack.tile(x, b.weights.tx.reserve(&c.on))).push();
     });
     k.writer(|dm| {
-        { zone!("table"); if REMAP == 1 { dm.reads(|r| r.page(b.table.tx.reserve(r), &t.table, a.entry)).push() } else {
-            dm.reads(|r| r.page(b.first.tx.reserve(r), &t.first, 0)).push()
-        } }
+        if REMAP == 1 { zone!("table"); dm.reads(|r| r.page(b.table.tx.reserve(r), &t.table, a.entry)).push() }
         // Zeros in all of the rows that this core writes
         let end = if last { SLOTS.next_multiple_of(32) } else { slot + TOP };
         let page = slot / 32;
@@ -95,16 +92,12 @@ fn route_rows(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         { zone!("zeros"); for s in slot..end { slots.fill_row(s / 32 - page, s % 32, Element::new(0.0)) } }
         let best = { zone!("wait for experts"); b.best.rx.wait(dm) };
         let (start, best_) = (slot % 4, best.numbers(dm));
-        // The slot of each expert on this card, or NONE
+        // The place of each expert's weights on this card: its slot of the cache or NONE, and without a cache the expert itself
         let ids: [u32; N] = if REMAP == 1 {
             let table = b.table.rx.wait(dm);
             let table = table.numbers(dm);
             core::array::from_fn(|i| table.get(best_.get(start + i as u32).value()).value())
-        } else {
-            let first = b.first.rx.wait(dm);
-            let first = first.numbers(dm).get(0).value();
-            core::array::from_fn(|i| { let x = best_.get(start + i as u32).value().wrapping_sub(first); if x < LOCAL { x } else { NONE } })
-        };
+        } else { core::array::from_fn(|i| best_.get(start + i as u32).value()) };
         let at = slot % 8;
         b.ids.tx.reserve(dm).lines(|_| { let mut line = [Element::new(0); 32]; for (i, &x) in ids.iter().enumerate() { if x != NONE { line[at as usize + i] = Element::new(x) } } line }).push();
         let weights = { zone!("wait for weights"); b.weights.rx.wait(dm) };

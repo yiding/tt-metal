@@ -4,7 +4,7 @@
 """moe_route against a float64 reference and its recorded results (recorded.py). Simulator or cards.
 
 --parts:
-  form   for each of --rows, --patterns and --cards, plain and remap with three rows of the table: the experts are the ten best by
+  form   for each of --rows and --patterns, plain and remap with three rows of the table: the experts are the ten best by
          float64, in order, as far as their keys differ by more than the kernel's sigmoid may be wrong (KEY_ERROR); slots, weights and
          record follow from them, every other number of the outputs, padding included, is exactly 0; the weights of the plain
          form, the remap form and the record equal in all bits; all bits as recorded; inputs with NaN, inf and 3e38 in their unused
@@ -12,7 +12,7 @@
   alone  each row of 16 alone, and 3, 6 and 9 of them in another order: the same bits for that row
   trace  a trace of a plain and a remap call replayed with changed inputs == the same calls without a trace, the replays
          differ from each other, and no program is built after the first call
---tp 2: `form` on two cards, each with its own experts and its own table.
+--tp 2: `form` on two cards, which do the same.
 
 Weights: relative error of each against float64 for the ten experts that were chosen (score / sum of the ten * scale). The rms over
 all rows may be 1e-7, which is what float32 leaves (it is 6.5e-8).
@@ -38,7 +38,7 @@ from models.demos.blackhole.nc95.tools.recorded import Records
 from models.demos.blackhole.nc95.tt import expert_cache as EC
 from models.demos.blackhole.nc95.tt import runtime as R
 
-EA, K, E, L, SCALE = 512, 10, 256, 768, 3.16
+EA, K, L, SCALE = 512, 10, 768, 3.16
 FILLS = (0x7FC07F80, 0x7F61FF80, 0xFFFF7F61)  # NaN, inf and 3e38, as bf16 pairs and as fp32
 RUBBISH = (float("nan"), 3e38, float("inf"), -3e38, 1.0)
 OWN = ("many", "tile", "all", "wide")
@@ -103,16 +103,11 @@ def pattern(name, T, g):
     return torch.randn(T, EA, generator=g) * 40, bias
 
 
-def tables(cards):
-    """uint16 [cards, 3, 512]: a card's rows of the table: all of its experts, a third of them, none."""
-    out = []
-    for c in range(cards):
-        ident = torch.as_tensor(EC.card_rows({e: e % E for e in range(EA)}, 2)[c]).to(torch.int64)
-        rng = torch.Generator().manual_seed(11 + c)
-        part, none = torch.full((EA,), EC.NOT_CACHED, dtype=torch.int64), torch.full((EA,), EC.NOT_CACHED, dtype=torch.int64)
-        part[torch.randperm(E, generator=rng)[:85] + c * E] = torch.randperm(85, generator=rng)
-        out.append(torch.stack([ident, part, none]))
-    return torch.stack(out).to(torch.int32)
+def tables():
+    """uint16 [3, 512], rows of the table: each expert has the slot of its number; 256 of them have one, in any order; none has"""
+    rng, part = torch.Generator().manual_seed(11), torch.full((EA,), EC.NOT_CACHED, dtype=torch.int64)
+    part[torch.randperm(EA, generator=rng)[:256]] = torch.randperm(256, generator=rng)
+    return torch.stack([torch.arange(EA), part, torch.full((EA,), EC.NOT_CACHED)]).to(torch.int32)
 
 
 class Bench:
@@ -124,16 +119,8 @@ class Bench:
         self.ttnn, self.mesh, self.tp, self.MR, self.l1_fill = ttnn, mesh, tp, moe_route, l1_fill
         self.seed, self.records = seed, records
         self.start("")
-        self.offs, self.tab_h = {}, tables(2)
-        self.fills = 0
-        for card in ((None,) if tp == 2 else (0, 1)):
-            off = torch.zeros(tp, 1, 1, 8, dtype=torch.int32)
-            off[:, 0, 0, 0] = torch.arange(tp) * E if tp == 2 else card * E
-            t = self.tab_h if tp == 2 else self.tab_h[card : card + 1]
-            shard = ttnn.ShardTensorToMesh(mesh, dim=0) if tp == 2 else None
-            self.offs[card] = tuple(ttnn.from_torch(x.contiguous(), dtype=d, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, mesh_mapper=shard,
-                                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                                    for x, d in ((off, ttnn.uint32), (t.reshape(tp, 1, 3, EA), ttnn.uint16)))
+        self.tab_h, self.fills = tables(), 0
+        self.table = self.dev(self.tab_h.reshape(1, 1, 3, EA), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT)
 
     def start(self, case):
         """The random numbers of a case don't depend on the cases before it"""
@@ -169,11 +156,10 @@ class Bench:
         return dict(T=x.shape[0], logits=self.rows_dev(x, t.float32, planted), bias=self.MR.replicate_rows(bias, self.mesh),
                     lat=self.rows_dev(lat, t.bfloat16, planted))
 
-    def call(self, i, card, row=None, record=None):
+    def call(self, i, row=None, record=None):
         """One call: (ids, ws). row: of the table, or None for the plain form."""
-        off, table = self.offs[card]
-        rm = None if row is None else self.MR.Remap(table, row, record, i["lat"])
-        return self.MR.run(i["logits"], i["bias"], off, k=K, e_local=E, scale=SCALE, remap=rm)
+        rm = None if row is None else self.MR.Remap(self.table, row, record, i["lat"])
+        return self.MR.run(i["logits"], i["bias"], k=K, scale=SCALE, remap=rm)
 
     def read(self, ids, ws, record=None):
         """The bits, for each card: ids [T * 10], ws with its padding [rows, 32], record"""
@@ -187,22 +173,19 @@ class Bench:
             out.append(r)
         return out
 
-    def outs(self, i, card, row=None, planted=False):
+    def outs(self, i, row=None, planted=False):
         rec = None if row is None else self.record(i["T"])
         if planted:
             self.dirty()
-        ids, ws = self.call(i, card, row, rec)
+        ids, ws = self.call(i, row, rec)
         out = self.read(ids, ws, rec)
         for x in (ids, ws, *([rec] if rec is not None else [])):
             self.ttnn.deallocate(x)
         return out
 
-    def slots(self, card, n, row, experts):
-        """The slot of each expert on card n of the mesh, NOT_CACHED if it isn't there"""
-        c = n if card is None else card
-        if row is None:
-            return torch.where((experts >= c * E) & (experts < (c + 1) * E), experts - c * E, EC.NOT_CACHED)
-        return self.tab_h[c, row][experts].long()
+    def slots(self, row, experts):
+        """The place of each expert's weights: itself, or its slot by this row of the table, NOT_CACHED if it has none"""
+        return experts if row is None else self.tab_h[row][experts].long()
 
 
 def reference(x, experts):
@@ -242,7 +225,7 @@ def signed(words):
     return torch.where(words >= 1 << 31, words - (1 << 32), words).to(torch.int32)
 
 
-def judge(b, x, bias, lat, card, n, rust):
+def judge(b, x, bias, lat, rust):
     """What is wrong with one card's outputs, and the weights' relative errors. rust: {None, 0, 1, 2 (rows of the table): outputs}"""
     T, bad = x.shape[0], {}
     keys = torch.sigmoid(x.double()) + bias.double()
@@ -255,7 +238,7 @@ def judge(b, x, bias, lat, card, n, rust):
         experts, w = experts.clamp(0, EA - 1), signed(w)
         if m := int(((keys.gather(1, experts) - first).abs() > KEY_ERROR).sum()):
             bad[f"{name}: not the ten best experts in order"] = m
-        if d := differ(whole(experts, w, b.slots(card, n, form, experts), None if form is None else lat), r):
+        if d := differ(whole(experts, w, b.slots(form, experts), None if form is None else lat), r):
             bad[f"{name}: not what follows from the record, or not 0 elsewhere"] = d
         if differ({"w": of_record(rust[0], T)[1]}, {"w": of_record(rust[0] if form is None else r, T)[1]}):
             bad[f"{name}: other weights than with another table"] = True
@@ -265,26 +248,26 @@ def judge(b, x, bias, lat, card, n, rust):
     return {"bad": bad, "rust": {"rms": float((err**2).mean() ** 0.5), "max": float(err.abs().max()), "sum": float((err**2).sum()), "n": err.numel()}}
 
 
-def form(b, T, name, card, keep):
-    b.start(case := f"tp{b.tp} rows{T} {name} card{card}")
+def form(b, T, name, keep):
+    b.start(case := f"tp{b.tp} rows{T} {name}")
     x, bias = pattern(name, T, b.g)
     lat = torch.randn(T, L, generator=b.g).bfloat16()
     i = b.inputs(x, bias, lat)
     rows = (None, 0, 1, 2)
-    rust = {f: b.outs(i, card, f) for f in rows}
-    r = {"part": "form", "rows": T, "pattern": name, "card": card, "bad": {}}
+    rust = {f: b.outs(i, f) for f in rows}
+    r = {"part": "form", "rows": T, "pattern": name, "bad": {}}
     if all(rust[f][0]["ids"].any() for f in (None, 0)) and rust[None][0]["ws"].any():  # the controls damage a slot and a weight
-        keep["form"] = (x, bias, lat, card, rust)
+        keep["form"] = (x, bias, lat, rust)
     if not b.records.same(f"seed{b.seed} {case}", [x, bias, lat, b.tab_h], [v for o in rust.values() for one in o for v in one.values()]):
         r["bad"]["not the recorded bits"] = True
     for n in range(b.tp):
-        one = judge(b, x, bias, lat, card, n, {f: o[n] for f, o in rust.items()})
+        one = judge(b, x, bias, lat, {f: o[n] for f, o in rust.items()})
         r["bad"] |= {f"card {n}: {k}" if b.tp == 2 else k: v for k, v in one.pop("bad").items()}
         r |= {k + (str(n) if n else ""): v for k, v in one.items()}
         r["not the host's experts"] = int((of_record(rust[0][n], T)[0] != best(x, bias)).sum())
     p = b.inputs(x, bias, lat, planted=True)
     for f in rows:
-        for n, (y, z) in enumerate(zip(rust[f], b.outs(p, card, f, planted=True))):
+        for n, (y, z) in enumerate(zip(rust[f], b.outs(p, f, planted=True))):
             if d := differ(y, z):
                 r["bad"][f"planted, {f}, card {n}"] = d
     r["ok"] = not r["bad"]
@@ -302,7 +285,7 @@ def alone(b, keep):
     x, bias = logits_for("quant", 16, EA, K, b.g)
     x[::2] = torch.randn(8, EA, generator=b.g)
     lat, r = torch.randn(16, L, generator=b.g).bfloat16(), {"part": "alone", "bad": {}}
-    run = lambda at: b.outs(b.inputs(x[at], bias, lat[at]), 0, 0)[0]  # noqa: E731
+    run = lambda at: b.outs(b.inputs(x[at], bias, lat[at]), 0)[0]  # noqa: E731
     all_, got = run(list(range(16))), {}
     keep["alone"] = all_
     orders = [[t] for t in range(16)] + [[15, 0, 7], [6, 5, 4, 3, 2, 1], [9, 8, 1, 14, 3, 12, 13, 2, 11]]
@@ -325,7 +308,7 @@ def trace(b, T, keep):
     got = {}
     for traced in (False, True):
         i, rec = b.inputs(*steps[0]), b.record(T)
-        both = lambda: (b.call(i, 0), b.call(i, 0, 1, rec))  # noqa: E731
+        both = lambda: (b.call(i), b.call(i, 1, rec))  # noqa: E731
         read = lambda o: b.read(*o[0]) + b.read(*o[1], rec)  # noqa: E731
         runs = [read(both())]
         entries, tid = b.mesh.num_program_cache_entries(), None
@@ -359,10 +342,10 @@ def trace(b, T, keep):
 
 def controls(b, keep):
     """Damages the kept outputs of the Rust kernels in one place, or a little everywhere, and asks the same checks."""
-    x, bias, lat, card, rust = keep["form"]
+    x, bias, lat, rust = keep["form"]
     T, found = x.shape[0], {}
     copy = lambda: {f: {k: v.clone() for k, v in o[0].items()} for f, o in rust.items()}  # noqa: E731
-    noticed = lambda r: bool(judge(b, x, bias, lat, card, 0, r)["bad"])  # noqa: E731
+    noticed = lambda r: bool(judge(b, x, bias, lat, r)["bad"])  # noqa: E731
     found["(undamaged)"] = not noticed(copy())
 
     def damage(name, f):
@@ -384,7 +367,7 @@ def controls(b, keep):
             experts, w = of_record(r[0], T)
             experts = experts.clone()
             experts[0, 0] = worst
-            o |= whole(experts, signed(w), b.slots(card, 0, f, experts), None if f is None else lat)
+            o |= whole(experts, signed(w), b.slots(f, experts), None if f is None else lat)
 
     damage("the last bit of one weight of the plain form", last_bit)
     damage("the smallest number in the padding of ws", lambda r: r[None]["ws"].__setitem__((-1, 31), 1))
@@ -414,7 +397,6 @@ def main():
     ap.add_argument("--parts", nargs="*", default=["form", "alone", "trace"])
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 3, 12, 16])
     ap.add_argument("--patterns", nargs="*", default=list(PATTERNS))
-    ap.add_argument("--cards", type=int, nargs="*", default=[0, 1], help="whose experts, if there is one card")
     ap.add_argument("--trace-rows", type=int, nargs="*", default=[3, 12])
     ap.add_argument("--tp", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
@@ -431,7 +413,7 @@ def main():
     res, keep = {"args": vars(a), "flags": os.environ.get("TT_METAL_RUST_FLAGS", ""), "cases": []}, {}
     try:
         b = Bench(mesh, a.tp, a.seed, Records("moe_route", a.record) if "form" in a.parts else None)
-        todo = [(form, (T, p, c)) for T in a.rows for p in a.patterns for c in ((None,) if a.tp == 2 else a.cards)] if "form" in a.parts else []
+        todo = [(form, (T, p)) for T in a.rows for p in a.patterns] if "form" in a.parts else []
         todo += [(alone, ())] if "alone" in a.parts else []
         todo += [(trace, (T,)) for T in a.trace_rows] if "trace" in a.parts else []
         for f, x in todo:

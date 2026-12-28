@@ -73,7 +73,7 @@ def main():
                 assert ops.ds.relayout(W, ["w"]) == ["w"], K
                 ds_w[K] = W["w"]
         if "experts" in a.parts:
-            k, H, E = 10, 4096, 80
+            k, H, E = 10, 2048, 80
             w1 = ttnn.from_torch(torch.randn(1, E, L, H, generator=g) * 0.05, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT,
                                  device=mesh, memory_config=DR)
             w2 = ttnn.from_torch(torch.randn(1, E, H, L, generator=g) * 0.02, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT,

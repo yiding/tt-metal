@@ -19,8 +19,8 @@ from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, l1_fill, moe
 @pytest.fixture
 def log(monkeypatch):
     log = []
-    monkeypatch.setattr(MG, "gemm", lambda *a, pass_index, clamp: log.append(("gemm", pass_index)))
-    monkeypatch.setattr(MG, "combine", lambda *a, pass_index: log.append(("combine", pass_index)))
+    monkeypatch.setattr(MG, "gemm", lambda *a, clamp: log.append("gemm"))
+    monkeypatch.setattr(MG, "combine", lambda *a: log.append("combine"))
     monkeypatch.setattr(XI, "run", lambda lat: log.append("experts") or "out")
     monkeypatch.setattr(XI.rust, "program", lambda tensors, cs: SimpleNamespace(cbs=[SimpleNamespace(total_size=cs)]))
     monkeypatch.setattr(MG.rust, "program", lambda name, tensors: log.append(("program", name)) or "program")
@@ -34,12 +34,11 @@ def log(monkeypatch):
 
 
 def call():
-    d = SimpleNamespace(geo=SimpleNamespace(max_passes=2, cap_rows=8512, cap_tiles=266, tokens=40), sorted_tokens="tokens")
+    d = SimpleNamespace(geo=SimpleNamespace(cap_rows=8512, cap_tiles=266, tokens=40), sorted_tokens="tokens")
     for name in ("count", "expert", "map"):
         MG.rust.program(name, dict(sorted="tokens"))
-    for k in range(2):
-        MG.gemm("lat", d, "rl", "w1", "w2", "sorted", pass_index=k, clamp=16.0)
-        MG.combine("sorted", d, "out", pass_index=k)
+    MG.gemm("lat", d, "rl", "w1", "w2", "sorted", clamp=16.0)
+    MG.combine("sorted", d, "out")
     return XI.run(SimpleNamespace(device=lambda: "mesh", shape=[1, 1, 3, 768]))
 
 
@@ -49,9 +48,9 @@ def test_what_is_planted_when(log):
     plant = U.UnusedRows(float("nan")).install()
     assert call() == "out"
     counts = [("count", "sorted", "sorted"), ("count", "tokens", "tokens")]
-    first = [("program", "count"), ("program", "expert"), ("token fills", "tokens", 0), ("program", "map"), ("sorted fills", "sorted", 0), ("gemm", 0), ("combine", 0), ("gemm", 1)]
+    first = [("program", "count"), ("program", "expert"), ("token fills", "tokens", 0), ("program", "map"), ("sorted fills", "sorted", 0), "gemm"]
     last = [("l1", U.L1_BYTES, 0x7FC00000), "experts", ("count", "buffers", 3)]
-    assert log == [*first, ("combine", 1), *counts, *last]
+    assert log == [*first, "combine", *counts, *last]
     assert plant.stats["sorted fills"] == plant.stats["token fills"] == plant.stats["buffer fills"] == 1 and plant.stats["leaks"] == 0
     XI.rust.program(dict(latent=SimpleNamespace(shape=[1, 1, 3, 768])), 1000)
     assert plant.stats["largest buffers"] == 1000 and plant.buffers == {3: (1000, {"out": (0, 1)})}
@@ -60,13 +59,13 @@ def test_what_is_planted_when(log):
     plant.remove()
     assert module() == before
 
-    leaks = [("rows_leak", {"page": 8511, "tokens": 531, "row": 39}, i) for i in (0, 1)]
-    for read, leak, more, found in ((("sorted", "tokens"), None, [], leaks), ((), "sorted", [("sorted fills", "sorted", 8511)], leaks[:1]), ((), "tokens", [("token fills", "tokens", 531)], leaks[1:])):
+    leaks = [("rows_leak", {"page": 8511, "tokens": 265, "row": 39}, i) for i in (0, 1)]
+    for read, leak, more, found in ((("sorted", "tokens"), None, [], leaks), ((), "sorted", [("sorted fills", "sorted", 8511)], leaks[:1]), ((), "tokens", [("token fills", "tokens", 265)], leaks[1:])):
         del log[:]
         plant = U.UnusedRows(float("nan"), read, leak).install()
         call()
         plant.remove()
-        assert log == [*first, *more, ("combine", 1), *found, *counts, *last]
+        assert log == [*first, *more, "combine", *found, *counts, *last]
     del log[:]
     plant = U.UnusedRows(None).install()  # only looks
     call()
@@ -94,11 +93,10 @@ def test_the_planted_read_of_the_buffers_is_a_copy_of_the_served_kernel(tmp_path
         U.experts_source(str(other), True)
 
 
-@pytest.mark.parametrize("wide", [XI.rust.WHOLE, XI.rust.WHOLE // 2])
 @pytest.mark.parametrize("rows", [1, 3, 12])
-def test_the_copy_is_a_kernel_with_the_same_buffers(rows, wide):
+def test_the_copy_is_a_kernel_with_the_same_buffers(rows):
     ttnn_rust = pytest.importorskip("ttnn_rust")
-    kernels = [ttnn_rust.kernel(s, ROWS=rows, FORM=XI.rust.GATHER, CLAMP=0x41800000, WIDE=wide) for s in (XI.rust.SOURCE, *(U.experts_source(XI.rust.SOURCE, x) for x in (False, True)))]
+    kernels = [ttnn_rust.kernel(s, ROWS=rows, FORM=XI.rust.GATHER, CLAMP=0x41800000) for s in (XI.rust.SOURCE, *(U.experts_source(XI.rust.SOURCE, x) for x in (False, True)))]
     assert kernels[0].KERNEL["buffers"] == kernels[1].KERNEL["buffers"] == kernels[2].KERNEL["buffers"]
 
 
@@ -148,13 +146,3 @@ def test_what_the_check_notices():
     assert C.judge("sorted", base, one, rubbish, none, seen(768, 0)) is None and C.judge("tokens", base, one, tail, token, seen(0, 32)) is None
     for bad in ((base, rubbish, none, seen(768, 0)), (one, tail, none, seen(0, 0)), (one, rubbish, none, seen(0, 0)), (one, rubbish, token, seen(768, 32))):
         assert C.judge("sorted", base, *bad)
-
-
-def test_what_is_unused_with_two_rounds():
-    # two rounds of three columns with 5 and 2 tile rows, of 8: both write the sorted rows from 0 on, and behind the last one's all are 0; each has its own pages of tokens
-    schedule = np.array([[1, 3], [1, 2], [0, 0], [1, 1], [1, 1], [0, 0]], dtype=np.uint32)
-    n, first, pages = C.unused(schedule, 2, 8)
-    assert (n, first, np.flatnonzero(pages).tolist()) == (2, 2, [5, 6, 7, *range(10, 16)])
-    schedule[3:] = 0  # the second round is empty: all of its pages
-    n, first, pages = C.unused(schedule, 2, 8)
-    assert (n, first, np.flatnonzero(pages).tolist()) == (1, 5, [5, 6, 7, *range(8, 16)])

@@ -99,16 +99,15 @@ def test_moe_grouped_drops_its_programs(launched):
     from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG
 
     lib, out = launched
-    owner = tensor((1, 512), 8)
     for i, tokens in enumerate((1024, 64, 8192, 64)):
-        geo = MG.geometry(tokens, local_experts=256, columns=110)
-        row_map, tokens_, jobs, rounds = rust.dispatch(tensor((1, 1, geo.rows, 32), 16 + 8 * i), owner, geo, 0)
+        geo = MG.geometry(tokens, columns=110)
+        row_map, tokens_, jobs = rust.dispatch(tensor((1, 1, geo.rows, 32), 16 + 8 * i), geo, 0)
         d = SimpleNamespace(geo=geo, schedule=jobs, sorted_tokens=tokens_)
-        w = SimpleNamespace(t=tensor((1,), 72), layout=SimpleNamespace(KT=128))
-        for round_ in range(2):
+        w = SimpleNamespace(t=tensor((1,), 72))
+        for _ in range(2):  # each has another address
             sorted_ = F.allocate((1, 1, geo.cap_tiles * 32, 768), None, None, None)
-            rust.gemm(tensor((1, 1, geo.rows, 768), 80), d, tensor((1, 1, geo.rows, 32), 88), w, w, sorted_, round_)
-            rust.combine(sorted_, row_map, rounds, F.allocate((1, 1, geo.rows, 768), None, None, None), round_)
+            rust.gemm(tensor((1, 1, geo.rows, 768), 80), d, tensor((1, 1, geo.rows, 32), 88), w, w, sorted_)
+            rust.combine(sorted_, row_map, F.allocate((1, 1, geo.rows, 768), None, None, None))
     in_place(lib, out, 5)
     assert len(out) == 4 * (3 + 2 * 2)
 
@@ -146,7 +145,7 @@ def test_a_holder_is_noticed(launched):
     """the check of the two tests above, on a caller that keeps what it got"""
     lib, _ = launched
     t = lambda a: tensor((1, 1, 32, 32), a)  # noqa: E731
-    held = [rust.program("expert", dict(hist=t(8 * i), runs=t(8 * i + 4)), dict(LOCAL=256), dict(cores=2, chunks=i), [(0, 0), (0, 1)], t(0).device()) for i in range(3)]
+    held = [rust.program("expert", dict(hist=t(8 * i), runs=t(8 * i + 4)), {}, dict(cores=2, chunks=i), [(0, 0), (0, 1)], t(0).device()) for i in range(3)]
     assert lib.kepts[0].copies == 2 and [d.words[0] for d in held] == [0, 8, 16]
 
 

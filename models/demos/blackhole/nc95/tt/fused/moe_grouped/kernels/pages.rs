@@ -6,16 +6,17 @@ use crate::safe::*;
 
 /// Experts of a token
 pub const SLOTS: u32 = 10;
+/// Both cards have half of every expert.
 pub const EXPERTS: u32 = 512;
-/// Most tile rows of the sorted rows, for a card with this many experts. One that has a part of all of them needs up to 3,056, and then a row's number has more than 16 bits.
-pub const fn most_tiles(local: u32) -> u32 { if local == EXPERTS { 4096 } else { 2048 } }
+/// The sorted rows have fewer tile rows than this: up to 3,056 for 8192 tokens, so a row's number can have 17 bits.
+pub const MOST_TILES: u32 = 4096;
 /// Tile rows of the largest chunk
 pub const CHUNK_TILES: usize = 3;
 /// Rows of the largest chunk
 pub const CHUNK: usize = 32 * CHUNK_TILES;
-/// The most tile rows of a job of the product: with halves h of a tile row needs half the room.
-pub const fn most_of_a_job(local: u32) -> u32 { if local == EXPERTS { 5 } else { 3 } }
-/// `lists`: one page for a chunk, its pairs on this card, expert after expert: row in the chunk * 16 + slot.
+/// The most tile rows of a job of the product, as gemm.rs has it
+pub const JOB: u32 = 5;
+/// `lists`: one page for a chunk, its pairs, expert after expert: row in the chunk * 16 + slot.
 pub const LIST: u32 = CHUNK as u32 * SLOTS;
 pub const CHUNKS: usize = 110;
 /// `runs`: one page for an expert, a number for each chunk: where the expert's tokens start in the chunk's list (the upper half), and how many it has in the chunks before (the lower half). After the

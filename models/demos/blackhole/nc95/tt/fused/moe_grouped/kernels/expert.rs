@@ -15,23 +15,23 @@ const READ: u32 = 32;
 
 kernel! {
     moe_expert
-    constants { LOCAL }
+    constants { }
     buffers {
         // Each has 16 numbers, in row 0. Only tiles can stay empty.
         parts: Parts = 0, Live<U32>, Reader => Reader, push READ, pop READ, depth READ;
         page:  Page  = 1, Line<U32, { RUNS }>, Reader => Reader, push 1, pop 1, depth 2;
     }
-    tensors { hist: Line<U32, { LOCAL + 16 }>, runs: Line<U32, { RUNS }> }
+    tensors { hist: Line<U32, { EXPERTS }>, runs: Line<U32, { RUNS }> }
     args { core: u32 }
     shared { cores: u32, chunks: u32 }
 }
 
 fn moe_expert(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| dm.scope(|s| {
-        assert!(a.chunks <= CHUNKS as u32 && a.cores > 0 && t.hist.pages() == a.chunks && t.runs.pages() == LOCAL);
+        assert!(a.chunks <= CHUNKS as u32 && a.cores > 0 && t.hist.pages() == a.chunks && t.runs.pages() == EXPERTS);
         let (mut pages, mut out, mut sent) = (b.page.tx.blocks(s), b.page.rx.take(s), OnTheWay::<_, 1>::new());
         let mut e = a.core;
-        while e < LOCAL {
+        while e < EXPERTS {
             let (mut x, mut before) = ([0u32; CHUNKS + 1], 0);
             for (group, x) in x[..a.chunks as usize].chunks_mut(READ as usize).enumerate() {
                 let (first, n) = (group as u32 * READ, x.len() as u32);

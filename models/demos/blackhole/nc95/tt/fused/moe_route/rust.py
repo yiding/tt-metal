@@ -54,7 +54,7 @@ def row_args(kernel, *, rows: int, entry: int) -> list:
     return [kernel.Args(row=r, entry=entry, from_=(kernel.From.Writers if r % 2 else kernel.From.Readers)()) for r in range(rows)]
 
 
-def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, remap, mesh):
+def program(logits, bias_rep, ids, ws, *, scale: float, remap, mesh):
     """The ProgramDescriptor: the cores with tiles, then those of the rows."""
     from models.demos.blackhole.nc95.tt.fused import resid
 
@@ -64,12 +64,12 @@ def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, 
     width = lambda t: int(tuple(t.shape)[-1])  # noqa: E731
     tiles = kernel_of(rust, SOURCES["tiles"], ROWS=T, LINES=-(-T // 4))
     # Without the remap its constants only say how large buffers are that nothing uses.
-    rows = kernel_of(rust, SOURCES["rows"], ROWS=T, LOCAL=e_local, SCALE=struct.unpack("<I", struct.pack("<f", scale))[0],
+    rows = kernel_of(rust, SOURCES["rows"], ROWS=T, SCALE=struct.unpack("<I", struct.pack("<f", scale))[0],
                        REMAP=int(remap is not None), LAT=width(lat) // 32 if remap is not None else 1,
                        RECORD=width(record) if remap is not None else 8, TABLE=width(table) if remap is not None else 32)
     entry = remap.row if remap is not None else 0
     tensors = [dict(logits=logits, bias=bias_rep),
-               dict(first=card_off if remap is None else None, table=table, lat=lat, ids=ids, weights=ws, record=record)]
+               dict(table=table, lat=lat, ids=ids, weights=ws, record=record)]
     n = TILES * len(shares(T))
 
     def cores():
@@ -87,13 +87,13 @@ def program(logits, bias_rep, card_off, ids, ws, *, e_local: int, scale: float, 
     return PROGRAMS.program(rust, mesh, (SOURCES["rows"], entry, *rows.constants.values()), parts, cores)
 
 
-def run(logits, bias_rep, card_off, *, e_local: int, scale: float, remap):
+def run(logits, bias_rep, *, scale: float, remap):
     mesh = logits.device()
     T = int(tuple(logits.shape)[-2])
     ids = fp.allocate([1, 1, 1, T * TOP], ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, mesh)
     ws = fp.allocate([1, 1, T * TOP, 1], ttnn.float32, ttnn.TILE_LAYOUT, mesh)
-    io = [logits, bias_rep, card_off, ids, ws] + ([remap.table, remap.lat, remap.record] if remap is not None else [])
-    fp.run_program(io, program(logits, bias_rep, card_off, ids, ws, e_local=e_local, scale=scale, remap=remap, mesh=mesh))
+    io = [logits, bias_rep, ids, ws] + ([remap.table, remap.lat, remap.record] if remap is not None else [])
+    fp.run_program(io, program(logits, bias_rep, ids, ws, scale=scale, remap=remap, mesh=mesh))
     for t in (ids, ws):
         t.update_tensor_topology(logits.tensor_topology())
     return ids, ws

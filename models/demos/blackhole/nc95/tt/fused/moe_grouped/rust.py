@@ -27,7 +27,7 @@ STATS = {"built": 0, "used_again": 0, "checked": 0}
 SLOTS, EXPERTS, LIST, CHUNKS, CHUNK, RUNS, JOBS_PAGE, MOST, CAPACITY = 10, 512, 960, 110, 96, 112, 784, 64, 2048
 LATENT = 768  # combine.rs, gemm.rs
 JOB, LIMIT = 3, 16.0  # gemm.rs: tile rows of a job at most, and relu_square.rs
-REST = 0  # 1: the sorted rows behind the last expert's are written with 0 (gemm.rs). Only tools change it
+REST = 0  # 1: what is behind the last expert's rows is written too, sorted rows with 0 (gemm.rs), sorted tokens with "none" (map.rs). Only tools change it
 IDS = {ttnn.uint16: 2, ttnn.uint32: 4}  # bytes of an id; the model's router (ttnn.topk) gives uint32
 
 

@@ -101,10 +101,11 @@ def job_pages(count, first, columns, job, numbers):
     return page
 
 
-def model(ids, owned, geo, limit, numbers, wrong=False):
+def model(ids, owned, geo, limit, numbers, wrong=False, rest=0):
     """{name: (pages, which of them are written)}. limit: of a job's tile rows, or 0: 1 if the round
     has no more tile rows than there are columns, 2 up to twice as many, else 3 (map.rs). wrong: with the errors of --wrong: the first pair of all has
-    the next expert if it is in the first chunk (count.rs), and the first two columns have each other's jobs (map.rs)"""
+    the next expert if it is in the first chunk (count.rs), and the first two columns have each other's jobs (map.rs). rest: rust.REST; with 1
+    all pages of sorted tokens are written, and each page of jobs says at its end how many tile rows the round has"""
     E, number = geo.local_experts, np.full(1 << 16, -1)
     number[owned] = np.arange(len(owned))
     e = number[ids[: geo.tokens]]
@@ -138,6 +139,8 @@ def model(ids, owned, geo, limit, numbers, wrong=False):
         tokens[p * geo.cap_tiles + at // 32, at % 32] = token[order]
         used[p * geo.cap_tiles : p * geo.cap_tiles + tiles.sum()] = True
         jobs[p * geo.columns : (p + 1) * geo.columns] = job_pages(count, first, geo.columns, limit or (1 if tiles.sum() <= geo.columns else 2 if tiles.sum() <= 2 * geo.columns else 3), numbers)
+        if rest:
+            used[:], jobs[p * geo.columns : (p + 1) * geo.columns, -1] = True, tiles.sum()
         if wrong:
             jobs[[p * geo.columns, p * geo.columns + 1]] = jobs[[p * geo.columns + 1, p * geo.columns]]
         rounds[p, :2] = a * geo.chunk, min(b * geo.chunk, geo.rows)
@@ -226,6 +229,7 @@ def main():
     ap.add_argument("--capacity", type=float, default=0, help="rows of the sorted buffer for each token (default: the module's, 6)")
     ap.add_argument("--arms", nargs="*", default=["plain", "poison", "few"], choices=["plain", "poison", "few"])
     ap.add_argument("--limit", type=int, default=0, choices=range(5), help="of a job's tile rows, 0: map.rs chooses")
+    ap.add_argument("--rest", type=int, default=0, choices=[0, 1], help="rust.REST")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
@@ -237,7 +241,7 @@ def main():
         b = Bench(mesh, a.seed, a.experts, a.bytes)
         if a.capacity:
             b.MG.CAPACITY_FACTOR = a.capacity
-        b.limit = a.limit
+        b.limit, b.rust.REST = a.limit, a.rest
         entries, added = mesh.num_program_cache_entries, {"all": 0, "few": 0}
         for rows in a.sizes:
             reals = a.real or sorted({1, 31, 32, 33, rows - 1, rows})
@@ -247,7 +251,7 @@ def main():
                     if kind == "once" and real > b.E:
                         continue
                     geo = b.geometry(rows, real)
-                    want = model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE)
+                    want = model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE, rest=a.rest)
                     case = {"rows": rows, "real": real, "routes": kind, "rounds used": want["rounds used"], "of": geo.max_passes, "bad": {}}
                     for arm in a.arms:
                         t = b.ids(ids, real, arm == "poison")
@@ -259,7 +263,7 @@ def main():
                         b.free([t, *out])
                         if a.expect_diff:
                             # exactly the pages with these errors, and they are noticed if there is a pair
-                            bad, seen = judge(got, model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE, wrong=True), True), judge(got, want, True)
+                            bad, seen = judge(got, model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE, wrong=True, rest=a.rest), True), judge(got, want, True)
                             if bad or bool(seen) != bool((want["row map"][0] != NONE).any()):
                                 case["bad"][arm] = {"not as planted": bad, "noticed": seen}
                         elif bad := judge(got, want, True):
@@ -304,7 +308,7 @@ def traced(b, sizes, kind, reuse):
         wants = []
         for geo, x, out in calls:
             ids = routes(kind, geo.rows, b.owned, b.rng)
-            wants.append(model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE))
+            wants.append(model(ids, b.owned, geo, b.limit, b.rust.JOBS_PAGE, rest=b.rust.REST))
             t.copy_host_to_device_tensor(b.ids(ids, geo.tokens, True, host=True), x)
             for y in out:
                 t.copy_host_to_device_tensor(t.from_torch(torch.full(tuple(y.shape), OLD, dtype=torch.int32), dtype=t.uint32, layout=t.ROW_MAJOR_LAYOUT), y)

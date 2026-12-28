@@ -18,6 +18,7 @@ use pages::*;
 
 /// Numbers of a page of jobs: how many, their tile rows, then expert, first tile row and rows of each
 const JOBS_PAGE: u32 = 784;
+/// REST: 1 fills the pages of sorted tokens behind the last expert's, which nobody reads, else they stay as they were.
 /// The page's last number: with REST the tile rows of all experts in the round, for gemm.rs. Else 0
 const USED: u32 = JOBS_PAGE - 1;
 /// The most jobs of a column that this kernel can deal; rust.py checks it.
@@ -199,6 +200,16 @@ fn moe_map(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     { if have > 0 { write!() } }
                 }
                 e += a.cores;
+            }
+            if REST != 0 {
+                // Nor do the pages behind the last expert's have a token.
+                let mut page = all + a.core;
+                while page < a.capacity {
+                    tokens.next(s).numbers(|_| Element::new(NONE)).push();
+                    let block = tokens_out.next(s);
+                    sent_tokens.add(s.start_writes(|w| w.page(block, &t.sorted, round * a.capacity + page)));
+                    page += a.cores;
+                }
             }
 
             let limit = Limit::new(if a.limit > 0 { a.limit } else { 1 + (all > a.columns) as u32 + (all > 2 * a.columns) as u32 });

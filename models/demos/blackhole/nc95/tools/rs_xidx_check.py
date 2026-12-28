@@ -82,6 +82,7 @@ def main(argv=None) -> int:
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--expect-diff", action="store_true")
     ap.add_argument("--rest", type=int, default=0, help="experts_idx.rust.REST: 1, 2 zero the rows that no product reads, + 4 a planted read of them: with --rest 4 a case has to be different if NaN or inf was in L1, else the same")
+    ap.add_argument("--today", action="store_true", help="compare with the same call with REST 0, and not with the records, which don't have all forms")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--bound", type=float, default=3e-3, help="the largest error against float64, relative to the largest number")
     ap.add_argument("--out", required=True)
@@ -185,13 +186,19 @@ def main(argv=None) -> int:
                         dirty_l1(old := next(plants))
                     o, missed = launch(dev, form)
                     got = bits(o)
+                    if a.today:
+                        experts_idx.rust.REST = 0
+                        today, _ = launch(dev, form)
+                        experts_idx.rust.REST = a.rest
+                        as_today = all(torch.equal(x, y) for x, y in zip(got, bits(today)))
+                        ttnn.deallocate(today)
                     for t in (*dev, o):
                         ttnn.deallocate(t)
                     want = torch.cat([reference(lat, ids, w, q1, q2) for w in ws])
                     live = got[0].view(torch.float32).reshape(-1, L)[: want.shape[0]].double()
                     pad = [int((y.view(torch.float32).reshape(-1, L)[want.shape[0]:].contiguous().view(torch.int32) != 0).sum()) for y in got]
                     r = {"rows": T, "form": form, "shape": shape, "groups": [len(set(ids[w != 0].tolist())) for w in ws],
-                         "same": records.same(f"tp{a.tp} E{a.experts} seed{a.seed} rows{T} {form} {shape} {groups}", [lat, ids, ws, q1[0], q2[0]], got),
+                         "same": as_today if a.today else records.same(f"tp{a.tp} E{a.experts} seed{a.seed} rows{T} {form} {shape} {groups}", [lat, ids, ws, q1[0], q2[0]], got),
                          "padding_not_0": sum(pad), "finite": bool(live.isfinite().all()),
                          "err": float((live - want).abs().max() / want.abs().max().clamp(min=1e-30)),
                          "cache_miss": not first_call and missed}

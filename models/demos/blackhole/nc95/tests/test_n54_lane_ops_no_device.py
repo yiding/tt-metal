@@ -3,7 +3,7 @@
 
 """No-device checks of N54 S3b's device op limits for 3 and 4 packed spec lanes (K = 2, R = 3 verify rows per lane:
 9 and 12 rows): gdp_step's core layout, spec_ctl's limits and experts_idx's 12 rows (kv_write takes four lanes in one
-program: test_small_rust_no_device.py). The kernels themselves run on the simulator (tools/n54_lane_ops_check.py)."""
+program: test_small_rust_no_device.py). The kernels themselves run on the simulator (tools/small_rust_check.py)."""
 
 from pathlib import Path
 

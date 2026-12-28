@@ -9,10 +9,11 @@ queued, or in a recording, then as it was when it was made? On the simulator or 
   recorded  the same launches in a recording; then others from Python; then the recording is replayed over rubbish, twice, with other ids
   dispatch  count, expert and map for several sizes, nothing read in between, then recorded and replayed (moe_grouped_rust_check's `traced`)
 
-Each launch is spoiled as soon as it has returned: rubbish in all common arguments of the Python object, which is more than `renew` does. So a launch
-that looks at the object later has rubbish addresses. --control changes the program before the second launch of `twice`: that has to be noticed.
+Each launch is spoiled as soon as it has returned: rubbish in all common arguments of the Python object, which is more than `renew` does. (A program
+for both cards at once: as soon as ttnn has its copy.) So a launch that looks at the object later has rubbish addresses.
+  --control changes the program before the second launch of `twice`: that has to be noticed
   --tool X  another check of this folder with all its arguments (last on the line), each launch of a kept program spoiled as above: its own judgement
-            has to be the same. So every caller of `kept` can be tried: route_rust_check, gdp_rust_check, norm_rust_check, ...
+            has to be the same. So every caller of `kept` can be tried: route_rust_check, gdp_rust_check, norm_rust_check, rs_xidx_check, ...
 
 At the end how many calls of `renew` gave the same object again and how many a copy: with a library that changes in place, no copy may be left,
 or a caller holds a program longer than its launch (--in-place).
@@ -25,15 +26,27 @@ import argparse
 import json
 import sys
 
+from models.demos.blackhole.nc95.tools import rust_words
+
 RUBBISH = 0x5A5A5A40
 
 
 class Watch:
-    """Counts what the kept programs give, and spoils each as soon as its launch has returned. install() before the first program"""
+    """Counts what the kept programs give, and spoils each as soon as its launch has returned, or as soon as ttnn has copied it into the program
+    of both cards. install() before the first program"""
 
     def __init__(self):
-        self.last = None
+        self.given = []  # the Kept objects whose program is not launched yet. Not the programs: with a reference more the library would have to copy
         self.n = {"built": 0, "same object": 0, "copies": 0, "launches spoiled": 0}
+
+    def spoil(self, which):
+        mine, self.given = [k for k in self.given if which(k)], [k for k in self.given if not which(k)]
+        for k in mine:
+            part = 0
+            while 3 * part < len(k.program.kernels) and rust_words.is_rust(k.program, 3 * part):
+                rust_words.set_common(k.program, part, [RUBBISH] * len(rust_words.common_of(k.program, 3 * part)))
+                part += 1
+        self.n["launches spoiled"] += len(mine)
 
     def install(self, ttnn, kept):
         """kept: the library's class Kept"""
@@ -42,28 +55,31 @@ class Watch:
         def __init__(self, *a, **kw):
             init(self, *a, **kw)
             me.n["built"] += 1
-            me.last = id(self.program)
+            me.given.append(self)
 
         def counted(real):
             def call(self, *a, **kw):
-                before = id(self.program)  # no reference: with one the library would have to copy
+                before = id(self.program)
                 program = real(self, *a, **kw)
                 me.n["same object" if id(program) == before else "copies"] += 1
-                me.last = id(program)
+                me.given = [k for k in me.given if k is not self] + [self]
                 return program
 
             return call
 
         def generic_op(tensors, descriptor, *a, **kw):
             out = launch(tensors, descriptor, *a, **kw)
-            if id(descriptor) == me.last:
-                for k in descriptor.kernels:
-                    k.common_runtime_args = [RUBBISH] * len(k.common_runtime_args)
-                me.n["launches spoiled"] += 1
-            me.last = None
+            me.spoil(lambda k: k.program is descriptor)
             return out
 
-        kept.__init__, kept.renew, kept.shared, ttnn.generic_op = __init__, counted(kept.renew), counted(kept.shared), generic_op
+        class Mesh(ttnn.MeshProgramDescriptor):
+            def __setitem__(self, at, program):
+                super().__setitem__(at, program)
+                if rust_words.is_rust(program, 0):  # it can be a copy already, with a transfer's kernels added
+                    me.spoil(lambda k: True)
+
+        kept.__init__, kept.renew, kept.shared = __init__, counted(kept.renew), counted(kept.shared)
+        ttnn.generic_op, ttnn.MeshProgramDescriptor = generic_op, Mesh
 
 
 def counts(b, G, forms):

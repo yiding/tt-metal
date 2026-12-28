@@ -192,7 +192,8 @@ def test_switch_off_needs_no_toolchain():
 
 
 class Library:
-    """The parts of ttnn_rust that `program` uses. A tensor here is (layout, address, pages)."""
+    """The parts of ttnn_rust that `program` uses. A tensor here is (layout, address, pages). A program has `words`, which its cores share, and `own`, by core;
+    where a real one has them is the library's business."""
 
     def __init__(self):
         self.builds, self.forgets = 0, False
@@ -203,12 +204,9 @@ class Library:
         return SimpleNamespace(KERNEL={"args": ["core"], "shared": names}, constants=constants, Args=lambda core: [core], Shared=lambda **kw: [kw[n] for n in names], part=part)
 
     def fused(self, parts):
-        (p,), words = parts, {}
+        (p,) = parts
         self.builds += 1
-        for (x, y), w in p.cores:
-            words.setdefault(x, {})[y] = list(w)
-        common = [w for t in p.tensors.values() for w in t[1:]] + p.shared
-        return SimpleNamespace(kernels=[SimpleNamespace(common_runtime_args=list(common), runtime_args=words) for _ in range(3)], custom_program_hash=5)
+        return SimpleNamespace(words=[w for t in p.tensors.values() for w in t[1:]] + p.shared, own={c: list(w) for c, w in p.cores}, custom_program_hash=5)
 
     def kept(self, parts, sizes):
         lib, layouts = self, [t[0] for t in parts[0].tensors.values()]
@@ -218,11 +216,11 @@ class Library:
 
             def renew(self, parts, sizes):
                 (p,) = parts
-                assert p.cores is None and sizes == {"cores": sum(map(len, self.program.kernels[0].runtime_args.values()))}
+                assert p.cores is None and sizes == {"cores": len(self.program.own)}
                 if [t[0] for t in p.tensors.values()] != layouts:
                     raise ValueError("another layout than the kept program has")
-                for k in self.program.kernels:
-                    k.common_runtime_args = k.common_runtime_args if lib.forgets else [w for t in p.tensors.values() for w in t[1:]] + p.shared
+                if not lib.forgets:
+                    self.program.words = [w for t in p.tensors.values() for w in t[1:]] + p.shared
                 return self.program
 
         return Kept()
@@ -243,10 +241,7 @@ def test_one_program_for_all_sizes(library):
 
     def call(address, rows, real, layout=2, local=256, cores=cores):
         d = rust.program("count", dict(x=(layout, address, rows // 32)), dict(LOCAL=local), dict(rows=rows, real=real), cores, mesh)
-        assert len(d.kernels) == 3 and d.custom_program_hash == 5
-        for k in d.kernels:
-            assert k.common_runtime_args == [address, rows // 32, rows, real]
-            assert [k.runtime_args[x][y] for x, y in cores] == [[i] for i in range(len(cores))]
+        assert d.custom_program_hash == 5 and d.words == [address, rows // 32, rows, real] and d.own == {c: [i] for i, c in enumerate(cores)}
         return library.builds
 
     assert [call(7, 8192, 8000), call(8, 32, 1), call(7, 8192, 8000), call(7, 8192, 31)] == [1] * 4
@@ -274,7 +269,7 @@ def test_a_kernel_with_other_arguments_is_refused(library):
 def test_check_mode_notices_a_wrong_kept_program(library, monkeypatch):
     mesh = SimpleNamespace(id=lambda: 0)
     monkeypatch.setattr(rust.fp, "plans_mode", lambda: "check")
-    monkeypatch.setattr(rust.fp, "describe", lambda d: str([(k.common_runtime_args, k.runtime_args) for k in d.kernels]))
+    monkeypatch.setattr(rust.fp, "describe", lambda d: str((d.words, d.own)))
     call = lambda rows: rust.program("count", dict(x=(2, 7, rows)), dict(LOCAL=16), dict(rows=rows, real=1), [(0, 0)], mesh)  # noqa: E731
     call(32)
     call(64)

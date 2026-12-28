@@ -27,7 +27,7 @@ CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
 ORACLE_H = "/data/q38fn-ws/validation/nc95-n0/n1/oracle_h"
 
 
-ARMS = {"composed": 0, "select": 1, "gather": 3}  # NC95_DSA_PREFILL_SELECT per arm; suffixes (the MoE is as the model was opened, NC95_MOE_FUSED) _gp: fused GDP prefill, _rp: fused resid prefill rows, _s<N>: prefill segment rows (N26), _fx: N32 fixed row forms (pad rows, PrefillPos; real rows scored)
+ARMS = {"composed": 0, "select": 1, "gather": 3}  # NC95_DSA_PREFILL_SELECT per arm; suffixes _gp: fused GDP prefill, _rp: fused resid prefill rows, _s<N>: prefill segment rows (N26), _fx: N32 fixed row forms (pad rows, PrefillPos; real rows scored)
 
 
 def paired(x, y, tx, ty, nb=64, iters=2000):

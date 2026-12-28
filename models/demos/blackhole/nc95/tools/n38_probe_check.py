@@ -118,7 +118,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--ref")
     ap.add_argument("--dump-warm", help="with the cache manager: write a warm-rank JSON with every routed expert first "
-                    "(a frozen rerun from it has no misses if forced_fit <= K)")
+                    "(a frozen rerun from it has no misses if forced_fit <= the half_slots)")
     ap.add_argument("--blocks", type=int, nargs="*", default=None, help="block subset (simulator); default all")
     ap.add_argument("--prompt-id", default="long")
     ap.add_argument("--prompt-len", type=int, default=40)

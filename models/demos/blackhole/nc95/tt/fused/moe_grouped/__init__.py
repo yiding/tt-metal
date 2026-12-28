@@ -10,16 +10,14 @@
    (expert, first row tile, rows; longest jobs dealt first to the least loaded core) and the pass table (capacity
    passes; one pass in practice). A job has at most 3 row tiles, 1 or 2 when there are few, so that a hot expert's
    rows spread over the cores;
-2. GEMM (gemm.rs): one core per job at a time. Gate: x @ w1 (bf16 x bfp4_b, fp32 Dest, K ascending) -> bf16 (the
-   composed path's matmul output) -> relu(c tanh(h / c))^2 in fp32 on the SFPU -> bf16 (round to nearest even); down:
+2. GEMM (gemm.rs): one core per job at a time. Gate: x @ w1 (bf16 x bfp4_b, fp32 Dest, K ascending) -> bf16
+   -> relu(c tanh(h / c))^2 in fp32 on the SFPU -> bf16 (round to nearest even); down:
    h @ w2 in one fp32 Dest accumulation (K ascending), times the row's routing weight (fp32, SFPU) -> fp32 sorted rows.
    The weights are in the banks as tt/fused/xlayout puts them, the tensors that decode's experts_idx reads;
 3. combine (combine.rs): per token the top-k slots' weighted rows (zeros for the other card's slots) summed in slot
    order in fp32 on the SFPU -> ROW_MAJOR fp32 rows -> TILE.
 
-The composed reference is ``MoELayer.experts_grouped`` (host bucket plan + embedding gathers + two sparse_matmuls +
-relu^2 + hi/lo gathers + weighted sum). Here: no host sync on the top-k ids, no intermediate DRAM round trips for h,
-and the fp32 rows are not split into bf16 halves (the composed gather keeps ~16 mantissa bits of each expert row).
+There is no host sync on the top-k ids and no intermediate DRAM round trip for h.
 
 A form that the kernels don't have is an error that names it (rust.py's unsupported_*). The largest pass has about 9,500
 rows; a prompt comes in pieces of 8192 (tt/model.py).

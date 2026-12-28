@@ -213,19 +213,19 @@ def main():
             ttnn.deallocate(t)
 
     def matrix(kind, E):
-        """The banked layout of w1 or w2, with the hidden size by --divide"""
-        b = BH.matrix_layout(kind, E)
+        """The banked layout of half of w1 or w2, with the hidden size by --divide"""
+        b = BH.half_layout(kind, E)
         return BH.Layout(E, b.KT // (a.divide if kind == "w2" else 1), b.NT // (a.divide if kind == "w1" else 1), b.BW, b.KS, b.order)
 
     def slots():
-        lay = {k: {e: XL.Layout(b.E, b.KT, b.NT, b.BW, b.KS, b.order) for e in (1, a.slots) for b in (matrix(k, e),)} for k in ("w1", "w2")}
-        run = XC.expert_run(lay["w1"][1])
+        lay = {k: {e: XL.Layout(b.E, b.KT, b.NT, b.BW, b.KS, b.order) for e in (2, a.slots) for b in (matrix(k, e),)} for k in ("w1", "w2")}
+        run = XC.expert_run(lay["w1"][2])
         places = [("staging", j, k) for j in range(a.staged) for k in lay] + [("slots", l, k) for l in range(a.layers) for k in lay]
-        twins = {p: XC.banked_twin(mesh, 1, lay[p[2]][1 if p[0] == "staging" else a.slots]) for p in places}
+        twins = {p: XC.banked_twin(mesh, 1, lay[p[2]][2 if p[0] == "staging" else a.slots]) for p in places}
         first = {p: g.integers(0, 256, (8, t.views[0].size // 8), np.uint8) for p, t in twins.items()}
         # As the manager does it: each staged expert to a slot, w1 and w2; one of each layer; one alone; then a slot back to a staging place
-        both = lambda *x: [(("staging", j, k), 0, ("slots", l, k), s) for j, l, s in x for k in lay]  # noqa: E731
-        n = min(a.staged, a.layers * a.slots)
+        both = lambda *x: [(("staging", j // 2, k), j % 2, ("slots", l, k), s) for j, l, s in x for k in lay]  # noqa: E731
+        n = min(2 * a.staged, a.layers * a.slots)
         turns = [both(*((j, j % a.layers, j // a.layers) for j in range(n))), both((0, a.layers - 1, a.slots - 1)),
                  [(("slots", 0, k), a.slots - 1, ("staging", 1, k), 0) for k in lay], both((1, 0, 0))]
 
@@ -234,13 +234,13 @@ def main():
                 t.views[0][:] = first[p].reshape(-1)
                 t.write()
             want, same = {p: x.copy() for p, x in first.items()}, []
-            copier = XC.SlotCopier(mesh, 1, run, capacity=2 * a.staged)
+            copier = XC.SlotCopier(mesh, 1, run, capacity=4 * a.staged)
             copier.know(*([twins[p].banked for p in places if p[0] == part] for part in ("staging", "slots")))
             if a.wrong_item:
                 real, count = copier.rust.place, iter(range(1 << 30))
                 copier.rust.place = lambda b, e: real(b, e) + ((1 << 16) if next(count) == 1 else 0)
             for turn in turns:
-                copier.copy([[(twins[p].banked, e, twins[q].banked, s) for p, e, q, s in turn]])
+                copier.copy([(twins[p].banked, e, twins[q].banked, s) for p, e, q, s in turn])
                 for p, e, q, s in turn:
                     want[q][:, s * run : (s + 1) * run] = want[p][:, e * run : (e + 1) * run]
                 got = {p: XC._writable(ttnn.from_device(t.banked.t), 0).reshape(8, -1) for p, t in twins.items()}

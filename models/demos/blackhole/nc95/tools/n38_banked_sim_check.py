@@ -46,7 +46,7 @@ def main():
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     E = a.experts
-    cases = [("w1", 768, 4096, 1, 1), ("w2", 4096, 768, 1, 4)]  # nc95: w1 one-column units, w2 (column, k quarter)
+    cases = [("w1", 768, 2048, 1, 1), ("w2", 2048, 768, 1, 2)]  # nc95's half experts: w1 one-column units, w2 (column, k quarter)
     ok, res = True, []
     tmp = Path(tempfile.mkdtemp(prefix="n38_banked_"))
     try:

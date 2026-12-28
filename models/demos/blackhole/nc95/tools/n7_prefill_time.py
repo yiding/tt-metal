@@ -23,7 +23,7 @@ def main():
     ap.add_argument("--ids", nargs="+", default=["ctx1k", "ctx8k", "ctx32k"])
     ap.add_argument("--arms", nargs="+", default=["0", "1"],
                     help="NC95_DSA_PREFILL_SELECT value, suffix g = fused GDP prefill glue, r = fused resid prefill rows "
-                         "(NC95_GDP_PREFILL_FUSED), e.g. 0 3 3g 3gr. The MoE is as the model was opened (NC95_MOE_FUSED)")
+                         "(NC95_GDP_PREFILL_FUSED), e.g. 0 3 3g 3gr.")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--seg", type=int, default=None, help="prefill segment rows (default: the model choice, NC95Device.prefill_seg)")
     ap.add_argument("--mtp", action="store_true", help="also write the drafter rows (bench 'on' mode)")

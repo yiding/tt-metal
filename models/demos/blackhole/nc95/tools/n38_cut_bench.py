@@ -41,10 +41,10 @@ def spin(ns):
 
 
 class _Stager:  # the uploads are device work: decided, not done
-    staged = 8
+    staged, room = 8, 16
 
     def stage(self, items):
-        return [[], []]
+        return []
 
     def write(self, count, cq_id=0):
         pass
@@ -74,7 +74,7 @@ def make_manager(CM, EC, cfg, cpu):
     m._masks = {o: frozenset(policy.cached(o)) for o in policy.order}
     m._miss = {o: CM._miss_array(m._masks[o]) for o in policy.order}
     m.stager, m.slots, m._background = _Stager(), {o: {"w1": None, "w2": None} for o in m.layers}, _Inline()
-    m._write_table = lambda: None
+    m._write_table = lambda blocking=True: None
     m._log = lambda stats: None
     m.dropped_misses = m.assert_checks = m.upload_checks = 0
     m.used = {o: np.zeros(EC.ROUTED_EXPERTS, dtype=np.int64) for o in policy.order}

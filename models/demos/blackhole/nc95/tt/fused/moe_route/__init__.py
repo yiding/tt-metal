@@ -4,9 +4,8 @@
 """nc95 fused MoE router tail (N6a): one program after the router matmul.
 
     scores = sigmoid(logits); keys = scores + bias; the ten best keys of each row, sorted
-    w = score / (the sum of the row's ten) * scale                                                          (MoELayer.route)
+    w = score / (the sum of the row's ten) * scale
     ids[s], ws[s] for slot s = t*k + j: this card's local expert id (else 0) and its weight (else 0)
-                                                                            (experts_indexed's slot glue)
 
 logits fp32 [1, 1, T, E_all] (T <= 16), bias fp32 [1, 1, 32, E_all] rows replicated (`replicate_rows`), card offset
 uint32 row-major [1, 1, 1, 8] per device (`card_offsets`). Returns (ids uint16 row-major [1, 1, 1, S], ws fp32

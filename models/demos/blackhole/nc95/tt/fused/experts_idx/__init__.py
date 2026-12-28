@@ -3,11 +3,10 @@
 
 """nc95 indexed experts (N6c): MoELayer.experts_slots as one program that reads only this card's routed experts.
 
-    h_s = bf16(lat[t(s)] @ w1[e_s]); h_s = bf16(relu(16 tanh(h_s / 16))^2)        (bitwise the composed chain's h)
+    h_s = bf16(lat[t(s)] @ w1[e_s]); h_s = bf16(relu(16 tanh(h_s / 16))^2)
     acc[t] = sum_j ws[s] * (h_s @ w2[e_s]),  s = t*k + j, valid slots only (ws != 0)
 
-The composed indexed sparse_matmul runs every slot, off-card slots as local expert 0 with weight 0 (10 experts' weights
-per call); here a slot with weight 0 reads nothing, and (N20) the slots of one expert share one weight read. Cores: A = HT / nA cores own nA hidden columns each (w1, relu^2), and
+A slot with weight 0 reads nothing, and (N20) the slots of one expert share one weight read. Cores: A = HT / nA cores own nA hidden columns each (w1, relu^2), and
 send each relu^2'd compact column (row s = slot s) to the LT cores of its k quarter; B = LT * Q cores own (output column
 m, k quarter q) (w2 over KQ = HT / Q k tiles); the q > 0 cores send their weighted partial to the q = 0 core of m,
 which sums the quarters in order and writes the output. The A cores are B cores 0..NA-1.

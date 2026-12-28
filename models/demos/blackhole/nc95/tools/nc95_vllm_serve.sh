@@ -175,7 +175,7 @@ else share_note="compiled kernels per checkout (TT_METAL_SHARE_KERNEL_CACHE=0)";
 
 # The target set-up is the default (N38; the user made it the server's default 2026-12-25): the shared paged KV pool
 # on (NC95_KV_PAGED* 1) with NC95_KV_POOL_TOKENS* 524288 rows, --max-num-seqs 4 (packed lanes on that pool; 1 with
-# NC95_VLLM_MTP=0, where more than one stream is refused as before; offline: 1, as its LLM kwargs), the expert cache NC95_EXPERT_CACHE* on (K128 slots x 14 cached MoE layers, the
+# NC95_VLLM_MTP=0, where more than one stream is refused as before; offline: 1, as its LLM kwargs), the expert cache NC95_EXPERT_CACHE* on (room for 128 whole experts per card x 14 cached MoE layers, the
 # model's default; its CPU MoE on NC95_EXPERT_CACHE_CPU_THREADS* 24 workers), resident decode traces in a 192 MB region
 # and chunked prefill (both follow from the pool below), and the pool-minus-reserve --max-model-len. Every value above
 # is overridable as before (an explicit value wins). The way back to the earlier set-up (one stream, all experts

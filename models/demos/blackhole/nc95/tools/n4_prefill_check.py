@@ -26,7 +26,6 @@ def main():
     prompt, ref = toks[: a.prompt_len], toks[a.prompt_len]
     mesh = R.open_mesh(2)
     from models.demos.blackhole.nc95.tt import gdp as G
-    from models.demos.blackhole.nc95.tt import moe as M
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
     out = {"args": vars(a), "ref": ref, "runs": []}
@@ -34,12 +33,12 @@ def main():
         for ctx in a.ctx:
             m = NC95Device(mesh, max_ctx=ctx, load_mtp=False)
             st = m.new_state(mtp=False)
-            for seg, chunked, grouped in ((2048, 1, 1), (4096, 1, 1), (2048, 0, 1), (2048, 1, 0), (2048, 0, 0)):
-                G.PREFILL_CHUNKED, M.GROUPED_ROWS = bool(chunked), grouped
+            for seg, chunked in ((2048, 1), (4096, 1), (2048, 0)):
+                G.PREFILL_CHUNKED = bool(chunked)
                 m.reset_state(st)
                 tb = time.time()
                 t0, _ = m.prefill(prompt, st, seg=seg)
-                r = {"ctx": ctx, "seg": seg, "chunked": chunked, "grouped": grouped, "t0": t0, "s": time.time() - tb}
+                r = {"ctx": ctx, "seg": seg, "chunked": chunked, "t0": t0, "s": time.time() - tb}
                 out["runs"].append(r)
                 print(json.dumps(r), flush=True)
             del m, st

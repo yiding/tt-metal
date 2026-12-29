@@ -13,7 +13,7 @@
 use crate::safe::{*, sfpu::*};
 mod sums;
 mod norm;
-use {norm::{live, send, ALL, GROUPS}, sums::*};
+use {norm::{check_rows, live, live_columns, send, ALL, GROUPS, TOP}, sums::*};
 
 pub const TILES: u32 = K;
 /// Tiles in Dst for one tile of the hidden: the streams or their parts, then the parts of y or a, then z. The results take the first places: the streams, then the mixes.
@@ -29,12 +29,12 @@ const NEW: u32 = 3 * WRITE + KEEP;
 const READS_: usize = READS as usize;
 const SUMS: usize = READS_ + GROUPS;
 const NORMS: usize = 2 * READS_ + 1;
-const _: () = assert!((NS == 3 && SP == 1 || NS == 1 && WRITE == 0) && SP >= 1 && SP <= 2 && YP >= 1 && YP <= 2 && READS >= 1 && READS <= 2 && WRITE + FOLD <= 1 && KEEP <= FOLD && Z <= WRITE + FOLD && ROWS <= 16);
+const _: () = assert!((NS == 3 && SP == 1 || NS == 1 && WRITE == 0) && SP >= 1 && SP <= 2 && YP >= 1 && YP <= 2 && READS >= 1 && READS <= 2 && WRITE + FOLD <= 1 && KEEP <= FOLD && Z <= WRITE + FOLD);
 
 kernel! {
     step
-    // NS: streams. SP, YP: gathered parts of the one stream and of y. LINES: 1 if the parts of S are row-major, 2 if those of y are. SHARD: bit r: write read r twice. SIZE: of the hidden
-    constants { K, NS, SP, YP, WRITE, FOLD, KEEP, Z, READS, ROWS, LINES, SHARD, SIZE }
+    // NS: streams. SP, YP: gathered parts of the one stream and of y. LINES: 1 if the parts of S are row-major, 2 if those of y are. FOURS: groups of 4 rows, see norm.rs. SHARD: bit r: write read r twice. SIZE: of the hidden
+    constants { K, NS, SP, YP, WRITE, FOLD, KEEP, Z, READS, FOURS, LINES, SHARD, SIZE }
     buffers {
         // All K tiles of the first place in Dst, then of the second
         x:      X      = 0, Live<Fp32>, Reader => Compute, push INPUTS * K, pop INPUTS * K, depth INPUTS * K, unpack_to Dst;
@@ -52,6 +52,8 @@ kernel! {
     tensors { s: Fp32, s_lines: Line<Fp32, SIZE>, y: Fp32, y_lines: Line<Fp32, SIZE>, a: Fp32, z: Fp32, weight: [Fp32; 2], sums: Line<Fp32, PAGE>, new: Fp32, out: [Bf16; 2], shard: [Bf16; 2] }
     // core: which one of the hidden's
     args { core: u32, added: Raise<ADDED>, keep: [f32; 3], add: [f32; 3], mix0: [f32; 3], mix1: [f32; 3], by: f32 }
+    // Rows that this step has
+    shared { rows: u32 }
 }
 const NEW_TILES: u32 = if NEW > 0 { NEW * K } else { 1 };
 /// Tiles of a row of the hidden
@@ -60,12 +62,13 @@ const WIDTH: u32 = SIZE / 32;
 fn step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     let first = a.core * K;
     k.reader(|dm| {
+        check_rows(a.rows);
         let (x, weight) = (b.x.tx.reserve(dm), b.weight.tx.reserve(dm));
         dm.scope(|s| {
             let x = s.start_reads(|r| r.tiles(x, |tile, i| {
                 let (place, column) = (i / K, first + i % K);
                 // A row-major page is one row of one part.
-                macro_rules! lines { ($t:expr, $part:expr) => { r.segments(tile, 0..ROWS, |row| $t.numbers::<32>($part * ROWS + row, 32 * column)) } }
+                macro_rules! lines { ($t:expr, $part:expr) => { r.segments(tile, 0..a.rows, |row| $t.numbers::<32>($part * a.rows + row, 32 * column)) } }
                 macro_rules! tiles { ($t:expr, $part:expr) => { r.some_rows(tile, 0, $t.rows::<0, 16>($part * WIDTH + column)) } }
                 if place < STREAMS {
                     if LINES & 1 != 0 { lines!(t.s_lines, place) } else { tiles!(t.s, place) }
@@ -92,9 +95,9 @@ fn step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     // For a mix without an input before it: any tile
                     let v = slots.map(#[inline(always)] |to| { let n = if place < INPUTS { place } else { 0 }; place += 1; copy.tile(to, &x, n * K + i) });
                     drop(copy);
-                    let v = if SP == 2 || FOLD == 1 { c.sfpu.columns(ALL, v, #[inline(always)] |v| join::<0, { at(1) }>(v, SP, a.by)) } else { v };
-                    let v = if WRITE == 1 && (YP == 2 || Z == 1) { c.sfpu.columns(ALL, v, #[inline(always)] |v| join::<{ at(MIX) }, { at(MIX + 1) }>(v, YP, a.by)) } else { v };
-                    let v = if WRITE == 1 { c.sfpu.columns(ALL, v, #[inline(always)] |v| write(v, a.keep, a.add)) } else { v };
+                    let v = if FOLD == 1 { live_columns!(c, v, a.rows, LAST, |v| join::<0, { at(1) }, LAST>(v, SP, a.by)) } else if SP == 2 { c.sfpu.columns(ALL, v, #[inline(always)] |v| join::<0, { at(1) }, 4>(v, SP, a.by)) } else { v };
+                    let v = if WRITE == 1 && (YP == 2 || Z == 1) { c.sfpu.columns(ALL, v, #[inline(always)] |v| join::<{ at(MIX) }, { at(MIX + 1) }, 4>(v, YP, a.by)) } else { v };
+                    let v = if WRITE == 1 { live_columns!(c, v, a.rows, LAST, |v| write::<LAST>(v, a.keep, a.add)) } else { v };
                     let v = c.sfpu.columns(ALL, v, #[inline(always)] |v| mix::<{ at(MIX) }>(v, a.mix0));
                     let v = if READS == 2 { c.sfpu.columns(ALL, v, #[inline(always)] |v| mix::<{ at(MIX + 1) }>(v, a.mix1)) } else { v };
                     let v = if NEW > 0 { c.sfpu.columns(ALL, v, #[inline(always)] |v| {
@@ -122,9 +125,9 @@ fn step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     place += 1;
                     if n < READS { c.unpack.copy().tile(to, &mix, i * READS + n) } else if n < 2 * READS { c.unpack.copy().tile(to, &weight, (n - READS) * K + i) } else { c.unpack.copy_column().tile(to, &found, 0) }
                 });
-                c.sfpu.columns(ALL, v, #[inline(always)] |v| {
-                    normalize::<0, { READS_ }, 0>(v);
-                    if READS == 2 { normalize::<{ READS_ - 1 }, { NORMS - 2 }, 16>(v) }
+                live_columns!(c, v, a.rows, LAST, |v| {
+                    normalize::<0, { READS_ }, 0, LAST>(v);
+                    if READS == 2 { normalize::<{ READS_ - 1 }, { NORMS - 2 }, 16, LAST>(v) }
                 }).into()
             }, |v| for v in &v[..READS_] { c.pack.tile(v, b.out.tx.reserve(&c.on)).push() });
         }
@@ -132,7 +135,7 @@ fn step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.writer(|dm| {
         let part = { zone!("wait for sums"); b.part.rx.wait(dm) };
         // Before the streams, which take longer: all cores wait for the last sum.
-        { zone!("send"); send(dm, &part, b.line, &t.sums, a.core, READS, a.added); }
+        { zone!("send"); send(dm, &part, b.line, &t.sums, a.core, READS, a.rows, a.added); }
         let mut out = None;
         let (slot, rx, new, core) = (&mut out, &mut b.out.rx, &mut b.new.rx, a.core);
         dm.scope(move |s| {
@@ -159,32 +162,32 @@ macro_rules! rows { ($f:ident) => { $f!(0); $f!(4); $f!(8); $f!(12); } }
 #[inline(always)]
 fn no_other_rows<const T: usize, const N: usize>(v: &Lanes<N>) {
     let zero = splat(0.0);
-    macro_rules! row { ($($r:literal)*) => { $(if $r >= ROWS { v.store::<T, $r>(zero) })* } }
+    macro_rules! row { ($($r:literal)*) => { $(if $r >= TOP { v.store::<T, $r>(zero) })* } }
     row!(4 8 12 16 20 24 28);
 }
 /// The sum of the parts at place P and Q to P, each with z * by, then a
 #[inline(always)]
-fn join<const P: usize, const Q: usize>(v: &Lanes<PLACES>, parts: u32, by: f32) {
+fn join<const P: usize, const Q: usize, const LAST: u32>(v: &Lanes<PLACES>, parts: u32, by: f32) {
     let by = splat(by);
-    macro_rules! row { ($r:literal) => { if $r < ROWS {
+    macro_rules! row { ($r:literal) => { if $r < TOP {
         let x = v.load::<vFloat, P, $r>();
         let x = if Z == 1 {
             let z = mul(v.load::<vFloat, { at(Z_) }, $r>(), by);
             let x = add(x, z);
             if parts == 2 { add(x, add(v.load::<vFloat, Q, $r>(), z)) } else { x }
         } else if parts == 2 { add(x, v.load::<vFloat, Q, $r>()) } else { x };
-        let x = if FOLD == 1 { live::<$r>(add(x, v.load::<vFloat, { at(STREAMS as usize) }, $r>())) } else { x };
+        let x = if FOLD == 1 { live::<$r, LAST>(add(x, v.load::<vFloat, { at(STREAMS as usize) }, $r>())) } else { x };
         v.store::<P, $r>(x);
     } } }
     rows!(row);
 }
 /// The new streams in the places of the old ones; y is in the place after them.
 #[inline(always)]
-fn write(v: &Lanes<PLACES>, keep: [f32; 3], add_: [f32; 3]) {
+fn write<const LAST: u32>(v: &Lanes<PLACES>, keep: [f32; 3], add_: [f32; 3]) {
     macro_rules! stream { ($s:literal) => { if $s < NS {
         let (keep, by) = (splat(keep[$s]), splat(add_[$s]));
-        macro_rules! row { ($r:literal) => { if $r < ROWS {
-            v.store::<{ at($s) }, $r>(live::<$r>(add(mul(v.load::<vFloat, { at($s) }, $r>(), keep), mul(v.load::<vFloat, { at(MIX) }, $r>(), by))));
+        macro_rules! row { ($r:literal) => { if $r < TOP {
+            v.store::<{ at($s) }, $r>(live::<$r, LAST>(add(mul(v.load::<vFloat, { at($s) }, $r>(), keep), mul(v.load::<vFloat, { at(MIX) }, $r>(), by))));
         } } }
         rows!(row);
     } } }
@@ -194,7 +197,7 @@ fn write(v: &Lanes<PLACES>, keep: [f32; 3], add_: [f32; 3]) {
 #[inline(always)]
 fn mix<const TO: usize>(v: &Lanes<PLACES>, by: [f32; 3]) {
     let by = [splat(by[0]), splat(by[1]), splat(by[2])];
-    macro_rules! row { ($r:literal) => { if $r < ROWS {
+    macro_rules! row { ($r:literal) => { if $r < TOP {
         let x = mul(v.load::<vFloat, 0, $r>(), by[0]);
         let x = if NS == 3 { add(add(x, mul(v.load::<vFloat, { at(1) }, $r>(), by[1])), mul(v.load::<vFloat, { at(2) }, $r>(), by[2])) } else { x };
         v.store::<TO, $r>(bf16(x));
@@ -203,15 +206,15 @@ fn mix<const TO: usize>(v: &Lanes<PLACES>, by: [f32; 3]) {
 }
 /// A read from its mix at place TO, its weight at BY, and the statistic in rows FROM to FROM + 15 of the last place
 #[inline(always)]
-fn normalize<const TO: usize, const BY: usize, const FROM: u32>(v: &Lanes<NORMS>) {
-    macro_rules! row { ($r:literal $r16:literal) => { if $r < ROWS {
+fn normalize<const TO: usize, const BY: usize, const FROM: u32, const LAST: u32>(v: &Lanes<NORMS>) {
+    macro_rules! row { ($r:literal $r16:literal) => { if $r < TOP {
         let s = if FROM == 0 { v.load::<vFloat, { NORMS - 1 }, $r>() } else { v.load::<vFloat, { NORMS - 1 }, $r16>() };
-        v.store::<TO, $r>(live::<$r>(bf16(mul(mul(v.load::<vFloat, TO, $r>(), s), v.load::<vFloat, BY, $r>()))));
+        v.store::<TO, $r>(live::<$r, LAST>(bf16(mul(mul(v.load::<vFloat, TO, $r>(), s), v.load::<vFloat, BY, $r>()))));
     } } }
     row!(0 16); row!(4 20); row!(8 24); row!(12 28);
     no_other_rows::<TO, _>(v);
 }
-/// The sum of the squares of each row of a read's mix, over this core's tiles: in the first column, the first read's in rows 0 to 15, the second one's in rows 16 to 31. For the places see norm.rs, `sums`.
+/// The sum of the squares of each row of a read's mix, over this core's tiles: in the first column, the first read's in rows 0 to 15, the second one's in rows 16 to 31. For the places see norm.rs, `sums`, also for the rows that this step doesn't have.
 #[inline(always)]
 fn squares(c: &mut Trisc, mix: &Front<Mix>, out: &mut Producer<Part_>) {
     /// The place of group g, or the last one
@@ -245,10 +248,10 @@ fn squares(c: &mut Trisc, mix: &Front<Mix>, out: &mut Producer<Part_>) {
         let mut sum = c.sfpu.sum_row();
         let mut place = 0;
         let v = v.map(#[inline(always)] |v| { let n = place; place += 1; if n < READS { v } else { sum.apply(v) } });
-        let v = c.sfpu.columns(Set::from_bits(1), v, |v| {
+        let v = c.sfpu.columns(Set::from_bits(1), v, #[inline(always)] |v| {
             macro_rules! group { ($($g:literal)*) => { $(if $g < GROUPS {
-                v.store::<0, { 4 * $g }>(live::<{ 4 * $g }>(v.load::<vFloat, { of($g) }, 0>()));
-                if READS == 2 { v.store::<0, { 16 + 4 * $g }>(live::<{ 4 * $g }>(v.load::<vFloat, { of($g) }, 16>())) }
+                v.store::<0, { 4 * $g }>(v.load::<vFloat, { of($g) }, 0>());
+                if READS == 2 { v.store::<0, { 16 + 4 * $g }>(v.load::<vFloat, { of($g) }, 16>()) }
             })* } }
             group!(0 1 2 3);
         });

@@ -71,3 +71,13 @@ def test_the_judge_sees_one_bit():
         y = x.clone()
         y[0, 0, at, 9] = v
         assert bad(y)
+
+
+def test_groups_of_rows():
+    """1 to 16 rows are 4 programs, and each kernel stops if its constant isn't the group count of its rows (norm.rs, check_rows)"""
+    assert [rust.fours(r) for r in range(1, 17)] == [1] * 4 + [2] * 4 + [3] * 4 + [4] * 4
+    text = {n: open(os.path.join(rust.KDIR, f"{n}.rs")).read() for n in ("norm", "ln", "step", "summer")}
+    assert "assert!(rows + 3 >= TOP && rows <= TOP)" in text["norm"]
+    for n in ("ln", "step"):
+        assert "shared { rows: u32 }" in text[n] and "check_rows(a.rows);" in text[n]
+    assert not any(re.search(r"\bROWS\b", t) for t in text.values())

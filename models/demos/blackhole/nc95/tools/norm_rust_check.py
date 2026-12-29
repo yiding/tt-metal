@@ -13,6 +13,7 @@ For each of --rows:
   again   the same call twice more: the same bits
 --kernels step: the same for the residual program of a step, each of --step-forms.
 --kernels rows: the residual program's prompt form, each of --forms, also with NaN, inf and 3e38 in the last 5 rows: the others keep their bits.
+For ln and step also `programs`: all these row counts need one program for each number of groups of 4 rows, here and on the card.
 --trace: a trace of the calls replayed with other inputs gives what calls without a trace give, and no program is built after the first call.
 Then `controls`: one number of a result changed in its last bit, and one number of padding, have to be noticed.
 --expect-diff: with TT_METAL_RUST_FLAGS=--wrong, each case has to have other bits than recorded.
@@ -85,6 +86,10 @@ class Bench:
             back = self.read(page)[0]
             assert not torch.isfinite(back).all() or back.abs().max() > 1e38, "the page has no rubbish"
         self.fills += 1
+
+    def programs(self):
+        """(built here, kept by ttnn)"""
+        return self.rust.PROGRAMS.stats["built"], self.mesh.num_program_cache_entries()
 
     def read(self, t):
         """each card's numbers, with padding"""
@@ -373,6 +378,13 @@ def trace(b, case, rows):
     return r
 
 
+def programs(b, case, counts, before):
+    """The number of rows is an argument. (Two forms may share a program of ttnn's cache, so there it can be fewer; the fill's own program is one more for the first case.)"""
+    built, kept = (n - m for n, m in zip(b.programs(), before))
+    want = len({b.rust.fours(n) for n in counts})
+    return {"case": case.label, "part": "programs", "row counts": len(set(counts)), "built": built, "kept": kept, "bad": {} if built == want and kept <= want + 1 else {"programs": want}, "ok": built == want and kept <= want + 1}
+
+
 def controls(keep):
     """each has to be noticed"""
     got, rows, *rest = keep[0]
@@ -427,12 +439,16 @@ def main():
         b.records = recorded.Records("norm", a.record, a.unrecorded)
         for case in cases(b, a):
             counts = a.prompt_rows if case.name == "rows" else a.rows
+            before = b.programs()
             for rows in counts:
                 t0 = time.time()
                 r = one(b, case, rows, keep)
                 if a.expect_diff:
                     r["ok"] = any("other bits than recorded" in k for k in r["bad"]) and not any("padding" in k or "again" in k or "poison" in k for k in r["bad"])
                 res["cases"].append(r | {"s": round(time.time() - t0, 1)})
+                print(json.dumps(res["cases"][-1]), flush=True)
+            if case.name != "rows":
+                res["cases"].append(programs(b, case, counts, before))
                 print(json.dumps(res["cases"][-1]), flush=True)
             if a.trace:
                 res["cases"].append(trace(b, case, counts[-1]))

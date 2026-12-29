@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The core that adds the sums of all cores, computes the statistic of each row, and gives it back to all of them.
 //!
+//! It doesn't know how many rows a step has: the cores send 0 for the others, and don't use the statistic of these.
 //! It starts when all sums are there, and adds them in the order of the cores, whatever the order in which they came: the result has the same bits in each run.
 #![forbid(unsafe_code)]
 use crate::safe::*;
@@ -12,7 +13,7 @@ use {statistic::{as_the_fpu, inverse_root}, sums::*};
 kernel! {
     summer
     // N: the cores. INV: 1 / the numbers of a row of the hidden, EPS: both the bits of a float. NORM: 0: 1 / rms of each of SUMS reads. 1: the mean and 1 / the standard deviation, from the sums of x and x^2
-    constants { N, SUMS, ROWS, INV, EPS, NORM }
+    constants { N, SUMS, INV, EPS, NORM }
     buffers {
         page:  Page  = 0, Live<Fp32>, Reader => Compute, push 1, pop 1, depth 1, unpack_to Dst;
         // At the same address as the room for it at the others
@@ -73,7 +74,7 @@ fn down(x: vFloat, lane: u32) -> vFloat {
 /// Each sum to the first row of its place
 #[inline(always)]
 fn totals(v: &WholeLanes<1>) {
-    macro_rules! places { ($($s:literal $half:literal)*) => { $(if $s < SUMS && $half < ROWS { v.store(0, 0, 2 * $s + $half, total(v, 2 * $s + $half)) })* } }
+    macro_rules! places { ($($s:literal $half:literal)*) => { $(if $s < SUMS { v.store(0, 0, 2 * $s + $half, total(v, 2 * $s + $half)) })* } }
     places!(0 0 0 1 1 0 1 1);
 }
 /// Row 0 gets the first statistic, row 16 the second, for the row of the hidden that is the column; all else 0.
@@ -82,7 +83,6 @@ fn statistic(v: &WholeLanes<1>) {
     let (inv, eps) = (f32::from_bits(INV), f32::from_bits(EPS));
     each::<2>(#[inline(always)] |half| {
         let first = || eq(row(), 0);
-        if half == 1 && ROWS == 1 { return }
         let a = mul(v.load::<vFloat>(0, 0, half), inv);
         let b = if SUMS == 2 { mul(v.load::<vFloat>(0, 0, 2 + half), inv) } else { a };
         let (a, b) = if NORM == 1 { (a, inverse_root(add(sub(b, mul(a, a)), eps))) } else { (inverse_root(add(a, eps)), if SUMS == 2 { inverse_root(add(b, eps)) } else { b }) };
@@ -92,6 +92,6 @@ fn statistic(v: &WholeLanes<1>) {
     });
     let zero = splat(0.0);
     each::<4>(#[inline(always)] |place| each::<8>(#[inline(always)] |i| {
-        if place > 1 || (ROWS == 1 && place == 1) || i % 4 != 0 { v.store(0, 4 * i, place, zero) }
+        if place > 1 || i % 4 != 0 { v.store(0, 4 * i, place, zero) }
     }));
 }

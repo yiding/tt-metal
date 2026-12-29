@@ -1,28 +1,45 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //! What the cores that share the hidden do for a norm, in ln.rs and step.rs: the sums of their own tiles, and the way of these to the summer.
-use crate::kernel::{ROWS, TILES};
+use crate::kernel::{FOURS, TILES};
 use crate::kernel::sums::*;
 use crate::safe::{sfpu::*, *};
 
 pub const ALL: Set = Set::from_bits(!0);
-/// Groups of 4 rows
-pub const GROUPS: usize = ROWS.div_ceil(4) as usize;
+/// Groups of 4 rows, as the SFPU takes them. Their number is a constant, and how many rows of the last one there are an argument: one program for 1 to 4 rows, one for 5 to 8 and so on.
+pub const GROUPS: usize = FOURS as usize;
+/// Rows of these groups
+pub const TOP: u32 = 4 * FOURS;
+const _: () = assert!(FOURS >= 1 && FOURS <= 4);
 /// Value 0 is the input, 1 + g the sums of group g. If there is no group g, the last one.
 const fn of(g: usize) -> usize { if g < GROUPS { g + 1 } else { GROUPS } }
 
-/// x in the lanes of rows below ROWS and 0 in the others, for rows ROW to ROW + 3
+/// Stop if the program is for another number of groups than these rows need. One processor does it for all.
 #[inline(always)]
-pub fn live<const ROW: u32>(x: vFloat) -> vFloat { if ROWS >= ROW + 4 { x } else { select(lt(row(), ROWS.saturating_sub(ROW)), x, 0.0) } }
+pub fn check_rows(rows: u32) { assert!(rows + 3 >= TOP && rows <= TOP) }
+/// x in the rows that there are and 0 in the others, for rows ROW to ROW + 3. LAST: rows of the last group, 1 to 4, a constant from `live_columns`
+#[inline(always)]
+pub fn live<const ROW: u32, const LAST: u32>(x: vFloat) -> vFloat { if ROW + 4 < TOP || LAST == 4 { x } else { select(lt(row(), LAST), x, 0.0) } }
+/// `c.sfpu.columns(ALL, v, |x| body)` with the rows of the last group as the constant LAST for `live`. So the body is there four times. A number that is only known when the kernel runs would be about 25 instructions for each
+/// place in Dst, as the RISC-V core has to make the SFPU's instructions with it. Whole groups are asked for once, before the pass, and are the same code as without all this; the others at each place.
+macro_rules! live_columns {
+    ($c:expr, $v:expr, $rows:expr, $LAST:ident, |$x:ident| $body:expr) => {
+        if $rows == TOP { const $LAST: u32 = 4; $c.sfpu.columns(ALL, $v, #[inline(always)] |$x| $body) } else {
+            let last = $rows + 4 - TOP;
+            $c.sfpu.columns(ALL, $v, #[inline(always)] |$x| if last == 3 { const $LAST: u32 = 3; $body } else if last == 2 { const $LAST: u32 = 2; $body } else { const $LAST: u32 = 1; $body })
+        }
+    };
+}
+pub(crate) use live_columns;
 /// 0 in the groups of rows of value 0 that this step doesn't have
 #[inline(always)]
 pub fn no_other_rows<const N: usize, M: Marks>(v: &Lanes<N, M>) {
     let zero = splat(0.0);
-    macro_rules! rows { ($($r:literal)*) => { $(if $r >= ROWS { v.store::<0, $r>(zero) })* } }
+    macro_rules! rows { ($($r:literal)*) => { $(if $r >= TOP { v.store::<0, $r>(zero) })* } }
     rows!(4 8 12 16 20 24 28);
 }
 
-/// The sum of each row of the TILES tiles of x, and that of the squares: in the first column, the sums in rows 0 to 15, those of the squares in rows 16 to 31.
+/// The sum of each row of the TILES tiles of x, and that of the squares: in the first column, the sums in rows 0 to 15, those of the squares in rows 16 to 31. Rows that this step doesn't have hold anything, NaN too: `send` doesn't read them.
 ///
 /// `sum_row` adds the columns of rows 0 to 3 and 16 to 19 in one order, and those of the other rows in others. So that a row's sum doesn't depend on where the row is, each group is summed in these rows,
 /// in a tile of its own.
@@ -51,10 +68,10 @@ pub fn sums(c: &mut Trisc, x: &Front<impl Input>, out: &mut Producer<impl Output
         let mut sum = c.sfpu.sum_row();
         let mut first = true;
         let v = v.map(#[inline(always)] |v| if core::mem::take(&mut first) { v } else { sum.apply(v) });
-        let v = c.sfpu.columns(Set::from_bits(1), v, |v| {
+        let v = c.sfpu.columns(Set::from_bits(1), v, #[inline(always)] |v| {
             macro_rules! group { ($($g:literal)*) => { $(if $g < GROUPS {
-                v.store::<0, { 4 * $g }>(live::<{ 4 * $g }>(v.load::<vFloat, { of($g) }, 0>()));
-                v.store::<0, { 16 + 4 * $g }>(live::<{ 4 * $g }>(v.load::<vFloat, { of($g) }, 16>()));
+                v.store::<0, { 4 * $g }>(v.load::<vFloat, { of($g) }, 0>());
+                v.store::<0, { 16 + 4 * $g }>(v.load::<vFloat, { of($g) }, 16>());
             })* } }
             group!(0 1 2 3);
         });
@@ -67,11 +84,11 @@ pub fn sums(c: &mut Trisc, x: &Front<impl Input>, out: &mut Producer<impl Output
 /// This core's sums to its places in the page of the summer, with 0 for the rows that this step doesn't have, then tell the summer.
 #[inline(always)]
 pub fn send<P: Buffer<Format = Fp32, To = Writer>, L: Buffer<Format = Line<Fp32, 32>, From = Writer, To = Writer>, const N: usize>(
-    dm: &mut Dm<Writer>, sums: &Front<P>, mut line: Ends<L>, to: &Tensor<Line<Fp32, PAGE>, N>, core: u32, count: u32, added: Raise<ADDED>,
+    dm: &mut Dm<Writer>, sums: &Front<P>, mut line: Ends<L>, to: &Tensor<Line<Fp32, PAGE>, N>, core: u32, count: u32, rows: u32, added: Raise<ADDED>,
 ) {
     {
         let sums = sums.view(dm, 0);
-        line.tx.reserve(dm).numbers(|i| if i % LINE < ROWS && i / LINE < count { sums.get(i, 0) } else { Element::new(0.0) }).push();
+        line.tx.reserve(dm).numbers(|i| if i % LINE < rows && i / LINE < count { sums.get(i, 0) } else { Element::new(0.0) }).push();
     }
     let line = line.rx.wait(dm);
     dm.writes(|w| for s in 0..count { w.numbers(&line, LINE * s..LINE * (s + 1), to, 0, place(s, core)) });

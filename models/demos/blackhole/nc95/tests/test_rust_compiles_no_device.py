@@ -43,6 +43,8 @@ KERNELS = [
     ("tt/fused/kv_write/kernels/tile_rows.rs", "TABLE=16"),
     ("tt/fused/line_gather/kernels/send_rows.rs", ""),
     ("tt/fused/line_gather/kernels/spin.rs", ""),
+    ("tt/fused/linears/kernels/linear.rs", "ROWS=6 GROUP=2 COLUMNS=6 WIDTH=3 WEIGHT_BITS=8"),
+    ("tt/fused/linears/kernels/linear.rs", "ROWS=12 GROUP=6 COLUMNS=1 WIDTH=1 WEIGHT_BITS=16"),
     ("tt/fused/logit_mask/kernels/mask.rs", "ROWS=3 CORES=64 TILES=64"),
     ("tt/fused/logit_mask/kernels/store.rs", "PAGES=8"),
     ("tt/fused/moe_grouped/kernels/combine.rs", ""),

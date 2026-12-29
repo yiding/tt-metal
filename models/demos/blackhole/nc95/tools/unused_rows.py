@@ -177,9 +177,9 @@ class UnusedRows:
         setattr(module, name, new)
 
     def install(self):
-        from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, l1_fill, moe_grouped as MG
+        from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, l1_fill, line_gather as LG, moe_grouped as MG
 
-        gemm, combine, run, program = MG.gemm, MG.combine, XI.run, XI.rust.program
+        gemm, combine, run, program, gather, launch = MG.gemm, MG.combine, XI.run, XI.rust.program, XI.rust.gather, LG.launch
         dispatched = MG.rust.program
 
         def dispatched_(name, tensors, *a, **kw):
@@ -217,29 +217,66 @@ class UnusedRows:
 
         def program_(tensors, cs, *a, **kw):
             d = program(tensors, cs, *a, **kw)
-            size = sum(int(c.total_size) for c in d.cbs)
-            self.stats["largest buffers"] = max(self.stats["largest buffers"], size)
-            if size > L1_BYTES:
-                raise RuntimeError(f"experts_idx has {size} bytes of buffers, unused_rows fills only {L1_BYTES}")
-            self.buffers[int(tensors["latent"].shape[-2])] = cs, places_of(*self.cbs_of(d))
+            self.note(tensors, cs, *self.cbs_of(d.cbs))
             return d
 
-        for m, name, new in ((MG, "gemm", gemm_), (MG, "combine", combine_), (MG.rust, "program", dispatched_), (XI, "run", run_), (XI.rust, "program", program_)):
+        pending = []  # the form with the gather: line_gather puts its program together, with the senders and for both cards
+
+        def gather_(tensors, cs, *a, **kw):
+            pending[:] = [(tensors, cs)]
+            return gather(tensors, cs, *a, **kw)
+
+        def launch_(*a, **kw):
+            if not pending:  # unshard's
+                return launch(*a, **kw)
+            (tensors, cs), start = pending.pop(), LG.fp.run_program
+
+            def noted(io, programs):
+                for _, d in programs:  # one for each card
+                    self.note(tensors, cs, *self.cbs_of(self.on(d.cbs, cs), "those of the parts"))
+                return start(io, programs)
+
+            LG.fp.run_program = noted
+            try:
+                return launch(*a, **kw)
+            finally:
+                LG.fp.run_program = start
+
+        for m, name, new in ((MG, "gemm", gemm_), (MG, "combine", combine_), (MG.rust, "program", dispatched_), (XI, "run", run_), (XI.rust, "program", program_), (XI.rust, "gather", gather_), (LG, "launch", launch_)):
             self.patch(m, name, new)
         if "buffers" in self.read or self.leak == "buffers":
             self.patch(XI.rust, "SOURCE", experts_source(XI.rust.SOURCE, self.leak == "buffers"))
         return self
 
     @staticmethod
-    def cbs_of(d):
-        """the arguments of `places_of` for a program of experts_idx"""
+    def on(cbs, cs):
+        """The buffers on the cores of experts_idx's parts, of a program that has senders, too. The library puts a link's buffers on all of a program's cores. They come first,
+        so the others follow them on these cores (tt-metal puts a buffer behind those that it has put on its cores before)"""
+        there = [(c, sum(c.core_ranges.contains(x) for x in cs)) for c in cbs]
+        found = [c for c, n in there if n]
+        width = [c.core_ranges.num_cores() for c in found]
+        if any(n not in (0, len(cs)) for _, n in there) or width != sorted(width, reverse=True):
+            raise RuntimeError("experts_idx's buffers aren't all on the cores of its parts, those on more cores first")
+        return found
+
+    def note(self, tensors, cs, cbs, wanted):
+        """where this program of experts_idx has its buffers (cbs_of). It hasn't run yet"""
+        size = sum(n for _, n, _ in cbs)
+        self.stats["largest buffers"] = max(self.stats["largest buffers"], size)
+        if size > L1_BYTES:
+            raise RuntimeError(f"experts_idx has {size} bytes of buffers, unused_rows fills only {L1_BYTES}")
+        self.buffers[int(tensors["latent"].shape[-2])] = cs, places_of(cbs, wanted)
+
+    @staticmethod
+    def cbs_of(cbs, cores=None):
+        """the arguments of `places_of` for the buffers of a program of experts_idx. cores: that they are on the same ones is known"""
         import re
 
         from models.demos.blackhole.nc95.tt.fused.experts_idx import rust
 
         text = open(rust.SOURCE).read()
         wanted = {b: int(re.search(rf"^        {b}:\s+\w+\s*= (\d+),", text, re.M)[1]) for b in BUFFERS}
-        return [(int(c.format_descriptors[0].buffer_index), int(c.total_size), str(c.core_ranges)) for c in d.cbs], wanted
+        return [(int(c.format_descriptors[0].buffer_index), int(c.total_size), cores or str(c.core_ranges)) for c in cbs], wanted
 
     def remove(self):
         while self.undo:

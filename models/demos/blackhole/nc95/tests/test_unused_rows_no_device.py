@@ -13,7 +13,7 @@ pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tools import unused_rows as U  # noqa: E402
 from models.demos.blackhole.nc95.tools import unused_rows_check as C  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, l1_fill, moe_grouped as MG  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, l1_fill, line_gather as LG, moe_grouped as MG  # noqa: E402
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ def log(monkeypatch):
     monkeypatch.setattr(XI.rust, "program", lambda tensors, cs: SimpleNamespace(cbs=[SimpleNamespace(total_size=cs)]))
     monkeypatch.setattr(MG.rust, "program", lambda name, tensors: log.append(("program", name)) or "program")
     monkeypatch.setattr(l1_fill, "fill", lambda mesh, n, pattern: log.append(("l1", n, pattern)))
-    monkeypatch.setattr(U.UnusedRows, "cbs_of", staticmethod(lambda d: ([(0, 4096, "all")], {"out": 0})))
+    monkeypatch.setattr(U.UnusedRows, "cbs_of", staticmethod(lambda cbs, cores=None: ([(i, c.total_size, cores or "all") for i, c in enumerate(cbs)], {"out": 0})))
     monkeypatch.setattr(U.UnusedRows, "launch", lambda self, name, tensors, constants, shared, cores: log.append((name, shared, constants["TOKENS"])))
     monkeypatch.setattr(U.UnusedRows, "fill", lambda self, x, what, first=0: log.append((what, x, first)) or self.stats.update({what: self.stats[what] + 1}))
     monkeypatch.setattr(U.UnusedRows, "count_rows", lambda self, place, x, d: log.append(("count", place, x)))
@@ -43,7 +43,7 @@ def call():
 
 
 def test_what_is_planted_when(log):
-    module = lambda: (MG.gemm, MG.combine, MG.rust.program, XI.run, XI.rust.program, XI.rust.SOURCE)  # noqa: E731
+    module = lambda: (MG.gemm, MG.combine, MG.rust.program, XI.run, XI.rust.program, XI.rust.gather, LG.launch, LG.fp.run_program, XI.rust.SOURCE)  # noqa: E731
     before = module()
     plant = U.UnusedRows(float("nan")).install()
     assert call() == "out"
@@ -53,7 +53,7 @@ def test_what_is_planted_when(log):
     assert log == [*first, "combine", *counts, *last]
     assert plant.stats["sorted fills"] == plant.stats["token fills"] == plant.stats["buffer fills"] == 1 and plant.stats["leaks"] == 0
     XI.rust.program(dict(latent=SimpleNamespace(shape=[1, 1, 3, 768])), 1000)
-    assert plant.stats["largest buffers"] == 1000 and plant.buffers == {3: (1000, {"out": (0, 1)})}
+    assert plant.stats["largest buffers"] == 1000 and plant.buffers == {3: (1000, {"out": (0, 0)})}
     with pytest.raises(RuntimeError):  # then the fill wouldn't reach all of the buffers
         XI.rust.program(dict(latent=SimpleNamespace(shape=[1, 1, 3, 768])), U.L1_BYTES + 1)
     plant.remove()
@@ -73,6 +73,33 @@ def test_what_is_planted_when(log):
     assert not {x[0] for x in log} & {"token fills", "sorted fills", "l1", "rows_leak"} and [x for x in log if x[0] == "count"] == [*counts, ("count", "buffers", 3)]
     with pytest.raises(AssertionError):
         U.UnusedRows(None, (), "elsewhere")
+
+
+def test_the_buffers_of_the_form_with_the_gather(log, monkeypatch):
+    """line_gather puts that program together, for both cards and with the senders: the tool looks at the programs that are launched"""
+    cs, latent = [(0, 0), (1, 0)], dict(latent=SimpleNamespace(shape=[1, 1, 3, 768]))
+    part = lambda size, *on: SimpleNamespace(total_size=size, core_ranges=SimpleNamespace(contains=lambda c: c in on, num_cores=lambda: len(on)))  # noqa: E731
+    program = lambda size: [(card, SimpleNamespace(cbs=[part(8192, *cs, (9, 9)), part(size, *cs), part(70, (9, 9))])) for card in (0, 1)]  # noqa: E731
+    monkeypatch.setattr(XI.rust, "gather", lambda tensors, cs, clamp, links: "producer")
+    monkeypatch.setattr(LG.fp, "run_program", lambda io, d: log.append("started") or "out")
+    monkeypatch.setattr(LG, "launch", lambda io, producer: LG.fp.run_program(io, producer))
+    start = LG.fp.run_program
+    plant = U.UnusedRows(float("nan")).install()
+    try:
+        assert LG.launch([], program(10**9)) == "out" and plant.buffers == {}  # unshard's: not looked at
+        assert XI.rust.gather(latent, cs, 16.0, []) == "producer"
+        assert LG.launch([], program(1000)) == "out" and plant.buffers == {3: (cs, {"out": (0, 2)})} and plant.stats["largest buffers"] == 9192
+        assert LG.launch([], program(10**9)) == "out" and LG.fp.run_program is start  # and the next one is unshard's again
+        started = log.count("started")
+        XI.rust.gather(latent, cs, 16.0, [])
+        with pytest.raises(RuntimeError):  # before it runs
+            LG.launch([], program(U.L1_BYTES + 1))
+        assert log.count("started") == started and LG.fp.run_program is start
+        for wrong in ([part(8, *cs), part(8, *cs, (9, 9))], [part(8, cs[0])]):  # another order in L1, or a buffer on some of the cores
+            with pytest.raises(RuntimeError, match="cores of its parts"):
+                plant.on(wrong, cs)
+    finally:
+        plant.remove()
 
 
 def test_the_planted_read_of_the_buffers_is_a_copy_of_the_served_kernel(tmp_path):

@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """N39 op check (one device; sim or card): the AR rows form (tt/fused/ar_rows) against today's tile form, bitwise.
-  - unshard: dsmm.linear(..., rows=True) (ar_rows.pages) vs dsmm.linear (tile) rows 0..T-1, for the AR linears'
-             plans (gdp wo / moe up 768x3072, dsa wo / sw2 2048x3072, dense w2 6144x3072)
+  - unshard: ar_rows.unshard without the gather (ar_rows.pages) of the plan's ttnn.matmul vs dsmm.linear (tile) rows 0..T-1, for the AR linears'
+             plans (gdp wo / moe up 768x3072, dsa wo / sw2 2048x3072, dense w2 6144x3072). dsmm.linear(rows=True) and Ops.linear_ar always gather from
+             two cards: n39_sim_fwd has them in the model, n49_gather_check the gather
   - experts: experts_idx.run(rows_out=True) vs the tile output rows 0..T-1 (T <= 8)
   - norm:    resid.norm of row-major gathered parts [tp, 1, T, 768] vs the same parts as tiles (MoE latent, N18 SP)
   - write:   resid.run(S, y=parts in ar_rows.pages) vs tile parts; and ZParts(such g, z) vs ZParts(tile g, z)
@@ -36,7 +37,7 @@ def main():
     import ttnn
 
     from models.demos.blackhole.nc95.tt import dsmm
-    from models.demos.blackhole.nc95.tt.fused import experts_idx, resid
+    from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, resid
     from models.demos.blackhole.nc95.tt.ops import Ops
 
     ops = Ops(mesh)
@@ -90,12 +91,11 @@ def main():
                     x = dev(torch.randn(1, 1, T, K, generator=g), dtype=ttnn.bfloat16)
                     plan = ops.ds.plan(w)
                     yt = dsmm.linear(x, w, plan, dtype=ttnn.float32, ck=ops.mm_ck)
-                    yr = dsmm.linear(x, w, plan, dtype=ttnn.float32, ck=ops.mm_ck, rows=True)
-                    tp0, ops.tp = ops.tp, 2  # the rows form's admission (one device here)
-                    via = ops.linear_ar(x, w, parts=True)
-                    ops.tp = tp0
+                    ys = ttnn.matmul(dsmm.shard_x(x, plan), w, program_config=plan.program_config(), memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                                     dtype=ttnn.float32, compute_kernel_config=ops.mm_ck)  # as in dsmm.linear(rows=True)
+                    yr = ar_rows.unshard(ys)
                     good = (yr.layout == ttnn.ROW_MAJOR_LAYOUT and tuple(yr.shape) == (1, 1, D // 384, 384 * T)
-                            and eq(host(yt)[..., :T, :], from_pages(host(yr), T)) and eq(host(yr), host(via)))
+                            and eq(host(yt)[..., :T, :], from_pages(host(yr), T)))
                     r["unshard"][K] = good
                     ok &= good
             if "experts" in a.parts and T <= experts_idx.MAX_ROWS:

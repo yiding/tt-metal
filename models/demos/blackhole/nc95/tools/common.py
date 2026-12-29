@@ -55,6 +55,22 @@ def cpu_seconds() -> float:
     return r.ru_utime + r.ru_stime
 
 
+def require_cached(m):
+    """m's expert cache path, for a check that says something about it; None with the cache off. Ends the run if the cache is asked for but no loaded layer goes through it:
+    with a block subset (--blocks) that depends on the number of slots (128 since 25 Dec: MoE number 6, block 10, is resident), and without a cached layer everything would be equal."""
+    from models.demos.blackhole.nc95.tt import expert_cache as EC
+
+    cp = m.cache_path
+    if cp is None:
+        if (os.environ.get(EC.PROBE_ENV) or "0").strip() == "1":
+            raise SystemExit(f"{EC.PROBE_ENV}=1 without {EC.CACHE_ENV}=on: the expert cache is off")
+    elif not cp.layers:
+        blocks = EC.moe_blocks(m.d.blocks)
+        raise SystemExit(f"the expert cache is on, but no loaded block has a cached layer: nothing would be checked. Cached with these settings: blocks {[blocks[o] for o in cp.order]} "
+                         f"({EC.RESIDENT_ENV}=none: all)")
+    return cp
+
+
 def env_threads(default=32) -> int:
     return int(os.environ.get("NC95_THREADS", default))
 

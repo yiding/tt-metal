@@ -31,7 +31,7 @@ import time
 
 import torch
 
-from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tools.common import load_avg, require_cached
 from models.demos.blackhole.nc95.tools.n43_tf_rows import parse_pass, plan
 
 SAMPLED = dict(temperature=1.0, top_p=1.0, min_p=0.005, seed=4242)
@@ -317,7 +317,7 @@ def main():
     try:
         t_dev = time.time()
         m = NC95Device(mesh, max_ctx=max_ctx, load_mtp=False, blocks=a.blocks, load_head=True)
-        cp = m.cache_path
+        cp = require_cached(m)
         assert (cp is not None) == (arm == "on"), (arm, cp)
         out["open_s"] = round(time.time() - t_all, 1)
         out["open_split"] = OL.open_split(time.time() - t_dev)

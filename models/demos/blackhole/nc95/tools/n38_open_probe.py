@@ -42,7 +42,7 @@ import sys
 import time
 import traceback
 
-from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tools.common import load_avg, require_cached
 from models.demos.blackhole.nc95.tools import n38_open_log as OL
 from models.demos.blackhole.nc95.tt import model as M
 from models.demos.blackhole.nc95.tt import residency as RS
@@ -258,7 +258,7 @@ def main():
         t1 = time.time()
         m = M.NC95Device(mesh, max_ctx=ctx, blocks=blocks, load_mtp=True, load_head=True, lanes=2)
         out["model_open"] = OL.open_split(time.time() - t1)
-        cp = m.cache_path
+        cp = require_cached(m)
         out["cache"] = None if cp is None else {"slots": cp.config.slots, "cached": list(cp.config.cached),
                                                  "stream": cp.streamer is not None}
         stage(m, "NC95Device (resident weights, K128 slots, stream buffers, cache path)")

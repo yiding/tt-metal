@@ -10,9 +10,12 @@ step, a hash of the verify / step hidden rows (SpecDecoder.Hv, Decoder: the head
 eager inside each run. Records the segment layout of each captured trace and the trace region in use (MB per card),
 the DRAM view and the cut counters.
 
-Simulator (block subsets; 10 = GDP + MoE ordinal 6, cached by default):
-    TT_METAL_SIMULATOR=/data/config/libttsim_bh_x2.so NC95_MIN_BUCKET=32 python .../n38_probe_check.py --blocks 10 --out off.json
-    NC95_EXPERT_CACHE=on NC95_EXPERT_CACHE_PROBE=1 TT_METAL_SIMULATOR=... python .../n38_probe_check.py --blocks 10 \
+With the cache on the run fails if no loaded layer is cached (common.require_cached), or if a check made no cut in its eager or in its traced run.
+
+Simulator (block subsets; 14 = GDP + MoE ordinal 9, cached by default; 3 = DSA + MoE, resident: the decoder needs a DSA block. Block 10, named here before, is
+resident since the default is 128 slots, and alone it has no DSA block either):
+    TT_METAL_SIMULATOR=/data/config/libttsim_bh_x2.so NC95_MIN_BUCKET=32 python .../n38_probe_check.py --blocks 3 14 --out off.json
+    NC95_EXPERT_CACHE=on NC95_EXPERT_CACHE_PROBE=1 TT_METAL_SIMULATOR=... python .../n38_probe_check.py --blocks 3 14 \
         --ref off.json --out probe.json
 Card (all blocks): run_py.sh n38_probe_check --out ... (the bitwise gate on the full model)
 """
@@ -26,7 +29,7 @@ import time
 
 import torch
 
-from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tools.common import load_avg, require_cached
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import sampling as S
 
@@ -42,6 +45,11 @@ def _hash(t) -> str:
 
 def _cpu_snapshot(cp):
     return (getattr(cp, "cpu_calls", 0), getattr(cp, "cpu_ns", 0), getattr(cp, "cpu_pairs", 0))
+
+
+def _cuts(cp) -> dict:
+    """The cuts so far, of the cached layers' eager calls (a capture too) and of the replayed traces; without the cache None. The replayer counts both"""
+    return None if cp is None else {"eager": cp.eager_cuts, "trace": cp.replayer.counters.cuts - cp.eager_cuts}
 
 
 def _timing(t_loop, steps, cp, c0) -> dict:
@@ -168,7 +176,7 @@ def main():
         print("open", json.dumps(out["open_split"]), flush=True)
         out["cqs"] = getattr(mesh, "nc95_cqs", 1)
         out["dram_open"] = R.dram_view(mesh)
-        cp = m.cache_path
+        cp = require_cached(m)
         if a.dump_warm and cp is not None:
             cp.count_routed()  # count the routed experts for the dump (the manager counts only when asked since D43)
         st = m.new_state(mtp=True)
@@ -188,6 +196,7 @@ def main():
             res = {}
             for mode in ("eager", "trace"):
                 use = mode == "trace"
+                before = _cuts(cp)
                 m.reset_state(st)
                 if kind == "lanes":  # B=2 LaneSpecDecoder: lane 0 the prompt, lane 1 the prompt minus 3 tokens
                     from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder
@@ -238,6 +247,10 @@ def main():
                         if len(acc) == 1:  # timing from the second step (the first one captures)
                             c0, t_loop = _cpu_snapshot(cp), time.perf_counter()
                     rec = {"gen": gen, "acc": acc, "hv": hs, "timing": _timing(t_loop, len(acc) - 1, cp, c0)}
+                if cp is not None:  # a run without a cut never came through the cache's path
+                    rec["cuts"] = _cuts(cp)[mode] - before[mode]
+                    ok_all &= rec["cuts"] > 0
+                    print(chk, mode, "cuts", rec["cuts"], "" if rec["cuts"] else "NONE: the cache's path was not used", flush=True)
                 rec["segments"] = segs(d)
                 rec["trace_mb"] = {str(k): v for k, v in d.trace_mb.items()}
                 rec["trace"] = OL.trace_log(d, mesh) if hasattr(d, "capture_s") else None

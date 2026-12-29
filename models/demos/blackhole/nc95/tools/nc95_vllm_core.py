@@ -86,6 +86,7 @@ import torch
 from models.demos.blackhole.nc95.tools.nc95_vllm_guard import media_present
 from models.demos.blackhole.nc95.tt import grammar as GR
 from models.demos.blackhole.nc95.tt import prefill_join as PJ
+from models.demos.blackhole.nc95.tt.image_ids import ImageRowsError
 from models.demos.blackhole.nc95.tt.sampling import GREEDY, SamplingParams
 
 logger = logging.getLogger("vllm.nc95")  # under "vllm": the server's logging config shows its info lines
@@ -200,6 +201,7 @@ class PartialPrompt:
     done: int
     chunks: int = 1
     started: float = 0.0
+    images: Any = None  # tt/image_ids.PromptImages, with the rows made so far
 
 
 class NC95VLLMError(ValueError):
@@ -381,6 +383,9 @@ def cache_launch(environ: Mapping[str, str] | None = None) -> dict:
 # rest of the process: 54,477 MiB - 2 x 24,192 MiB images - 114 MiB store = 5,979 MiB, rounded up to 8 GiB with the
 # vLLM API server.
 PROCESS_HOST_BYTES = 8 << 30
+# With images on: vLLM keeps processed images twice (--mm-processor-cache-gb 4, in the API server and in the engine), the
+# rows of two encoders (256 MB each), the encoder's weights on the CPU if CUDA fails, and CUDA's own host memory
+IMAGE_HOST_BYTES = 12 << 30
 
 
 def host_memory(environ: Mapping[str, str] | None = None, meminfo: str = "/proc/meminfo") -> dict:
@@ -403,6 +408,8 @@ def host_memory(environ: Mapping[str, str] | None = None, meminfo: str = "/proc/
         b = env.get("NC95_VLLM_PREFIX_BUDGET_GB")
         parts["prefix_store"] = int(float(b) * (1 << 30)) if b else int(PS.DEFAULT_BUDGET)
     parts["process"] = PROCESS_HOST_BYTES
+    if (env.get("NC95_VLLM_VISION_DEVICE") or "off").strip().lower() != "off":
+        parts["images"] = IMAGE_HOST_BYTES
     avail = None
     with open(meminfo) as f:
         for ln in f:
@@ -794,6 +801,7 @@ class NC95VLLMAdapter:
     """The plugin-facing model (module docstring). `backend` runs the device work:
 
         prefill(lane, prompt, params, spec, logits) -> (first token | None, logits | None, drafts | None)
+        with images: prefill(.., images=PromptImages), prefill_chunk(.., images=), prefill_group(.., images=[one per job])
         spec_step({lane: (t0, drafts, position, params)}) -> {lane: (emitted, next drafts)}
         plain_step(lane, t0, position, params) -> token (params) | fp32 logits [V] (params None)
         with a grammar (N53): spec_step(steps, masks={lane: R row values}) and plain_step(.., mask=row value), tt/grammar's
@@ -804,7 +812,7 @@ class NC95VLLMAdapter:
     decode_input_update_contract = 1
 
     def __init__(self, backend: Any, *, lanes: int, depth: int, speculative: bool, max_model_len: int,
-                 vocab: int = VOCAB, vllm_config: Any = None, prefix: str = "") -> None:
+                 vocab: int = VOCAB, vllm_config: Any = None, prefix: str = "", vision: Any = None) -> None:
         # vllm_config / prefix: vLLM's registry admits a class only when __init__ takes vllm_config
         if not 1 <= lanes <= MAX_LANES:
             raise NC95VLLMError(f"nc95 serves 1 to {MAX_LANES} lanes, got {lanes}")
@@ -812,6 +820,7 @@ class NC95VLLMAdapter:
             raise NC95VLLMError(f"--max-num-seqs {lanes} needs the MTP speculative config (the B>1 path is the MTP "
                                 "lanes)")
         self.backend = backend
+        self.vision = vision  # tools/nc95_vllm_vision.VisionInputs; None: text only
         self.n_lanes = lanes
         self.packed = lanes > FLAT_MAX_LANES  # N54 S3b: spec lanes step on lanes 0..n-1 (module docstring)
         self.k = depth
@@ -979,8 +988,9 @@ class NC95VLLMAdapter:
             if kwargs.get(key) is not None:
                 raise NC95VLLMError(f"prefill input {key!r} is not served (no vLLM prefix caching)")
         for key in MULTIMODAL_KWARGS:  # empty fields ride along with text prompts (the guard serves those too)
-            if media_present(kwargs.get(key)):
-                raise NC95VLLMError(f"prefill input {key!r} is not served (text only)")
+            if media_present(kwargs.get(key)) and not (self.vision is not None and key == "images"):
+                raise NC95VLLMError(f"prefill input {key!r} is not served "
+                                    f"({'text only' if self.vision is None else 'text and images only'})")
         tokens = torch.as_tensor(tokens)
         if tokens.dim() != 2 or not 1 <= tokens.shape[0] <= self.n_lanes:
             raise NC95VLLMError(f"prefill tokens must be [rows <= {self.n_lanes}, T], got {tuple(tokens.shape)}")
@@ -1001,7 +1011,7 @@ class NC95VLLMAdapter:
             raise NC95VLLMError(f"{rows} prefill rows with a prompt under way (prefill_reads_whole_sequence: one "
                                 "prefilling request at a time; docs/SCHEDULING.md)")
         if rows > 1 and chunked and self._joins():
-            self._prefill_rows_joined(tokens, totals, starts, slots, sampling_params, out)
+            self._prefill_rows_joined(tokens, totals, starts, slots, sampling_params, out, kwargs)
             return out
         for r in range(rows):
             slot = slots[r]
@@ -1031,7 +1041,8 @@ class NC95VLLMAdapter:
                                     f"row {r}: prefill span [{start}, {end}) (the whole prompt from 0 only)")
             if pa is None and end < P and not chunked:
                 raise NC95VLLMError(f"row {r}: a chunk [{start}, {end}) of {P} tokens: chunked prefill is not declared")
-            prompt = [int(t) for t in tokens[r, :P].tolist()]
+            prompt, images = self._prompt(tokens, r, P, kwargs, None if pa is None else pa.images)
+            with_images = {} if images is None else {"images": images}
             if pa is not None:
                 if start != pa.done or prompt != pa.prompt:
                     raise NC95VLLMError(f"row {r}: chunk [{start}, {end}) does not continue the prompt under way on "
@@ -1043,8 +1054,13 @@ class NC95VLLMAdapter:
                 if pa is None:
                     lane = self._choose_lane(prompt, self.speculative)
                     pa = self.partial = PartialPrompt(slot, lane, prompt, 0, 0, time.perf_counter())
+                pa.images = images
                 t = time.perf_counter()
-                self.backend.prefill_chunk(pa.lane, prompt, end)
+                try:
+                    self.backend.prefill_chunk(pa.lane, prompt, end, **with_images)
+                except ImageRowsError:  # the backend has put the lane to rest (as for an aborted prompt)
+                    self.partial = None
+                    raise
                 pa.done, pa.chunks = end, pa.chunks + 1
                 self.counters["prefill_chunks"] += 1
                 logger.info("nc95 chunked prefill: lane %d slot %d, chunk %d to %d of %d tokens, %.3f s", pa.lane, slot,
@@ -1058,11 +1074,18 @@ class NC95VLLMAdapter:
             if pa is not None:
                 self.partial = None  # the backend's prefill below ends the prompt under way on its lane
                 self.counters["prefill_chunked"] += 1
-            result = self.backend.prefill(lane, prompt, rs.params, mode != "plain", host)
+            result = self.backend.prefill(lane, prompt, rs.params, mode != "plain", host, **with_images)
             self._admit(req, result, host, out[r, 0:1], api_seed, started, getattr(self.backend, "last_prefix", None),
                         "" if pa is None else f", {pa.chunks + 1} chunks")
         self._drop_holds()
         return out
+
+    def _prompt(self, tokens, r: int, P: int, kwargs, before=None) -> tuple:
+        """row r's (token list, PromptImages or None): with images their places carry ids of their own (tt/image_ids)"""
+        ids = [int(t) for t in tokens[r, :P].tolist()]
+        if self.vision is None:
+            return ids, None
+        return self.vision.prompt(ids, kwargs, r, int(tokens.shape[0]), before)
 
     def _row_mode(self, sampling_params, r: int) -> tuple:
         """row r's (API seed or None, seed, RowSampling, mode)"""
@@ -1112,7 +1135,7 @@ class NC95VLLMAdapter:
             return None
         return self.backend.tokens_left(tokens, [lane for lane in range(self.n_lanes) if self._free(lane)])
 
-    def _prefill_rows_joined(self, tokens, totals, starts, slots, sampling_params, out) -> None:
+    def _prefill_rows_joined(self, tokens, totals, starts, slots, sampling_params, out, kwargs) -> None:
         """SP1: the whole prompts of one call, in row order: those the group rule lets join run in lockstep; the others
         as groups of one, exactly as without the switch. Every row is checked before any runs."""
         rows, host = [], sampling_params is None
@@ -1127,7 +1150,8 @@ class NC95VLLMAdapter:
                 raise NC95VLLMError(f"row {r}: a {P}-token prompt leaves no room in max_model_len {self.max_model_len}")
             if self.slot_lane[slot] is not None:
                 raise NC95VLLMError(f"row {r}: slot {slot} still holds a request (no release_request)")
-            rows.append((r, slot, [int(t) for t in tokens[r, :P].tolist()], *self._row_mode(sampling_params, r)))
+            prompt, images = self._prompt(tokens, r, P, kwargs)
+            rows.append((r, slot, prompt, *self._row_mode(sampling_params, r), images))
         rule = PJ.Rule(max_tokens=self.join_limits["tokens"], max_rows=self.backend.seg, grid=self.backend.seg,
                        max_prompts=self.join_limits["prompts"])
         group: list = []  # [(row, lane, Candidate)]
@@ -1152,18 +1176,21 @@ class NC95VLLMAdapter:
         self._drop_holds()
 
     def _run_group(self, group, host: bool, out) -> None:
-        reqs = []
-        for (r, slot, prompt, api_seed, seed, rs, mode), lane, _ in group:
+        reqs, images = [], [row[-1] for row, _, _ in group]
+        for (r, slot, prompt, api_seed, seed, rs, mode, _), lane, _ in group:
             reqs.append((r, api_seed, LaneRequest(lane=lane, slot=slot, prompt=prompt, mode=mode, kind=rs.kind,
                                                   params=rs.params, seed=None if host else seed)))
         started = time.perf_counter()
         done = None
         if len(reqs) > 1:
-            done = self.backend.prefill_group([(q.lane, q.prompt, q.params, q.mode != "plain") for _, _, q in reqs], host)
+            with_images = {"images": images} if any(im is not None for im in images) else {}
+            done = self.backend.prefill_group([(q.lane, q.prompt, q.params, q.mode != "plain") for _, _, q in reqs], host,
+                                              **with_images)
         if done is None:  # one prompt, or a failed group (its lanes are empty): each prompt as without the switch
-            for r, api_seed, q in reqs:
+            for (r, api_seed, q), im in zip(reqs, images):
                 started = time.perf_counter()
-                result = self.backend.prefill(q.lane, q.prompt, q.params, q.mode != "plain", host)
+                with_images = {} if im is None else {"images": im}
+                result = self.backend.prefill(q.lane, q.prompt, q.params, q.mode != "plain", host, **with_images)
                 self._admit(q, result, host, out[r, 0:1], api_seed, started, getattr(self.backend, "last_prefix", None), "")
             return
         left = sum(c.left for _, _, c in group)

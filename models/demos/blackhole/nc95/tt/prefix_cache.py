@@ -41,6 +41,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
+from models.demos.blackhole.nc95.tt.image_ids import id_array
 from models.demos.blackhole.nc95.tt.prefix import ChainKeys, Point, lcp
 from models.demos.blackhole.nc95.tt.prefix_store import (DEFAULT_BUDGET, Entry, HostStore, KVImage, Transfers,
                                                          dsa_states, gdp_states, settle)
@@ -87,9 +88,7 @@ class PromptKeys:
     the scheduler asks."""
 
     def __init__(self, tokens, seg: int):
-        import numpy as np
-
-        self.array = np.asarray(tokens, dtype="<u4")
+        self.array = id_array(tokens)[0]
         self.tokens = self.array.tolist()
         self._chain, self._keys = ChainKeys(self.array, seg), {}
 
@@ -187,24 +186,30 @@ class PrefixCache:
         return (best, None) if e is None else (e.point.h, e)
 
     # ---------------------------------------------------------------------------------------------- prefill
-    def prefill(self, lane: int, tokens, mtp: bool = False, params=None, cold: bool = False):
+    def prefill(self, lane: int, tokens, mtp: bool = False, params=None, cold: bool = False, ready=None):
         """Prefill `tokens` (the whole prompt) on `lane` from the best cached start (cold: from 0, whatever is cached;
         N35: the retry after a failed cached prefill). Returns (t0, g_last, Decision); the decision is also kept as
         last_decision before any device work (the caller's view when this raises)."""
         assert lane not in self.partial, ("a whole prefill on a lane with a prompt under way", lane)
-        return self.begin(lane, tokens, mtp, params, cold=cold)
+        return self.begin(lane, tokens, mtp, params, cold=cold, ready=ready)
 
-    def begin(self, lane: int, tokens, mtp: bool = False, params=None, cold: bool = False, stop: int | None = None):
+    def begin(self, lane: int, tokens, mtp: bool = False, params=None, cold: bool = False, stop: int | None = None,
+              ready=None):
         """N54 S3a: start a prefill of the whole prompt `tokens` on `lane` (decision and state setup as prefill) and run
         its passes that end at or below `stop` (None: all; model.chunk_passes). Returns prefill's (t0, g_last, Decision)
-        when the prompt is done, else None: the prompt is under way (self.partial[lane]) and `advance` runs more."""
+        when the prompt is done, else None: the prompt is under way (self.partial[lane]) and `advance` runs more.
+        ready(start): called when the start is known, before the lane or the store is touched (images: makes the rows
+        that a prefill from `start` reads), and again with 0 if the prompt has to start cold after all. A raise from the
+        first call leaves the lane and the store as they were."""
         tokens = [int(t) for t in tokens]
         assert lane not in self.partial, ("a prompt is already under way on the lane", lane)
         self.last_decision = None  # a raise before the decision must not show the previous request's
         d = Decision("cold", 0) if cold else self.decide(lane, tokens, mtp)
         self.last_decision = d
+        if ready is not None:
+            ready(d.start)
         try:
-            self.partial[lane] = self._setup(lane, tokens, mtp, params, d)
+            self.partial[lane] = self._setup(lane, tokens, mtp, params, d, ready)
             return self._run(lane, stop)
         except BaseException:
             # the lane's rows and GDP state are unknown after a raise (a pass may have stopped part way; rows below
@@ -248,7 +253,7 @@ class PrefixCache:
         self.stats["aborted"] = self.stats.get("aborted", 0) + 1
         return pa.pos
 
-    def _setup(self, lane: int, tokens, mtp: bool, params, d: Decision) -> "Partial":
+    def _setup(self, lane: int, tokens, mtp: bool, params, d: Decision, ready=None) -> "Partial":
         ops, store = self.ops, self.store
         if d.mode == "copy":
             d.entry.pins += 1
@@ -259,6 +264,8 @@ class PrefixCache:
             if not ok:  # the image does not fit the host budget: cold (the source lane is untouched either way)
                 d.info["copy_failed"] = True
                 d.mode, d.start, d.entry, d.drafter, d.clean = "cold", 0, None, "ok", True
+                if ready is not None:
+                    ready(0)
         if d.mode in ("host", "copy", "cold"):
             if d.entry is not None:
                 d.entry.pins += 1  # the spill below must not evict it
@@ -326,7 +333,7 @@ class PrefixCache:
             s["drafter"][d.drafter] = s["drafter"].get(d.drafter, 0) + 1
         return t0, g, d
 
-    def prefill_group(self, items, mtp: bool = False, fits=None):
+    def prefill_group(self, items, mtp: bool = False, fits=None, ready=None):
         """SP1: prefill whole prompts together, items: (lane, tokens, params) in order. Decisions and state setups run
         in that order, as one after another; then the prompts' passes in lockstep (ops.prefill_group), then each one's
         records. fits(forms of every prompt's passes): whether prompts may run at once; one that no longer fits (its
@@ -334,7 +341,7 @@ class PrefixCache:
         Returns per item {"t0", "decision", "order" (its place among the first tokens drawn), "copies": (from, to),
         "shared": (from, to)}: ranges of the transfer logs its own setup wrote. The drafter output of each last row is
         kept in the lane's buffer (ops.prefill_group / ops.keep_g_last). A raise leaves every lane of the group
-        forgotten."""
+        forgotten. ready: per item, begin's `ready` or None."""
         T = getattr(self.ops, "T", None)
         marks = lambda: (len(T.timings) if T is not None else 0,  # noqa: E731
                          len(T.shared) if T is not None and hasattr(T, "shared") else 0)
@@ -342,11 +349,14 @@ class PrefixCache:
         assert len(set(lanes)) == len(lanes) and not any(lane in self.partial for lane in lanes), ("group lanes", lanes)
         out = []
         try:
-            for lane, tokens, params in items:
+            for i, (lane, tokens, params) in enumerate(items):
                 tokens = [int(t) for t in tokens]
                 n0, s0 = marks()
                 d = self.decide(lane, tokens, mtp)
-                self.partial[lane] = self._setup(lane, tokens, mtp, params, d)
+                rdy = ready[i] if ready is not None else None
+                if rdy is not None:
+                    rdy(d.start)
+                self.partial[lane] = self._setup(lane, tokens, mtp, params, d, rdy)
                 n1, s1 = marks()
                 out.append({"decision": d, "copies": (n0, n1), "shared": (s0, s1)})
             together, alone, forms = [], [], []

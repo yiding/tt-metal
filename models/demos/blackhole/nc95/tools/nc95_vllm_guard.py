@@ -18,7 +18,8 @@ What this refuses (:func:`frontend_request_refusal`):
   device (tt/grammar.py), so nothing here refuses them. With a plugin older than q38fn/nc95-n53-plugin an MTP launch
   still answers 400 (the plugin's speculative admission).
 * **non-text input** (images, audio: a multimodal engine input): the port is text only (no vision tower is loaded);
-  the adapter's prefill raises on multimodal kwargs.
+  the adapter's prefill raises on multimodal kwargs. With images on (NC95_VLLM_VISION_DEVICE, tools/nc95_vllm_vision)
+  images are served; what is wrong with one (its size, its values, its places in the prompt) is refused here.
 * **media placeholder tokens in the prompt** (``[IMG]``, ``[IMG_BREAK]``, ``[IMG_END]``, ``[AUDIO]``,
   ``[BEGIN_AUDIO]``): the SO1 "quoted special token" case. The mistral tokenizer (``--tokenizer-mode mistral``)
   encodes a user's text that quotes them as plain text, so a chat or text-completions prompt never carries their ids;
@@ -89,6 +90,37 @@ def structured_output_refusal(params: Any) -> str | None:
             "without response_format / structured_outputs / guided decoding")
 
 
+def images_served() -> bool:
+    from models.demos.blackhole.nc95.tools import nc95_vllm_vision
+
+    return nc95_vllm_vision.vision_setting() != "off"
+
+
+def image_launch_refusal(processed_inputs: Any) -> str | None:
+    """Media on a launch with images on: images with their places are served, everything else isn't."""
+    from models.demos.blackhole.nc95.tools import nc95_vllm_vision
+
+    prompt = processed_inputs or {}
+    kinds = set()
+    for key in MULTIMODAL_KEYS:
+        value = prompt.get(key)
+        if isinstance(value, Mapping):
+            kinds |= {str(k) for k, v in value.items() if media_present(v)}
+        elif media_present(value):
+            kinds.add("media")
+    other = sorted(kinds - {"image"})
+    if other:
+        return (f"{'/'.join(other)} input is not served on NemoChonk-Nano-95B-A7B (nc95): send text and images only")
+    found = {int(t) for t in prompt.get("prompt_token_ids") or () if int(t) in MEDIA_TOKENS}
+    if kinds:
+        found -= {10, 12, 13}  # judged with their images
+    if found:
+        return (f"the prompt contains the media placeholder token(s) {', '.join(MEDIA_TOKENS[t] for t in sorted(found))} "
+                "without media: remove them from the token ids (text that quotes them is encoded as plain text)")
+    why = nc95_vllm_vision.request_refusal(prompt) if kinds else None
+    return None if why is None else f"the image input can't be served: {why}"
+
+
 def non_text_refusal(processed_inputs: Any) -> str | None:
     prompt = processed_inputs or {}
     if not any(media_present(prompt.get(k)) for k in MULTIMODAL_KEYS):  # empty mm fields: a text prompt, served
@@ -114,7 +146,10 @@ def frontend_request_refusal(config: Any, processed_inputs: Any, params: Any) ->
     """The guard's decision for one request on the launch ``config`` (None: served, or not this architecture)."""
     if not launch_is_served_here(config):
         return None
-    why = non_text_refusal(processed_inputs) or media_token_refusal(processed_inputs)
+    if images_served():
+        why = image_launch_refusal(processed_inputs)
+    else:
+        why = non_text_refusal(processed_inputs) or media_token_refusal(processed_inputs)
     if why is None and hasattr(params, "structured_outputs"):  # SamplingParams (pooling params carry none)
         why = structured_output_refusal(params)
     return why

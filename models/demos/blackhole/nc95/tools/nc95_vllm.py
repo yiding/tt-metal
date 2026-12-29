@@ -24,10 +24,14 @@ from typing import Any
 import ttnn
 
 from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
+from models.demos.blackhole.nc95.tools import nc95_vllm_vision
 from models.demos.blackhole.nc95.tt import runtime as R
+from models.demos.blackhole.nc95.tt.image_ids import ImageRows, ImageRowsError
 
 logger = core.logger
 COUNTERS_LOG = os.environ.get("NC95_COUNTERS_LOG", "0") == "1"  # N38 soak: counters after every request
+
+VISION = nc95_vllm_vision.vision_setting()  # read once: vLLM's processor is registered at import, in every process
 
 # qwen38 contracts.FABRIC_CONFIG at TP2 (tt/runtime.open_mesh applies it); written out so that importing this class
 # (the plugin reads the capabilities at config time) does not import contracts before set_tp
@@ -231,7 +235,29 @@ class NC95DeviceBackend:
         return core.choose_lane(self.cache, prompt, free, self.spec,  # the prefill's mtp (below)
                                 prefer_empty=bool(getattr(self.m, "paged_shared_blocks", None)))
 
-    def _prefill(self, lane, prompt, spec, params, stop=None):
+    def _prefill(self, lane, prompt, spec, params, stop=None, images=None):
+        """_prefill_passes; images (tt/image_ids.PromptImages): their rows are made before the cards are touched, from where
+        the passes start. If they can't be, nothing ran: a prompt under way keeps its rows as an aborted one does, the
+        lane goes idle, and ImageRowsError goes on (never retried cold: the cached prefix isn't at fault)."""
+        if images is None:
+            return self._prefill_passes(lane, prompt, spec, params, stop)
+        with self._image_rows().using(images):
+            try:
+                return self._prefill_passes(lane, prompt, spec, params, stop, lambda start: images.ready(start, stop))
+            except ImageRowsError:
+                if lane in self.loading:
+                    self.abort_prefill(lane)
+                else:
+                    self._lane_idle(lane)
+                raise
+
+    def _image_rows(self):
+        """what NC95Device.embed takes images from"""
+        if getattr(self.m, "images", None) is None:
+            self.m.images = ImageRows()
+        return self.m.images
+
+    def _prefill_passes(self, lane, prompt, spec, params, stop=None, ready=None):
         """the prompt's passes on `lane`: all of them (stop None; the result (t0, g_last)), or (N54 S3a, chunked
         prefill) those ending at or below `stop` (the result None while the prompt is under way). A prompt under way on
         the lane (self.loading) continues; else one starts."""
@@ -241,6 +267,8 @@ class NC95DeviceBackend:
                 self.m.reset_state(self.states[lane])
                 self._state_changed(lane)
                 self.last_prefix = None
+            if ready is not None:
+                ready(0)
             # chunks: the drafter rows with the server's MTP (the request's mode is known at the last chunk only)
             mtp = spec if ld is None and stop is None else self.spec
             t0, g_last = self.m.prefill(prompt, self.states[lane], seg=self.seg, mtp=mtp, params=params, stop=stop)
@@ -255,18 +283,23 @@ class NC95DeviceBackend:
         else:
             n0 = len(T.timings) if T is not None else 0
             s0 = len(T.shared) if T is not None and hasattr(T, "shared") else 0
+        with_ready = {} if ready is None else {"ready": ready}
         try:
             if ld is None:
-                r = self.cache.begin(lane, prompt, mtp=self.spec, params=params, stop=stop)
+                r = self.cache.begin(lane, prompt, mtp=self.spec, params=params, stop=stop, **with_ready)
             else:
+                if ready is not None:
+                    ready(self.cache.partial[lane].pos)
                 r = self.cache.advance(lane, stop=stop, params=params)
+        except ImageRowsError:
+            raise
         except Exception as e:  # noqa: BLE001 (vLLM ends every request on a step exception: contained, retried once)
             d = self.cache.last_decision
             if d is None or d.mode == "cold" or d.start == 0:
                 raise  # cold plans are warmed at the open: a cold failure is not retried
             self._retry_cold(lane, prompt, d, e)
             # (a chunk: the cold prompt runs every pass up to this chunk's end, the later chunks continue it)
-            r = self.cache.begin(lane, prompt, mtp=self.spec, params=params, cold=True, stop=stop)
+            r = self.cache.begin(lane, prompt, mtp=self.spec, params=params, cold=True, stop=stop, **with_ready)
         if r is None:
             if ld is None:
                 self.loading[lane] = {"n0": n0, "s0": s0}
@@ -301,9 +334,10 @@ class NC95DeviceBackend:
         self.cache.ops.reset(lane)
         self._state_changed(lane)
 
+    vision = None  # tools/nc95_vllm_vision.VisionInputs, for the counters
     _phase = "open"  # what the backend runs when the pool takes an idle lane: "prefill" / "decode"
 
-    def prefill_chunk(self, lane, prompt, stop):
+    def prefill_chunk(self, lane, prompt, stop, images=None):
         """N54 S3a: an intermediate chunk of `prompt` (the whole sequence) on `lane`: the passes of its plan ending at
         or below `stop` (none when stop is below the next pass end). The lane's decoders are not touched; a decode of
         the other lanes may run between chunks. N52: one eager section, as prefill."""
@@ -315,7 +349,7 @@ class NC95DeviceBackend:
             self.m.kv_busy(self.states[lane])  # N54 S2: never reclaimed while its prompt loads or it decodes
         self.stats["prefill_chunks"] = self.stats.get("prefill_chunks", 0) + 1
         with RS.section(self.m, "prefill_chunk"):
-            r = self._prefill(lane, prompt, self.spec, None, stop=stop)
+            r = self._prefill(lane, prompt, self.spec, None, stop=stop, images=images)
         if r is not None:
             raise RuntimeError(f"nc95: chunk to {stop} of {len(prompt)} tokens ended the prompt")
         if lane not in self.loading:  # the cache-off path keeps no partial record: mark the lane as loading
@@ -333,13 +367,13 @@ class NC95DeviceBackend:
                     rows)
         self._lane_idle(lane)
 
-    def prefill(self, lane, prompt, params, spec, logits):
+    def prefill(self, lane, prompt, params, spec, logits, images=None):
         """N52: one eager section (tt/residency.section: allocation-neutral or every trace is released)"""
         from models.demos.blackhole.nc95.tt import residency as RS
 
         self._phase = "prefill"
         with RS.section(self.m, "prefill", self._freeable(lane)):
-            return self._prefill_section(lane, prompt, params, spec, logits)
+            return self._prefill_section(lane, prompt, params, spec, logits, images)
 
     # -- SP1: several prompts of one vLLM step in lockstep, and the scheduler's question how much a prompt has left
     def can_join(self) -> bool:
@@ -383,19 +417,29 @@ class NC95DeviceBackend:
         if self.cache is not None:
             self.cache.store.held.clear()
 
-    def prefill_group(self, jobs, logits):
+    def prefill_group(self, jobs, logits, images=None):
         """SP1: whole prompts in lockstep. jobs: (lane, prompt, params, spec) in order; logits: vLLM samples every first
         token of the call. Returns per job (t0, logits, next drafts, prefix record), as prefill() and last_prefix give
         for one; or None after a failure: every lane of the group is then empty and reset, and the caller prefills each
-        prompt alone. One eager section (N52)."""
+        prompt alone. One eager section (N52).
+        images: per job its PromptImages or None. Their rows are made first; if that fails nothing has changed, and
+        ImageRowsError goes to the caller."""
         from models.demos.blackhole.nc95.tt import residency as RS
         from models.demos.blackhole.nc95.tt.model import release_failed_pass
+
+        if images is not None:
+            for (lane, prompt, _, _), im in zip(jobs, images):
+                if im is not None:
+                    im.ready(self.cache.decide(lane, prompt, self.spec).start)
 
         self._phase = "prefill"
         freeable = [x for lane, _, _, _ in jobs for x in self._freeable(lane)]
         with RS.section(self.m, "prefill", freeable):
             try:
-                return self._group_section(jobs, logits)
+                if images is None:
+                    return self._group_section(jobs, logits)
+                with self._image_rows().using(*images):
+                    return self._group_section(jobs, logits, [None if im is None else im.ready for im in images])
             except Exception as e:  # noqa: BLE001 (contained as _prefill's: each prompt still gets its own prefill)
                 release_failed_pass(e, getattr(self.m, "masks", None))
                 self.stats["group_failures"] = self.stats.get("group_failures", 0) + 1
@@ -407,7 +451,7 @@ class NC95DeviceBackend:
                     self._state_changed(lane)
                 return None
 
-    def _group_section(self, jobs, logits):
+    def _group_section(self, jobs, logits, ready=None):
         for lane, _, _, _ in jobs:
             assert lane not in self.loading, ("a group on a lane with a prompt under way", lane)
             self._state_changed(lane)
@@ -415,7 +459,8 @@ class NC95DeviceBackend:
         T = getattr(self.cache.ops, "T", None)
         items = [(lane, prompt, self.logits_params if logits else params) for lane, prompt, params, _ in jobs]
         with host_logits() if logits else contextlib.nullcontext() as got:
-            res = self.cache.prefill_group(items, mtp=self.spec, fits=self.join_fits)
+            res = self.cache.prefill_group(items, mtp=self.spec, fits=self.join_fits,
+                                           **({} if ready is None else {"ready": ready}))
         out = []
         for (lane, prompt, _, spec), r in zip(jobs, res):  # every prompt's passes are done: traces may replay now
             nxt = None
@@ -462,16 +507,16 @@ class NC95DeviceBackend:
             out.append(("embedding", emb.w))
         return out
 
-    def _prefill_section(self, lane, prompt, params, spec, logits):
+    def _prefill_section(self, lane, prompt, params, spec, logits, images=None):
         if lane not in self.loading:
             self._state_changed(lane)  # a new sequence on the lane: no decoder's device inputs continue it
             self.m.kv_busy(self.states[lane])  # N54 S2: never reclaimed while its prompt loads or it decodes
         self.stats["prefill"] += 1
         if logits:
             with host_logits() as got:
-                self._prefill(lane, prompt, spec, self.logits_params)
+                self._prefill(lane, prompt, spec, self.logits_params, images=images)
             return None, got[-1], None
-        t0, g_last = self._prefill(lane, prompt, spec, params)
+        t0, g_last = self._prefill(lane, prompt, spec, params, images=images)
         nxt = self.one[lane].start(g_last, len(prompt)) if spec else None
         return int(t0), None, nxt
 
@@ -614,6 +659,8 @@ class NC95DeviceBackend:
             t = cp.manager.policy.total
             out["expert_cache"] = {"hits": t.hits, "misses": t.misses, "dropped": cp.manager.dropped_misses,
                                    "passes": cp.manager.passes}
+        if self.vision is not None:
+            out["images"] = self.vision.counters()
         dv = R.dram_view(self.m.mesh)
         out["dram"] = {"free_gb": round(dv["free_gb"], 4), "largest_gb": round(dv["largest_free_gb"], 4)}
         try:
@@ -755,6 +802,17 @@ def launch_speculative_config() -> Any:
     return None if config is None else getattr(config, "speculative_config", None)
 
 
+def open_vision() -> Any:
+    """The images' side of the adapter, or None (NC95_VLLM_VISION_DEVICE=off, the default). With "cuda" and no CUDA it
+    raises here, before the cards load anything."""
+    if VISION == "off":
+        return None
+    encoder = nc95_vllm_vision.HostEncoder(VISION)
+    logger.info("nc95 images: on, the encoder runs on %s (%s=%s), at most %d per prompt by default", encoder.device,
+                nc95_vllm_vision.DEVICE_ENV, VISION, nc95_vllm_vision.IMAGE_LIMIT)
+    return nc95_vllm_vision.VisionInputs(encoder)
+
+
 class NC95ForCausalLM(core.NC95VLLMAdapter):
     """nc95 (NemoChonk-Nano-95B-A7B) on two p150 cards (TP2) under vLLM."""
 
@@ -765,6 +823,7 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
                               tt_data_parallel: int = 1, optimizations: str | None = None,
                               **kwargs: Any) -> "NC95ForCausalLM":
         started = time.perf_counter()
+        vision = open_vision()
         require_spawned_engine()
         R.require_sim_or_card()
         R.require_kernel_root()
@@ -808,7 +867,9 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
             fit = require_resident_prefill_fit(m, backend.seg)
             logger.info("nc95: chunked prefill: %s", "no resident embedding table" if fit is None else
                         f"largest free block with the table resident {fit[0]:.1f} MB >= one pass {fit[1]:.1f} MB")
-        model = cls(backend, lanes=lanes, depth=depth, speculative=spec, max_model_len=int(max_seq_len))
+        model = cls(backend, lanes=lanes, depth=depth, speculative=spec, max_model_len=int(max_seq_len),
+                    vision=vision)
+        backend.vision = vision
         model.serving = backend.serving
         logger.info("nc95: prefill segment %s rows (%s)", backend.seg, backend.seg_info)
         logger.info("nc95: draft laws %s", "shared across the lanes' decoders (N45b)" if backend.laws is not None
@@ -832,3 +893,6 @@ def _install_request_guard() -> None:
 
 
 _install_request_guard()
+if VISION != "off":
+    nc95_vllm_vision.register_multimodal(NC95ForCausalLM)
+    nc95_vllm_vision.host_top_k_top_p_without_triton()

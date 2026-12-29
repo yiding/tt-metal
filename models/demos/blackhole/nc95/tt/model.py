@@ -29,6 +29,7 @@ from models.demos.blackhole.nc95.tt import weights as Wt
 from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, MaskCache, PrefillPos
 from models.demos.blackhole.nc95.tt.fused import resid
 from models.demos.blackhole.nc95.tt.gdp import GDPLayer
+from models.demos.blackhole.nc95.tt.image_ids import embed_rows
 from models.demos.blackhole.nc95.tt.moe import DenseFFN, MoELayer
 from models.demos.blackhole.nc95.tt import moe as moe_mod
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
@@ -617,7 +618,8 @@ class NC95Device:
         st["pos"] = 0
 
     def embed(self, tokens):
-        x = self.emb[torch.as_tensor(tokens, dtype=torch.long).reshape(-1)].float()
+        """the tokens' embeddings on the cards; at the places of an image (tt/image_ids) the image's rows (self.images)"""
+        x = embed_rows(self.emb, tokens, getattr(self, "images", None))
         return ttnn.from_torch(
             x.view(1, 1, -1, self.d.dim), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.mesh,
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), memory_config=DRAM,

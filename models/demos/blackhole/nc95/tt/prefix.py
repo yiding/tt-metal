@@ -101,11 +101,14 @@ def warm_keys(room: int, seg: int, smax: int, gran: int, forms=None, *, continua
 
 def chain_hash(tokens, upto: int, prev: bytes = b"", start: int = 0) -> bytes:
     """blake2b over the tokens [start, upto) on top of `prev`. Includes nothing about the token at `upto` (see Point).
-    Prefix keys are chained per grid block (ChainKeys / prefix_key), not one hash from 0."""
-    import numpy as np
+    Prefix keys are chained per grid block (ChainKeys / prefix_key), not one hash from 0.
+    Text is hashed as u4; a block with a place of an image (tt/image_ids) as u8 under a label of its own. Any other id
+    that u4 can't hold is refused (id_array)."""
+    from models.demos.blackhole.nc95.tt.image_ids import id_array
 
-    h = hashlib.blake2b(prev, digest_size=16)
-    h.update(np.asarray(tokens[start:upto], dtype="<u4").tobytes())
+    a, images = id_array(tokens[start:upto])
+    h = hashlib.blake2b(prev, digest_size=16, person=b"nc95-images" if images else b"")
+    h.update(a.tobytes())
     return h.digest()
 
 

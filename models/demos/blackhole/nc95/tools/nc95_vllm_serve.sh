@@ -78,6 +78,12 @@
 #   tt-metal's cache that another checkout compiled from the same sources, so the first start from a new folder doesn't
 #   compile them all again. A ttnn build from before the switch ignores it.
 #
+# NC95_VLLM_VISION_DEVICE* (off: default; auto; cuda; cpu): images in chats. The encoder runs on the host, on CUDA or the
+#   CPU (auto: CUDA if there is one; cuda without one stops the launch), the cards see its rows only. auto and cuda start
+#   the vLLM environment with CUDA's torch, /data/venvs/vllm-q38fn-cuda, unless NC95_VLLM_VENV names another. At most 4
+#   images per prompt (--limit-mm-per-prompt changes it), up to 1540 x 1540 pixels each (larger ones are shrunk); no video, no
+#   audio. off: the launch is as without the setting, and a request with an image is a 400.
+#
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
 # logprobs (vLLM's host sampler) and top_p < 1 / top_k (the model's host fallback) decode one token per step without
@@ -105,7 +111,19 @@ case "$mode" in
         ;;
 esac
 
-venv="${NC95_VLLM_VENV:-/data/venvs/vllm-q38fn}"
+vision="$(printf '%s' "${NC95_VLLM_VISION_DEVICE:-off}" | tr '[:upper:]' '[:lower:]')"
+default_venv=/data/venvs/vllm-q38fn
+vision_note=""
+case "$vision" in
+    off) ;;
+    auto | cuda | cpu)
+        export NC95_VLLM_VISION_DEVICE="$vision"
+        [[ "$vision" != cpu ]] && default_venv=/data/venvs/vllm-q38fn-cuda
+        vision_note="; images on, encoder on the host (NC95_VLLM_VISION_DEVICE=$vision)"
+        ;;
+    *) echo "nc95_vllm_serve.sh: NC95_VLLM_VISION_DEVICE must be auto, cuda, cpu or off, got '$NC95_VLLM_VISION_DEVICE'" >&2; exit 2 ;;
+esac
+venv="${NC95_VLLM_VENV:-$default_venv}"
 if [[ ! -f "$venv/activate-q38fn.sh" ]]; then
     echo "nc95_vllm_serve.sh: no $venv/activate-q38fn.sh (set NC95_VLLM_VENV)" >&2
     exit 2
@@ -418,7 +436,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
 if ((max_num_seqs > 2)); then v1_note="max_num_seqs 2-4 slow the other requests' steps too"
 else v1_note="max_num_seqs 2 slow the other request's steps too"; fi
 if [[ "$NC95_KV_PAGED" == 0 ]]; then kernels_note+="; DSA selection by the ops (NC95_KV_PAGED=0: the kernel needs the paged pool)"; fi
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-8192}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $kernels_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-8192}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $pool_note; $chunk_note; $kernels_note; $prefill_note; $share_note; plugin ${plugin_src:-of the venv}; $compat_note; $table_note; $parser_note$cache_note$vision_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at $v1_note"
 case "$mode" in
     env)
         echo "$summary"

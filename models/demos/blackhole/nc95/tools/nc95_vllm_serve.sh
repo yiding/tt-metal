@@ -144,7 +144,7 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
 fi
 
 # The kernels' toolchain (see above)
-export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-6fe0d79}"
+export TT_METAL_RUST_TOOLCHAIN="${TT_METAL_RUST_TOOLCHAIN:-/data/tools/tt-rust-toolchain-8c00e1f}"
 if [[ ! -x "$TT_METAL_RUST_TOOLCHAIN/bin/tt-rust-kernel" || ! -f "$TT_METAL_RUST_TOOLCHAIN/python/ttnn_rust.py" ]]; then
     echo "nc95_vllm_serve.sh: no Rust toolchain in TT_METAL_RUST_TOOLCHAIN=$TT_METAL_RUST_TOOLCHAIN (bin/tt-rust-kernel, python/ttnn_rust.py). nc95's kernels need one" >&2
     exit 2
@@ -162,6 +162,7 @@ tables in L1|pub fn table(|rust/safe
 change_half_rows|pub fn change_half_rows<|rust/safe/tiles.rs
 r.segments|pub fn segments<|rust/safe/data_movement.rs
 an exchange between two cards|pub fn across<|rust/safe/across.rs
+InHalves|pub struct InHalves<|rust/safe/halves.rs
 LIBRARY
 export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
 kernels_note="kernels in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"

@@ -26,6 +26,7 @@ LIBRARY = {
     "change_half_rows": ("rust/safe/tiles.rs", "    pub fn change_half_rows<const T: usize>(&mut self) {}"),
     "r.segments": ("rust/safe/data_movement.rs", "    pub fn segments<'a>() {}"),
     "an exchange between two cards": ("rust/safe/across.rs", "    pub fn across<const S: u32, const N: usize>() {}"),
+    "InHalves": ("rust/safe/halves.rs", "pub struct InHalves<F, const T: u32, const S: u32>(PhantomData<F>);"),
 }
 
 
@@ -59,7 +60,7 @@ def test_the_launchers_own_toolchain():
     p, summary, env, _ = _launch()
     assert p.returncode == 0, p.stderr[-2000:]
     root = env["TT_METAL_RUST_TOOLCHAIN"]
-    assert "tensix-lang 6fe0d79," in Path(root, "VERSION").read_text()
+    assert "tensix-lang 8c00e1f," in Path(root, "VERSION").read_text()
     assert f"; kernels in Rust (toolchain {root});" in summary and env["PYTHONPATH"].split(":")[-1] == f"{root}/python"
     assert not [k for k in env if k.startswith("NC95_") and "_RUST" in k]  # no switch for a kernel that has one version
 

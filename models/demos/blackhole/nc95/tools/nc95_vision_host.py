@@ -39,9 +39,22 @@ import torch.nn.functional as F
 from models.demos.blackhole.nc95.reference.checkpoint import DEFAULT_DIR, Checkpoint
 
 SETTINGS = ("auto", "cuda", "cpu", "off")
+# name: (weights and stream, attention, CUDA's TF32 products). The stream reaches 500,000 in the last blocks, so it can't
+# be fp16, and bf16's 7 bits of mantissa move the rows by 10-36 %. TF32 takes 10 bits into a product and keeps fp32's
+# range; attention in fp16 has the same 10 bits and flash attention's fast kernel. Its q, k, v come from normed values
+# (below 100 on every picture tried); an image that gives anything not finite is repeated with fp32 attention.
+PRECISIONS = {
+    "bf16": (torch.bfloat16, torch.bfloat16, False),
+    "fp32": (torch.float32, torch.float32, False),
+    "tf32": (torch.float32, torch.float32, True),
+    "tf32-fp16": (torch.float32, torch.float16, True),
+}
 DEFAULT_CACHE_BYTES = 256 << 20  # 14 images of 1540 x 1540 (18.6 MB each)
 BLOCK_EPS = 1e-5  # pixtral.py: ln_pre and both norms of a block
 PREFIXES = ("vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter.")
+
+
+AUTO = {"cuda": "tf32-fp16", "cpu": "bf16"}  # fp32 on the CPU costs much more than on CUDA
 
 
 class NC95VisionError(ValueError):
@@ -135,9 +148,10 @@ def merge_patches(x, rows: int, cols: int, m: int):
 class VisionTower:
     """The weights on one device in one dtype, and the forward pass of one image."""
 
-    def __init__(self, checkpoint: str, device: str, dtype: torch.dtype):
+    def __init__(self, checkpoint: str, device: str, precision: str):
         ck = Checkpoint(checkpoint)
         self.cfg = cfg = VisionConfig.from_params(ck.params)
+        dtype, self.attention, self.tf32 = PRECISIONS[precision]
         self.device, self.dtype = torch.device(device), dtype
         shapes = cfg.shapes()
         have = {n for n in ck.names() if n.startswith(PREFIXES)}
@@ -175,9 +189,17 @@ class VisionTower:
         self.w_in = get("vision_language_adapter.w_in.weight")
         self.w_out = get("vision_language_adapter.w_out.weight")
 
-    @torch.no_grad()
-    def __call__(self, image: torch.Tensor) -> torch.Tensor:
-        """[3, H, W] fp32 -> [rows * cols, out] in the tower's dtype, on its device."""
+    def __call__(self, image: torch.Tensor, attention: torch.dtype | None = None) -> torch.Tensor:
+        """[3, H, W] fp32 -> [rows * cols, out] in the tower's dtype, on its device. attention: another type for it."""
+        before = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = self.tf32
+        try:
+            with torch.no_grad():
+                return self.forward(image, attention or self.attention)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = before
+
+    def forward(self, image, attention):
         c = self.cfg
         rows, cols = image.shape[1] // c.patch, image.shape[2] // c.patch
         x = image.to(self.device, self.dtype).view(c.channels, rows, c.patch, cols, c.patch)
@@ -187,7 +209,8 @@ class VisionTower:
         for b in self.blocks:
             qkv = F.linear(rms_norm(x, b["norm_a"], BLOCK_EPS), b["qkv"])
             q, k, v = qkv.view(-1, 3, c.heads, c.hidden // c.heads).permute(1, 2, 0, 3).unsqueeze(1).unbind(0)
-            a = F.scaled_dot_product_attention(rotate(q, cos, sin), rotate(k, cos, sin), v)
+            q, k, v = (t.to(attention) for t in (rotate(q, cos, sin), rotate(k, cos, sin), v))
+            a = F.scaled_dot_product_attention(q, k, v).to(self.dtype)
             x = x + F.linear(a[0].transpose(0, 1).flatten(1), b["wo"])
             gate, up = F.linear(rms_norm(x, b["norm_f"], BLOCK_EPS), b["w13"]).chunk(2, -1)
             x = x + F.linear(F.silu(gate) * up, b["w2"])
@@ -197,7 +220,9 @@ class VisionTower:
 
 
 class NC95VisionEncoder:
-    """See the module's text. dtype: torch.bfloat16 (serving) or torch.float32 (checks: encode() then gives fp32)."""
+    """See the module's text. precision: a name of PRECISIONS, or "auto": AUTO's choice for the device. round_rows: rows
+    in bf16, the type the reference's text model takes them in; False (checks): as the encoder's last product gives them.
+    """
 
     def __init__(
         self,
@@ -206,16 +231,18 @@ class NC95VisionEncoder:
         threads: int = 24,
         cache_bytes: int = DEFAULT_CACHE_BYTES,
         *,
-        dtype: torch.dtype = torch.bfloat16,
+        precision: str = "auto",
+        round_rows: bool = True,
     ):
         setting = (setting or "auto").strip().lower()
         if setting not in SETTINGS:
             raise NC95VisionError(f"the image encoder's device must be one of {', '.join(SETTINGS)}, not {setting!r}")
         if threads < 1 or cache_bytes < 0:
             raise NC95VisionError(f"threads {threads} must be 1 or more and cache_bytes {cache_bytes} 0 or more")
-        if dtype not in (torch.bfloat16, torch.float32):
-            raise NC95VisionError(f"dtype must be bfloat16 or float32, not {dtype}")
-        self.setting, self.threads, self.cache_bytes, self.dtype = setting, threads, cache_bytes, dtype
+        if precision not in ("auto", *PRECISIONS):
+            raise NC95VisionError(f"precision must be auto, {', '.join(PRECISIONS)}, not {precision!r}")
+        self.setting, self.threads, self.cache_bytes = setting, threads, cache_bytes
+        self._precision, self.round_rows = precision, round_rows
         self.checkpoint = checkpoint or os.environ.get("NC95_CHECKPOINT") or DEFAULT_DIR
         self._device: str | None = None
         self._cfg: VisionConfig | None = None
@@ -223,7 +250,7 @@ class NC95VisionEncoder:
         self._cache: OrderedDict[str, torch.Tensor] = OrderedDict()
         self._bytes = 0
         self._lock = threading.RLock()
-        self._stats = {"images": 0, "encoded": 0, "hits": 0, "seconds": 0.0, "load_seconds": 0.0}
+        self._stats = {"images": 0, "encoded": 0, "hits": 0, "repeated": 0, "seconds": 0.0, "load_seconds": 0.0}
 
     @property
     def device(self) -> str:
@@ -240,6 +267,13 @@ class NC95VisionEncoder:
             else:
                 self._device = "cpu"
         return self._device
+
+    @property
+    def precision(self) -> str:
+        p = AUTO.get(self.device, "bf16") if self._precision == "auto" else self._precision
+        if self.device == "cpu" and PRECISIONS[p][2]:
+            raise NC95VisionError(f"precision {p} exists on CUDA only")
+        return p
 
     @property
     def config(self) -> VisionConfig:
@@ -284,7 +318,7 @@ class NC95VisionEncoder:
             return out
 
     def stats(self) -> dict:
-        """images asked for, encoded, hits, seconds (encoding, without loading), load_seconds, bytes kept, device."""
+        """images asked for, encoded, hits, repeated (with fp32 attention), seconds (encoding, without loading), load_seconds, bytes kept, device."""
         with self._lock:
             return {**self._stats, "bytes": self._bytes, "kept": len(self._cache), "device": self._device}
 
@@ -296,10 +330,16 @@ class NC95VisionEncoder:
                 torch.set_num_threads(self.threads)
             if self._tower is None:
                 t0 = time.perf_counter()
-                self._tower = VisionTower(self.checkpoint, self.device, self.dtype)
+                self._tower = VisionTower(self.checkpoint, self.device, self.precision)
                 self._stats["load_seconds"] += time.perf_counter() - t0
             t0 = time.perf_counter()
-            out = self._tower(image).cpu()  # .cpu() waits for the device
+            out = self._tower(image)
+            if self._tower.attention == torch.float16 and not torch.isfinite(out).all():
+                self._stats["repeated"] += 1
+                out = self._tower(image, torch.float32)
+            if self.round_rows:
+                out = out.to(torch.bfloat16)
+            out = out.cpu()  # waits for the device
             self._stats["seconds"] += time.perf_counter() - t0
             self._stats["encoded"] += 1
             return out

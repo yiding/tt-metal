@@ -106,10 +106,12 @@ SIZES = [(56, 56), (28, 140), (112, 56)]
 @pytest.mark.parametrize("size", SIZES)
 def test_math_equals_the_text(ckpt, size):
     im = picture(*size)
-    e = V.NC95VisionEncoder("cpu", ckpt, threads=2, dtype=torch.float32)
+    e = V.NC95VisionEncoder("cpu", ckpt, threads=2, precision="fp32", round_rows=False)
     assert e.grid(im) == (size[0] // 28, size[1] // 28)
     assert rel(e.encode("a", im), slow(im)) < 2e-6
-    b = V.NC95VisionEncoder("cpu", ckpt, threads=2).encode("a", im)
+    b = V.NC95VisionEncoder("cpu", ckpt, threads=2, precision="fp32").encode("b", im)
+    assert torch.equal(b, e.encode("a", im).to(torch.bfloat16))
+    b = V.NC95VisionEncoder("cpu", ckpt, threads=2, precision="bf16").encode("a", im)
     assert b.dtype == torch.bfloat16 and b.device.type == "cpu"
     assert rel(b, slow(im)) < 2e-2
 
@@ -161,7 +163,7 @@ def test_planted_errors_are_noticed(ckpt, monkeypatch, name):
     where, wrong = PLANTED[name]
     monkeypatch.setattr(V.F if where.startswith("F.") else V, where.removeprefix("F."), wrong)
     im = picture(56, 84)
-    e = V.NC95VisionEncoder("cpu", ckpt, threads=2, dtype=torch.float32)
+    e = V.NC95VisionEncoder("cpu", ckpt, threads=2, precision="fp32", round_rows=False)
     assert rel(e.encode("a", im), slow(im)) > 1e-4  # right: below 2e-6
 
 
@@ -196,6 +198,7 @@ def test_nothing_is_touched_before_the_first_image(monkeypatch):
         "images": 0,
         "encoded": 0,
         "hits": 0,
+        "repeated": 0,
         "seconds": 0.0,
         "load_seconds": 0.0,
         "bytes": 0,
@@ -267,7 +270,7 @@ def test_a_failure_on_cuda_does_not_change_the_device(ckpt, monkeypatch):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     asked = []
 
-    def tower(checkpoint, device, dtype):
+    def tower(checkpoint, device, precision):
         asked.append(device)
         raise torch.OutOfMemoryError("CUDA out of memory.")
 
@@ -282,10 +285,37 @@ def test_a_failure_on_cuda_does_not_change_the_device(ckpt, monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device")
 def test_cuda_equals_the_text(ckpt):
     im = picture(112, 56)
-    e = V.NC95VisionEncoder("cuda", ckpt, dtype=torch.float32)
+    e = V.NC95VisionEncoder("cuda", ckpt, precision="fp32", round_rows=False)
     x = e.encode("a", im)
     assert x.device.type == "cpu" and rel(x, slow(im)) < 2e-6
-    assert rel(V.NC95VisionEncoder("auto", ckpt).encode("a", im), slow(im)) < 2e-2
+    for p in V.PRECISIONS:
+        x = V.NC95VisionEncoder("auto", ckpt, precision=p).encode("a", im)
+        assert x.dtype == torch.bfloat16 and rel(x, slow(im)) < 2e-2
+    assert not torch.backends.cuda.matmul.allow_tf32  # for the call only
+
+
+def test_attention_that_overflows_is_repeated_in_fp32(ckpt, monkeypatch):
+    monkeypatch.setitem(V.PRECISIONS, "half", (torch.float32, torch.float16, False))  # tf32-fp16 without CUDA
+    im, asked, sdpa = picture(56, 56), [], torch.nn.functional.scaled_dot_product_attention
+    want = V.NC95VisionEncoder("cpu", ckpt, threads=1, precision="fp32").encode("a", im)
+    e = V.NC95VisionEncoder("cpu", ckpt, threads=1, precision="half")
+    assert rel(e.encode("a", im), want.double()) < 1e-2 and e.stats()["repeated"] == 0
+
+    def large(q, k, v):
+        asked.append(q.dtype)
+        return sdpa(q * 1e6, k, v) if q.dtype == torch.float16 else sdpa(q, k, v)
+
+    monkeypatch.setattr(V.F, "scaled_dot_product_attention", large)
+    assert torch.equal(e.encode("b", im), want)
+    assert asked == [torch.float16] * 2 + [torch.float32] * 2
+    assert e.stats()["repeated"] == 1 and e.stats()["encoded"] == 2
+
+
+def test_precisions(ckpt):
+    with pytest.raises(V.NC95VisionError, match="fp64"):
+        V.NC95VisionEncoder("cpu", ckpt, precision="fp64")
+    with pytest.raises(V.NC95VisionError, match="CUDA only"):
+        V.NC95VisionEncoder("cpu", ckpt, precision="tf32").encode("a", picture(28, 28))
 
 
 def test_other_checkpoints_are_refused(ckpt):

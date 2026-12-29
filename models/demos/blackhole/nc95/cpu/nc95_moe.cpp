@@ -38,6 +38,21 @@
 #include <unistd.h>
 #include <x86intrin.h>
 
+// Tests only (build.library_path(flags)): hold one worker at a time this many us after the call's last count, where the
+// caller may already be running the next call. Not defined in the kernel's own build: no code.
+#ifdef NC95_MOE_TEST_HOLD_US
+#define NC95_MOE_TEST_HOLD()                                  \
+    do {                                                      \
+        static std::atomic<bool> held{false};                 \
+        if (remaining.load() == 0 && !held.exchange(true)) {  \
+            usleep(NC95_MOE_TEST_HOLD_US);                    \
+            held.store(false);                                \
+        }                                                     \
+    } while (0)
+#else
+#define NC95_MOE_TEST_HOLD() ((void)0)
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -390,6 +405,10 @@ struct Pool {
     }
 };
 
+// A work list claimed by fetch_add on one word (limit << 32 | next index). A late worker, still in run_job after its
+// call has completed, may claim units of the NEXT call here, and that is right: the claim reads the word that publishes
+// the plan (acquire on publish's release), so it sees that call's whole plan, and the call cannot complete, nor the
+// plan be replaced, before the claimed unit is done. The relaxed peek may be stale: it only sets how many to ask for.
 struct alignas(64) WorkList {
     std::atomic<uint64_t> word{0};
     void publish(uint32_t limit) { word.store(uint64_t(limit) << 32, std::memory_order_release); }
@@ -574,6 +593,9 @@ struct Engine {
         }
     }
 
+    // A unit's last count (cnt1 here, cnt2 / remaining in phase 2) may be what lets the call complete: the caller then
+    // returns and may plan the next one while this worker is still in the function. So a unit reads everything it needs
+    // of the call (the width too) into locals first and reads nothing of the plan after that count.
     template <typename XT>
     void phase1_unit(uint32_t unit) {
         const int u = int(unit >> 8);
@@ -588,8 +610,9 @@ struct Engine {
             h[i] = hbuf + size_t(p0 + i) * HID;
         }
         const int block = std::clamp(g_row_block.load(std::memory_order_relaxed), 1, MAX_ROW_BLOCK);
-        const int span = layer->layout == 1 ? 1 : std::min(w1w, g_w1_span.load(std::memory_order_relaxed));
-        for (int g = g0; g < g0 + w1w; g += span) {
+        const int w = w1w;
+        const int span = layer->layout == 1 ? 1 : std::min(w, g_w1_span.load(std::memory_order_relaxed));
+        for (int g = g0; g < g0 + w; g += span) {
             int done = 0;
             while (done < nr) {
                 const int left = nr - done;
@@ -666,9 +689,10 @@ struct Engine {
             y[i] = ybuf + (size_t(p0 + i) * QUARTERS + q) * LAT;
         }
         const int block = std::clamp(g_row_block.load(std::memory_order_relaxed), 1, MAX_ROW_BLOCK);
-        int span = layer->layout == 1 ? 1 : std::min(w2w, g_w2_span.load(std::memory_order_relaxed));
-        while (w2w % span) --span;
-        for (int c = c0; c < c0 + w2w; c += span) {
+        const int w = w2w;  // see phase1_unit: the loop's condition is evaluated after the unit's last count
+        int span = layer->layout == 1 ? 1 : std::min(w, g_w2_span.load(std::memory_order_relaxed));
+        while (w % span) --span;
+        for (int c = c0; c < c0 + w; c += span) {
             int done = 0;
             while (done < nr) {
                 const int left = nr - done;
@@ -687,6 +711,7 @@ struct Engine {
                     reduce_group(cc);
                     remaining.fetch_sub(1, std::memory_order_acq_rel);
                 }
+            NC95_MOE_TEST_HOLD();
         }
     }
 

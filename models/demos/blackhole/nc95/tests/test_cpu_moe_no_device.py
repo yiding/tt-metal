@@ -362,6 +362,34 @@ def test_during_runs_while_the_workers_compute(syn, rows, threads):
     assert len(calls) == (1 if rows <= 10 and threads > 1 else 0)
 
 
+def test_late_worker_does_not_read_the_next_calls_width(syn, monkeypatch):
+    """A worker held up after a call's last count must not go on with the next call's unit width (one distinct missed
+    expert: 1 column group per unit, more: 2). Before the fix it computed a group too many: wrong sums, a moved buffer
+    pointer ("free(): invalid next size", suite of 2026-12-29). The hold is compiled into this test's library only."""
+    from models.demos.blackhole.nc95.cpu import build, moe
+
+    g = torch.Generator().manual_seed(31)
+    cases = []
+    for pairs in (1, 4, 1, 2, 1, 7, 1, 3):
+        lat = _lat(g, 3)
+        idx, w = _routing(g, 3)
+        m = torch.zeros(30, dtype=torch.uint8)
+        m[torch.randperm(30, generator=g)[:pairs]] = 1
+        cases.append((lat, idx, w, m.view(3, 10)))
+    want = []
+    for lat, idx, w, m in cases:  # one thread, an engine per call: no late worker, no call before
+        with syn.engine(threads=1) as e:
+            want.append(e.routed(0, lat, idx, w, miss=m).clone())
+    lib = build.library_path(("-DNC95_MOE_TEST_HOLD_US=300",))
+    assert lib != build.library_path()
+    monkeypatch.setattr(moe, "library_path", lambda: lib)
+    monkeypatch.setattr(moe, "_LIB", None)
+    with syn.engine(threads=8) as e:
+        for k in range(200):
+            lat, idx, w, m = cases[k % len(cases)]
+            assert torch.equal(e.routed(0, lat, idx, w, miss=m), want[k % len(cases)]), k
+
+
 # ---------------------------------------------------------------------------------------------- API / lifecycle
 def test_api_contracts(eng):
     lat = torch.zeros(2, 768, dtype=torch.bfloat16)

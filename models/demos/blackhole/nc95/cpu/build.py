@@ -57,14 +57,16 @@ def _cpu_identity() -> str:
     return f"{model}|{flags}"
 
 
-def library_path() -> Path:
-    """Return the path of the built library, compiling it first if needed."""
+def library_path(flags: tuple[str, ...] = ()) -> Path:
+    """Return the path of the built library, compiling it first if needed. ``flags``: more compiler flags (tests), a
+    library of its own."""
 
     cxx = _compiler()
+    flags = (*CXX_FLAGS, *flags)
     version = subprocess.run([cxx, "--version"], check=True, capture_output=True, text=True).stdout
     source = SOURCE.read_bytes()
     key = hashlib.sha256(
-        b"\0".join([source, version.encode(), " ".join(CXX_FLAGS).encode(), _cpu_identity().encode()])
+        b"\0".join([source, version.encode(), " ".join(flags).encode(), _cpu_identity().encode()])
     ).hexdigest()[:20]
     out_dir = _build_dir() / key
     lib = out_dir / LIBRARY_NAME
@@ -78,7 +80,7 @@ def library_path() -> Path:
         with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
             tmp_lib = Path(tmp) / LIBRARY_NAME
             result = subprocess.run(
-                [cxx, *CXX_FLAGS, str(SOURCE), "-o", str(tmp_lib)], capture_output=True, text=True
+                [cxx, *flags, str(SOURCE), "-o", str(tmp_lib)], capture_output=True, text=True
             )
             if result.returncode != 0:
                 raise RuntimeError(f"building {SOURCE.name} failed:\n{result.stderr}")

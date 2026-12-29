@@ -14,8 +14,14 @@ cycling --inputs); time = wall of execute_trace / n (profiler off), median of --
 the late chip sets the end, so sep - fused is the late chip's saving from its producer's last write to the end of
 resid, with the producer's own slowdown (the staging write + semaphore inc) inside it.
 
-Bitwise: every one of the n calls' gathered parts, S' and resid read (kept, read back after the trace) must equal the
-sep arm's (today's path), both cards must hold the same gathered parts, and the two parts must differ.
+Bitwise: every one of the n calls' gathered parts, S' and resid read must equal the sep arm's (today's path), both cards
+must hold the same gathered parts, and the two parts must differ. For this each arm is replayed once more after the
+timed replays, and read before another arm runs: what an arm frees while it is recorded (sep's local rows) can lie
+where a later arm keeps a result, so a replay of one arm can change what another has kept. Before that replay
+the kept tensors are NaN. The replay before wrote the same rows to the same places, so a row that comes late or never
+would otherwise look right. The gathered parts are read long after the calls, so a row that is only a little late can
+show in S' alone. A third arm, `again`, isn't timed: all its calls' rows go to the same pages, one call's after the other's.
+There a late row is the row of the call before, and S' and the read of that call are wrong.
 
 L1: each round of --rows must leave as much allocated as it found. resid keeps one page in L1 from its first call on
 (resid/rust.py, sums_page), so one resid.norm of the same width runs before the first round, and has to add exactly
@@ -155,18 +161,28 @@ def main():
 
             arms = {}
             for sk in (False, True):
-                for fused in (False, True):
-                    key = f"R{T}_{'skew' if sk else 'flat'}_{'fused' if fused else 'sep'}"
+                for arm in ("sep", "fused", "again"):
+                    key, fused = f"R{T}_{'skew' if sk else 'flat'}_{arm}", arm != "sep"
                     for i in range(2):  # warm the program cache (both skew chips) before the capture
                         for t in call(i, fused, sk):
                             for u in (t if isinstance(t, list) else [t]):
                                 ttnn.deallocate(u)
                     ttnn.synchronize_device(mesh)
                     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-                    kept = [call(i, fused, sk) for i in range(a.n)]
+                    kept, places = [], set()
+                    for i in range(a.n):
+                        gath, Sn, outs = call(i, fused, sk)
+                        if arm == "again":  # the next call's rows go to the same pages
+                            places.add(gath.buffer_address())
+                            ttnn.deallocate(gath)
+                            gath = None
+                        kept.append((gath, Sn, outs))
                     ttnn.end_trace_capture(mesh, tid, cq_id=0)
                     arms[key] = {"tid": tid, "kept": kept, "ts": []}
-            keys = list(arms)
+                    if arm == "again" and len(places) != 1:
+                        print(f"{key}: the calls' rows go to {len(places)} places, not to one", flush=True)
+                        ok_all = False
+            keys = [k for k in arms if not k.endswith("again")]
             for rep_i in range(a.reps):  # interleaved: drift / load hit every arm alike
                 for key in (keys if rep_i % 2 == 0 else keys[::-1]):
                     t0 = time.perf_counter()
@@ -176,28 +192,44 @@ def main():
             def host(t):
                 return [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]
 
+            def results(key):
+                """what an arm's calls keep: poison first, then one replay, read before another arm runs"""
+                for kept in arms[key]["kept"]:
+                    for t in (*kept[:2], *kept[2]):
+                        if t is not None:
+                            nan = ttnn.from_torch(torch.full(tuple(t.shape), float("nan")), dtype=t.dtype, layout=t.layout, mesh_mapper=rep)
+                            ttnn.copy_host_to_device_tensor(nan, t)
+                for _ in range(2 if key.endswith("again") else 1):  # twice: the first call then finds the last one's rows
+                    ttnn.execute_trace(mesh, arms[key]["tid"], cq_id=0, blocking=True)
+                return [(None if gath is None else (tuple(gath.shape), host(gath)), host(Sn), [host(o) for o in outs])
+                        for gath, Sn, outs in arms[key]["kept"]]
+
             for sk in ("flat", "skew"):
-                ref = arms[f"R{T}_{sk}_sep"]["kept"]
-                new = arms[f"R{T}_{sk}_fused"]["kept"]
+                want = results(f"R{T}_{sk}_sep")
+                wrong = [i for i, ((_, rs, ro), (_, ns, no)) in enumerate(zip(want, results(f"R{T}_{sk}_again")))
+                         if not all(torch.equal(p, q) for x, y in zip([rs, *ro], [ns, *no]) for p, q in zip(x, y))]
+                res.setdefault("again", {})[f"R{T}_{sk}"] = {"calls": a.n, "wrong": wrong}
+                print(f"R{T} {sk}, all calls' rows in the same pages: S' or a read is wrong in calls {wrong}", flush=True)
+                ok_all &= not wrong
                 bad = 0
-                for i, (r, n_) in enumerate(zip(ref, new)):
-                    rg, ng = host(r[0]), host(n_[0])
-                    shape_ok = tuple(n_[0].shape) == (2, 1, T, L if a.form == "xidx" else a.N)
+                for ((_, rg), rs, ro), ((shape, ng), ns, no) in zip(want, results(f"R{T}_{sk}_fused")):
+                    shape_ok = shape == (2, 1, T, L if a.form == "xidx" else a.N)
                     same = shape_ok and all(torch.equal(p, q) for p, q in zip(rg, ng))
-                    same &= all(torch.equal(p, q) for o1, o2 in zip(r[2], n_[2]) for p, q in zip(host(o1), host(o2)))
-                    same &= all(torch.equal(p, q) for p, q in zip(host(r[1]), host(n_[1])))
+                    same &= len(ro) == len(no) and all(torch.equal(p, q) for o1, o2 in zip(ro, no) for p, q in zip(o1, o2))
+                    same &= all(torch.equal(p, q) for p, q in zip(rs, ns))
                     same &= torch.equal(rg[0], rg[1]) and bool(torch.isfinite(rg[0]).all())  # both cards: all parts
                     same &= not torch.equal(rg[0][0], rg[0][1])  # the two cards' parts differ (a slot mix-up shows)
                     bad += not same
                 res["bitwise"][f"R{T}_{sk}"] = {"calls": a.n, "mismatched": bad}
                 ok_all &= bad == 0
             for key, v in arms.items():
-                ts = sorted(v["ts"])
-                res["us"][key] = {"median": ts[len(ts) // 2], "min": ts[0], "max": ts[-1], "all": v["ts"]}
+                if ts := sorted(v["ts"]):
+                    res["us"][key] = {"median": ts[len(ts) // 2], "min": ts[0], "max": ts[-1], "all": v["ts"]}
                 ttnn.release_trace(mesh, v["tid"])
                 for gath, Sn, outs in v["kept"]:
                     for t in (gath, Sn, *outs):
-                        ttnn.deallocate(t)
+                        if t is not None:
+                            ttnn.deallocate(t)
             for sk in ("flat", "skew"):
                 s, f = res["us"][f"R{T}_{sk}_sep"], res["us"][f"R{T}_{sk}_fused"]
                 res["us"][f"R{T}_{sk}_saving"] = {"median": s["median"] - f["median"],

@@ -76,10 +76,30 @@ def test_ops_linear_dispatches_chunked_head(monkeypatch):
     head = object.__new__(H.ChunkedHead)
     monkeypatch.setattr(H.ChunkedHead, "__call__", lambda self, x, dtype, ck: calls.append((x, dtype, ck)) or "lg")
     ops = object.__new__(O.Ops)
-    ops.mm_ck = "ck"
+    ops.mm_ck, ops._ds_att = "ck", {}
     monkeypatch.setattr(O.Ops, "bf16", staticmethod(lambda x: x))
     assert ops.linear("x", head, dtype="fp32") == "lg"
     assert calls == [("x", "fp32", "ck")]
+
+
+def test_ops_linear_hands_the_head_an_attached_shard_once(monkeypatch):
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.nc95.tt import ops as O
+
+    calls, freed = [], []
+    head = object.__new__(H.ChunkedHead)
+    head.plan = H.parse(H.DEFAULT, VC, K)[1]
+    assert H.plan_of(dict(head=head)) is head.plan and H.plan_of(dict(head="interleaved")) is None
+    monkeypatch.setattr(H.ChunkedHead, "__call__", lambda self, x, dtype, ck, xs=None: calls.append((x, xs)) or "lg")
+    monkeypatch.setattr(O.ttnn, "deallocate", freed.append)
+    ops = object.__new__(O.Ops)
+    ops.mm_ck, ops._ds_att = "ck", {}
+    x, other = SimpleNamespace(dtype=ttnn.bfloat16), SimpleNamespace(dtype=ttnn.bfloat16)
+    ops.ds_attach(x, "shard", K, 48)
+    for h in (other, x, x):  # another tensor doesn't take it, and the second call of x makes its own again
+        assert ops.linear(h, head, dtype="fp32") == "lg"
+    assert calls == [(other, None), (x, "shard"), (x, None)] and freed == ["shard"] and not ops._ds_att
 
 
 def test_chunk_bounds_any_rank():

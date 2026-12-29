@@ -7,7 +7,7 @@ The per-card head [3072, Vc] bf8 (428 MB at TP2) streams at ~352 GB/s with the i
 call). A whole-head DRAM-sharded program does not fit L1 (N11), so the head is relaid at load into column chunks,
 each DRAM width-sharded over the 8 banks (same bytes up to the per-bank tile rounding), and a call is
 
-    x -> L1 width shard (once) -> per chunk: DRAM-sharded matmul (fp32, L1 width-sharded out)
+    x -> L1 width shard (once; or the producer of x wrote it: xs) -> per chunk: DRAM-sharded matmul (fp32, L1 width-sharded out)
       -> per group of chunks: head_unshard (rows < T into the chunks' column slices of one interleaved lg)
 
 lg is the interleaved head's [1, 1, T, Vc] fp32 DRAM tensor, so every reader (head_argmax, head_sample rows /
@@ -55,7 +55,8 @@ def chunk_bounds(shape, i: int, nc: int):
 
 
 class ChunkedHead:
-    """the relaid head; call as head(x bf16 [1, 1, T, K], dtype=fp32, ck) -> lg [1, 1, T, Vc] DRAM interleaved"""
+    """the relaid head; call as head(x bf16 [1, 1, T, K], dtype=fp32, ck) -> lg [1, 1, T, Vc] DRAM interleaved.
+    xs: x in the plan's activation shard already (T <= 32; the caller frees it)"""
 
     def __init__(self, w, spec: str = SPEC):
         k, vc = (int(s) for s in tuple(w.shape)[-2:])
@@ -88,8 +89,9 @@ class ChunkedHead:
             ttnn.deallocate(t)
         return w
 
-    def __call__(self, x, dtype, ck):
+    def __call__(self, x, dtype, ck, xs=None):
         T = int(tuple(x.shape)[-2])
+        assert xs is None or T <= 32, T
         if T > 32:
             from models.demos.blackhole.nc95.tt import mmcfg
 
@@ -104,7 +106,8 @@ class ChunkedHead:
         assert dtype == ttnn.float32, dtype
         mesh = x.device()
         lg = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, self.vc]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, DRAM)
-        xs = dsmm.shard_x(x, self.plan)
+        own = dsmm.shard_x(x, self.plan) if xs is None else None
+        xs = own if xs is None else xs
         pc = self.plan.program_config()
         nt = self.plan.n // 32
         for g0 in range(0, self.C, self.G):
@@ -116,12 +119,19 @@ class ChunkedHead:
             head_unshard.run(ys, [i * nt for i in ids], lg)
             for y in ys:
                 ttnn.deallocate(y)
-        ttnn.deallocate(xs)
+        if own is not None:
+            ttnn.deallocate(own)
         return lg
 
 
 def enabled(spec: str = SPEC) -> bool:
     return spec not in ("", "0", "off")
+
+
+def plan_of(W: dict):
+    """the plan whose activation shard W["head"] reads (a producer of its input can write that: Ops.ds_attach), or None"""
+    head = W["head"]
+    return head.plan if isinstance(head, ChunkedHead) else None
 
 
 def relayout(W: dict, spec: str = SPEC) -> bool:

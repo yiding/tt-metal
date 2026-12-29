@@ -172,16 +172,18 @@ def mask_needed(topk: int, Sp: int) -> bool:
     return DEVPOS_MASK == "always" or not _dsa.SELECT or Sp <= topk
 
 
-def pick_row(g, onehot):
-    """The drafter's accepted row: sum over rows of g * onehot, g [1, 1, rows, D] bf16, onehot [1, 1, rows, 1] (1 at
-    the accepted row, 0 elsewhere; fp32 as spec_ctl / the host write it). Returns bf16 [1, 1, 1, D].
-    Padding audit (12-25): the product is taken in bf16 (FPU, or the 16-bit-dest SFPU rule): 0 * NaN / inf = 0, so a
-    non-finite value in another row (another lane's row, a rejected draft's row) cannot reach the picked one. The
-    former fp32 product was the IEEE SFPU one (0 * NaN = NaN) and the sum over rows carried it into every lane's pick.
-    One nonzero term per column: exact either way, so finite inputs give the former bits."""
-    oh = onehot if onehot.dtype == ttnn.bfloat16 else ttnn.typecast(onehot, ttnn.bfloat16)
-    gb = g if g.dtype == ttnn.bfloat16 else ttnn.typecast(g, ttnn.bfloat16)
-    return ttnn.sum(ttnn.multiply(gb, oh), dim=2, keepdim=True)
+def pick_rows(m, g, onehots, out):
+    """What the drafter goes on from after a verify: row l of out (Hc: bf16 [1, 1, lanes, D]) = the row of g [1, 1, rows, D]
+    where onehots[l] ([1, 1, rows, 1] fp32, as spec_ctl / the host write it) is 1, one program for all lanes
+    (row_pick.chosen). It copies the rows, so a non-finite value in another one (another lane's, a rejected draft's)
+    can't reach the picked ones (padding audit, 12-25). Returns out, with the shard that the head reads attached
+    (Ops.ds_attach) if the head has one."""
+    from models.demos.blackhole.nc95.tt.fused import row_pick
+    from models.demos.blackhole.nc95.tt.head import plan_of
+
+    plan = plan_of(m.W)
+    xs = row_pick.chosen(m.ops.bf16(g), onehots, out, plan)
+    return out if xs is None else m.ops.ds_attach(out, xs, plan.k, plan.cores)
 
 
 def causal_mask(key_ar, pos_f, Sp: int):
@@ -441,9 +443,7 @@ class SpecDecoder:
 
     def _draft(self, Sp):
         g = self.m.mtp_x(self.din.x, self.Hv, self.st, self.din.devpos(self.key_ar, Sp))  # [1, 1, R, D] bf16
-        sel = pick_row(g, self.onehot)  # row a (one nonzero term: exact)
-        ttnn.copy(sel, self.Hc)
-        return self.m.head_top1(sel, self.m.vocab_ar)
+        return self.m.head_top1(pick_rows(self.m, g, [self.onehot], self.Hc), self.m.vocab_ar)  # row a
 
     def _chain(self, Sp):
         g = self.m.mtp_x(self.cin.x, self.Hc, self.st, self.cin.devpos(self.key_ar, Sp, base=(self.vin.pos_f, self.R)))
@@ -482,9 +482,7 @@ class SpecDecoder:
 
     def _draft_s(self, Sp):
         g = self.m.mtp_x(self.din.x, self.Hv, self.st, self.din.devpos(self.key_ar, Sp))
-        sel = pick_row(g, self.onehot)
-        ttnn.copy(sel, self.Hc)
-        return self._pick_s(sel, False)
+        return self._pick_s(pick_rows(self.m, g, [self.onehot], self.Hc), False)
 
     def _chain_s(self, Sp):
         g = self.m.mtp_x(self.cin.x, self.Hc, self.st, self.cin.devpos(self.key_ar, Sp, base=(self.vin.pos_f, self.R)))

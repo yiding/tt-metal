@@ -1,49 +1,49 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Padding audit (12-25): the drafter's accepted-row pick takes its product in bf16 (decode.pick_row).
+"""Padding audit (12-25): the drafter's accepted-row pick can't take anything from a row that isn't picked.
 
-An fp32 ttnn.multiply is the SFPU's IEEE product (0 * NaN = NaN, 0 * inf = NaN); summed over rows it carried a
-non-finite value of any other row (another lane's, a rejected draft's) into every lane's pick. In bf16 the product is
-the FPU's / the 16-bit-dest SFPU's, where 0 * x = 0. The simulator case is tools/pad_audit_xi.py --cases pick (with
---pick-old for the former form, which it catches)."""
+It was a sum over rows of g * onehot. In fp32 that product is IEEE's (0 * NaN = NaN, 0 * inf = NaN), and the sum carried
+a non-finite value of any other row (another lane's, a rejected draft's) into every lane's pick; in bf16 0 * x was 0. Now
+it is a copy of the row (row_pick.chosen), with no arithmetic at all. The simulator / card case is tools/pad_audit_xi.py
+--cases pick (with --pick-old for the fp32 form, which it catches)."""
 
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from models.demos.blackhole.nc95.tt import decode as DEC
+from models.demos.blackhole.nc95.tt import head as H
 
 TT = Path(__file__).resolve().parents[1] / "tt"
 
 
-class _T:
-    def __init__(self, name, dtype):
-        self.name, self.dtype = name, dtype
+@pytest.mark.parametrize("sharded", [True, False])
+def test_the_pick_is_one_launch_and_no_arithmetic(monkeypatch, sharded):
+    from models.demos.blackhole.nc95.tt.fused import row_pick
+
+    log, plan = [], SimpleNamespace(k=3072, cores=48)
+    head = object.__new__(H.ChunkedHead)
+    head.plan = plan
+    monkeypatch.setattr(row_pick, "chosen", lambda g, ones, out, p: log.append((g, ones, out, p)) or ("xs" if p else None))
+    for name in ("typecast", "multiply", "sum", "concat", "copy"):
+        monkeypatch.setattr(DEC.ttnn, name, lambda *a, name=name, **k: pytest.fail(name))
+    ops = SimpleNamespace(bf16=lambda x: x, ds_attach=lambda *a: log.append(a) or a[0])
+    m = SimpleNamespace(W=dict(head=head if sharded else "interleaved"), ops=ops)
+    assert DEC.pick_rows(m, "g", ["one0", "one1"], "Hc") == "Hc"
+    assert log == ([("g", ["one0", "one1"], "Hc", plan), ("Hc", "xs", 3072, 48)] if sharded else [("g", ["one0", "one1"], "Hc", None)])
 
 
-@pytest.fixture
-def rec(monkeypatch):
-    log = []
-    monkeypatch.setattr(DEC.ttnn, "typecast", lambda x, dt: log.append(("typecast", x.name, dt)) or _T(x.name + "'", dt))
-    monkeypatch.setattr(DEC.ttnn, "multiply", lambda a, b: log.append(("multiply", a.dtype, b.dtype)) or _T("p", a.dtype))
-    monkeypatch.setattr(DEC.ttnn, "sum", lambda x, dim, keepdim: log.append(("sum", x.dtype, dim, keepdim)) or _T("s", x.dtype))
-    return log
-
-
-@pytest.mark.parametrize("g_dt", ["bfloat16", "float32"])
-def test_pick_row_multiplies_in_bf16(rec, g_dt):
-    bf16 = DEC.ttnn.bfloat16
-    out = DEC.pick_row(_T("g", getattr(DEC.ttnn, g_dt)), _T("oh", DEC.ttnn.float32))
-    muls = [e for e in rec if e[0] == "multiply"]
-    assert muls == [("multiply", bf16, bf16)]
-    assert ("sum", bf16, 2, True) in rec
-    assert out.dtype == bf16
-
-
-def test_no_fp32_row_pick_left_in_the_decoders():
+def test_no_product_of_rows_left_in_the_decoders():
     for name in ("decode.py", "lanes.py"):
         src = (TT / name).read_text()
-        assert not re.search(r"multiply\(\s*(g32|ttnn\.typecast\(g, ttnn\.float32\))", src), name
-        assert "pick_row(g, " in src, name
+        assert not re.search(r"multiply\(\s*(g\b|gb|g32|ttnn\.typecast\(g, ttnn\.float32\))", src), name
+        # the greedy and the sampled draft
+        assert len(re.findall(r"pick_rows\(self\.m, g, ", src)) == 2, name
+
+
+def test_the_kernel_only_moves_data():
+    src = (TT / "fused" / "row_pick" / "kernels" / "chosen.rs").read_text()
+    assert "k.compute" not in src and "#![forbid(unsafe_code)]" in src

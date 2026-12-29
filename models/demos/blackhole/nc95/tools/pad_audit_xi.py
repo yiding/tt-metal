@@ -16,7 +16,7 @@ Non-live places, per case:
   score   dsa_select.score: qi / wts tile padding rows, index-key cache rows past every row's position, free L1
   argmax  head_argmax: logit tile padding rows, free L1
   mask    logit_mask through grammar.MaskTable (row 1 unmasked): logit tile padding rows, free L1
-  pick    the drafter's accepted-row pick (decode.pick_row: sum over rows of g * onehot) at 1-4 lanes x R 1 / 3: per
+  pick    the drafter's accepted-row pick (decode.pick_rows: row_pick.chosen) at 1-4 lanes x R 1 / 3: per
           lane l, every row of g but lane l's own picked row (other lanes' picked rows included, rejected drafts) and g's
           tile padding rows; lane l's pick is compared. At 1 x 1 only padding exists (`padding_only`). --pick-old: the
           former fp32 product (the SFPU's IEEE 0 * NaN = NaN), which this case must catch at every shape with > 1 row
@@ -387,13 +387,18 @@ def main():
                     check("mask", run, 3, {"rows": T})
 
         if "pick" in a.cases:
-            from models.demos.blackhole.nc95.tt.decode import pick_row
+            from models.demos.blackhole.nc95.tt.fused import row_pick
 
-            def old_pick(g, oh):
-                s_ = ttnn.sum(ttnn.multiply(ttnn.typecast(g, ttnn.float32), oh), dim=2, keepdim=True)
-                return ttnn.typecast(s_, ttnn.bfloat16)
+            def old_pick(g, ohs):
+                s_ = [ttnn.sum(ttnn.multiply(ttnn.typecast(g, ttnn.float32), oh), dim=2, keepdim=True) for oh in ohs]
+                return ttnn.typecast(s_[0] if len(s_) == 1 else ttnn.concat(s_, dim=2), ttnn.bfloat16)
 
-            pick = old_pick if a.pick_old else pick_row
+            def new_pick(g, ohs):
+                out = ttnn.from_torch(torch.full((1, 1, len(ohs), Dm), 7.0), dtype=ttnn.bfloat16, **kw)
+                row_pick.chosen(g, ohs, out)
+                return out
+
+            pick = old_pick if a.pick_old else new_pick
             Dm = 3072
             for Bn, Rr in ((1, 1), (1, 3), (2, 3), (4, 3), (4, 1)):
                 n = Bn * Rr
@@ -404,9 +409,14 @@ def main():
                     gt = ttnn.from_torch(gh, dtype=ttnn.bfloat16, **kw)
                     if padv is not None:
                         pad_fill(gt, padv)
-                    oh = torch.zeros(1, 1, n, 1)
-                    oh[0, 0, l * Rr + acc[l], 0] = 1.0
-                    return host(pick(gt, ttnn.from_torch(oh, dtype=ttnn.float32, **kw))).reshape(-1)
+                    ohs = torch.zeros(len(acc), 1, 1, n, 1)
+                    for i, r in enumerate(acc):
+                        ohs[i, 0, 0, i * Rr + r, 0] = 1.0
+                    ohs = [ttnn.from_torch(x, dtype=ttnn.float32, **kw) for x in ohs]
+                    if padv is not None and not a.pick_old:  # the rows that don't exist don't choose either
+                        for x in ohs:
+                            pad_fill(x, padv)
+                    return host(pick(gt, ohs)).reshape(len(acc), -1)[l]
 
                 # per lane l: every row but lane l's own picked row is planted (other lanes' picked rows included),
                 # plus the tile padding; lane l's pick must stay clean. Control: lane l's own row planted.

@@ -11,8 +11,9 @@ import pytest
 ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import Tensor, library  # noqa: E402,F401
+from models.demos.blackhole.nc95.tt import dsmm  # noqa: E402
 from models.demos.blackhole.nc95.tt import fused as F  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import kv_rows, kv_write, small_rust  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import kv_rows, kv_write, row_pick, small_rust  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.gdp_commit import rust as commit  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.kv_rows import rust as copies  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.kv_write import rust as kv  # noqa: E402
@@ -157,6 +158,35 @@ def test_pick_is_one_program_for_any_row(small):
         pick.program(x, out, r, work)
     ((source, constants, _, at, shared),) = small.built
     assert (source, constants, len(at), shared) == (pick.KERNEL, dict(BYTES=4), 32, dict(cores=32, row=0))
+
+
+def test_chosen_is_one_program_for_any_rows_and_width(small, ran, monkeypatch):
+    plan = dsmm.Plan(3072, 32768, 48, "r3w2")
+    monkeypatch.setattr(row_pick.ttnn, "allocate_tensor_on_device", lambda shape, dt, layout, mesh, mc: shards.append(mc) or Padded(tuple(shape), 99))
+    shards = []
+
+    def call(rows, W=3072, lanes=4, plan=plan):
+        x, out = Padded((1, 1, rows, W), 1), Padded((1, 1, lanes, W), 2)
+        ones = [Padded((1, 1, rows, 1), 10 + i) for i in range(lanes)]
+        for t in (x, out):
+            t.dtype, t.layout = ttnn.bfloat16, ttnn.TILE_LAYOUT
+        for t in ones:
+            t.dtype = ttnn.float32
+        return row_pick.chosen(x, ones, out, plan)
+
+    assert call(12).address == 99 and call(4).address == 99
+    ((source, constants, tensors, at, shared),) = small.built
+    assert (source, constants, shared) == (pick.CHOSEN, {}, dict(tiles=2, lanes=4, rows=12, sharded=True))
+    # Core i has shard i, so one rectangle of 8 x 6 and no way over the chip to the shards
+    assert [c for c, _ in at] == [(c.x, c.y) for c in ttnn.corerange_to_cores(shards[0].shard_spec.grid, None, True)] and [a for _, a in at] == [dict(core=i) for i in range(48)]
+    assert [t.address for t in ran[0][0]] == [1, 10, 11, 12, 13, 2, 99]
+    # Without a head that reads shards there is none. A tensor of another width takes other cores
+    assert call(12, plan=None) is None and [t.address for t in ran[-1][0]] == [1, 10, 11, 12, 13, 2]
+    call(3, W=640, lanes=1, plan=None)
+    assert small.built[-1][4] == dict(tiles=1, lanes=1, rows=3, sharded=False) and len(small.built[-1][3]) == 20
+    for rows, lanes in ((17, 1), (15, 5)):
+        with pytest.raises(AssertionError):
+            call(rows, lanes=lanes)
 
 
 def test_another_layout_is_another_program_and_check_notices_an_old_one(small, monkeypatch):

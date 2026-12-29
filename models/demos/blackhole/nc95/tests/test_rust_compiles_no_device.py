@@ -66,6 +66,7 @@ KERNELS = [
     ("tt/fused/resid/kernels/step.rs", "K=3 NS=1 SP=1 YP=1 WRITE=0 FOLD=0 KEEP=0 Z=0 READS=1 FOURS=1 LINES=0 SHARD=0 SIZE=3072"),
     ("tt/fused/resid/kernels/step.rs", "K=3 NS=1 SP=2 YP=1 WRITE=0 FOLD=1 KEEP=1 Z=0 READS=1 FOURS=1 LINES=4 SHARD=0 SIZE=3072"),
     ("tt/fused/resid/kernels/summer.rs", "N=32 SUMS=2 INV=967486123 EPS=897988541 NORM=1"),
+    ("tt/fused/row_pick/kernels/chosen.rs", ""),
     ("tt/fused/row_pick/kernels/pick.rs", "BYTES=2"),
     ("tt/fused/samp_ctl/kernels/ctl.rs", "LANES=1 ROWS=3 CARDS=2 EMBEDS=1"),
     ("tt/fused/sparse_attend/kernels/o_rows.rs", ""),

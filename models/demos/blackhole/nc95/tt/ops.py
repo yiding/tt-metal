@@ -89,7 +89,13 @@ class Ops:
         rows (N39, via linear_ar only): the DS output unsharded as row-major fp32 live rows (tt/fused/ar_rows)."""
         if isinstance(w, ChunkedHead):  # N31: the column-chunked DRAM-sharded LM head (tt/head.py)
             assert not rows
-            return w(self.bf16(x), dtype, ck or self.mm_ck)
+            own = self.ds_take(x, w.plan) if self._ds_att else None  # its shard, written by the producer of x (ds_attach)
+            if own is None:
+                return w(self.bf16(x), dtype, ck or self.mm_ck)
+            try:
+                return w(x, dtype, ck or self.mm_ck, xs=own)
+            finally:
+                ttnn.deallocate(own)
         plan = self.ds.plan(w)
         if plan is None:
             assert not rows

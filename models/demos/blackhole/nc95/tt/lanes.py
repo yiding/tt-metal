@@ -53,7 +53,7 @@ from models.demos.blackhole.nc95.tt.decode import (
     causal_mask,
     dev_embedding,
     mask_needed,
-    pick_row,
+    pick_rows,
     step_bucket,
 )
 from models.demos.blackhole.nc95.tt import segments as SG
@@ -327,10 +327,7 @@ class LaneSpecDecoder(_Traced):
 
     def _draft_s(self, Sps):
         g = self.m.mtp_x(self.din.x, self.Hv, self.states, self.din.lanepos(self.key_ar, Sps))
-        sels = [pick_row(g, oh) for oh in self.onehot]  # padding audit: bf16 products (decode.pick_row)
-        sel = sels[0] if self.B == 1 else ttnn.concat(sels, dim=2)
-        ttnn.copy(sel, self.Hc)
-        return self._pick_s(sel, False)
+        return self._pick_s(pick_rows(self.m, g, self.onehot, self.Hc), False)
 
     def _chain_s(self, Sps):
         g = self.m.mtp_x(self.cin.x, self.Hc, self.states, self.cin.lanepos(self.key_ar, Sps, base=(self.vin, self.R)))
@@ -441,10 +438,7 @@ class LaneSpecDecoder(_Traced):
 
     def _draft(self, Sps):
         g = self.m.mtp_x(self.din.x, self.Hv, self.states, self.din.lanepos(self.key_ar, Sps))  # [1, 1, B*R, D] bf16
-        sels = [pick_row(g, oh) for oh in self.onehot]  # row a_l of lane l (exact; bf16 products: decode.pick_row)
-        sel = sels[0] if self.B == 1 else ttnn.concat(sels, dim=2)  # [1, 1, B, D]
-        ttnn.copy(sel, self.Hc)
-        return self.m.head_top1(sel, self.m.vocab_ar)
+        return self.m.head_top1(pick_rows(self.m, g, self.onehot, self.Hc), self.m.vocab_ar)  # row a_l of lane l
 
     def _chain(self, Sps):
         g = self.m.mtp_x(self.cin.x, self.Hc, self.states, self.cin.lanepos(self.key_ar, Sps, base=(self.vin, self.R)))

@@ -15,6 +15,8 @@ it: what a kernel changes, and what it has to leave.
 - prompt: chunk_rows, tile_rows and keep_front, with parts that begin and end inside a tile, for a lane's own caches and for pools behind a
   page table. All rows of both tensors are compared.
 - pick: any row, first and last ones of tiles and of their faces. The other rows of the output's tiles are 0.
+- chosen: a row for each of one to four lanes, said by tensors, with and without the head's shards. The memory of the outputs, the rows of
+  the inputs that don't exist and, once, the choice of a lane without one are checked too.
 - commit: states of several lanes, each with its own row, given by the host or by a tensor, there also with all rows accepted. S, the
   window with the rows behind its three, the snapshots and the history are compared.
 - prefix: groups of rows between caches and a staging place, one job, several, and more than a launch takes. All rows of all caches.
@@ -38,7 +40,7 @@ CALLS = [[1], [3], [6], [16], [2], [3, 3], [6, 3], [6, 6], [4], [3, 3, 3, 3], [1
 # name: rows of the small caches (None: caches of all rows, no packed one), rows of a block (None: flat), rows of a lane
 KV = {"old": (None, None, 256), "flat": (64, None, 256), "paged": (64, 64, 256), "blocks": (64, 32, 512)}
 
-PARTS = ("attend", "kv", "slots", "prompt", "pick", "commit", "prefix", "layout")
+PARTS = ("attend", "kv", "slots", "prompt", "pick", "chosen", "commit", "prefix", "layout")
 
 
 def main():
@@ -60,6 +62,7 @@ def main():
     import torch
     import ttnn
 
+    from models.demos.blackhole.nc95.tt import dsmm
     from models.demos.blackhole.nc95.tt import paged as P
     from models.demos.blackhole.nc95.tt import runtime as R
     from models.demos.blackhole.nc95.tt import banked_host as BH
@@ -322,6 +325,30 @@ def main():
                 done({"part": "pick", "format": str(t.dtype), "W": x.shape[3], "row": r}, **arms(one))
             ttnn.deallocate(t)
 
+    def chosen():
+        for lanes, R_, W, sharded in ((1, 3, 3072, True), (2, 3, 3072, True), (3, 3, 3072, True), (4, 3, 3072, True), (4, 1, 3072, False), (1, 16, 3072, True), (4, 4, 640, False)):
+            n, plan = lanes * R_, dsmm.Plan(W, 32768, 48, "r3w2") if sharded else None
+            x, full = bits(1, 1, 32, W), ttnn.Shape([1, 1, 32, W])
+            t = ttnn.reshape(up(x), ttnn.Shape([1, 1, n, W]), full)
+            for none in (None, lanes - 1):
+                want, ones = np.zeros_like(x), []
+                for lane in range(lanes):
+                    y, r = np.full((1, 1, 32, 32), 1.0, np.float32), lane * R_ + int(g.integers(0, R_))
+                    y[0, 0, :n, 0] = 0.0  # all the others aren't part of the tensor
+                    if lane != none:
+                        y[0, 0, r, 0], want[0, 0, lane] = 1.0, x[0, 0, r]
+                    ones.append(ttnn.reshape(up(y.view(np.uint32)), ttnn.Shape([1, 1, n, 1]), ttnn.Shape([1, 1, 32, 32])))
+
+                def one(old):
+                    out = ttnn.reshape(up(np.full(want.shape, old, np.uint16)), ttnn.Shape([1, 1, lanes, W]), full)  # noqa: B023
+                    if plan:  # noqa: B023
+                        ttnn.deallocate(ttnn.to_memory_config(out, plan.activation_memory_config()))  # noqa: B023
+                    shard = row_pick.chosen(t, ones, out, plan)  # noqa: B023
+                    assert (shard is not None) == bool(plan)  # noqa: B023
+                    return all_same([(out, want)] + ([(ttnn.to_memory_config(shard, ttnn.DRAM_MEMORY_CONFIG), want)] if plan else []))  # noqa: B023
+
+                done({"part": "chosen", "lanes": lanes, "rows": n, "W": W, "shard": sharded, "without": none}, **arms(one))
+
     def commit():
         H, dk, dv, C = (12, 128, 64, 8448) if a.big else (3, 64, 96, 224)
         for lanes, layers, R in ((1, 2, 3), (4, 2, 6), (4, 9, 3), (1, 1, 13)):
@@ -397,7 +424,7 @@ def main():
                 ttnn.deallocate(w)
 
     try:
-        for name, run_part in (("slots", slots), ("prompt", prompt), ("pick", pick), ("commit", commit), ("prefix", prefix), ("layout", layout)):
+        for name, run_part in (("slots", slots), ("prompt", prompt), ("pick", pick), ("chosen", chosen), ("commit", commit), ("prefix", prefix), ("layout", layout)):
             if name in a.parts:
                 run_part()
         if "attend" in a.parts:

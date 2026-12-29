@@ -391,7 +391,7 @@ class _Log(list):
 PAIR = ["ds_shard", "linears:shard:down+gate:True:['plan(down)', 'plan(gate)']", "deallocate"]  # MoELayer._down_gate
 
 
-def _moe_with_fakes(monkeypatch, log, tp=2):
+def _moe_with_fakes(monkeypatch, log, tp=2, gathered=True):
     from models.demos.blackhole.nc95.tt import moe as MO
 
     T = 3
@@ -416,7 +416,7 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
         log.op(f"route:{logits.name}:remap={remap}"), "ids", "w")[1:])
     moe.experts_slots = lambda lat, ids, w, rows=False, weights=None: log.op(
         f"experts:{lat.name}:rows={rows}" + ("" if weights is None else f":weights={weights}"),
-        SimpleNamespace(name="acc", shape=(1, 1, T, 768), rows=rows))
+        SimpleNamespace(name="acc", shape=(tp if rows and gathered else 1, 1, T, 768), rows=rows))
     monkeypatch.setattr(MO.ar_rows, "is_rows", lambda t: getattr(t, "rows", False))
     monkeypatch.setattr(MO.ttnn, "deallocate", lambda t: log.op("deallocate"))
     monkeypatch.setattr(MO.ttnn, "add", lambda a, b: log.op(f"add:{a.name}+{b}", SimpleNamespace(name="acc+h", shape=a.shape)))
@@ -424,7 +424,7 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
                                                                                    SimpleNamespace(name="sh", shape=x.shape)))
     from models.demos.blackhole.nc95.tt.fused import resid
 
-    monkeypatch.setattr(resid, "norm", lambda acc, w, shard=None: log.op(f"norm:{acc.name}:{shard}",
+    monkeypatch.setattr(resid, "norm", lambda acc, w, shard=None, extra=None: log.op(f"norm:{acc.name}:{shard}" + (f":+{extra}" if extra else ""),
                                                                          SimpleNamespace(name="n", shape=acc.shape)))
     monkeypatch.setattr(resid, "ZParts", lambda pg, routed, s: ("zparts", pg.name, routed.name))
     cache = SimpleNamespace(
@@ -439,7 +439,7 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
 
 
 @pytest.mark.parametrize("shared_first", [True, False])
-def test_cached_moe_call_cuts_after_the_route_and_adds_host_lat_before_the_latent_all_reduce(monkeypatch,
+def test_cached_moe_call_cuts_after_the_route_and_the_latent_norm_adds_host_lat(monkeypatch,
                                                                                          shared_first) -> None:
     """The window: the shared expert and its gather first, then the cached experts (q38fn M5 C1 order: the experts
     op's launch is dispatched while the shared expert runs); CACHED_SHARED_FIRST=0 keeps the S4 order for the A/B."""
@@ -456,7 +456,7 @@ def test_cached_moe_call_cuts_after_the_route_and_adds_host_lat_before_the_laten
         "cut:3",                                                    # expert cut: the record is written
         *(shared + experts if shared_first else experts + shared),  # window
         "resume:3",                                                 # resume cut: host_lat written
-        "add:acc+host_lat(acc,rows=True)", "all_reduce:acc+h:True", "norm:ar(acc+h):cfg(up)", "linear:up",
+        "norm:acc:cfg(up):+host_lat(acc,rows=True)", "linear:up",   # the norm adds it
     ]
     assert out == ("zparts", "ar(sw2)", "up")
 
@@ -748,9 +748,9 @@ def test_cut_trace_records_each_overlapped_cut_in_order_and_costs_nothing_when_o
 # -- N38 A: the cached layer's route before the mixer -----------------------------------------------------------------
 
 
-def test_pre_post_order_puts_the_route_before_and_the_shared_expert_after_the_resume(monkeypatch) -> None:
+def test_pre_post_order_puts_the_route_before_the_mixer_and_the_shared_expert_after_the_resume(monkeypatch) -> None:
     """pre: down, gate, the remapped route, the expert cut; post: the cached experts (the window's end), the resume
-    cut, + host_lat, the shared expert and its gather, the latent norm / up; the combine as _call_cached's."""
+    cut, the shared expert and its gather, the latent norm, which adds host_lat, and up; the combine as _call_cached's. So the norm is the only program that reads host_lat, and nothing before the resume cut does."""
     log = _Log()
     moe, x = _moe_with_fakes(monkeypatch, log)
     pre = moe.pre(x)
@@ -758,10 +758,19 @@ def test_pre_post_order_puts_the_route_before_and_the_shared_expert_after_the_re
                    "cut:3"]
     log.clear()
     out = moe.post(SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), pre, parts=True)
-    assert log == ["experts:down:rows=True", "resume:3", "add:acc+host_lat(acc,rows=True)",
-                   "linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True",
-                   "all_reduce:acc+h:True", "norm:ar(acc+h):cfg(up)", "linear:up"]
+    assert log == ["experts:down:rows=True", "resume:3", "linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True",
+                   "norm:acc:cfg(up):+host_lat(acc,rows=True)", "linear:up"]
     assert out == ("zparts", "ar(sw2)", "up") and moe._pre is None
+
+
+def test_parts_that_are_not_gathered_get_host_lat_from_an_add_before_the_all_reduce(monkeypatch) -> None:
+    """13 to 16 rows (TILE pieces) and experts_idx without its gather: the norm can't add host_lat to one card's part"""
+    log = _Log()
+    moe, x = _moe_with_fakes(monkeypatch, log, gathered=False)
+    pre = moe.pre(x)
+    log.clear()
+    moe.post(SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), pre, parts=True)
+    assert log[1] == "resume:3" and log[-4:] == ["add:acc+host_lat(acc,rows=True)", "all_reduce:acc+h:True", "norm:ar(acc+h):cfg(up)", "linear:up"]
 
 
 def test_pre_without_post_is_refused(monkeypatch) -> None:

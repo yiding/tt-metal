@@ -97,7 +97,7 @@ class ZParts:
         return ps[0] if tp == 1 else ttnn.concat(ps, dim=0)
 
 
-def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, shards=None, add=None, keep=False):
+def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, shards=None, add=None, keep=False, extra=None):
     """Returns (S' or None, [outputs of the reads]).
     shards (N29, decode rows only): per read None or an L1 width-sharded memory config (the DRAM-sharded matmul's
     activation layout, tt/dsmm Plan.activation_memory_config): that read's tiles are also written there; the outputs
@@ -106,7 +106,9 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     card order first; N18). More than MAX_ROWS rows (prefill): the rows form (run_rows).
     add (N49, the one-stream fold of the MTP layer's ARs): S is the gathered parts ([tp, 1, rows, D] TILE, or ar_rows.pages)
     or a ZParts; v = sum_c (S_c [+ zs * z]) + add (add fp32 TILE [1, 1, rows, D]; ops.all_reduce's card-order sum, then
-    ttnn.add) and the reads mix v; keep: v is also returned as S' fp32 [1, 1, rows, D] (else None)."""
+    ttnn.add) and the reads mix v; keep: v is also returned as S' fp32 [1, 1, rows, D] (else None).
+    extra (reads only, S the gathered parts with a page for each row): a tensor of S's form; its part 0 is added to S's before
+    the parts are summed: (S_0 + extra_0) + S_1. Its other parts have to be 0, they aren't read."""
     from models.demos.blackhole.nc95.tt.fused.ar_rows import pages
     from models.demos.blackhole.nc95.tt.fused.resid import rust
 
@@ -129,7 +131,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
             y, z, zs = y.g, y.z, y.zs
     if rows > MAX_ROWS:
         assert not shards or not any(shards), "rows form: no shards"
-        assert sh[0] == 1, "rows form: no S parts"
+        assert sh[0] == 1 and extra is None, "rows form: no S parts"
         return run_rows(S, y=y, ret=ret, wr=wr, reads=reads, cores=cores)
     NS = sh[1]
     SP = sh[0]
@@ -147,6 +149,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     assert NS == 3 or y is None, "one stream: reads only"
     fold = add is not None
     assert not fold or (NS == 1 and S.dtype == FP32 and tuple(add.shape)[1:] == (1, rows, sh[3])), (sh, tuple(add.shape))
+    if extra is not None:
+        assert s_rm and not fold and SP == 2 and extra.layout == S.layout and extra.dtype == FP32 and tuple(extra.shape) == tuple(S.shape), (tuple(extra.shape), tuple(S.shape))
     assert not fold or s_rm or int(tuple(S.shape)[-2]) == rows, (tuple(S.shape), rows)
     D = sh[3]
     DT = D // 32
@@ -179,7 +183,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         assert not sh_cores or (cs_r == sh_cores and sw // 32 == tpc), "shards of one program share the grid"
         sh_cores, tpc = cs_r, sw // 32
         sh_t[r] = fp.allocate([1, 1, rows, D], BF16, ttnn.TILE_LAYOUT, mesh, mc)
-    rust.step(S, y, add, z, Sn, reads, outs, sh_t, rows=rows, D=D, ret=ret, wr=wr, by=zs if z is not None else 0.0, n=N)
+    rust.step(S, y, add, z, Sn, reads, outs, sh_t, rows=rows, D=D, ret=ret, wr=wr, by=zs if z is not None else 0.0, n=N, extra=extra)
     for t in ([Sn] if Sn is not None else []) + outs + [t for t in sh_t if t is not None]:
         t.update_tensor_topology(S.tensor_topology())
     return Sn, [o if sh_t[r] is None else (o, sh_t[r]) for r, o in enumerate(outs)]
@@ -191,11 +195,11 @@ def _range_cores(rg):
     return [ttnn.CoreCoord(x, y) for y in range(a.y, b.y + 1) for x in range(a.x, b.x + 1)]
 
 
-def norm(x, nw_rep, cores: int | None = None, shard=None):
+def norm(x, nw_rep, cores: int | None = None, shard=None, extra=None):
     """bf16(rms(bf16(x)) * w) of an fp32 [1, 1, rows, D] (Ops.rms after an Ops.bf16 round trip, then Ops.bf16): the
     one-stream read. nw_rep: `replicate_rows` of the weight. x may be the gathered TP partials [tp, 1, rows, D] (rows <=
-    MAX_ROWS): x = x_0 + x_1 + ... first, ops.all_reduce's sum (N18)."""
-    return run(x, reads=[((1.0,), nw_rep)], cores=cores, shards=[shard])[1][0]
+    MAX_ROWS): x = x_0 + x_1 + ... first, ops.all_reduce's sum (N18). extra: as for `run`, the CPU's part of the experts."""
+    return run(x, reads=[((1.0,), nw_rep)], cores=cores, shards=[shard], extra=extra)[1][0]
 
 
 # ------------------------------------------------------------------------------------------------ prefill rows (N9)

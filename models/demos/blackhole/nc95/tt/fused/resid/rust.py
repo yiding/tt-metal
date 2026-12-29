@@ -113,9 +113,9 @@ def three(f):
     return tuple(float(v) for v in f) + (0.0,) * (3 - len(f))
 
 
-def program(source: str, tensors: dict, form: dict, *, n: int, count: int, rows: int, numbers: int, eps: float, norm: int, places: int, mesh, factors=None):
+def program(source: str, tensors: dict, form: dict, *, n: int, count: int, rows: int, numbers: int, eps: float, norm: int, places: int, mesh, factors=None, shared=None):
     """The ProgramDescriptor: the n cores that share the hidden (kernels/SOURCE.rs with the constants `form` and the
-    arguments `factors`), then the summer. rows: an argument of all calls, so the program is the same for 1 to 4 rows, 5 to 8 and so on. count: the sums of each core. numbers: of a row of the hidden. norm: as the
+    arguments `factors`), then the summer. rows: an argument of all calls, as those in `shared`, so the program is the same for 1 to 4 rows, 5 to 8 and so on. count: the sums of each core. numbers: of a row of the hidden. norm: as the
     summer's NORM. places: in Dst, the most that a section uses."""
     rust, factors = helper(), factors or {}
     at, summer = cores(mesh, n)
@@ -130,7 +130,7 @@ def program(source: str, tensors: dict, form: dict, *, n: int, count: int, rows:
         return [(c, k.Args(core=i, added=noc(summer), **factors)) for i, c in enumerate(at)], [(summer, s.Args(added=n, to=(to, rects)))]
 
     def parts(of=None, of_summer=None):
-        return [k.part({**tensors, "sums": page}, of, compute=compute_config(places), shared=dict(rows=rows)), s.part({"sums": page}, of_summer, compute=compute_config(1))]
+        return [k.part({**tensors, "sums": page}, of, compute=compute_config(places), shared=dict(rows=rows, **(shared or {}))), s.part({"sums": page}, of_summer, compute=compute_config(1))]
 
     flat = [v for f in factors.values() for v in (f if isinstance(f, tuple) else (f,))]
     key = (SOURCES[source], n, *k.constants.values(), *s.constants.values(), *flat)
@@ -152,26 +152,29 @@ def ln(x, w_rep, b_rep, eps: float, *, n: int, shard=None):
     return out, sht
 
 
-def step(S, y, a, z, new, reads, outs, shards, *, rows: int, D: int, ret, wr, by, n: int):
+def step(S, y, a, z, new, reads, outs, shards, *, rows: int, D: int, ret, wr, by, n: int, extra=None):
     """The program of resid.run for a step. S: the streams, or the one stream's gathered parts. y, a, z, new: tensors or
     None. reads: [(factors, fp32 norm weight)]. by: z's factor. rows, D: of the hidden, which the shape of parts in
-    ar_rows.pages doesn't say. Row-major: y and, with a, S in such pages; S without a: a page for each row."""
+    ar_rows.pages doesn't say. Row-major: y and, with a, S in such pages; S without a: a page for each row. extra: only with this
+    last form, and like S: its part 0 is added to S's. The program is the same without it."""
     mesh = S.device()
     NS, R = int(tuple(S.shape)[1]), len(reads)
     row_major = lambda t: t is not None and t.layout == ttnn.ROW_MAJOR_LAYOUT  # noqa: E731
     s_in, y_in = "s" if not row_major(S) else "s_lines" if a is None else "s_pages", "y_pages" if row_major(y) else "y"
     none, shards = [None] * (2 - R), list(shards)[:R]
     SP, YP = int(tuple(S.shape)[0]), int(tuple(y.shape)[0]) if y is not None else 1
-    tensors = dict(s=None, s_lines=None, s_pages=None, y=None, y_pages=None)
-    tensors |= {s_in: S, y_in: y} | dict(a=a, z=z, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none, shard=shards + none)
+    tensors = dict(s=None, s_lines=None, s_pages=None, extra=None, y=None, y_pages=None)
+    assert extra is None or s_in == "s_lines"
+    room = [(S if extra is None else extra)] if s_in == "s_lines" else []  # without extra S stands there, and isn't read as that
+    tensors |= {s_in: S, y_in: y} | dict(extra=room[0] if room else None) | dict(a=a, z=z, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none, shard=shards + none)
     form = dict(K=D // 32 // n, NS=NS, SP=SP, YP=YP, WRITE=int(y is not None), FOLD=int(a is not None), KEEP=int(a is not None and new is not None),
                 Z=int(z is not None), READS=R, FOURS=fours(rows), LINES={"s_lines": 1, "s_pages": 4}.get(s_in, 0) + 2 * int(y_in == "y_pages"),
                 SHARD=sum(1 << r for r, t in enumerate(shards) if t is not None), SIZE=D)
-    inputs = NS * SP + (YP if y is not None else 0) + int(a is not None) + int(z is not None)
+    inputs = NS * SP + (YP if y is not None else 0) + int(a is not None) + len(room) + int(z is not None)
     factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < R else ()) for i in range(2)}, by=float(by))
     d = program("step", tensors, form, n=n, count=R, rows=rows, numbers=D, eps=1e-5, norm=0, places=max(inputs, NS + R, R + fours(rows), 2 * R + 1),
-                mesh=mesh, factors=factors)
-    given = [S, y, a, z, *(w for _, w in reads), new, *outs, *shards]
+                mesh=mesh, factors=factors, shared=dict(with_extra=int(extra is not None)))
+    given = [S, *room, y, a, z, *(w for _, w in reads), new, *outs, *shards]
     fp.run_program([t for t in given if t is not None], d)
 
 

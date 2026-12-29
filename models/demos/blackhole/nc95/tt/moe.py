@@ -40,8 +40,9 @@ CACHED_SHARED_FIRST = os.environ.get("NC95_EXPERT_CACHE_SHARED_FIRST", "1") != "
 
 # N38 A: in a cached layer of the fused decode block (model._fused_block) the router, the latent down and the record
 # run before the mixer (they read the block input xs, as the mixer does), the expert cut follows them, and the device
-# window is the mixer + its residual write + the cached experts; after the resume cut: + host_lat, the shared expert
-# (which then hides resid.run's launch), the latent norm / up. Same programs, independent of each other: bitwise.
+# window is the mixer + its residual write + the cached experts; after the resume cut: the shared expert, then the latent
+# norm, which adds host_lat, and up. In front of the cut the shared expert made each recording 2.3 to 3 us longer (29 Dec).
+# Same programs, independent of each other: bitwise.
 # Default on since job 3b (12-25, 14 cached layers: +470 / +521 us per step against the cache off, rows1 / rows3, vs
 # +856 / +952 without A; tokens and cache decisions identical); 0 = the mixer first (the A/B and old order).
 CACHED_PRE_MIXER = os.environ.get("NC95_EXPERT_CACHE_PRE_MIXER", "1") != "0"
@@ -230,8 +231,8 @@ class MoELayer:
         self._pre = None
 
     def post(self, xf, pre, parts=False):
-        """N38 A, after the mixer's residual write: the cached experts (the window's end), the resume cut, + host_lat,
-        the shared expert, the latent norm / up, the combine."""
+        """N38 A, after the mixer's residual write: the cached experts (the window's end), the resume cut, the shared
+        expert, the latent norm with host_lat / up, the combine."""
         assert pre is not None and pre is self._pre, "MoELayer.post without its pre"
         self._pre = None
         ops, cache = self.ops, self.cache
@@ -241,18 +242,17 @@ class MoELayer:
         zfold = self._zfold(parts, T)
         acc = self.experts_slots(lat, ids, w, rows=rows, weights=cache.weights(self))
         cache.resume(self, T)
-        acc = ttnn.add(acc, cache.host_lat(T, acc))
         part = self._shared(xf, zfold)
         pg = ops.all_reduce(part, parts=True) if zfold else None
-        routed = self._routed(ops.all_reduce(acc, parts=fold))
+        routed = self._routed_with(acc, cache.host_lat(T, acc), fold)
         return self._combine(part, routed, zfold, parts, pg)
 
     def _call_cached(self, xs, xf, parts):
         """N38: the indexed fused path of a cached layer (tt/cache_path): down before the route (the remapped route
         records lat), the expert cut after it, the cached experts and the shared expert in the device window, the resume
         cut, the host's miss sum (host_lat, in the experts output's layout: N39 rows or TILE) added before the latent
-        all-reduce. Same ops as the resident path but the add (probe: + 0.0) and the order (down / gate; in the window the
-        shared expert before the cached experts, CACHED_SHARED_FIRST: independent programs)."""
+        all-reduce, by the latent norm if the parts are gathered. Same ops as the resident path but this sum (probe: + 0.0) and
+        the order (down / gate; in the window the shared expert before the cached experts, CACHED_SHARED_FIRST: independent programs)."""
         ops, cache = self.ops, self.cache
         T, lat, ids, w = self._pre_route(xs)
         fold = AR_FOLD and SMALL_FUSED  # the latent norm sums the gathered parts
@@ -267,17 +267,25 @@ class MoELayer:
             part = self._shared(xf, zfold)
             pg = ops.all_reduce(part, parts=True) if zfold else None
         cache.resume(self, T)
-        acc = ttnn.add(acc, cache.host_lat(T, acc))  # N49 gathered parts: host_lat is too (cache_path)
-        routed = self._routed(ops.all_reduce(acc, parts=fold))
+        routed = self._routed_with(acc, cache.host_lat(T, acc), fold)
         return self._combine(part, routed, zfold, parts, pg)
 
-    def _routed(self, acc):
+    def _routed_with(self, acc, host, fold):
+        """_routed of the experts' output plus the host's miss sum in the same form. Gathered rows (experts_idx up to 12 rows):
+        the latent norm adds host's part 0 itself. Other forms: ttnn.add."""
+        ops = self.ops
+        if fold and ar_rows.is_rows(acc) and int(tuple(acc.shape)[0]) == ops.tp:
+            return self._routed(acc, host)
+        return self._routed(ops.all_reduce(ttnn.add(acc, host), parts=fold))
+
+    def _routed(self, acc, host=None):
         ops = self.ops
         T = int(tuple(acc.shape)[-2])
         if SMALL_FUSED and T <= FUSED_ROWS:
             # bf16(rms(bf16(acc))); acc may be the gathered parts [tp, 1, T, 768] (summed in card order inside)
-            xn = resid.norm(acc, self.lnorm_rep, shard=ops.ds_cfg(self.up, T))  # N29: + up's activation shard
+            xn = resid.norm(acc, self.lnorm_rep, shard=ops.ds_cfg(self.up, T), extra=host)  # N29: + up's activation shard
             return ops.linear(ops.ds_out(xn, self.up), self.up, dtype=ttnn.float32)
+        assert host is None, "only the fused norm adds the host's part"
         acc = ops.f32(ops.bf16(acc))  # reference rounding point r(acc) before the latent norm
         return ops.linear(ops.rms(acc, self.lnorm), self.up, dtype=ttnn.float32)  # replicated
 

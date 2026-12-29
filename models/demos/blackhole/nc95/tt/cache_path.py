@@ -11,7 +11,9 @@ runs (tt/moe.MoELayer._call_cached):
     -- expert cut: the host reads the record (cq 1 behind an event when the mesh has 2 CQs) and sums the misses
     experts_idx over the cached slots; the shared expert (sw1, relu^2, sw2, its all-gather)
     -- resume cut: the host's miss sum is written to host_lat [T] (card 0: the sum, card 1: zeros), cq 0
-    acc += host_lat; latent all-reduce; norm; up; combine
+    latent all-reduce and norm of acc + host_lat; up; combine
+
+With N38 A (tt/moe.CACHED_PRE_MIXER, the fused decode block) the mixer and its write are in the window, too.
 
 host_lat has the layout of the experts output it is added to: N39's rows form (row-major fp32 live rows, gathered as
 parts for resid.norm) when `rows_form(tp, T)`, else fp32 TILE. When N49's experts_idx gather admits T

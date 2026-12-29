@@ -5,6 +5,7 @@
 //!
 //!     S'_s = S_s * keep_s + y * add_s         for the streams s, with WRITE
 //!     S'   = x + a                            for the one stream, with FOLD
+//!     x    = (part 0 + extra) + part 1        for the one stream, if its parts have a page for each row and the step has an `extra`
 //!     m    = bf16(sum of S'_s * mix_s)        for each of READS reads; of S or x if there is no S'
 //!     out  = bf16(m / sqrt(sum of m^2 over the hidden / its size + EPS) * weight)
 //!
@@ -18,9 +19,11 @@ mod ar_pages;
 use {norm::{check_rows, live, live_columns, send, ALL, GROUPS, TOP}, sums::*};
 
 pub const TILES: u32 = K;
-/// Tiles in Dst for one tile of the hidden: the streams or their parts, then the parts of y or a, then z. The results take the first places: the streams, then the mixes.
+/// Tiles in Dst for one tile of the hidden: the streams or their parts, then the parts of y or a or extra, then z. The results take the first places: the streams, then the mixes.
 const STREAMS: u32 = NS * SP;
-const Z_: usize = (STREAMS + WRITE * YP + FOLD) as usize;
+/// There is room for `extra` in this form. Whether a call has one is an argument, `with_extra`, so that both are one program.
+const EXTRA: u32 = LINES & 1;
+const Z_: usize = (STREAMS + WRITE * YP + FOLD + EXTRA) as usize;
 const INPUTS: u32 = Z_ as u32 + Z;
 const MIX: usize = NS as usize;
 const PLACES: usize = if INPUTS > NS + READS { INPUTS } else { NS + READS } as usize;
@@ -31,11 +34,11 @@ const NEW: u32 = 3 * WRITE + KEEP;
 const READS_: usize = READS as usize;
 const SUMS: usize = READS_ + GROUPS;
 const NORMS: usize = 2 * READS_ + 1;
-const _: () = assert!((NS == 3 && SP == 1 || NS == 1 && WRITE == 0) && SP >= 1 && SP <= 2 && YP >= 1 && YP <= 2 && READS >= 1 && READS <= 2 && WRITE + FOLD <= 1 && KEEP <= FOLD && Z <= WRITE + FOLD && LINES < 8 && LINES & 5 != 5 && (LINES & 2 == 0 || WRITE == 1));
+const _: () = assert!((NS == 3 && SP == 1 || NS == 1 && WRITE == 0) && SP >= 1 && SP <= 2 && YP >= 1 && YP <= 2 && READS >= 1 && READS <= 2 && WRITE + FOLD <= 1 && KEEP <= FOLD && Z <= WRITE + FOLD && LINES < 8 && LINES & 5 != 5 && (LINES & 2 == 0 || WRITE == 1) && (EXTRA == 0 || SP == 2 && FOLD == 0));
 
 kernel! {
     step
-    // NS: streams. SP, YP: gathered parts of the one stream and of y. LINES: how these parts come if not in tiles: 1: those of S with a page for each row, 2: those of y in ar_pages, 4: those of S in ar_pages. FOURS: groups of 4 rows, see norm.rs. SHARD: bit r: write read r twice. SIZE: of the hidden
+    // NS: streams. SP, YP: gathered parts of the one stream and of y. LINES: how these parts come if not in tiles: 1: those of S with a page for each row, and `extra`, of which only part 0 is read, 2: those of y in ar_pages, 4: those of S in ar_pages. FOURS: groups of 4 rows, see norm.rs. SHARD: bit r: write read r twice. SIZE: of the hidden
     constants { K, NS, SP, YP, WRITE, FOLD, KEEP, Z, READS, FOURS, LINES, SHARD, SIZE }
     buffers {
         // All K tiles of the first place in Dst, then of the second
@@ -51,11 +54,11 @@ kernel! {
         found:  Found  = 24, Fp32, Statistics => Compute, push 1, pop 1, depth 1, unpack_to Dst;
     }
     links { statistic: Statistics, received by Reader: Found; }
-    tensors { s: Fp32, s_lines: Line<Fp32, SIZE>, s_pages: ar_pages::Parts, y: Fp32, y_pages: ar_pages::Parts, a: Fp32, z: Fp32, weight: [Fp32; 2], sums: Line<Fp32, PAGE>, new: Fp32, out: [Bf16; 2], shard: [Bf16; 2] }
+    tensors { s: Fp32, s_lines: Line<Fp32, SIZE>, s_pages: ar_pages::Parts, extra: Line<Fp32, SIZE>, y: Fp32, y_pages: ar_pages::Parts, a: Fp32, z: Fp32, weight: [Fp32; 2], sums: Line<Fp32, PAGE>, new: Fp32, out: [Bf16; 2], shard: [Bf16; 2] }
     // core: which one of the hidden's
     args { core: u32, added: Raise<ADDED>, keep: [f32; 3], add: [f32; 3], mix0: [f32; 3], mix1: [f32; 3], by: f32 }
-    // Rows that this step has
-    shared { rows: u32 }
+    // rows: that this step has. with_extra: 0 or 1; if 0, nothing reads `extra`
+    shared { rows: u32, with_extra: u32 }
 }
 const NEW_TILES: u32 = if NEW > 0 { NEW * K } else { 1 };
 /// Tiles of a row of the hidden
@@ -79,6 +82,7 @@ fn step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     if let Some(s) = s_pages { r.halves(tile, s.place(place, SP, column)) } else if LINES & 1 != 0 { lines!(t.s_lines, place) } else { tiles!(t.s, place) }
                 } else if Z == 1 && place == Z_ as u32 { tiles!(t.z, 0) }
                 else if FOLD == 1 { tiles!(t.a, 0) }
+                else if EXTRA == 1 { r.segments(tile, 0..if a.with_extra == 1 { a.rows } else { 0 }, |row| t.extra.numbers::<32>(row, 32 * column)) }
                 else if let Some(y) = y_pages { r.halves(tile, y.place(place - STREAMS, YP, column)) } else { tiles!(t.y, place - STREAMS) }
             }));
             let weight = s.start_reads(|r| r.tiles(weight, |tile, i| r.some_rows(tile, 0, t.weight.get(i / K).rows::<0, 16>(first + i % K))));
@@ -100,8 +104,8 @@ fn step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     // For a mix without an input before it: any tile
                     let v = slots.map(#[inline(always)] |to| { let n = if place < INPUTS { place } else { 0 }; place += 1; copy.tile(to, &x, n * K + i) });
                     drop(copy);
-                    let v = if FOLD == 1 { live_columns!(c, v, a.rows, LAST, |v| join::<0, { at(1) }, LAST>(v, SP, a.by)) } else if SP == 2 { c.sfpu.columns(ALL, v, #[inline(always)] |v| join::<0, { at(1) }, 4>(v, SP, a.by)) } else { v };
-                    let v = if WRITE == 1 && (YP == 2 || Z == 1) { c.sfpu.columns(ALL, v, #[inline(always)] |v| join::<{ at(MIX) }, { at(MIX + 1) }, 4>(v, YP, a.by)) } else { v };
+                    let v = if FOLD == 1 { live_columns!(c, v, a.rows, LAST, |v| join::<0, { at(1) }, LAST, false>(v, SP, a.by)) } else if EXTRA == 1 && a.with_extra == 1 { c.sfpu.columns(ALL, v, #[inline(always)] |v| join::<0, { at(1) }, 4, true>(v, SP, a.by)) } else if SP == 2 { c.sfpu.columns(ALL, v, #[inline(always)] |v| join::<0, { at(1) }, 4, false>(v, SP, a.by)) } else { v };
+                    let v = if WRITE == 1 && (YP == 2 || Z == 1) { c.sfpu.columns(ALL, v, #[inline(always)] |v| join::<{ at(MIX) }, { at(MIX + 1) }, 4, false>(v, YP, a.by)) } else { v };
                     let v = if WRITE == 1 { live_columns!(c, v, a.rows, LAST, |v| write::<LAST>(v, a.keep, a.add)) } else { v };
                     let v = c.sfpu.columns(ALL, v, #[inline(always)] |v| mix::<{ at(MIX) }>(v, a.mix0));
                     let v = if READS == 2 { c.sfpu.columns(ALL, v, #[inline(always)] |v| mix::<{ at(MIX + 1) }>(v, a.mix1)) } else { v };
@@ -170,12 +174,13 @@ fn no_other_rows<const T: usize, const N: usize>(v: &Lanes<N>) {
     macro_rules! row { ($($r:literal)*) => { $(if $r >= TOP { v.store::<T, $r>(zero) })* } }
     row!(4 8 12 16 20 24 28);
 }
-/// The sum of the parts at place P and Q to P, each with z * by, then a
+/// The sum of the parts at place P and Q to P, each with z * by, then a. MORE: `extra` is added to P before Q.
 #[inline(always)]
-fn join<const P: usize, const Q: usize, const LAST: u32>(v: &Lanes<PLACES>, parts: u32, by: f32) {
+fn join<const P: usize, const Q: usize, const LAST: u32, const MORE: bool>(v: &Lanes<PLACES>, parts: u32, by: f32) {
     let by = splat(by);
     macro_rules! row { ($r:literal) => { if $r < TOP {
         let x = v.load::<vFloat, P, $r>();
+        let x = if MORE { add(x, v.load::<vFloat, { at(STREAMS as usize) }, $r>()) } else { x };
         let x = if Z == 1 {
             let z = mul(v.load::<vFloat, { at(Z_) }, $r>(), by);
             let x = add(x, z);

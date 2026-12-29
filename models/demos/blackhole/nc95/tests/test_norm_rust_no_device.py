@@ -79,5 +79,5 @@ def test_groups_of_rows():
     text = {n: open(os.path.join(rust.KDIR, f"{n}.rs")).read() for n in ("norm", "ln", "step", "summer")}
     assert "assert!(rows + 3 >= TOP && rows <= TOP)" in text["norm"]
     for n in ("ln", "step"):
-        assert "shared { rows: u32 }" in text[n] and "check_rows(a.rows);" in text[n]
+        assert "shared { rows: u32" in text[n] and "check_rows(a.rows);" in text[n]
     assert not any(re.search(r"\bROWS\b", t) for t in text.values())

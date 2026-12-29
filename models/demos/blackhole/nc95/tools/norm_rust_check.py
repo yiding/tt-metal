@@ -12,6 +12,7 @@ For each of --rows:
           before: the same bits
   again   the same call twice more: the same bits
 --kernels step: the same for the residual program of a step, each of --step-forms.
+For its forms with `extra` also `former`: the same bits as ttnn.add of extra and then the form without it, which the model had before.
 --kernels rows: the residual program's prompt form, each of --forms, also with NaN, inf and 3e38 in the last 5 rows: the others keep their bits.
 For ln and step also `programs`: all these row counts need one program for each number of groups of 4 rows, here and on the card.
 --trace: a trace of the calls replayed with other inputs gives what calls without a trace give, and no program is built after the first call.
@@ -152,16 +153,17 @@ class Step:
     """the residual program of a step"""
 
     name = "step"
-    # streams or parts of the one stream, parts of y (0: none), reads; m: these parts are row-major, as their producers make them: in ar_rows.pages those of y and a fold's, a page for each row the latents'; z, a: with one; keep; shard: so many reads are written twice; d: the hidden
+    # streams or parts of the one stream, parts of y (0: none), reads; m: these parts are row-major, as their producers make them: in ar_rows.pages those of y and a fold's, a page for each row the latents'; e: with extra, in the latents' form; z, a: with one; keep; shard: so many reads are written twice; d: the hidden
     FORMS = {"w1": dict(y=1, r=1), "w1pr": dict(y=2, m=True, r=1), "w2": dict(y=1, r=2), "w2pr": dict(y=2, m=True, r=2), "w2p": dict(y=2, r=2),
              "w1z": dict(y=2, m=True, z=True, r=1), "w2z": dict(y=2, m=True, z=True, r=2), "w1 shard": dict(y=2, m=True, r=1, shard=1),
              "w2 shard": dict(y=2, m=True, r=2, shard=2), "w2 one shard": dict(y=2, m=True, r=2, shard=1), "r1": dict(r=1), "r2": dict(r=2), "n1": dict(s=1, r=1), "n2": dict(s=1, r=2),
              "n1p": dict(s=2, r=1), "n1pr": dict(s=2, m=True, r=1, d=768), "n1pr shard": dict(s=2, m=True, r=1, d=768, shard=1),
+             "n1pe": dict(s=2, m=True, e=True, r=1, d=768), "n1pe shard": dict(s=2, m=True, e=True, r=1, d=768, shard=1),
              "f1": dict(s=2, m=True, a=True, keep=True, r=1), "f1 gone": dict(s=2, m=True, a=True, r=1), "f2": dict(s=2, m=True, a=True, keep=True, r=2),
              "f1z": dict(s=2, m=True, a=True, z=True, keep=True, r=1)}
 
     def __init__(self, b, form):
-        f = dict(s=0, y=0, m=False, z=False, a=False, keep=False, shard=0, d=3072) | self.FORMS[form]
+        f = dict(s=0, y=0, m=False, e=False, z=False, a=False, keep=False, shard=0, d=3072) | self.FORMS[form]
         self.b, self.label, self.D, self.f = b, f"step {form}", f["d"], f
         b.seed(self.label)
         self.w = self.weights = [(1 + 0.1 * torch.randn(self.D, generator=b.g)) for _ in range(f["r"])]
@@ -175,11 +177,13 @@ class Step:
         x = [torch.randn(f["s"] or 1, 1 if f["s"] else 3, rows, self.D, generator=g) * size]
         if f["y"]:
             x.append(torch.randn(f["y"], 1, rows, self.D, generator=g) * size.flip(2))
+        if f["e"]:  # the CPU's part of the experts: only part 0 has numbers
+            x.append(torch.cat([torch.randn(1, 1, rows, self.D, generator=g) * size.flip(2), torch.zeros(f["s"] - 1, 1, rows, self.D)]))
         return x + [torch.randn(1, 1, rows, self.D, generator=g) * size for n in ("a", "z") if f[n]]
 
     def lines(self, i):
         """whether input i is row-major: it has no other rows then"""
-        return self.f["m"] and i == (0 if self.f["s"] else 1)
+        return self.f["m"] and (i == (0 if self.f["s"] else 1) or self.f["e"] and i == 1)
 
     def laid(self, i, x):
         """a row-major input as its producer lays it out"""
@@ -191,6 +195,9 @@ class Step:
 
     def dev(self, xs, planted=False):
         t = self.b.ttnn
+        if planted and self.f["e"]:  # the pages behind the rows of extra's part 0
+            xs = [xs[0], xs[1].clone(), *xs[2:]]
+            xs[1][1:] = torch.tensor(RUBBISH)[torch.arange(xs[1][1:].numel()) % len(RUBBISH)].reshape(xs[1][1:].shape)
         return [t.to_device(self.b.host(self.laid(i, x), t.float32, t.ROW_MAJOR_LAYOUT), self.b.mesh, memory_config=t.DRAM_MEMORY_CONFIG) if self.lines(i)
                 else self.b.rows_dev(x, t.float32, planted) for i, x in enumerate(xs)]
 
@@ -203,6 +210,8 @@ class Step:
     def call(self, dev):
         resid, f, rest = self.b.resid, self.f, list(dev[1:])
         s, kw = dev[0], {}
+        if f["e"]:
+            kw = dict(extra=rest.pop(0))
         if f["y"]:
             kw = dict(y=rest.pop(0), ret=self.ret, wr=self.wrt)
         if f["a"]:
@@ -216,9 +225,18 @@ class Step:
         new, outs_ = resid.run(s, reads=list(zip(self.mix, self.wr)), shards=[self.config()] * f["shard"], **kw)
         return ([new] if new is not None else []) + [t for o in outs_ for t in (o if isinstance(o, tuple) else (o,))]
 
+    def former(self, dev):
+        """what the model did before `extra`"""
+        s = self.b.ttnn.add(dev[0], dev[1])
+        outs_ = self.b.resid.run(s, reads=list(zip(self.mix, self.wr)), shards=[self.config()] * self.f["shard"])[1]
+        self.b.ttnn.deallocate(s)
+        return [t for o in outs_ for t in (o if isinstance(o, tuple) else (o,))]
+
     def reference(self, xs):
         f, xs, out = self.f, [x.double() for x in xs], []
         s, rest = xs[0], xs[1:]
+        if f["e"]:
+            s = s + rest.pop(0)
         three = lambda f: torch.tensor(f, dtype=torch.float64).view(1, -1, 1, 1)  # noqa: E731
         y = rest.pop(0) if f["y"] else None
         a = rest.pop(0) if f["a"] else None
@@ -290,10 +308,10 @@ class Rows:
         return out
 
 
-def outs(b, case, dev, dirty=False):
+def outs(b, case, dev, dirty=False, call=None):
     if dirty:
         b.dirty()
-    ts = case.call(dev)
+    ts = (call or case.call)(dev)
     r = [b.read(t) for t in ts]
     for t in ts:
         b.ttnn.deallocate(t)
@@ -330,6 +348,15 @@ def one(b, case, rows, keep):
     for _ in range(2):
         same("again", outs(b, case, dev))
     same("poison", outs(b, case, case.dev(xs, planted=True), dirty=True))
+    if case.name == "step" and case.f["e"]:
+        same("former", outs(b, case, dev, call=case.former))
+        for i, v in enumerate((0.0, -0.0)):  # nothing was missed; a part 0 of zeros of either sign
+            zero = [torch.full_like(xs[0], v) if i else xs[0], torch.zeros_like(xs[1])]
+            dz = case.dev(zero)
+            for o, (p, q) in enumerate(zip(outs(b, case, dz), outs(b, case, dz, call=case.former))):
+                for c, (x, y) in enumerate(zip(p, q)):
+                    if n := different(x, y):
+                        r["bad"][f"former, extra 0, output {o}, card {c}"] = n
     if case.name == "rows":  # the last rows of a chunk that is longer than its text: what they have doesn't reach the others
         spoilt, k = [x.clone() for x in xs], max(1, rows - 5)
         for x in spoilt:
@@ -386,8 +413,12 @@ def trace(b, case, rows):
 def programs(b, case, counts, before):
     """The number of rows is an argument. (Two forms may share a program of ttnn's cache, so there it can be fewer; the fill's own program is one more for the first case.)"""
     built, kept = (n - m for n, m in zip(b.programs(), before))
-    want = len({b.rust.fours(n) for n in counts})
-    return {"case": case.label, "part": "programs", "row counts": len(set(counts)), "built": built, "kept": kept, "bad": {} if built == want and kept <= want + 1 else {"programs": want}, "ok": built == want and kept <= want + 1}
+    want, more = len({b.rust.fours(n) for n in counts}), 1
+    ok = built == want
+    if case.name == "step" and case.f["e"]:  # one program with and without extra, so none is built if the form without it came before; ttnn.add in `former` has at most one for each row count
+        ok, more = built in (0, want), 1 + len(set(counts))
+    ok = ok and kept <= want + more
+    return {"case": case.label, "part": "programs", "row counts": len(set(counts)), "built": built, "kept": kept, "bad": {} if ok else {"programs": want}, "ok": ok}
 
 
 def controls(keep):

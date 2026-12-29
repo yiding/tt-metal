@@ -57,7 +57,7 @@ class SegmentError(RuntimeError):
 class SegmentCut:
     """One cut between two segments. ``expert``: ``port.read`` (the record the segment before wrote) ->
     ``port.compute`` on the host -> ``port.write`` (host_lat, read by a later segment). ``resume`` (overlapped captures
-    only): the same layer's second cut, right before the add of host_lat. ``pause``: the caller's work."""
+    only): the same layer's second cut, before the programs that need host_lat. ``pause``: the caller's work."""
 
     kind: str
     label: str
@@ -195,7 +195,7 @@ class SegmentRecorder:
         self._split(SegmentCut(EXPERT, f"moe {layer}", layer=int(layer), rows=int(rows), port=port))
 
     def resume_cut(self, layer: int, rows: int) -> None:
-        """Called right before the add of host_lat; an overlapped capture ends the device window's segment here."""
+        """Called before the first program that may not run ahead of the host's write of host_lat; an overlapped capture ends the device window's segment here."""
         if self.overlap:
             self._split(SegmentCut(RESUME, f"moe {layer} add", layer=int(layer), rows=int(rows)))
 

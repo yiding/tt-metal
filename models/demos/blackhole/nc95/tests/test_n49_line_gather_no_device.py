@@ -5,6 +5,7 @@
 window, the link split, the transport-core choice, dsmm.linear asking for the gather exactly when admitted, and
 Ops.all_reduce passing the already-gathered rows through (fake mesh / registry; imports ttnn, opens no device)."""
 
+import importlib.util
 import types
 
 import pytest
@@ -148,6 +149,8 @@ def exchanges(monkeypatch):
     for m in (LG, ar_rows, experts_idx.rust):
         monkeypatch.setattr(m, "helper", lambda: lib)
     monkeypatch.setattr(LG, "_KEPT", type(LG._KEPT)())
+    monkeypatch.setattr(experts_idx.rust, "_GATHER_ARGS", type(LG._KEPT)())
+    monkeypatch.setattr(R, "_PRE_CLOSE", {})
     monkeypatch.setattr(LG.fp, "plans_mode", lambda: "on")
     monkeypatch.setattr(LG, "_CARDS", types.SimpleNamespace(get=lambda mesh: lib.cards(mesh)))
     monkeypatch.setattr(resid, "noc_coords", lambda mesh: NOC)
@@ -224,6 +227,115 @@ def test_a_program_is_kept_for_each_form(monkeypatch, exchanges):
     monkeypatch.setattr(LG.fp, "plans_mode", lambda: "off")
     _experts(monkeypatch, 3)
     assert exchanges.kept_exchanges == 4 and len(exchanges.exchanges) == 8
+
+
+# ---- the cores' arguments of experts_idx's form with the gather are made once for each form
+
+XR = experts_idx.rust
+CORES, ENDS = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)], [ttnn.CoreCoord(10, 9), ttnn.CoreCoord(9, 9)]
+SWAPPED = [CORES[1], CORES[0], *CORES[2:]]
+
+
+def _gather(rows=3, cores=CORES, links=ENDS, clamp=16.0, mesh=MESH):
+    """the producers' arguments of card 0 and 1"""
+    latent = _Tensor("latent", 1, 1, rows, 768)
+    latent.device = lambda: mesh
+    part, at, ends = XR.gather(dict(latent=latent), cores, clamp, links)
+    assert (at, ends) == tuple(tuple((c.x, c.y) for c in x) for x in (cores, links))
+    return [part(card)["args"] for card in range(2)]
+
+
+@pytest.fixture
+def made(monkeypatch, exchanges):
+    """how often the arguments of 96 cores were made"""
+    made, real = [], XR.core_args
+    monkeypatch.setattr(XR, "core_args", lambda *a, **kw: made.append(kw["rank"]) or real(*a, **kw))
+    return made
+
+
+CHANGES = dict(rows=dict(rows=4), cores=dict(cores=SWAPPED), links=dict(links=ENDS[::-1]), clamp=dict(clamp=8.0))
+
+
+@pytest.mark.parametrize("what", CHANGES)
+def test_kept_arguments_follow_each_part_of_the_key(monkeypatch, made, what):
+    first = _gather()
+    assert _gather() == first and made == [0, 1]  # a call for each layer, made once
+    assert first[0] != first[1]  # the cards write to their own pages
+    other = _gather(**CHANGES[what])
+    assert made == [0, 1, 0, 1] and (other == first) == (what == "clamp")  # a constant of the kernel, in no argument
+    monkeypatch.setattr(LG.fp, "plans_mode", lambda: "off")
+    assert _gather(**CHANGES[what]) == other and _gather() == first and made == [0, 1] * 4  # as made for this call alone
+
+
+@pytest.mark.parametrize("what,left_out", [("rows", 1), ("cores", 2), ("links", 3)])
+def test_a_part_missing_in_the_key_is_noticed_by_the_check_mode(monkeypatch, made, what, left_out):
+    key = XR._key
+    monkeypatch.setattr(XR, "_key", lambda *a: tuple(x for i, x in enumerate(key(*a)) if i != left_out))
+    first = _gather()
+    assert _gather(**CHANGES[what]) == first  # wrong: the other form's
+    monkeypatch.setattr(LG.fp, "plans_mode", lambda: "check")
+    assert _gather() == first
+    with pytest.raises(RuntimeError, match="kept arguments are not those of this call"):
+        _gather(**CHANGES[what])
+
+
+@pytest.mark.skipif(importlib.util.find_spec("ttnn_rust") is None, reason="no Rust toolchain on PYTHONPATH")
+def test_the_library_refuses_the_arguments_of_another_form(monkeypatch, exchanges):
+    """What a key with a part missing would give a new program, checked by the library itself, with its kernels but without tensors: arguments
+    made for another number of rows, other links or other cores"""
+    import ttnn_rust
+
+    lib = ttnn_rust.safe_program
+    for m in (LG, XR):
+        monkeypatch.setattr(m, "helper", lambda: ttnn_rust)
+    monkeypatch.setattr(lib, "tensor_args", lambda *a: ([], []))
+    monkeypatch.setattr(lib, "device_of", lambda parts: None)
+    monkeypatch.setattr(lib.check_links, "noc_map", lambda device: NOC)
+    send = LG.kernel_of(ttnn_rust, LG.SEND)
+    at = lambda cores: [(c.x, c.y) for c in cores]  # noqa: E731
+
+    def program(made_for, cores=CORES, links=ENDS):
+        across = [lib.replace(send.Args(other=lib.Link(i), ready=12), (0,) * lib.check_links.SIZE["Across"]) for i in range(2)]
+        sender = send.part({}, list(zip(at(links), across)), shared=send.Shared(rows=3))
+        producer = XR._part(dict(latent=_Tensor("latent", 1, 1, 3, 768)), XR.GATHER, 16.0)[1](made_for)
+        return lib.fused([producer, sender], {LG.READY_SEM: [*at(cores), *at(links)]})
+
+    right = _gather()[0]
+    program(right)
+    with pytest.raises(ValueError, match="of this description"):  # the Args of another kernel object
+        program(_gather(rows=4)[0])
+    with pytest.raises(ValueError, match="semaphore 4"):
+        program(right, links=[ttnn.CoreCoord(8, 9), ttnn.CoreCoord(7, 9)])
+    with pytest.raises(ValueError, match="semaphore 4"):
+        program(right, cores=[ttnn.CoreCoord(8, 9), *CORES[1:]])
+    # Not these: the same cores and links in another order fit together too, only as another placement. The check mode sees them
+    program(right, cores=SWAPPED)
+    program(right, links=ENDS[::-1])
+
+
+def test_kept_arguments_go_with_the_mesh(monkeypatch, made):
+    monkeypatch.setattr(ttnn, "close_mesh_device", lambda mesh: None)
+    monkeypatch.setattr(ttnn, "set_fabric_config", lambda *a, **kw: None)
+    one, two = _mesh(), _mesh()
+    monkeypatch.setattr(resid, "noc_coords", lambda mesh: NOC if mesh is one else {c: (x + 20, y) for c, (x, y) in NOC.items()})
+    first, second = _gather(mesh=one), _gather(mesh=two)
+    assert first != second and len(XR._GATHER_ARGS) == 2
+    R.close_mesh(one)
+    assert len(XR._GATHER_ARGS) == 0
+    assert _gather(mesh=two) == second and made == [0, 1] * 3
+    R.close_mesh(two)
+    assert len(XR._GATHER_ARGS) == 0 and R._PRE_CLOSE == {}
+
+
+def test_kept_arguments_have_a_limit_and_nobody_changes_them(monkeypatch, made):
+    first = _gather()
+    first[0].clear()  # a call has a list of its own
+    assert len(_gather()[0]) == 96 and made == [0, 1]
+    assert XR.GATHER_FORMS >= XR.MAX_ROWS  # all numbers of rows
+    monkeypatch.setattr(XR, "GATHER_FORMS", 2)
+    for rows in (1, 2, 3, 4, 5):
+        _gather(rows)
+        assert len(XR._GATHER_ARGS) <= 2
 
 
 # ---- stage 2: the experts_idx (MoE latent) gather

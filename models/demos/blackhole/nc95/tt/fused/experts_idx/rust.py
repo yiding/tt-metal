@@ -10,8 +10,10 @@ import struct
 
 import ttnn
 
+from models.demos.blackhole.nc95.tt import runtime
 from models.demos.blackhole.nc95.tt.fused import resid, rust_kept
 from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "experts_idx.rs")
 # What the kernel is written for: experts per row, tiles of a latent, quarters, hidden tiles of a quarter (each on a core, the first ones of the
@@ -41,6 +43,8 @@ HIDDEN_OF = ((11, 0, 7, 15, 8, 2, 6, 14, 10, 1, 5, 13, 9, 3, 4, 12),
              (8, 2, 12, 4, 11, 10, 13, 7, 1, 0, 14, 15, 3, 9, 6, 5),
              (12, 8, 3, 6, 0, 1, 5, 15, 2, 11, 13, 7, 10, 14, 9, 4))
 PROGRAMS = rust_kept.Programs()
+GATHER_FORMS = 32  # so many kept, then all are dropped; the server has one for each number of rows, at most MAX_ROWS
+_GATHER_ARGS = fp.MeshCache()  # `gather`: ((core, its arguments), ..) of card 0 and of card 1. A call gets a new list of them, and the library only reads and copies
 
 
 def unsupported(*, banked, rows, k, L, H) -> str | None:
@@ -103,9 +107,33 @@ def program(tensors: dict, cs, form: int, clamp: float):
 
 
 def gather(tensors: dict, cs, clamp: float, links):
-    """For line_gather.launch: the form GATHER as a function of the card, its cores and those of the links. cs as in `program`"""
-    noc = resid.noc_coords(tensors["latent"].device())
-    at, ends = ([(int(c.x), int(c.y)) for c in cores] for cores in (cs, links))
+    """For line_gather.launch: the form GATHER as a function of the card, its cores and those of the links. cs as in `program`.
+
+    A recording calls this for every layer, so the cores' arguments of a form are made once (QWEN38_FUSED_PLANS=check: again in each call, and
+    compared; off: again, nothing is kept). With a part missing in the key, the library refuses arguments for other rows, producers or links, but
+    not for the same cores or links in another order; the check mode finds all."""
+    mesh = tensors["latent"].device()
+    at, ends = (tuple((int(c.x), int(c.y)) for c in cores) for cores in (cs, links))
     k, part = _part(tensors, GATHER, clamp)
-    args = lambda card: core_args(k, [noc[c] for c in at], rows=k.constants["ROWS"], rank=card, links=[noc[c] for c in ends])  # noqa: E731
-    return lambda card: part(list(zip(at, args(card)))), at, ends
+
+    def make():
+        noc = resid.noc_coords(mesh)
+        return tuple(tuple(zip(at, core_args(k, [noc[c] for c in at], rows=k.constants["ROWS"], rank=card, links=[noc[c] for c in ends]))) for card in range(2))
+
+    mode, key = fp.plans_mode(), _key(k, at, ends)
+    args = _GATHER_ARGS.get(mesh, *key) if mode != "off" else make()
+    if args is None:
+        if all(x[0] != id(mesh) for x in _GATHER_ARGS.keys()):
+            runtime.on_close(mesh, _GATHER_ARGS.clear)
+        if len(_GATHER_ARGS) >= GATHER_FORMS:
+            _GATHER_ARGS.clear()
+        args = _GATHER_ARGS.put(mesh, make(), *key)
+    elif mode == "check" and args != make():
+        raise RuntimeError(f"experts_idx: the kept arguments are not those of this call: {str(key)[:300]}")
+    return lambda card: part(list(args[card])), at, ends
+
+
+def _key(k, at, ends) -> tuple:
+    """All that the arguments in `gather` follow from, beside the mesh (the cores' numbers on the NoC) and the card (both are kept): the number
+    of rows, which is a constant, the producers' cores and the links'. No address, semaphore or tensor is in them."""
+    return SOURCE, tuple(k.constants.items()), at, ends

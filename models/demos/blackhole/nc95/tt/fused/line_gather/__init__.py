@@ -82,7 +82,8 @@ def launch(io, producer, producers, links, raises, *, staging, out, T: int):
     """Run the program of the producers and the senders on both cards. producer(card): the producers' ``part`` for that card, with T as its
     constant ROWS. producers: their cores, links: the transport cores, both as (x, y). raises[l]: how many producers raise READY_SEM on
     link l's core. Only a warm-up or the recording of a trace comes here. A program is kept for each form (QWEN38_FUSED_PLANS=off: none);
-    unlike in rust_kept, `renew` gets and compares all arguments, so nothing can be missing in the key."""
+    unlike in rust_kept, `renew` gets and compares all arguments, so nothing can be missing in this key (experts_idx keeps its arguments under
+    one of its own, rust.gather)."""
     rust, mesh = helper(), out.device()
     k = kernel_of(rust, SEND)
     ends = [(c, k.Args(other=rust.Link(i), ready=n)) for i, (c, n) in enumerate(zip(links, raises))]

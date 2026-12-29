@@ -3,8 +3,8 @@
 
 """Latent MoE (512 experts, top-10, latent 768, clamped relu^2) + shared expert, and the dense FFN.
 
-Router (replicated, fp32): logits = xs @ gate (bf16 x bf16, fp32 accumulate), scores = sigmoid, keys = scores + bias,
-10th largest key -> weights = scores of the ten, renormalised x 3.16. Each card has half of the hidden columns of every
+Router (replicated, fp32): logits = xs @ gate (bf16 x bf16, fp32 accumulate; up to 32 rows in one program with the down
+linear, tt/fused/linears), scores = sigmoid, keys = scores + bias, 10th largest key -> weights = scores of the ten, renormalised x 3.16. Each card has half of the hidden columns of every
 expert, so every card computes all routed experts, each its half of an expert's sum at the latent (fp32): calls of up to 16 rows
 with experts_idx (tt/fused/experts_idx), longer ones with moe_grouped. The cards' sums are added by the latent all-reduce.
 Routed and shared parts are combined before one exact fp32 all-reduce: card partial = shared_partial + routed_partial,
@@ -19,7 +19,7 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt import banked_host as BH
-from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, line_gather, moe_grouped, moe_route, resid, xlayout
+from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, line_gather, linears, moe_grouped, moe_route, resid, xlayout
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 # calls with <= 16 rows: clamped relu^2 (+ bf16) and the latent norm as single programs (tt/fused/relu2, resid.norm;
@@ -121,10 +121,19 @@ class MoELayer:
         ttnn.deallocate(half)
         return out
 
-    def route(self, xs):
+    def _down_gate(self, xs):
+        """The two linears of the MoE's input: the experts' input lat, bf16 [1, 1, T, 768], and the router's logits, fp32 [1, 1, T, 512]"""
+        ops, weights = self.ops, [self.down, self.gate]
+        shard = ops.ds_shard(xs, *weights)
+        if shard is None:  # weights that aren't DRAM-sharded
+            return ops.linear(xs, self.down), ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"])
+        lat, logits = linears.run(shard, weights, [ops.ds.plan(w) for w in weights], [ttnn.bfloat16, ttnn.float32])
+        ttnn.deallocate(shard)
+        return lat, logits
+
+    def route(self, logits):
         """Dense routing weights [1, 1, T, 512] fp32 (zeros off the top-10) and the top-10 expert ids (topk indices, [1, 1, T, 10])."""
         ops = self.ops
-        logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=getattr(self, "_xsh", None))
         scores = ttnn.sigmoid(logits)
         keys = ttnn.add(scores, self.bias)
         vals, idx = ttnn.topk(keys, self.k, dim=-1, largest=True, sorted=True)
@@ -134,11 +143,9 @@ class MoELayer:
         w = ttnn.multiply(w, ttnn.reciprocal(ops.sum_last(w)))
         return ttnn.multiply(w, self.scale), idx
 
-    def route_slots(self, xs):
+    def route_slots(self, logits):
         """The route of up to 16 rows as one program (tt/fused/moe_route): (expert ids uint16 [1, 1, 1, k*T], slot weights fp32
         [1, 1, k*T, 1]), the slots of row t from t*k on."""
-        ops = self.ops
-        logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=getattr(self, "_xsh", None))
         return moe_route.run(logits, self.bias_rep, k=self.k, scale=self.scale)
 
     def experts_slots(self, lat, ids, w, rows=False, weights=None):
@@ -182,20 +189,18 @@ class MoELayer:
         ops = self.ops
         T = int(tuple(xs.shape)[-2])
         if T > FUSED_ROWS:
-            routing, idx = self.route(xs)
-            lat = ops.linear(xs, self.down)
+            if T > 32:  # a prompt's lat only after the route's temporaries, for the memory
+                routing, idx = self.route(ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"]))
+                lat = ops.linear(xs, self.down)
+            else:
+                lat, logits = self._down_gate(xs)
+                routing, idx = self.route(logits)
             return self._tail(ops.all_reduce(self.experts_grouped(lat, routing, idx, real=real)), xf, parts)
         if self.cached_call(T):
             assert self._pre is None, "MoELayer: a pre() without its post()"
             return self._call_cached(xs, xf, parts)
-        self._xsh = ops.ds_shard(xs, self.gate, self.down)  # one activation shard for gate and down (or None)
-        try:
-            ids, w = self.route_slots(xs)
-            lat = ops.linear(xs, self.down, xs=self._xsh)
-        finally:
-            if self._xsh is not None:
-                ttnn.deallocate(self._xsh)
-            self._xsh = None
+        lat, logits = self._down_gate(xs)
+        ids, w = self.route_slots(logits)
         fold = AR_FOLD and SMALL_FUSED  # the latent norm sums the gathered parts
         acc = ops.all_reduce(self.experts_slots(lat, ids, w, rows=fold and ar_rows.admit(T, ops.tp)), parts=fold)
         return self._tail(acc, xf, parts)
@@ -205,17 +210,10 @@ class MoELayer:
         return self.cache is not None and T <= FUSED_ROWS
 
     def _pre_route(self, xs):
-        ops, cache = self.ops, self.cache
+        cache = self.cache
         T = int(tuple(xs.shape)[-2])
-        self._xsh = ops.ds_shard(xs, self.gate, self.down)
-        try:
-            lat = ops.linear(xs, self.down, xs=self._xsh)
-            logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=self._xsh)
-            ids, w = moe_route.run(logits, self.bias_rep, k=self.k, scale=self.scale, remap=cache.remap(self, T, lat))
-        finally:
-            if self._xsh is not None:
-                ttnn.deallocate(self._xsh)
-            self._xsh = None
+        lat, logits = self._down_gate(xs)
+        ids, w = moe_route.run(logits, self.bias_rep, k=self.k, scale=self.scale, remap=cache.remap(self, T, lat))
         cache.cut(self, T)
         return T, lat, ids, w
 

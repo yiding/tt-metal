@@ -45,7 +45,7 @@ def main():
 
     wrap(dsmm, "shard_x", "shard_x")
     wrap(dsmm, "linear", "ds_linear")
-    wrap(linears, "run", "gdp_linears")  # wqkvz and wdb in one program
+    wrap(linears, "run", "linears")  # wqkvz and wdb, or the MoE's down and gate, in one program
     wrap(gdp_commit, "run", "gdp_commit")
     wrap(O.Ops, "ds_take", "take_hit", lambda r: r is not None)
     drop = O.Ops.ds_drop

@@ -127,7 +127,6 @@ LAZY = {
     ("tt/fused/resid/__init__.py", "_NOC"): "host NoC map",
     ("tt/fused/resid/__init__.py", "_BF16_NW"): "NC95Device.make_constants (serving open)",
     # attributes
-    ("tt/moe.py", "_xsh"): "read only (set by the DS setup at load)",
     ("tt/model.py", "_budget_mb"): "host numbers",
     ("tt/residency.py", "_OFFSET"): "host number per mesh (the probe tensor is deallocated); serving.open_serving",
     ("tt/model.py", "_prefill_seg"): "host number",

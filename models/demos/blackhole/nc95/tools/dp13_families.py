@@ -71,7 +71,8 @@ def family(op, comp, site, kind):
     if site == "moe_route.run":
         return "moe_route"
     if site == "linears.run":
-        return "gdp_linears"  # tt/fused/linears: wqkvz and wdb in one program, in the places of two of linear_seq's names
+        # tt/fused/linears: two of linear_seq's names in one program, wqkvz and wdb or the MoE's down and gate
+        return "moe_linears" if comp.startswith("moe") else "gdp_linears"
     if site == "gdp_step.run":
         return "gdp_step"
     if site == "gdp_commit.run":
@@ -144,6 +145,9 @@ def analyze_step(progs, labels, chip, f, rows, ctx_w, epc):
         elif fm == "gdp_linears":
             pos[key] += 2
             b = LIN_B["gdp_qkvz"] + LIN_B["gdp_db"]
+        elif fm == "moe_linears":
+            pos[key] += 2
+            b = LIN_B["moe_down"] + LIN_B["moe_gate"]
         elif fm == "lm_head":
             b = LIN_B["head"]
         elif fm == "experts_idx":

@@ -388,6 +388,9 @@ class _Log(list):
         return out if out is not None else SimpleNamespace(name=name, shape=(1, 1, 3, 768))
 
 
+PAIR = ["ds_shard", "linears:shard:down+gate:True:['plan(down)', 'plan(gate)']", "deallocate"]  # MoELayer._down_gate
+
+
 def _moe_with_fakes(monkeypatch, log, tp=2):
     from models.demos.blackhole.nc95.tt import moe as MO
 
@@ -395,7 +398,7 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
     x = SimpleNamespace(name="xs", shape=(1, 1, T, 3072))
     ops = SimpleNamespace(
         tp=tp, ck={"hifi4": "ck"},
-        ds_shard=lambda x, *ws: log.op("ds_shard"),
+        ds_shard=lambda x, *ws: log.op("ds_shard", "shard" if x.shape[-2] <= 32 else None), ds=SimpleNamespace(plan=lambda w: f"plan({w})"),
         linear=lambda x, w, dtype=None, ck=None, xs=None: log.op(f"linear:{w}", SimpleNamespace(name=w, shape=(1, 1, T, 768))),
         all_reduce=lambda x, parts=False: log.op(f"all_reduce:{x.name}:{parts}", SimpleNamespace(name=f"ar({x.name})", shape=(1, 1, T, 768))),
         linear_ar=lambda x, w, parts=False: log.op(f"linear_ar:{w}:{parts}", SimpleNamespace(name=w, shape=(1, 1, T, 768))),
@@ -407,6 +410,8 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
     moe.gate, moe.down, moe.up, moe.sw1, moe.sw2 = "gate", "down", "up", "sw1", "sw2"
     moe.bias_rep, moe.lnorm_rep = "bias", "lnorm"
     moe.d = SimpleNamespace(relu2_clamp=16.0, n_experts=512)
+    monkeypatch.setattr(MO.linears, "run", lambda x, ws, plans, dtypes: log.op(f"linears:{x}:{'+'.join(ws)}:{dtypes == [MO.ttnn.bfloat16, MO.ttnn.float32]}:{plans}", [
+        SimpleNamespace(name=w, shape=(1, 1, T, 768)) for w in ws]))
     monkeypatch.setattr(MO.moe_route, "run", lambda logits, b, k, scale, remap=None: (
         log.op(f"route:{logits.name}:remap={remap}"), "ids", "w")[1:])
     moe.experts_slots = lambda lat, ids, w, rows=False, weights=None: log.op(
@@ -447,7 +452,7 @@ def test_cached_moe_call_cuts_after_the_route_and_adds_host_lat_before_the_laten
     shared = ["linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True"]
     experts = ["experts:down:rows=True"]
     assert log == [
-        "ds_shard", "linear:down", "linear:gate", "route:gate:remap=remap(down)", "deallocate",
+        *PAIR, "route:gate:remap=remap(down)",
         "cut:3",                                                    # expert cut: the record is written
         *(shared + experts if shared_first else experts + shared),  # window
         "resume:3",                                                 # resume cut: host_lat written
@@ -540,18 +545,37 @@ def test_cached_moe_call_reads_the_slot_weights_of_the_cache(monkeypatch) -> Non
     assert "experts:down:rows=True:weights=('slot_w1', 'slot_w2')" in log
 
 
-def test_resident_moe_call_is_unchanged_by_the_refactor(monkeypatch) -> None:
-    """cache None: route (gate) first, then down, experts, latent all-reduce, norm, up, then the shared expert and its
-    all-reduce in the residual write (the pre-N38 order)."""
+def test_resident_moe_call_order(monkeypatch) -> None:
+    """cache None: down and gate in one program, the route on the logits, experts, latent all-reduce, norm, up, then the shared expert and its
+    all-reduce in the residual write."""
     log = _Log()
     moe, x = _moe_with_fakes(monkeypatch, log)
     moe.cache = None
-    moe.route_slots = lambda xs: (log.op("route_slots"), "ids", "w")[1:]
+    moe.route_slots = lambda logits: (log.op(f"route_slots:{logits.name}"), "ids", "w")[1:]
     out = moe(x, SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), parts=True)
-    assert log == ["ds_shard", "route_slots", "linear:down", "deallocate", "experts:down:rows=True",
+    assert log == [*PAIR, "route_slots:gate", "experts:down:rows=True",
                    "all_reduce:acc:True", "norm:ar(acc):cfg(up)", "linear:up", "linear:sw1", "relu2:sw2",
                    "linear_ar:sw2:True", "all_reduce:sw2:True"]
     assert out == ("zparts", "ar(sw2)", "up")
+
+
+@pytest.mark.parametrize("rows,divided,calls", [
+    (3, True, [*PAIR, "route:gate"]),
+    (3, False, ["ds_shard", "linear:down", "linear:gate", "route:gate"]),  # weights that aren't DRAM-sharded
+    (32, True, [*PAIR, "route:gate"]),
+    (33, True, ["linear:gate", "route:gate", "linear:down"]),  # a prompt: lat only after the route
+    (8192, True, ["linear:gate", "route:gate", "linear:down"])])
+def test_moe_down_and_gate_are_one_program_up_to_32_rows(monkeypatch, rows, divided, calls) -> None:
+    log = _Log()
+    moe, _ = _moe_with_fakes(monkeypatch, log)
+    if not divided:
+        monkeypatch.setattr(moe.ops, "ds_shard", lambda x, *ws: (log.op("ds_shard"), None)[1])
+    moe.cache = None
+    moe.route = moe.route_slots = lambda logits: (log.op(f"route:{logits.name}"), "routing", "idx")[1:]
+    moe.experts_slots = moe.experts_grouped = lambda lat, *a, **kw: log.op(f"experts:{lat.name}")
+    moe._tail = lambda acc, xf, parts: "out"
+    assert moe(SimpleNamespace(name="xs", shape=(1, 1, rows, 3072)), None) == "out"
+    assert log[:-1] == [*calls, "experts:down"]
 
 
 # -- the cache path's host parts --------------------------------------------------------------------------------------
@@ -730,7 +754,7 @@ def test_pre_post_order_puts_the_route_before_and_the_shared_expert_after_the_re
     log = _Log()
     moe, x = _moe_with_fakes(monkeypatch, log)
     pre = moe.pre(x)
-    assert log == ["ds_shard", "linear:down", "linear:gate", "route:gate:remap=remap(down)", "deallocate",
+    assert log == [*PAIR, "route:gate:remap=remap(down)",
                    "cut:3"]
     log.clear()
     out = moe.post(SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), pre, parts=True)

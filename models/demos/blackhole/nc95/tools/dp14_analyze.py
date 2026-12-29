@@ -172,7 +172,7 @@ def name_check(progs, labels, label_w, chip, cached):
             pos[(u, layer)] = 0
             last = (u, layer)
         fm = F.family(op, comp, site, kind)
-        if fm == "gdp_linears":  # two of the sequence's linears in one program
+        if fm in ("gdp_linears", "moe_linears"):  # two of the sequence's linears in one program
             pos[(u, layer)] += 2
         if fm != "ds_linear":
             continue

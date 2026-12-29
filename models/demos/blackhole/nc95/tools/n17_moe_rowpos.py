@@ -3,7 +3,7 @@
 
 """N17 row-position check of the decode MoE layer on the card (real weights, TP2): the same xs / xf rows at rows
 0..R-1 of an R-row call ("A") and at rows R..2R-1 of a 2R-row call ("BA", rows 0..R-1 other data), step by step as
-MoELayer.__call__'s fused route path runs them (gate logits, moe_route ids / ws, down linear, experts_idx, all_reduce,
+MoELayer.__call__'s fused route path runs them (down and gate, moe_route ids / ws, experts_idx, all_reduce,
 resid.norm, up linear, whole layer). Reports, per stage, card and row, whether lane 1's rows equal the A rows bitwise.
 Optional NaN L1 fill before every stage (--dirty) and a repeat of A (determinism).
 
@@ -66,19 +66,12 @@ def main():
             st = {}
             xs, xf = dev(xs_h), dev(xf_h)
             dirty()
-            xsh = ops.ds_shard(xs, moe.gate, moe.down)
-            st["logits"] = cards(ops.linear(xs, moe.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=xsh))
-            moe._xsh = xsh
+            lat, logits = moe._down_gate(xs)
+            st["lat"], st["logits"] = cards(lat), cards(logits)
             dirty()
-            ids, w = moe.route_slots(xs)
-            moe._xsh = None
+            ids, w = moe.route_slots(logits)
             st["ids"] = [ttnn.to_torch(x).to(torch.int64).flatten().float() for x in ttnn.get_device_tensors(ids)]
             st["ws"] = [c.flatten() for c in cards(w)]
-            dirty()
-            lat = ops.linear(xs, moe.down, xs=xsh)
-            if xsh is not None:
-                ttnn.deallocate(xsh)
-            st["lat"] = cards(lat)
             dirty()
             e = moe.experts_slots(lat, ids, w)
             st["experts"] = cards(e)

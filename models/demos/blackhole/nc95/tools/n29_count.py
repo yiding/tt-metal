@@ -27,7 +27,7 @@ def main():
     mesh = R.open_mesh(2, trace_region_size=R.TRACE_MB << 20)
     from models.demos.blackhole.nc95.tt import dsmm, ops as O
     from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
-    from models.demos.blackhole.nc95.tt.fused import gdp_commit
+    from models.demos.blackhole.nc95.tt.fused import gdp_commit, linears
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
     C = Counter()
@@ -45,6 +45,7 @@ def main():
 
     wrap(dsmm, "shard_x", "shard_x")
     wrap(dsmm, "linear", "ds_linear")
+    wrap(linears, "run", "gdp_linears")  # wqkvz and wdb in one program
     wrap(gdp_commit, "run", "gdp_commit")
     wrap(O.Ops, "ds_take", "take_hit", lambda r: r is not None)
     drop = O.Ops.ds_drop

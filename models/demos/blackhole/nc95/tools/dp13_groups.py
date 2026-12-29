@@ -27,7 +27,7 @@ def group_of(fm, name, unit):
         return "MTP layer"
     if fm in ("lm_head", "sampler", "head_gather", "spec_ctl"):
         return "head / sampler"
-    if fm in ("gdp_step", "gdp_commit") or (name or "").startswith("gdp_"):
+    if fm in ("gdp_linears", "gdp_step", "gdp_commit") or (name or "").startswith("gdp_"):
         return "GDP"
     if fm.startswith("dsa") or (name or "").startswith("dsa_"):
         return "DSA"
@@ -65,6 +65,8 @@ def step_groups(progs, labels, chip, f, kind_rows):
             pos[key] += 1
             name = seq[i] if i < len(seq) else f"?{i}"
             last_lin = name
+        elif fm == "gdp_linears":
+            pos[key] += 2
         elif fm == "dsa_scoregather":
             fm = "ar_unshard" if last_lin == "dsa_wo" else ("dsa_gather" if last_fm == "dsa_topk" else "dsa_score")
         last_fm = fm

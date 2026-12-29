@@ -171,7 +171,10 @@ def name_check(progs, labels, label_w, chip, cached):
         if (u, layer) != last:
             pos[(u, layer)] = 0
             last = (u, layer)
-        if F.family(op, comp, site, kind) != "ds_linear":
+        fm = F.family(op, comp, site, kind)
+        if fm == "gdp_linears":  # two of the sequence's linears in one program
+            pos[(u, layer)] += 2
+        if fm != "ds_linear":
             continue
         seq = _ORIG_SEQ(kind if layer >= 0 else "-", u)
         i = pos[(u, layer)]

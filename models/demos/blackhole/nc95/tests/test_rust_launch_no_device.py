@@ -27,6 +27,8 @@ LIBRARY = {
     "r.segments": ("rust/safe/data_movement.rs", "    pub fn segments<'a>() {}"),
     "an exchange between two cards": ("rust/safe/across.rs", "    pub fn across<const S: u32, const N: usize>() {}"),
     "InHalves": ("rust/safe/halves.rs", "pub struct InHalves<F, const T: u32, const S: u32>(PhantomData<F>);"),
+    "adding in L1": ("rust/safe/compute.rs", "    pub fn adding<T>() {}"),
+    "reads on a channel": ("rust/safe/data_movement.rs", "    pub fn on_channel<R>() {}"),
 }
 
 
@@ -47,7 +49,8 @@ def make(root, without=None):
     (root / "python" / "ttnn_rust.py").write_text("")
     for name, (file, line) in LIBRARY.items():
         if name != without:
-            (root / file).write_text(line + "\n")
+            with open(root / file, "a") as f:  # several of them can be in one file
+                f.write(line + "\n")
     return root
 
 

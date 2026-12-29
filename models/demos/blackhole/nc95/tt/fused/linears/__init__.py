@@ -20,8 +20,6 @@ from models.demos.blackhole.nc95.tt.fused import rust_kept
 from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of, refuse
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-# For the measurements before the decision: the GDP step's two linears with these kernels, or with ttnn.matmul
-ENABLED = os.environ.get("NC95_OWN_LINEARS", "0") != "0"
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "linear.rs")
 PROGRAMS = rust_kept.Programs()
 BANKS, TILE = 8, 32

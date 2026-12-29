@@ -163,6 +163,8 @@ change_half_rows|pub fn change_half_rows<|rust/safe/tiles.rs
 r.segments|pub fn segments<|rust/safe/data_movement.rs
 an exchange between two cards|pub fn across<|rust/safe/across.rs
 InHalves|pub struct InHalves<|rust/safe/halves.rs
+adding in L1|pub fn adding<|rust/safe/compute.rs
+reads on a channel|pub fn on_channel<|rust/safe/data_movement.rs
 LIBRARY
 export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
 kernels_note="kernels in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"

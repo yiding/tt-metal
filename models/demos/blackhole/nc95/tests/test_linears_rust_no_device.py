@@ -11,7 +11,7 @@ import pytest
 ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import library  # noqa: E402,F401
-from models.demos.blackhole.nc95.tt import dsmm  # noqa: E402
+from models.demos.blackhole.nc95.tt import dsmm, gdp  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import linears, rust_kept  # noqa: E402
 
 GRID = [(x, y) for x in range(11) for y in range(10)]
@@ -94,6 +94,18 @@ def test_one_program_for_all_rows(calls):
     assert {a["channel"] for _, a in big.cores} == {0, 1, 2, 3}
     assert [g[1]["rows"] for g in calls.given] == [3, 12, 1, 32]
     assert calls.ran[1][1] == [12, 2, 100 + 9216, 12]  # x, the weight, the output; the rows
+
+
+def test_the_gdp_layer_has_no_other_way_for_a_step(monkeypatch):
+    done, x = [], lambda rows: SimpleNamespace(shape=(1, 1, rows, 3072))
+    ops = SimpleNamespace(ds=SimpleNamespace(plan=lambda w: f"plan of {w}"), ds_shard=lambda x, *w: "shard" if x.shape[-2] <= 32 else None, linear=lambda x, w: done.append(("ttnn", w)) or w,
+                          linear_ar=lambda *a, **k: "out", all_reduce=lambda out, parts: out)
+    layer = SimpleNamespace(ops=ops, wqkvz="qkvz", wdb="db", wo="wo", mix=lambda *a, **k: "on")
+    monkeypatch.setattr(gdp, "linears", SimpleNamespace(run=lambda *a: done.append(a) or ["P", "db"]))
+    monkeypatch.setattr(gdp.ttnn, "deallocate", lambda t: done.append(("freed", t)))
+    for rows, want in ((3, [("shard", ["qkvz", "db"], ["plan of qkvz", "plan of db"]), ("freed", "shard")]), (64, [("ttnn", "qkvz"), ("ttnn", "db")])):
+        done.clear()
+        assert gdp.GDPLayer.__call__(layer, x(rows), None) == "out" and done == [*want, ("freed", "on")]
 
 
 def test_forms_without_a_kernel(calls):

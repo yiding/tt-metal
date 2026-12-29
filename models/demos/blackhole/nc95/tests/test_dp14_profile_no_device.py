@@ -56,13 +56,14 @@ def _program_plan(m, n):
     L0, L1 = m.layers[0], m.layers[1]
     g0, f0, g1, f1 = L0["mixer"], L0["ffn_mod"], L1["mixer"], L1["ffn_mod"]
     lin = lambda layer, w, seg: ("ttnn.matmul", "gdp", "dsmm.linear", layer, VERIFY, w, seg)  # noqa: E731
-    plan = [lin(0, g0.wqkvz, 0), lin(0, g0.wdb, 0), lin(0, g0.wo, 0),
+    pair = lambda layer, seg: ("ttnn.generic_op", "gdp", "linears.run", layer, VERIFY, None, seg)  # noqa: E731  wqkvz and wdb
+    plan = [pair(0, 0), lin(0, g0.wo, 0),
             ("ttnn.generic_op", "gdp", "gdp_step.run", 0, VERIFY, None, 0),
             lin(0, f0.gate, 0), lin(0, f0.down, 0), ("ttnn.generic_op", "moe", "experts_idx.run", 0, VERIFY, None, 0),
             lin(0, f0.up, 0), lin(0, f0.sw1, 0), lin(0, f0.sw2, 0)]
     plan += [("ttnn.generic_op", "resid", "resid.run", 0, VERIFY, None, 0)] * n
     plan += [lin(1, f1.down, 0), lin(1, f1.gate, 0), ("ttnn.generic_op", "moe", "moe_route.run", 1, VERIFY, None, 0),
-             lin(1, g1.wqkvz, 1), lin(1, g1.wdb, 1), lin(1, g1.wo, 1),
+             pair(1, 1), lin(1, g1.wo, 1),
              ("ttnn.generic_op", "gdp", "gdp_step.run", 1, VERIFY, None, 1),
              ("ttnn.generic_op", "moe", "experts_idx.run", 1, VERIFY, None, 1), lin(1, f1.sw1, 1), lin(1, f1.sw2, 1),
              lin(1, f1.up, 2), ("ttnn.matmul", "head", "head.__call__", -1, HEAD, None, 2)]
@@ -211,8 +212,7 @@ def test_prof_mode_packs_programs_with_weight_names_and_segments(tmp_path, monke
         for s in p["steps"]:
             assert len(s["programs"]) == len(s["trace"]) == 2 * len(_program_plan(_model(), p["n"]))
     lw = dict(zip(map(tuple, r["labels"]), r["label_w"]))
-    assert {w for w in r["label_w"] if w} == {"gdp_qkvz", "gdp_db", "gdp_wo", "moe_gate", "moe_down", "moe_up", "moe_sw1",
-                                              "moe_sw2"}
+    assert {w for w in r["label_w"] if w} == {"gdp_wo", "moe_gate", "moe_down", "moe_up", "moe_sw1", "moe_sw2"}
     assert lw[("ttnn.matmul", "gdp", "dsmm.linear", 1, "gdp+moe", VERIFY)] is not None
 
     # the analysis on it
@@ -223,7 +223,7 @@ def test_prof_mode_packs_programs_with_weight_names_and_segments(tmp_path, monke
     # positional names differ only in the cached layer (down / gate first)
     assert one["name_check"]["resident"]["differ"] == 0 and one["name_check"]["cached"]["differ"] > 0
     fam = one["families"]
-    assert fam["resid"]["n"] == 1 and fam["ds_linear"]["n"] == 16
+    assert fam["resid"]["n"] == 1 and fam["ds_linear"]["n"] == 12 and fam["gdp_linears"]["n"] == 2
     assert gr["ctx"]["resid"]["programs"] == "per stream" and gr["ctx"]["ds_linear"]["programs"] == "batched"
 
 

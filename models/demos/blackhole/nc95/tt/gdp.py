@@ -274,11 +274,10 @@ class GDPLayer:
         T = int(tuple(x.shape)[-2])
         xs = ops.ds_shard(x, self.wqkvz, self.wdb)  # one activation shard for both DRAM-sharded linears (or None)
         # P bf16 [1, 1, T, C + H*dv], db bf16 [1, 1, T, 64]: decay(H) | beta(3H) | pad
-        if xs is not None and linears.ENABLED:
-            P, db = linears.run(xs, [self.wqkvz, self.wdb], [ops.ds.plan(w) for w in (self.wqkvz, self.wdb)])
+        if xs is None:  # more than 32 rows, or weights that aren't DRAM-sharded
+            P, db = ops.linear(x, self.wqkvz), ops.linear(x, self.wdb)
         else:
-            P, db = ops.linear(x, self.wqkvz, xs=xs), ops.linear(x, self.wdb, xs=xs)
-        if xs is not None:
+            P, db = linears.run(xs, [self.wqkvz, self.wdb], [ops.ds.plan(w) for w in (self.wqkvz, self.wdb)])
             ttnn.deallocate(xs)
         on = self.mix(P, db, st, verify, chunked, real=real, wo_shard=True, front=front)
         out = ops.linear_ar(on, self.wo, parts=parts)

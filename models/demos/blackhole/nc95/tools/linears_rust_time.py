@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Time of the GDP step's two linears on one card, today's (ttnn.matmul and the move to DRAM, twice) and tt/fused/linears, each in a trace of --calls launches, the traces replayed
+"""Time of the GDP step's two linears on one card, ttnn's (matmul and the move to DRAM, twice) and tt/fused/linears, each in a trace of --calls launches, the traces replayed
 in turn.
 
     python models/demos/blackhole/nc95/tools/linears_rust_time.py --out x.json [--rows 3 12] [--rounds 9]

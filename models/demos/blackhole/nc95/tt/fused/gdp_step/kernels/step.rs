@@ -56,7 +56,7 @@ kernel! {
         // Compute's. Pairs are hi, lo
         gates:      Gates      = 12, Fp32, Compute => Compute, push GATES, pop GATES, depth GATES;
         half:       Half       = 13, Fp32, Compute => Writer,  push 4, pop 4, depth 4;
-        halves:     HalvesTiles = 14, Fp32, Halves => Compute, push 8, pop 8, depth 8, unpack_to Dst;
+        halves:     HalvesTiles = 14, Fp32, BothHalves => Compute, push 8, pop 8, depth 8, unpack_to Dst;
         values:     Values     = 15, Fp32, Compute => Compute, push 1, pop 1, depth 1, unpack_to Dst;
         norm:       Norm       = 16, Fp32, Compute => Compute, push 1, pop 1, depth 1, unpack_to Dst;
         rows:       Rows_      = 17, Fp32, Compute => Compute, push 8, pop 8, depth 8;
@@ -80,8 +80,8 @@ kernel! {
         tap_rows:   TapRows    = 33, Bf16, Reader => Writer,   push TAP_TILES, pop TAP_TILES, depth TAP_TILES;
     }
     links {
-        half_to: Halves, scattered by Writer: Half;
-        both: Halves, received by Reader: HalvesTiles;
+        half_to: BothHalves, scattered by Writer: Half;
+        both: BothHalves, received by Reader: HalvesTiles;
         gated_to: Gated, scattered by Writer: GatedHalf;
         both_gated: Gated, received by Reader: HeadGated;
         lane_to: LaneRows, scattered by Writer: Out;
@@ -92,7 +92,7 @@ kernel! {
         states: Fp32, history: Bf16, accepted: Line<U32, 32>, out: Bf16, shard: Bf16
     }
     // row0: where this lane's rows start in the inputs. lane: its number, for the accepted row.
-    args { head: u32, half: u32, row0: u32, lane: u32, halves: Places<Halves>, gated: Places<Gated>, role: Role }
+    args { head: u32, half: u32, row0: u32, lane: u32, halves: Places<BothHalves>, gated: Places<Gated>, role: Role }
 }
 
 fn gdp_step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {

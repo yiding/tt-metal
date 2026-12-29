@@ -673,7 +673,7 @@ struct Engine {
         }
     }
 
-    void phase2_unit(uint32_t unit) {
+    void phase2_unit(uint32_t unit, int ways) {
         const int u = int(unit >> 8);
         const int q = int((unit >> 4) & 0xf);
         const int c0 = int(unit & 0xf);
@@ -681,7 +681,12 @@ struct Engine {
         const uint8_t* wb = layer->w2[e];
         const int nr = expert_nr[u], p0 = expert_p0[u];
         uint32_t spins = 0;
-        while (cnt1[u * QUARTERS + q].v.load(std::memory_order_acquire) != 0) spin_pause(spins);
+        // Help with phase 1 instead of only waiting: if every worker was held up since the call before, all of them go
+        // on with list 2 and arrive here, and with an idle caller nobody else runs phase 1 (the call never ended). The
+        // unit held here keeps its call open, so what is claimed is of the same call; phase-1 units never wait: no
+        // nesting.
+        while (cnt1[u * QUARTERS + q].v.load(std::memory_order_acquire) != 0)
+            if (!run_phase1(ways)) spin_pause(spins);
         const uint16_t* x[MAX_PAIRS];
         float* y[MAX_PAIRS];
         for (int i = 0; i < nr; ++i) {
@@ -735,17 +740,26 @@ struct Engine {
         }
     }
 
+    // One claim of phase-1 units; false if none is left.
+    bool run_phase1(int ways) {
+        int count = 0;
+        const int i = list1.claim(ways, count);
+        if (i < 0) return false;
+        for (int j = i; j < i + count; ++j) {
+            if (lat_dtype == DT_BF16)
+                phase1_unit<uint16_t>(units1[j]);
+            else
+                phase1_unit<float>(units1[j]);
+        }
+        return true;
+    }
+
     void run_job(int ways) {
         int count = 0;
-        for (int i; (i = list1.claim(ways, count)) >= 0;)
-            for (int j = i; j < i + count; ++j) {
-                if (lat_dtype == DT_BF16)
-                    phase1_unit<uint16_t>(units1[j]);
-                else
-                    phase1_unit<float>(units1[j]);
-            }
+        while (run_phase1(ways)) {
+        }
         for (int i; (i = list2.claim(ways, count)) >= 0;)
-            for (int j = i; j < i + count; ++j) phase2_unit(units2[j]);
+            for (int j = i; j < i + count; ++j) phase2_unit(units2[j], ways);
     }
 
     void wait_complete() {

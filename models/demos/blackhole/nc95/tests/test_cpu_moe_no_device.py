@@ -390,6 +390,35 @@ def test_late_worker_does_not_read_the_next_calls_width(syn, monkeypatch):
             assert torch.equal(e.routed(0, lat, idx, w, miss=m), want[k % len(cases)]), k
 
 
+def test_a_call_ends_when_every_worker_is_late():
+    """One worker (threads = 2, idle caller), held up after a call's last count, goes on with the next call's phase-2
+    units: it has to run phase 1 itself, nobody else does. Before, the call never ended. In a process of its own: a call
+    that hangs can't be interrupted. The hold is compiled into this test's library only."""
+    import subprocess
+    import sys
+
+    code = """
+import torch
+from models.demos.blackhole.nc95.cpu import build, moe, reference as ref
+lib = build.library_path(("-DNC95_MOE_TEST_HOLD_US=300",))
+moe.library_path = lambda: lib
+g = torch.Generator().manual_seed(32)
+a, b = (ref.pack_bfp4_tiles(torch.randn(*s, generator=g) * 0.02) for s in ((768, 4096), (4096, 768)))
+lat, w = torch.randn(1, 768, generator=g), torch.rand(1, 10, generator=g)
+idx = torch.randperm(512, generator=g)[:10].view(1, 10)
+with moe.Nc95CpuMoE.from_pointers([([a.data_ptr()] * 512, [b.data_ptr()] * 512)], threads=2) as e:
+    first = e.routed(0, lat, idx, w).clone()
+    print("started", flush=True)
+    assert all(torch.equal(e.routed(0, lat, idx, w), first) for _ in range(200))
+print("ended", flush=True)
+"""
+    from models.demos.blackhole.nc95.cpu import build
+
+    build.library_path(("-DNC95_MOE_TEST_HOLD_US=300",))  # compiled outside the time limit
+    r = subprocess.run([sys.executable, "-c", code], env=dict(os.environ), capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "ended" in r.stdout, r.stdout + r.stderr
+
+
 # ---------------------------------------------------------------------------------------------- API / lifecycle
 def test_api_contracts(eng):
     lat = torch.zeros(2, 768, dtype=torch.bfloat16)

@@ -16,6 +16,7 @@ from models.demos.blackhole.nc95.tt.fused import linears, rust_kept  # noqa: E40
 
 GRID = [(x, y) for x in range(11) for y in range(10)]
 PORTS = [(0, 0), (0, 2), (0, 5), (0, 9), (7, 1), (7, 3), (7, 6), (7, 8)]
+CARD_PORTS = [(0, 9), (0, 1), (0, 7), (0, 3), (6, 9), (6, 1), (6, 6), (6, 4)]  # what our cards say for NoC 0
 OWNERS = {(x, 0) for x in range(8)}
 QKVZ, DB = dsmm.Plan(3072, 9216, 8, "r3w6"), dsmm.Plan(3072, 64, 8, "r1w12")
 BF8, BF16 = ttnn.bfloat8_b, ttnn.bfloat16
@@ -70,6 +71,7 @@ def test_every_column_has_one_core(plans):
     forms = [linears.form(p, BF8) for p in plans]
     placed = linears.place(PORTS, forms, (11, 10), OWNERS)
     used = [c for at in placed for c, _, _ in at]
+    placed = [[p for p in at if p[1] is not None] for at in placed]
     assert len(set(used)) == len(used) and not set(used) & OWNERS and set(used) <= set(GRID)
     for f, at in zip(forms, placed):
         pages = [bank * f.bank_tiles + reader * f.constants["COLUMNS"] + i for _, bank, reader in at for i in range(f.constants["COLUMNS"])]
@@ -84,13 +86,39 @@ def test_the_ports_go_to_the_weight_with_more_work():
     assert not {c for c, _, _ in placed[0]} & set(PORTS)
 
 
+def rectangles(at):
+    """How tt-metal cuts the cores of a kernel into rectangles, with its own merge: the kernels are sent to each of them, one after the other"""
+    one = [ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c, *_ in at]
+    return [(r.start.x, r.start.y, r.end.x, r.end.y) for r in ttnn.CoreRangeSet([]).merge(ttnn.CoreRangeSet(one)).ranges()]
+
+
+@pytest.mark.parametrize("ports", [PORTS, CARD_PORTS])
+def test_the_kernels_of_a_step_are_sent_to_two_rectangles(ports):
+    """With only the cores that have work it were 15 on our cards, and the first launch in a recording took 16 us more (note "2026-12-28 - nc95 own matmul in rust")"""
+    forms = [linears.form(QKVZ, BF8), linears.form(DB, BF16)]
+    placed = linears.place(ports, forms, (11, 10), OWNERS)
+    assert [rectangles(at) for at in placed] == [[(0, 1, 10, 9)], [(8, 0, 9, 0)]]
+    assert sum(len(rectangles([p for p in at if p[1] is not None])) for at in placed) > 8
+    assert [sum(b is not None for _, b, _ in at) for at in placed] == [48, 2]
+    # The cores with work are where they are without the rectangle
+    assert [p for p in placed[0] if p[1] is not None] == linears._nearest(ports, forms[:1], set(GRID) - OWNERS)[0]
+
+
+def test_without_room_beside_x_each_weight_has_only_the_cores_it_needs():
+    forms = [linears.form(QKVZ, BF8), linears.form(DB, BF16)]
+    placed = linears.place(PORTS, forms, (11, 10), {(x, 0) for x in range(10)})
+    assert [len(at) for at in placed] == [48, 2] and all(b is not None for at in placed for _, b, _ in at)
+
+
 def test_one_program_for_all_rows(calls):
     for rows in (3, 12, 1, 32):
         outs = linears.run(x_of(rows, address=rows), WEIGHTS, [QKVZ, DB])
         assert [t.shape for t in outs] == [(1, 1, rows, 9216), (1, 1, rows, 64)] and all(t.topology == "of x" for t in outs)
     ((big, small),) = calls.built
-    assert big.source == small.source == linears.SOURCE and (len(big.cores), len(small.cores)) == (48, 2)
-    assert {a["page"] for _, a in small.cores} == {0, 1} and {a["page"] for _, a in big.cores} == set(range(0, 288, 6))
+    assert big.source == small.source == linears.SOURCE and (len(big.cores), len(small.cores)) == (99, 2)
+    idle = [a for _, a in big.cores if not a["work"]]
+    assert len(idle) == 51 and all(set(a.values()) == {0} for a in idle) and all(a["work"] == 1 for _, a in small.cores)
+    assert {a["page"] for _, a in small.cores} == {0, 1} and sorted(a["page"] for _, a in big.cores if a["work"]) == list(range(0, 288, 6))
     assert {a["channel"] for _, a in big.cores} == {0, 1, 2, 3}
     assert [g[1]["rows"] for g in calls.given] == [3, 12, 1, 32]
     assert calls.ran[1][1] == [12, 2, 100 + 9216, 12]  # x, the weight, the output; the rows

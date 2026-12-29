@@ -36,8 +36,9 @@ kernel! {
         zeros:   Zero = 17, Bf16,   Writer  => Writer,  push 1, pop 1, depth 1;
     }
     tensors { x: Bf16, weights: Weight, out: Bf16 }
+    // work 0: a core that is only there so that the cores are one rectangle, to which the kernels are sent once. It returns at once.
     // The core's shard of W, its first column there, the page of the output for it, and the channel on which it asks for W: if all cores ask on the same one, more cores are slower than few.
-    args { bank: u32, column: u32, page: u32, channel: Channel }
+    args { work: u32, bank: u32, column: u32, page: u32, channel: Channel }
     // The live rows of x. The others of the output are 0, whatever x has there.
     shared { rows: u32 }
 }
@@ -47,6 +48,7 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     let blocks = tiles / ROWS;
 
     k.reader(|dm| {
+        if a.work == 0 { return }
         zone!("weights");
         let (mut to, shard) = (b.weights.tx.blocks(dm), t.weights.shard(a.bank));
         dm.on_channel(a.channel, |dm| dm.scope(|s| {
@@ -63,6 +65,7 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     });
 
     k.compute(|c| {
+        if a.work == 0 { return }
         c.pack.adding(b.sums.tx.reserve(&c.on), |sums| for _ in 0..blocks - 1 {
             zone!("block");
             let x = b.x.rx.wait(&c.on);
@@ -94,6 +97,7 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     });
 
     k.writer(|dm| {
+        if a.work == 0 { return }
         {
             zone!("x");
             // All cores need the same tiles of x at the same time. If one asks for all of it at once, the first ones come late: so only two blocks are under way.

@@ -46,6 +46,7 @@ GDP_H, GDP_DK, GDP_DV, NH = 24, 128, 64, 3  # heads, qk dim, v dim, householders
 ATT_H, ATT_HD = 16, 256
 IDX_H, IDX_HD, IDX_TOPK = 4, 128, 2048
 MAX_FORGET = 0.1
+IMG = 10  # [IMG]: the only places that take an image's rows; [IMG_BREAK] 12 and [IMG_END] 13 are ordinary tokens
 
 
 @dataclass
@@ -459,23 +460,30 @@ class NC95:
                 st.append({"k": None, "v": None, "ik": None})
         return {"pos": 0, "layers": st, "mtp": {"k": None, "v": None, "ik": None}}
 
-    def embed(self, tokens):
-        return self.emb[tokens].float()
+    def embed(self, tokens, images=None):
+        """images: [n, D] rows of the image encoder (tools/nc95_vision_host.py) for the n [IMG] places in order."""
+        x = self.emb[tokens].float()
+        if images is not None:
+            at = tokens == IMG
+            assert images.shape == (int(at.sum()), D), (images.shape, int(at.sum()))
+            x[at] = images.float()
+        return x
 
-    def forward(self, tokens, state, return_hidden=False, router_stats=None):
+    def forward(self, tokens, state, return_hidden=False, router_stats=None, images=None):
         """Process a chunk of tokens (prefill or single-token decode) and advance `state`. Returns fp32 logits
         [T, vocab] (and the final normed hidden [T, D] that feeds the LM head and the MTP drafter)."""
-        h = self.forward_multi([(tokens, state)], router_stats=router_stats)[0]
+        h = self.forward_multi([(tokens, state, images)], router_stats=router_stats)[0]
         logits = F.linear(h.float(), self.head)
         return (logits, h) if return_hidden else logits
 
     def forward_multi(self, segs, router_stats=None):
-        """Independent sequences in one pass: segs = [(tokens, state)]. Dense parts run over all rows; the mixers
+        """Independent sequences in one pass: segs = [(tokens, state)] or [(tokens, state, images)] with the rows of
+        the segment's own [IMG] places (see embed; None: the token's embedding). Dense parts run over all rows; the mixers
         run per sequence with its own state. Returns the final normed hidden [T_i, D] of each segment."""
-        toks = [torch.as_tensor(t, dtype=torch.long).reshape(-1) for t, _ in segs]
+        toks = [torch.as_tensor(s[0], dtype=torch.long).reshape(-1) for s in segs]
         lens = [t.shape[0] for t in toks]
-        states = [st for _, st in segs]
-        x = self.r(self.embed(torch.cat(toks)))
+        states = [s[1] for s in segs]
+        x = self.r(torch.cat([self.embed(t, s[2] if len(s) > 2 else None) for t, s in zip(toks, segs)]))
         S = x.unsqueeze(1).repeat(1, 3, 1)  # hidden_states.repeat(1, num_residual_streams)
         for li, L in enumerate(self.L):
             sts = [st["layers"][li] for st in states]
@@ -496,12 +504,13 @@ class NC95:
         return list(h.split(lens))
 
     # ------------------------------------------------------------------------------------------------- MTP
-    def _mtp_pre(self, next_tokens, hidden):
+    def _mtp_pre(self, next_tokens, hidden, images=None):
         """mtp.py MistralLarge5MTPModel.forward up to the attention input.
 
-        x = mtp_linear(cat(norm_e(embed(token t+1)), norm_h(target hidden t)))  (megatron norm strategy)."""
+        x = mtp_linear(cat(norm_e(embed(token t+1)), norm_h(target hidden t)))  (megatron norm strategy).
+        images: the rows of the [IMG] places among next_tokens (mtp.py:375 takes them as the target does)."""
         m = self.mtp
-        e = self.r(rms_norm(self.embed(torch.as_tensor(next_tokens)), m["norm_e"]))
+        e = self.r(rms_norm(self.embed(torch.as_tensor(next_tokens), images), m["norm_e"]))
         h = self.r(rms_norm(hidden, m["norm_h"]))
         x = self.lin(torch.cat([e, h], dim=-1), m["linear"], fp8_in=self.p.dense == "mxfp8")
         a = self.r(rms_norm(x, m["attn_norm"]))  # input_layernorm(x); residual = x
@@ -521,27 +530,30 @@ class NC95:
             [F.linear(h[i : i + chunk].float(), self.head).argmax(-1) for i in range(0, h.shape[0], chunk)]
         )
 
-    def mtp_step(self, next_tokens, hidden, st):
+    def mtp_step(self, next_tokens, hidden, st, images=None):
         """One drafter pass over a chunk with the drafter's own KV cache (bf16 KV; fp8_kv_cache is false for MTP).
         Returns (logits, drafter hidden); the hidden feeds the next depth (vLLM sequential MTP)."""
-        x, a, short = self._mtp_pre(next_tokens, hidden)
+        x, a, short = self._mtp_pre(next_tokens, hidden, images)
         att = self.dsa(self.mtp, a, [st], [x.shape[0]], False)
         out = self._mtp_post(x, att, short)
         return F.linear(out.float(), self.head), out
 
-    def mtp_chain(self, tokens, hidden, depth=3):
+    def mtp_chain(self, tokens, hidden, depth=3, images=None):
         """Greedy chain drafts at every anchor of a teacher-forced sequence, with serving's KV layout.
 
         tokens [n], hidden [n, D] (target final normed hidden; h_i predicts token i+1). Anchor i (0..n-2): the
         target has emitted token i+1 from h_i; depth-1 input = (token i+1, h_i) at drafter position i; depth-k
         input = (draft k-1, drafter hidden k-1) at position i+k-1. Depth-1 entries of positions <= i are the
         drafter KV built from true tokens and target hiddens (what serving holds after verification); depth k
-        attends to those plus its own chain entries. Returns drafts [n-1, depth] (draft k predicts token i+1+k).
+        attends to those plus its own chain entries. images: the rows of `tokens`' [IMG] places, as forward takes them;
+        the depth-1 inputs are shifted by one token, and so are the rows. Returns drafts [n-1, depth] (draft k predicts token i+1+k).
         """
         m = self.mtp
         tokens = torch.as_tensor(tokens)
         P = tokens.shape[0] - 1
-        x, a, short = self._mtp_pre(tokens[1:], hidden[:P])
+        if images is not None:
+            images = images[int(tokens[0] == IMG) :]
+        x, a, short = self._mtp_pre(tokens[1:], hidden[:P], images)
         q, k, v, qi, ki, wts = self.dsa_proj(m, a, False)
         Ks, Vs, IKs = [k], [v], [ki]
         tril = torch.ones(P, P, dtype=torch.bool).tril()

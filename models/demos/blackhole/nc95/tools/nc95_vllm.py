@@ -31,8 +31,6 @@ from models.demos.blackhole.nc95.tt.image_ids import ImageRows, ImageRowsError
 logger = core.logger
 COUNTERS_LOG = os.environ.get("NC95_COUNTERS_LOG", "0") == "1"  # N38 soak: counters after every request
 
-VISION = nc95_vllm_vision.vision_setting()  # read once: vLLM's processor is registered at import, in every process
-
 # qwen38 contracts.FABRIC_CONFIG at TP2 (tt/runtime.open_mesh applies it); written out so that importing this class
 # (the plugin reads the capabilities at config time) does not import contracts before set_tp
 FABRIC_CONFIG = {
@@ -659,7 +657,7 @@ class NC95DeviceBackend:
             t = cp.manager.policy.total
             out["expert_cache"] = {"hits": t.hits, "misses": t.misses, "dropped": cp.manager.dropped_misses,
                                    "passes": cp.manager.passes}
-        if self.vision is not None:
+        if getattr(self, "vision", None) is not None:
             out["images"] = self.vision.counters()
         dv = R.dram_view(self.m.mesh)
         out["dram"] = {"free_gb": round(dv["free_gb"], 4), "largest_gb": round(dv["largest_free_gb"], 4)}
@@ -802,20 +800,26 @@ def launch_speculative_config() -> Any:
     return None if config is None else getattr(config, "speculative_config", None)
 
 
-def open_vision() -> Any:
-    """The images' side of the adapter, or None (NC95_VLLM_VISION_DEVICE=off, the default). With "cuda" and no CUDA it
-    raises here, before the cards load anything."""
-    if VISION == "off":
+def open_vision(images: bool) -> Any:
+    """The images' side of the adapter, or None (NC95_VLLM_VISION_DEVICE=off, the default). images: the served class takes
+    them. With "cuda" and no CUDA it raises here, before the cards load anything."""
+    setting = nc95_vllm_vision.vision_setting()
+    if images != (setting != "off"):
+        raise core.NC95VLLMError(f"{nc95_vllm_vision.DEVICE_ENV}={setting} with the class for "
+                                 f"{'images' if images else 'text only'}: launch with tools/nc95_vllm_serve.sh, which "
+                                 "sets both")
+    if not images:
         return None
-    encoder = nc95_vllm_vision.HostEncoder(VISION)
+    encoder = nc95_vllm_vision.HostEncoder(setting)
     logger.info("nc95 images: on, the encoder runs on %s (%s=%s), at most %d per prompt by default", encoder.device,
-                nc95_vllm_vision.DEVICE_ENV, VISION, nc95_vllm_vision.IMAGE_LIMIT)
+                nc95_vllm_vision.DEVICE_ENV, setting, nc95_vllm_vision.IMAGE_LIMIT)
     return nc95_vllm_vision.VisionInputs(encoder)
 
 
 class NC95ForCausalLM(core.NC95VLLMAdapter):
     """nc95 (NemoChonk-Nano-95B-A7B) on two p150 cards (TP2) under vLLM."""
 
+    images = False  # tools/nc95_vllm_images.NC95ImagesForCausalLM
     model_capabilities = {**core.capabilities(), "fabric_config": dict(FABRIC_CONFIG)}
 
     @classmethod
@@ -823,7 +827,7 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
                               tt_data_parallel: int = 1, optimizations: str | None = None,
                               **kwargs: Any) -> "NC95ForCausalLM":
         started = time.perf_counter()
-        vision = open_vision()
+        vision = open_vision(cls.images)
         require_spawned_engine()
         R.require_sim_or_card()
         R.require_kernel_root()
@@ -893,6 +897,3 @@ def _install_request_guard() -> None:
 
 
 _install_request_guard()
-if VISION != "off":
-    nc95_vllm_vision.register_multimodal(NC95ForCausalLM)
-    nc95_vllm_vision.host_top_k_top_p_without_triton()

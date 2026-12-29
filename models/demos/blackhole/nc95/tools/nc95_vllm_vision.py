@@ -91,7 +91,8 @@ def image_grid(image: Any) -> tuple[int, int]:
 
 def request_refusal(processed: Mapping[str, Any], limit: int | None = None) -> str | None:
     """The guard's check of a request with images (vLLM's processed input): None, or why it is a 400. An item without
-    data is one that vLLM's processor cache keeps for the engine: its pixels were checked when it came first."""
+    data is one that vLLM's processor cache keeps for the engine, if somebody turned it on (the launcher turns it off):
+    its pixels were checked when it came first."""
     places = list((processed.get("mm_placeholders") or {}).get("image") or ())
     items = list((processed.get("mm_kwargs") or {}).get("image") or [None] * len(places))
     ids = processed.get("prompt_token_ids") or ()

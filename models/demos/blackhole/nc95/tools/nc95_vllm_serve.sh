@@ -151,6 +151,7 @@ export PYTHONNOUSERSITE=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export EXTRA_MODELS_DIR="$MODEL_DIR/vllm_bundle"
 nc95_class="NemoChonkForCausalLM=models.demos.blackhole.nc95.tools.nc95_vllm:NC95ForCausalLM"
+[[ "$vision" != off ]] && nc95_class="NemoChonkForCausalLM=models.demos.blackhole.nc95.tools.nc95_vllm_images:NC95ImagesForCausalLM"
 case ",${TT_MODEL_CLASS_OVERRIDES:-}," in
     *",NemoChonkForCausalLM="* | *",TTNemoChonkForCausalLM="*) ;;
     *) export TT_MODEL_CLASS_OVERRIDES="${TT_MODEL_CLASS_OVERRIDES:+$TT_MODEL_CLASS_OVERRIDES,}$nc95_class" ;;
@@ -425,10 +426,18 @@ if [[ "${NC95_KV_PAGED:-0}" == 1 ]]; then
     chunk_kwargs=", \"enable_chunked_prefill\": true, \"long_prefill_token_threshold\": 8192, \"max_num_batched_tokens\": $MAX_MODEL_LEN"
     chunk_note="chunked prefill (8192-token chunks while other requests run, 1 decode step per chunk; resident decode traces)"
 fi
-export NC95_VLLM_LLM_KWARGS="{\"config_format\": \"hf\", \"tokenizer\": \"$VIEW\", \"tokenizer_mode\": \"mistral\", \"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$spec_kwargs$chunk_kwargs, \"additional_config\": $TT_CONFIG}"
+# Images: vLLM's cache of processed images goes by the name a client may give an image ("uuid") and would hand over the
+# first picture for a second one of the same name. Without it every request brings its own pixels (about 10 ms per image).
+image_args=()
+image_kwargs=""
+if [[ "$vision" != off ]]; then
+    image_args=(--mm-processor-cache-gb 0)
+    image_kwargs=", \"mm_processor_cache_gb\": 0"
+fi
+export NC95_VLLM_LLM_KWARGS="{\"config_format\": \"hf\", \"tokenizer\": \"$VIEW\", \"tokenizer_mode\": \"mistral\", \"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$spec_kwargs$chunk_kwargs$image_kwargs, \"additional_config\": $TT_CONFIG}"
 serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mode mistral
     --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$max_num_seqs" --no-enable-prefix-caching "${spec_args[@]}"
-    "${chunk_args[@]}" "${gen_args[@]}"
+    "${chunk_args[@]}" "${gen_args[@]}" "${image_args[@]}"
     "${parser_args[@]}" "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 

@@ -383,9 +383,9 @@ def cache_launch(environ: Mapping[str, str] | None = None) -> dict:
 # rest of the process: 54,477 MiB - 2 x 24,192 MiB images - 114 MiB store = 5,979 MiB, rounded up to 8 GiB with the
 # vLLM API server.
 PROCESS_HOST_BYTES = 8 << 30
-# With images on: vLLM keeps processed images twice (--mm-processor-cache-gb 4, in the API server and in the engine), the
-# rows of two encoders (256 MB each), the encoder's weights on the CPU if CUDA fails, and CUDA's own host memory
-IMAGE_HOST_BYTES = 12 << 30
+# With images on: the rows of two encoders (256 MB each), the encoder's weights on the CPU if CUDA fails, CUDA's own host
+# memory in two processes, and the images of the requests under way
+IMAGE_HOST_BYTES = 8 << 30
 
 
 def host_memory(environ: Mapping[str, str] | None = None, meminfo: str = "/proc/meminfo") -> dict:

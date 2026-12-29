@@ -35,15 +35,25 @@ def test_gdp_cores_unchanged_to_three_lanes(B, dvs):
     assert _xy(gdp_step.cores_for(n)) == [(h % 8, h // 8) for h in range(n)]
 
 
-def test_gdp_cores_four_lanes_full_width():
+def test_gdp_cores_four_lanes_are_four_rectangles():
+    """96 cores don't fit 8 wide in 10 rows. A lane's program has kernels of its own, so what is sent is one set of kernels per rectangle of a lane."""
     from models.demos.blackhole.nc95.tt.fused import gdp_step
 
     n = 4 * H * 2
     xy = _xy(gdp_step.cores_for(n, GRID))
     assert len(set(xy)) == n == 96
     assert all(0 <= x < 11 and 0 <= y < 10 for x, y in xy)
-    assert xy == [(h % 11, h // 11) for h in range(n)]
-    assert max(y for _, y in xy) == 8  # 9 rows: the bottom grid row stays free
+    boxes = [(0, 1, 8, 3), (0, 4, 8, 3), (0, 7, 8, 3), (8, 1, 3, 8)]  # x, y, width, height
+    for lane, (x, y, w, h) in enumerate(boxes):
+        assert xy[24 * lane : 24 * lane + 24] == [(x + i, y + j) for i in range(w) for j in range(h)]
+    # the cores of line_gather's links and its staging, the last two of the bottom row, stay free
+    assert not {(9, 9), (10, 9)} & set(xy)
+
+
+def test_gdp_cores_other_numbers_full_width():
+    from models.demos.blackhole.nc95.tt.fused import gdp_step
+
+    assert _xy(gdp_step.cores_for(100, GRID)) == [(h % 11, h // 11) for h in range(100)]
 
 
 def test_gdp_cores_grid_assert():

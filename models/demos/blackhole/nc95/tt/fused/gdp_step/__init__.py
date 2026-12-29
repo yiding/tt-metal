@@ -31,14 +31,17 @@ MAX_ROWS = 8
 
 
 def cores_for(heads: int, grid=None):
-    """core of program slot h: 8 wide (the N13 layout, unchanged while it fits the grid's rows: B <= 3 lanes x 12 heads
-    x dvs 2 = 72 cores on 9 rows); wider programs (N54 S3b: B=4 is 96 cores, which 8 wide would put on rows up to 11)
-    lay out over the full grid width. grid: the compute grid (x, y); None = the 8-wide layout unchecked."""
+    """core of program slot h (a lane's 24 slots: head by head, both halves): 8 wide while that fits the grid's rows (N13; up to 3 lanes of 12
+    heads, 72 cores on 9 rows). Four lanes are four rectangles, slots column by column: lanes 0 to 2 as 8 x 3 from row 1 on, lane 3 in columns 8 to
+    10. tt-metal sends the kernels (67 KB) once per rectangle, and row by row over the full width lane 1 to 3 have three each. Any other number
+    lies over the full width. grid: the compute grid (x, y); None = the 8-wide layout unchecked."""
     w = 8
     if grid is not None:
         gx, gy = int(grid.x), int(grid.y)
         assert heads <= gx * gy, f"gdp_step: {heads} cores > the {gx} x {gy} grid"
         if -(-heads // 8) > gy:
+            if heads == 96 and gx >= 11 and gy >= 10:
+                return [ttnn.CoreCoord(h // 3, 1 + 3 * lane + h % 3) for lane in range(3) for h in range(24)] + [ttnn.CoreCoord(8 + h // 8, 1 + h % 8) for h in range(24)]
             w = gx
     return [ttnn.CoreCoord(h % w, h // w) for h in range(heads)]
 

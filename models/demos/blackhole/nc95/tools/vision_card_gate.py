@@ -14,13 +14,15 @@ tf     the oracle's reply fed, 3 rows per step, at 1 to 4 lanes, image and text 
        token on reply rows. The text cases (tools/n43_oracle.py's corpus) show what the cards cost without images.
        Then the starts of `cont` again: KL to the oracle and to the cold prompt.
        Planted: the bare [IMG] embedding, rows one place late, two places swapped, the rows of two pictures exchanged.
+places in every prefill pass of all parts: the rows that embed() put on each card, read back, for the target and the
+       drafter's shifted input, against rows made here from the oracle's files by POSITION in the prompt: the saved rows at
+       the [IMG] places, the table's everywhere else; and every row from the start to the end was given exactly once
 
-Limits, fixed before the first run: planted errors at least 5 times the case's KL to the oracle; a start from the cache at
-most 0.02 from cold in KL to the oracle. The KL of images against text is reported and judged by a person.
-Changed after the first run (two cases): rows one place late are only 1.2 to 1.6 times the case's KL to the oracle, the
-model hardly minds; so that error is now judged by its KL to the cold prompt's own logits, at least 5 times that of the
-largest start from the cache (as is, for information, two places swapped; pictures exchanged must meet the first
-limit). That the rows stand at the right places is shown by the tests without a device, exactly."""
+Verdict. The places: bit for bit, no difference in any pass, and every planted error of places noticed by the same check.
+The logits: each picture case's mean KL at most the upper end (95 %) of the highest text case of the run; a start from the
+cache within 0.02 of cold; the bare [IMG] at least 5 times the case's KL. The KL of the other planted errors is only printed:
+a run on two cases showed that KL can't see an error of one place (1.2 to 1.6 times the case's own, two places swapped: nothing),
+so the verdict on places was moved from KL to the bits before the run on all cases."""
 
 from __future__ import annotations
 
@@ -67,7 +69,7 @@ class Set:
                     toks[i] = v
                 self.images[n], used = x[used : used + len(at)], used + len(at)
             assert used == x.shape[0], (name, used, x.shape)
-            self.cases[name] = dict(P=len(toks), tokens=toks + reply, reply=reply, spans=info["images"],
+            self.cases[name] = dict(P=len(toks), plain=list(info["prompt"]), rows=x, tokens=toks + reply, reply=reply, spans=info["images"],
                                     result=json.load(open(d + "/result.json")))
         C = {c["id"]: c for c in json.load(open(f"{text}/corpus.json"))}
         self.text, self.head = text, None
@@ -78,6 +80,15 @@ class Set:
     def prompt(self, name):
         c = self.cases[name]
         return c["tokens"][: c["P"]]
+
+    def truth(self, name, table, stop=None):
+        """[P, D] by position, from the oracle's files alone: the k-th [IMG] of the prompt has the k-th saved row"""
+        c = self.cases[name]
+        t = torch.tensor(c.get("plain") or self.prompt(name))
+        x = table[t].float()
+        if c.get("plain"):
+            x[t == IMG] = c["rows"]
+        return x[:stop]
 
     def of(self, tokens, change=None):
         """a new PromptImages for this list, as the adapter makes one per request (None: text)"""
@@ -119,6 +130,69 @@ def words(tokens):
         return [int(t) for t in tokens]
 
 
+class Places:
+    """Reads back what embed() put on the cards and compares it, by position, with the truth of the prompt that loads now"""
+
+    def __init__(self, table, read=None):
+        self.table, self.read, self.now, self.given, self.done, self.passes = table, read, None, {}, [], 0
+
+    def install(self, m):
+        embed, fwd, mtp = m.embed, m.forward_x, m.mtp_x
+
+        def my_embed(tokens):
+            t = embed(tokens)
+            self.given[id(t)] = (self.read(t), [int(v) for v in torch.as_tensor(tokens, dtype=torch.long).reshape(-1)])
+            return t
+
+        def my_fwd(x, st, pos, *a, **k):
+            self.check("target", x, pos)
+            return fwd(x, st, pos, *a, **k)
+
+        def my_mtp(e, hidden, st, pos, *a, **k):
+            self.check("drafter", e, pos)
+            return mtp(e, hidden, st, pos, *a, **k)
+
+        m.embed, m.forward_x, m.mtp_x = my_embed, my_fwd, my_mtp
+
+    def prompt(self, name, truth):
+        """a record; `now` is set to it whenever this prompt's passes run"""
+        return {"name": name, "truth": truth, "target": [], "drafter": [], "wrong": {"target": 0, "drafter": 0}, "passes": 0}
+
+    def check(self, kind, x, pos):
+        got = self.given.pop(id(x), None)
+        if got is None or self.now is None or not hasattr(pos, "nreal"):  # decode rows; no prompt of the gate
+            return
+        self.compare(kind, *got, int(pos), int(pos.front), int(pos.nreal))
+
+    def compare(self, kind, cards, tokens, a, front, end):
+        rec, P = self.now, len(self.now["truth"])
+        want = self.table[0].float().expand(cards[0].shape[0], -1).clone()  # rows in front and behind: the pad token's
+        at = torch.arange(a + front, a + end) + (kind == "drafter")
+        inside = at < P
+        r = want[front:end]
+        r[inside] = rec["truth"][at[inside]]
+        if not bool(inside.all()):  # the drafter's last row takes the reply's first token, a text token
+            t0 = tokens[front:end][-1]
+            r[-1] = self.table[t0].float() if int((~inside).sum()) == 1 and t0 < IMAGE_BIT else float("nan")
+        bad = torch.zeros(len(want), dtype=torch.bool)
+        for c in cards:
+            bad |= (c != want).any(-1)
+        rec["wrong"][kind] += int(bad.sum())
+        rec[kind] += range(a + front, a + end)
+        rec["passes"] += 1
+        self.passes += 1
+
+    def end(self, rec, start, rewritten=False, drafter=True):
+        self.now = None
+        P = len(rec["truth"])
+        want = {"target": list(range(start, P)), "drafter": list(range(start - bool(rewritten), P)) if drafter else []}
+        out = {"case": rec["name"], "P": P, "start": start, "passes": rec["passes"], "wrong": rec["wrong"],
+               "all_given_once": all(rec[k] == want[k] for k in want)}
+        out["ok"] = out["all_given_once"] and not any(rec["wrong"].values())
+        self.done.append(out)
+        return out
+
+
 def kl(a, b):
     a, b = a.log_softmax(-1), b.log_softmax(-1)
     return (a.exp() * (a - b)).sum(-1).double()
@@ -141,19 +215,37 @@ def judge(ref, got):
 class ServeRun(REF.RefRun):
     """RefRun whose prompts carry images: the backend is given them as the adapter does"""
 
-    def __init__(self, a, m, be, prompts, plan, S):
+    def __init__(self, a, m, be, prompts, plan, S, places):
         super().__init__(a, m, be, prompts, plan)
         chunk, last, per = be.prefill_chunk, be.prefill, {}
         self.undo = lambda: (be.__dict__.pop("prefill_chunk"), be.__dict__.pop("prefill"))
-        im = lambda t: per.setdefault(id(t), S.of(t))  # noqa: E731 (one PromptImages for all chunks of a prompt)
-        be.prefill_chunk = lambda lane, t, stop: chunk(lane, t, stop, images=im(t))
-        be.prefill = lambda lane, t, *r: last(lane, t, *r, images=im(t))
+        names = {id(p["tokens"]): p["id"] for p in prompts}
+
+        def im(t):  # one PromptImages for all chunks of a prompt
+            if id(t) not in per:
+                name = names[id(t)]
+                truth = S.truth(name, places.table) if name in S.cases else places.table[torch.tensor(t)].float()
+                per[id(t)] = (S.of(t), places.prompt(name, truth))
+            places.now = per[id(t)][1]
+            return per[id(t)][0]
+
+        def my_chunk(lane, t, stop):
+            chunk(lane, t, stop, images=im(t))
+            places.now = None
+
+        def my_last(lane, t, *r):
+            out = last(lane, t, *r, images=im(t))
+            d = be.last_prefix or {}
+            places.end(per[id(t)][1], d.get("start", 0), d.get("drafter") == "rewrite")
+            return out
+
+        be.prefill_chunk, be.prefill = my_chunk, my_last
 
 
-def serve(a, m, be, S, texts):
+def serve(a, m, be, S, texts, places):
     order = [i for i in SERVE if i in S.cases or i in texts]
     prompts = [{"id": i, "tokens": S.prompt(i) if i in S.cases else list(texts[i]["tokens"])} for i in order]
-    run = ServeRun(a, m, be, prompts, [(i, False, a.serve_tokens) for i in order], S)
+    run = ServeRun(a, m, be, prompts, [(i, False, a.serve_tokens) for i in order], S, places)
     try:
         run.run()
     finally:
@@ -190,18 +282,20 @@ def fresh(be):
         be.cache.store._drop(k)
 
 
-def greedy_reply(be, S, tokens, n, change=None):
+def greedy_reply(be, S, places, name, tokens, n):
     from models.demos.blackhole.nc95.tt.sampling import GREEDY
 
     P, seg = len(tokens), be.seg
     lane = be.choose_lane(tokens, list(range(be.lanes)), True)
     if lane != 0:  # packed: a single stream decodes on lane 0
         be.swap_lanes(0, lane)
-    im = S.of(tokens, change)
+    im, rec = S.of(tokens), places.prompt(name, S.truth(name, places.table, P))
+    places.now = rec
     for stop in range(seg, P, seg):
         be.prefill_chunk(0, tokens, stop, images=im)
     t0, _, drafts = be.prefill(0, tokens, GREEDY, True, False, images=im)
     first, d = [int(x) for x in drafts], dict(be.last_prefix or {})
+    places.end(rec, d.get("start", 0), d.get("drafter") == "rewrite")
     gen, raw, verify = [int(t0)], [int(t0)], None
     while len(gen) < n and gen[-1] != EOS:
         p = P + len(gen) - 1
@@ -228,18 +322,18 @@ def cuts(c):
     return sorted({x for x in out if 0 < x < c["P"]})
 
 
-def cont(m, be, S, names):
+def cont(m, be, S, names, places):
     out = []
     for name in names:
         c, toks = S.cases[name], S.prompt(name)
         fresh(be)
-        cold = greedy_reply(be, S, toks, 24)
+        cold = greedy_reply(be, S, places, name, toks, 24)
         for cut, host in [(x, h) for x in cuts(c) for h in (False, True)]:  # the lane's own rows; from the host
             fresh(be)
-            greedy_reply(be, S, toks[:cut], 1)
+            greedy_reply(be, S, places, name, toks[:cut], 1)
             if host:
                 to_host(m, be)
-            r = greedy_reply(be, S, toks, 24)
+            r = greedy_reply(be, S, places, name, toks, 24)
             r.update(case=name, cut=cut, cold_start=cold["start"], same_tokens=r["tokens"] == cold["tokens"],
                      same_first_drafts=r["first_drafts"] == cold["first_drafts"],
                      same_for=next((i for i, (x, y) in enumerate(zip(r["tokens"], cold["tokens"])) if x != y), 24))
@@ -283,7 +377,7 @@ def feed(m, be, S, names, ready, n, rows):
     return [torch.cat(g) for g in got]
 
 
-def tf(a, m, be, S, names):
+def tf(a, m, be, S, names, places):
     out = {"mixes": [], "starts": [], "planted": []}
     n_of = lambda ids: min([a.tf_tokens] + [len(S.cases[i]["reply"]) - 1 for i in ids]) // a.tf_rows * a.tf_rows  # noqa: E731
 
@@ -296,8 +390,13 @@ def tf(a, m, be, S, names):
             if blind:
                 toks = [IMG if t >= IMAGE_BIT else t for t in toks]
             im = S.of(toks, change)
+            planted = blind or change is not None
+            places.now = rec = places.prompt(name, S.truth(name, places.table))
             with be._image_rows().using(im):
-                m.prefill(toks, be.states[l], seg=be.seg, mtp=False)
+                m.prefill(toks, be.states[l], seg=be.seg, mtp=True)
+            f.places = places.end(rec, 0)
+            if planted:
+                places.done.pop()  # (judged with the planted errors)
         return f
 
     fresh(be)
@@ -320,7 +419,7 @@ def tf(a, m, be, S, names):
     for name in names:
         own = next(r for r in out["mixes"] if r["case"] == name and r["lanes"] == 1)
         n, ref = own["rows"], S.oracle(name, own["rows"])
-        mine, late, mark = [], None, len(out["planted"])
+        mine, mark = [], len(out["planted"])
         nums = sorted({(t - IMAGE_BIT) >> PLACE_BITS for t in S.prompt(name) if t >= IMAGE_BIT})
 
         def swapped(_, x):
@@ -340,17 +439,20 @@ def tf(a, m, be, S, names):
         for kind, f in plants:
             lg = feed(m, be, S, (name,), f, n, a.tf_rows)[0]
             r = dict(case=name, kind=kind, to_cold=float(kl(alone[name], lg).mean()), **judge(ref, lg))
-            r["ok"] = r["kl_mean"] >= 5 * own["kl_mean"]
-            late = late or r
+            r["places"], r["times_own_kl"] = f.places, round(r["kl_mean"] / own["kl_mean"], 2)
+            w = f.places["wrong"]
+            r["ok"] = w["target"] > 0 and w["drafter"] > 0 and (kind != "bare [IMG]" or r["kl_mean"] >= 5 * own["kl_mean"])
             out["planted"].append(r)
         for cut in cuts(S.cases[name]):
             fresh(be)
-            greedy_reply(be, S, S.prompt(name)[:cut], 1)
+            greedy_reply(be, S, places, name, S.prompt(name)[:cut], 1)
             to_host(m, be)
 
             def cached(l, i):
                 toks = S.prompt(i)
+                places.now = rec = places.prompt(i, S.truth(i, places.table))
                 t0, g, d = be.cache.prefill(0, toks, mtp=True, ready=None)
+                places.end(rec, d.start, d.drafter == "rewrite")
                 be._state_changed(0)
                 cached.start, cached.how = d.start, (d.mode, d.drafter)
 
@@ -362,7 +464,6 @@ def tf(a, m, be, S, names):
             out["starts"].append(r)
             mine.append(c["kl_mean"])
             print("start", json.dumps(r), flush=True)
-        late["ok"] = late["to_cold"] >= 5 * max(mine)
         for r in out["planted"][mark:]:
             r["starts_to_cold"] = max(mine)
             print("planted", json.dumps(r), flush=True)
@@ -402,11 +503,15 @@ def main(argv=None) -> int:
     mesh = m = be = None
     try:
         mesh, m, be, out["open"] = TR.open_target(a)
+        import ttnn
+
+        places = Places(m.emb, lambda t: [ttnn.to_torch(d).float().reshape(-1, m.d.dim) for d in ttnn.get_device_tensors(t)])
+        places.install(m)
         e0, c0 = int(mesh.num_program_cache_entries()), TR.counters(m, be)
         if "serve" in a.parts:
-            out["serve"] = serve(a, m, be, S, texts)
+            out["serve"] = serve(a, m, be, S, texts, places)
         if "cont" in a.parts:
-            out["cont"] = cont(m, be, S, names)
+            out["cont"] = cont(m, be, S, names, places)
         out["served"] = dict(new_programs=int(mesh.num_program_cache_entries()) - e0, d=TR.delta(c0, TR.counters(m, be)),
                              late_rows=be._image_rows().late, retries=be.stats["prefill_retries"],
                              hand_back_errors=be.stats["hand_back_errors"], seconds=round(time.time() - t0, 1))
@@ -415,9 +520,12 @@ def main(argv=None) -> int:
             mesh.set_program_cache_misses_allowed(True)  # (this part's own passes; the server never runs them)
             try:
                 with RS.section(m, "tf"):
-                    out["tf"] = tf(a, m, be, S, names)
+                    out["tf"] = tf(a, m, be, S, names, places)
             finally:
                 mesh.set_program_cache_misses_allowed(False)
+        out["places"] = dict(prompts=places.done, passes=places.passes, bad=[x for x in places.done if not x["ok"]],
+                             pictures=sum(S.cases.get(x["case"], {}).get("plain") is not None for x in places.done))
+        print("places", json.dumps({k: v for k, v in out["places"].items() if k != "prompts"}), "prompts", len(places.done), flush=True)
     except Exception as e:  # noqa: BLE001 (recorded; the verdict fails)
         out["error"] = f"{type(e).__name__}: {e}"
         traceback.print_exc()
@@ -432,14 +540,20 @@ def main(argv=None) -> int:
     v = {"no_error": out["error"] is None, "all_cases": have == list(a.cases), "parts": all(p in out for p in a.parts),
          "nothing_new_after_open": sv.get("new_programs") == 0 and not d.get("captures") and not d.get("mismatch"),
          "no_dropped": not d.get("dropped"), "clean": not (sv.get("late_rows") or sv.get("retries") or sv.get("hand_back_errors"))}
+    pl = out.get("places") or {}
+    v["places"] = bool(pl.get("pictures")) and not pl["bad"]
     if "serve" in out:
         v["served_1_to_4"] = out["serve"]["live"] == [1, 2, 3, 4] and not out["serve"]["not_done"]
         v["one_size_together"] = not {"page", "three"} <= set(have) or out["serve"]["steps_with_page_and_three"] > 0
     if "cont" in out:
         v["starts_served"] = bool(out["cont"]) and all(r["ok"] for r in out["cont"])
     if "tf" in out:
+        mixes = out["tf"]["mixes"]
+        top = max((r for r in mixes if not r["image"] and r["lanes"] == 1), key=lambda r: r["kl_mean"], default=None)
+        out["kl_bound"] = top and top["kl_ci95"][1]
+        v["pictures_as_text"] = bool(top) and any(r["image"] for r in mixes) and all(r["kl_mean"] <= out["kl_bound"] for r in mixes if r["image"])
         v["starts"] = bool(out["tf"]["starts"]) and all(r["ok"] for r in out["tf"]["starts"])
-        v["planted_seen"] = bool(out["tf"]["planted"]) and all(r["ok"] for r in out["tf"]["planted"] if r["kind"] != "two places swapped")
+        v["planted_seen"] = bool(out["tf"]["planted"]) and all(r["ok"] for r in out["tf"]["planted"])
     out["verdict"], out["ok"] = v, all(v.values())
     json.dump(out, open(a.out, "w"), indent=1, default=str)
     print("vision card gate", "PASS" if out["ok"] else "FAIL", v, "wall", out["wall_s"], out["error"] or "", flush=True)

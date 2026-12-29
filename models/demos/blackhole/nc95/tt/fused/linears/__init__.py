@@ -4,7 +4,7 @@
 """Linears of a decode step that have the same input, as one program (kernels/linear.rs, safe Rust): x [1, 1, T <= 32, K] times each weight of a list. Each weight
 has cores of its own, which read it from its width shards in DRAM (tt/dsmm.py: the plan of the weight says how many cores a bank has and how many rows a block has).
 
-A weight can also be interleaved (a plan with `spread`), and its columns can go to several outputs (`splits`), if no core has columns of two of them.
+A weight can also be interleaved (a plan with `spread`), if its columns are no more than one bank's cores have, and its columns can go to several outputs (`splits`), if no core has columns of two of them.
 
 x: bf16 in dsmm's width shard in L1. The outputs: bf16 or fp32 in tiles, interleaved in DRAM, with the bits of ttnn.matmul on these weights. Their rows from T on are 0.
 T and K are numbers at run time: the kernels don't depend on them."""
@@ -77,6 +77,8 @@ def unsupported(x, weights, plans, dtypes, splits) -> str | None:
             return f"{w.dtype}, {plan}, x {shape}"
         if plan.bank_tiles * TILE >= plan.n and not plan.spread:  # ttnn describes such a tensor with one dimension, and then the library takes all of it for one row
             return f"a weight that is in one bank, {plan}"
+        if plan.spread and plan.bank_tiles * TILE < plan.n:  # the kernel takes a core's first column for that of W, but it is that of the bank's shard: the same only in the first bank
+            return f"an interleaved weight (spread) whose columns are for more than one bank, {plan}"
         if (plan.k // TILE, math.ceil(plan.n / TILE)) in (*OWN_COLUMNS, *HOLD_ALL) and plan.k // TILE // rows > WHOLE:
             return f"more than {WHOLE} blocks of x, {plan}"
         columns = form(plan, w.dtype).constants["COLUMNS"]

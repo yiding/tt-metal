@@ -188,6 +188,19 @@ def test_columns_of_a_weight_in_several_outputs(calls):
             linears.run(x_of(3), WEIGHTS, [QKV, IWP], splits=splits)
 
 
+def test_a_spread_weight_has_columns_for_one_bank_only(calls):
+    """The kernel reads an interleaved weight from the core's first column on, which is counted within its bank: the cores of a second bank would read the first one's columns"""
+    linears.run(x_of(3), WEIGHTS, [QKV, IWP])  # iwp, one tile wide
+    assert [a["bank"] for _, a in calls.built[0][1].cores if a["work"]] == [0]
+    run = lambda plan: linears.run(x_of(3), WEIGHTS, [QKV, plan])  # noqa: E731
+    run(dsmm.Plan(3072, 96, 8, "r3w12", spread=True))  # three cores of the first bank
+    assert [(a["bank"], a["column"]) for _, a in calls.built[1][1].cores if a["work"]] == [(0, 0), (0, 1), (0, 2)]
+    for n, variant in ((64, "r1w12"), (33, "r1w12"), (128, "r3w12"), (512, "r2w12")):
+        with pytest.raises(ValueError, match=r"an interleaved weight \(spread\) whose columns are for more than one bank"):
+            run(dsmm.Plan(3072, n, 8, variant, spread=True))
+        run(dsmm.Plan(3072, n, 8, variant))  # in width shards
+
+
 def test_a_spread_weight_takes_as_much_of_each_bank_as_its_width_shards(monkeypatch):
     monkeypatch.setattr(dsmm.ttnn, "pad", lambda w, by, value: (by, value))
     by, value = dsmm.spread("w", IWP)

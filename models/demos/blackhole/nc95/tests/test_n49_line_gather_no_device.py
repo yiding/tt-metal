@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of N49 / B1 (tt/fused/line_gather: the TP2 all-gather inside ar_rows.unshard): the admitted row
-window, the link split, the transport-core choice, dsmm.linear asking for the gather exactly when admitted, and
-Ops.all_reduce passing the already-gathered rows through (fake mesh / registry; imports ttnn, opens no device)."""
+"""No-device checks of N49 / B1 (tt/fused/line_gather: the TP2 all-gather inside ar_rows.unshard): the link
+split, the transport-core choice, dsmm.linear asking for the gather, and Ops.all_reduce passing the already-gathered rows through (fake mesh / registry; imports ttnn, opens no device)."""
 
 import importlib.util
 import types
@@ -21,19 +20,6 @@ from models.demos.blackhole.nc95.tt import runtime as R  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, resid, xlayout  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import line_gather as LG  # noqa: E402
 
-
-
-def test_admit_window(monkeypatch):
-    monkeypatch.setattr(LG, "ENABLED", True)
-    assert all(LG.admit(T, 2) for T in range(1, 17))  # decode 1, verify 3, lanes 2 / 6, up to the staging's 16 rows
-    assert not LG.admit(17, 2) and not LG.admit(32, 2) and not LG.admit(64, 2)  # 32-row / 64+ forms: ttnn.all_gather
-    assert not LG.admit(1, 1) and not LG.admit(1, 4)  # TP2 line only
-    assert LG.MAX_ROWS == ar_rows.MAX_ROWS  # every rows-form AR is a candidate; nothing past the rows form
-
-
-def test_off_switch(monkeypatch):
-    monkeypatch.setattr(LG, "ENABLED", False)
-    assert not LG.admit(1, 2)
 
 
 @pytest.mark.parametrize("N,H", [(3072, 6144), (768, 1536), (1024, 2048)])
@@ -71,19 +57,14 @@ class _Y:
         self.shape = (1, 1, T, N)
 
 
-@pytest.mark.parametrize("T,tp,enabled,want", [
-    (1, 2, True, True), (3, 2, True, True), (16, 2, True, True),
-    (1, 2, False, False),  # NC95_AR_FUSED=0: the N39 unshard, ttnn.all_gather after it
-])
-def test_dsmm_rows_asks_gather_when_admitted(monkeypatch, T, tp, enabled, want):
-    monkeypatch.setattr(LG, "ENABLED", enabled)
-    monkeypatch.setattr(R, "tp", lambda: tp)
+@pytest.mark.parametrize("T", [1, 3, 16])
+def test_dsmm_rows_asks_for_the_gather(monkeypatch, T):
     monkeypatch.setattr(ttnn, "matmul", lambda *a, **k: _Y(T))
     monkeypatch.setattr(ttnn, "deallocate", lambda *a, **k: None)
     calls = []
     monkeypatch.setattr(ar_rows, "unshard", lambda y, T=None, gather=False: calls.append(gather) or "out")
     assert dsmm.linear(object(), object(), _Plan(), dtype=ttnn.float32, ck=None, xs=object(), rows=True) == "out"
-    assert calls == [want]
+    assert calls == [True]
 
 
 def _ops(tp=2):
@@ -102,10 +83,13 @@ def test_all_reduce_passes_gathered_rows():
         o.all_reduce(x, parts=False)  # rows parts are summed only by resid.run, gathered or not
 
 
-def test_all_reduce_still_gathers_local_rows():
+def test_all_reduce_refuses_the_rows_of_one_card():
+    """their producer has the gather inside: the rows of one card alone are only the checks', which gather them on their own"""
     o, got = _ops()
     x = types.SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32, shape=ar_rows.pages(1, 3, 3072))
-    assert o.all_reduce(x, parts=True) == "g" and got == [(x, 0)]
+    with pytest.raises(AssertionError):
+        o.all_reduce(x, parts=True)
+    assert got == []
 
 
 def test_page_layout_matches_all_gather():
@@ -401,15 +385,11 @@ def test_xidx_transport_cores_outside_experts_cores():
     assert [(c.x, c.y) for c in got] == [(10, 9), (9, 9)]  # the unshard's pair too (no shared producers there)
 
 
-@pytest.mark.parametrize("xidx,rows,T,want", [(True, True, 1, True), (True, True, 8, True), (False, True, 1, False),
-                                               (True, False, 1, False),
-                                               (True, True, 9, True), (True, True, 12, True)])  # N54 S3b: <= 12 rows
-def test_moe_asks_xidx_gather(monkeypatch, xidx, rows, T, want):
+@pytest.mark.parametrize("rows,T", [(True, 1), (True, 8), (False, 1), (True, 9), (True, 12)])  # N54 S3b: <= 12 rows
+def test_moe_asks_xidx_gather(monkeypatch, rows, T):
     from models.demos.blackhole.nc95.tt import moe as M
     from models.demos.blackhole.nc95.tt.fused import experts_idx
 
-    monkeypatch.setattr(LG, "ENABLED", True)
-    monkeypatch.setattr(LG, "XIDX", xidx)
     calls = []
     monkeypatch.setattr(experts_idx, "run", lambda *a, rows_out=False, gather=False, **k: calls.append((rows_out, gather)) or "o")
     m = M.MoELayer.__new__(M.MoELayer)
@@ -418,7 +398,7 @@ def test_moe_asks_xidx_gather(monkeypatch, xidx, rows, T, want):
     m.d = types.SimpleNamespace(expert_hidden=4096, latent=768, relu2_clamp=16.0)
     lat = types.SimpleNamespace(shape=(1, 1, T, 768))
     assert m.experts_slots(lat, object(), object(), rows=rows) == "o"
-    assert calls == [(rows, want)]
+    assert calls == [(rows, rows)]
 
 
 @pytest.mark.parametrize("T", [13, 16])
@@ -428,8 +408,6 @@ def test_moe_banked_rows_stay_ungathered(monkeypatch, T):
     from models.demos.blackhole.nc95.tt import moe as M
     from models.demos.blackhole.nc95.tt.fused import experts_idx
 
-    monkeypatch.setattr(LG, "ENABLED", True)
-    monkeypatch.setattr(LG, "XIDX", True)
     calls = []
     monkeypatch.setattr(experts_idx, "run", lambda *a, rows_out=False, gather=False, **k: calls.append((rows_out, gather)) or "piece")
     monkeypatch.setattr(ttnn, "slice", lambda t, *a, **k: "s")

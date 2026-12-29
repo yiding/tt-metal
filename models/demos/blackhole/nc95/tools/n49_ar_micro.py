@@ -4,7 +4,7 @@
 """N49 (B1 stage 1) card micro: one full-width all-reduce in the real program order, separate vs fused.
 
     DS matmul (dsa wo / moe sw2 plan: bf8 [2048, 3072], fp32 L1 width-sharded out) -> ar_rows.unshard
-    -> ttnn.all_gather(dim 0)                    (sep: today's N39 rows form, NC95_AR_FUSED=0)
+    -> ttnn.all_gather(dim 0)                    (sep: the N39 rows form of one card, as before N49)
     |  ar_rows.unshard(gather=True)              (fused: the gather inside the unshard, tt/fused/line_gather)
     -> resid.run(S, y=the gathered parts, reads=[norm])  (the residual write + next norm, as in decode)
 
@@ -14,7 +14,7 @@ cycling --inputs); time = wall of execute_trace / n (profiler off), median of --
 the late chip sets the end, so sep - fused is the late chip's saving from its producer's last write to the end of
 resid, with the producer's own slowdown (the staging write + semaphore inc) inside it.
 
-Bitwise: every one of the n calls' gathered parts, S' and resid read must equal the sep arm's (today's path), both cards
+Bitwise: every one of the n calls' gathered parts, S' and resid read must equal the sep arm's, both cards
 must hold the same gathered parts, and the two parts must differ. For this each arm is replayed once more after the
 timed replays, and read before another arm runs: what an arm frees while it is recorded (sep's local rows) can lie
 where a later arm keeps a result, so a replay of one arm can change what another has kept. Before that replay
@@ -65,10 +65,10 @@ def main():
     import ttnn
 
     from models.demos.blackhole.nc95.tt import dsmm
+    from models.demos.blackhole.nc95.tt.fused import ar_rows
     from models.demos.blackhole.nc95.tt.fused import experts_idx
     from models.demos.blackhole.nc95.tt.fused import line_gather as LG
     from models.demos.blackhole.nc95.tt.fused import resid
-    from models.demos.blackhole.nc95.tt.fused.ar_rows import pages
     from models.demos.blackhole.nc95.tt.fused.resid.rust import PAGE
 
     DR = ttnn.DRAM_MEMORY_CONFIG
@@ -144,7 +144,6 @@ def main():
             def call(i, fused, sk):
                 if sk:
                     LG.spin(mesh, i % 2, skew, S)
-                LG.ENABLED = fused
                 if a.form == "xidx":
                     lat, ids, ws = xs[i % a.inputs]
                     y = experts_idx.run(lat, ids, ws, w1, w2, kx, 16.0, rows_out=True, gather=fused)
@@ -152,7 +151,10 @@ def main():
                     if not fused:
                         ttnn.deallocate(y)
                     return gath, resid.norm(gath, nwl), []
-                y = dsmm.linear(None, w, plan, dtype=FP32, ck=ck, xs=xs[i % a.inputs], rows=True)
+                p = ttnn.matmul(xs[i % a.inputs], w, program_config=plan.program_config(), memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                                dtype=FP32, compute_kernel_config=ck)  # as dsmm.linear(rows=True), whose unshard always has the gather
+                y = ar_rows.unshard(p, gather=fused)
+                ttnn.deallocate(p)
                 gath = y if fused else cc.all_gather(y, dim=0, memory_config=DR)
                 if not fused:
                     ttnn.deallocate(y)
@@ -214,7 +216,7 @@ def main():
                 ok_all &= not wrong
                 bad = 0
                 for ((_, rg), rs, ro), ((shape, ng), ns, no) in zip(want, results(f"R{T}_{sk}_fused")):
-                    shape_ok = shape == ((2, 1, T, L) if a.form == "xidx" else pages(2, T, a.N))
+                    shape_ok = shape == ((2, 1, T, L) if a.form == "xidx" else ar_rows.pages(2, T, a.N))
                     same = shape_ok and all(torch.equal(p, q) for p, q in zip(rg, ng))
                     same &= len(ro) == len(no) and all(torch.equal(p, q) for o1, o2 in zip(ro, no) for p, q in zip(o1, o2))
                     same &= all(torch.equal(p, q) for p, q in zip(rs, ns))

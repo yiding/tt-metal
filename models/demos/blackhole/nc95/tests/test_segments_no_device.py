@@ -391,7 +391,7 @@ class _Log(list):
 PAIR = ["ds_shard", "linears:shard:down+gate:True:['plan(down)', 'plan(gate)']", "deallocate"]  # MoELayer._down_gate
 
 
-def _moe_with_fakes(monkeypatch, log, tp=2, gathered=True):
+def _moe_with_fakes(monkeypatch, log, tp=2, tiles=False):
     from models.demos.blackhole.nc95.tt import moe as MO
 
     T = 3
@@ -416,7 +416,7 @@ def _moe_with_fakes(monkeypatch, log, tp=2, gathered=True):
         log.op(f"route:{logits.name}:remap={remap}"), "ids", "w")[1:])
     moe.experts_slots = lambda lat, ids, w, rows=False, weights=None: log.op(
         f"experts:{lat.name}:rows={rows}" + ("" if weights is None else f":weights={weights}"),
-        SimpleNamespace(name="acc", shape=(tp if rows and gathered else 1, 1, T, 768), rows=rows))
+        SimpleNamespace(name="acc", shape=(tp if rows and not tiles else 1, 1, T, 768), rows=rows and not tiles))
     monkeypatch.setattr(MO.ar_rows, "is_rows", lambda t: getattr(t, "rows", False))
     monkeypatch.setattr(MO.ttnn, "deallocate", lambda t: log.op("deallocate"))
     monkeypatch.setattr(MO.ttnn, "add", lambda a, b: log.op(f"add:{a.name}+{b}", SimpleNamespace(name="acc+h", shape=a.shape)))
@@ -473,44 +473,30 @@ def test_cached_window_order_default_is_shared_first() -> None:
     assert 'os.environ.get("NC95_EXPERT_CACHE_SHARED_FIRST", "1") != "0"' in src
 
 
-@pytest.mark.parametrize("rows,parts_dim,gathered", [(False, 1, False), (True, 1, False), (True, 2, True)])
-def test_cache_path_host_lat_matches_the_experts_output_layout(monkeypatch, rows, parts_dim, gathered) -> None:
-    """host_lat is handed out only in the experts output's own form: TILE, rows (this card's part) or N49's gathered
-    parts [tp, 1, T, L]; a buffer of another form is an assertion, not a broadcast add."""
+@pytest.mark.parametrize("rows,parts_dim", [(False, 1), (True, 2), (True, 1), (False, 2)])
+def test_cache_path_host_lat_matches_the_experts_output_layout(monkeypatch, rows, parts_dim) -> None:
+    """host_lat is handed out only in the experts output's own form: TILE (this card's part) or the rows form, N49's
+    gathered parts [tp, 1, T, L]; a buffer of another form is an assertion, not a broadcast add. Rows of one card, or
+    gathered tiles, are neither."""
     from models.demos.blackhole.nc95.tt import cache_path as CP
     from models.demos.blackhole.nc95.tt.fused import ar_rows
 
     monkeypatch.setattr(ar_rows, "is_rows", lambda t: t.rows)
     path = object.__new__(CP.CachePath)
     acc = SimpleNamespace(rows=rows, shape=(parts_dim, 1, 3, 768))
-    for b_rows, b_gathered in ((False, False), (True, False), (True, True)):
-        path.buffers = lambda T, b=SimpleNamespace(rows=b_rows, gathered=b_gathered, host_lat="h"): b
-        if (b_rows, b_gathered) == (rows, gathered):
+    for b_rows in (False, True):
+        path.buffers = lambda T, b=SimpleNamespace(rows=b_rows, host_lat="h"): b
+        if b_rows == rows and rows == (parts_dim > 1):
             assert path.host_lat(3, acc) == "h"
         else:
             with pytest.raises(AssertionError):
                 path.host_lat(3, acc)
 
 
-def test_gathered_form_follows_the_experts_idx_gather(monkeypatch) -> None:
-    from models.demos.blackhole.nc95.tt import cache_path as CP
-    from models.demos.blackhole.nc95.tt.fused import line_gather
-
-    monkeypatch.setattr(CP, "rows_form", lambda tp, T: True)
-    monkeypatch.setattr(line_gather, "admit", lambda T, tp: tp == 2 and T <= 6)
-    monkeypatch.setattr(line_gather, "XIDX", True)
-    assert CP.gathered_form(2, 3) and not CP.gathered_form(2, 8) and not CP.gathered_form(1, 3)
-    monkeypatch.setattr(line_gather, "XIDX", False)
-    assert not CP.gathered_form(2, 3)
-    monkeypatch.setattr(CP, "rows_form", lambda tp, T: False)
-    monkeypatch.setattr(line_gather, "XIDX", True)
-    assert not CP.gathered_form(2, 3)
-
-
 @pytest.mark.parametrize("T", list(range(1, 17)))
 def test_rows_form_matches_the_form_experts_slots_hands_back(monkeypatch, T) -> None:
-    """cache_path.rows_form / gathered_form say what MoELayer.experts_slots really returns for a cached call that asks
-    for rows at TP2: experts_idx's one program (row-major live rows, gathered when line_gather admits T) up to
+    """cache_path.rows_form says what MoELayer.experts_slots really returns for a cached call that asks
+    for rows at TP2: experts_idx's one program (row-major live rows, gathered) up to
     experts_idx.MAX_ROWS (12 with N54 S3b; 3-4 lanes x 3 verify rows = 9 or 12), TILE pieces at 13..16 rows. A
     disagreement would fail host_lat's layout assert mid-reply."""
     from models.demos.blackhole.nc95.tt import cache_path as CP
@@ -532,7 +518,7 @@ def test_rows_form_matches_the_form_experts_slots_hands_back(monkeypatch, T) -> 
     layer.d = SimpleNamespace(expert_hidden=1856, latent=768, relu2_clamp=None)
     lat = SimpleNamespace(shape=(1, 1, T, 768))
     out = layer.experts_slots(lat, None, None, rows=True, weights=("w1", "w2"))
-    assert (out.rows, out.gathered) == (CP.rows_form(2, T), CP.gathered_form(2, T))
+    assert (out.rows, out.gathered) == (CP.rows_form(2, T),) * 2
     assert CP.rows_form(2, T) == (T <= 12)
 
 
@@ -763,14 +749,14 @@ def test_pre_post_order_puts_the_route_before_the_mixer_and_the_shared_expert_af
     assert out == ("zparts", "ar(sw2)", "up") and moe._pre is None
 
 
-def test_parts_that_are_not_gathered_get_host_lat_from_an_add_before_the_all_reduce(monkeypatch) -> None:
-    """13 to 16 rows (TILE pieces) and experts_idx without its gather: the norm can't add host_lat to one card's part"""
+def test_tiles_get_host_lat_from_an_add_before_the_all_reduce(monkeypatch) -> None:
+    """13 to 16 rows are TILE pieces, one card's part: the norm can't add host_lat to it"""
     log = _Log()
-    moe, x = _moe_with_fakes(monkeypatch, log, gathered=False)
+    moe, x = _moe_with_fakes(monkeypatch, log, tiles=True)
     pre = moe.pre(x)
     log.clear()
     moe.post(SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), pre, parts=True)
-    assert log[1] == "resume:3" and log[-4:] == ["add:acc+host_lat(acc,rows=True)", "all_reduce:acc+h:True", "norm:ar(acc+h):cfg(up)", "linear:up"]
+    assert log[1] == "resume:3" and log[-4:] == ["add:acc+host_lat(acc,rows=False)", "all_reduce:acc+h:True", "norm:ar(acc+h):cfg(up)", "linear:up"]
 
 
 def test_pre_without_post_is_refused(monkeypatch) -> None:

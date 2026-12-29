@@ -98,9 +98,9 @@ def test_spec_ctl_kernel_layout_matches_fits():
 
 
 def test_experts_idx_rows_and_kernel_limits():
-    from models.demos.blackhole.nc95.tt.fused import experts_idx, line_gather
+    from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx
 
-    assert experts_idx.MAX_ROWS == 12 and line_gather.MAX_ROWS >= 12
+    assert experts_idx.MAX_ROWS == 12 and ar_rows.MAX_ROWS >= 12
     # the kernel's lists follow from its number of rows; a slot's group is a byte with 255 for "none"
     src = (FUSED / "experts_idx" / "kernels" / "experts_idx.rs").read_text()
     assert "const K: u32 = 10;" in src and "const SLOTS: u32 = ROWS * K;" in src and "const NONE: u8 = 255;" in src

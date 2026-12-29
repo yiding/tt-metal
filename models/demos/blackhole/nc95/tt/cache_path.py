@@ -15,11 +15,10 @@ runs (tt/moe.MoELayer._call_cached):
 
 With N38 A (tt/moe.CACHED_PRE_MIXER, the fused decode block) the mixer and its write are in the window, too.
 
-host_lat has the layout of the experts output it is added to: N39's rows form (row-major fp32 live rows, gathered as
-parts for resid.norm) when `rows_form(tp, T)`, else fp32 TILE. When N49's experts_idx gather admits T
-(`gathered_form`), the experts output is already the gathered parts [tp, 1, T, L] on every card; host_lat is then
-replicated [tp, 1, T, L] with the miss sum in part 0 (card 0's) and zeros elsewhere, so the sum is [p0 + r, p1]: the
-same values the ungathered form gets by adding r on card 0 before the gather.
+host_lat has the layout of the experts output it is added to: fp32 TILE (this card's part; the all-reduce follows),
+or when `rows_form(tp, T)` N39's rows form: row-major fp32 live rows, already the gathered parts [tp, 1, T, L] on every
+card (N49's experts_idx gather). host_lat is then replicated [tp, 1, T, L] with the miss sum in part 0 (card 0's) and
+zeros elsewhere, so the sum is [p0 + r, p1]: the same values the TILE form gets by adding r on card 0 before the gather.
 
 In a capture the cuts end segments (tt/segments.SegmentRecorder); eagerly (warm-up, first runs, prefill tails) the
 cut is serviced at once on cq 0. Every buffer a cut touches is persistent: the table, a record and a host_lat per row
@@ -68,27 +67,18 @@ def decode_rows(lanes: int, depth: int = SPEC_DEPTH) -> tuple[int, ...]:
 
 
 def rows_form(tp: int, T: int) -> bool:
-    """The cached call's experts output (and so host_lat) is N39's row-major live rows: MoELayer._call_cached asks for
-    them when the latent all-reduce folds (AR_FOLD, SMALL_FUSED, TP > 1, ar_rows.admit) and experts_slots gives them
-    on its one-program path (T <= experts_idx.MAX_ROWS = 12 since N54 S3b; 13..16 rows: TILE pieces)."""
+    """The cached call's experts output (and so host_lat) is N39's row-major live rows, the gathered parts [tp, 1, T, L]
+    of N49's in-program all-gather: MoELayer._call_cached asks for them when the latent all-reduce folds (AR_FOLD,
+    SMALL_FUSED, ar_rows.admit) and experts_slots gives them on its one-program path (T <= experts_idx.MAX_ROWS = 12 since N54 S3b; 13..16 rows: TILE pieces)."""
     from models.demos.blackhole.nc95.tt import moe as MOE
     from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx
 
     return bool(
         MOE.AR_FOLD
         and MOE.SMALL_FUSED
-        and tp > 1
         and ar_rows.admit(T, tp)
         and T <= experts_idx.MAX_ROWS
     )
-
-
-def gathered_form(tp: int, T: int) -> bool:
-    """The rows-form experts output is N49's in-program gathered parts [tp, 1, T, L] (MoELayer.experts_slots asks
-    experts_idx for gather when line_gather.XIDX and line_gather.admit(T, tp))."""
-    from models.demos.blackhole.nc95.tt.fused import line_gather
-
-    return bool(rows_form(tp, T) and line_gather.XIDX and line_gather.admit(T, tp))
 
 
 CUT_HOST_ENV = "NC95_EXPERT_CACHE_CUT_HOST"
@@ -212,8 +202,8 @@ def mesh_cqs(mesh) -> int:
 
 class _Rows:
     """Persistent per-row-count buffers: the record (uint32 row-major, replicated: every card writes its own copy,
-    the host reads card 0's), host_lat (fp32 [1, 1, T, L] per card: row-major in the rows form, else TILE; gathered: [tp, 1, T, L] replicated) and their
-    host staging."""
+    the host reads card 0's), host_lat (fp32; rows form: row-major [tp, 1, T, L], replicated; else TILE,
+    [1, 1, T, L] per card) and their host staging."""
 
     def __init__(self, mesh, tp: int, T: int, k: int, latent: int):
         from models.demos.blackhole.nc95.tt.fused import moe_route
@@ -227,8 +217,7 @@ class _Rows:
         self.mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if tp > 1 else None
         self.tp = tp
         self.rows = rows_form(tp, T)
-        self.gathered = gathered_form(tp, T)
-        if self.gathered:  # every card holds all tp parts: replicated, the miss sum in part 0
+        if self.rows:  # every card holds all tp parts: replicated, the miss sum in part 0
             self.mapper = rep
         self.layout = ttnn.ROW_MAJOR_LAYOUT if self.rows else ttnn.TILE_LAYOUT
         self.host_lat = ttnn.from_torch(torch.zeros(tp, 1, T, latent), dtype=ttnn.float32, layout=self.layout,
@@ -241,7 +230,7 @@ class _Rows:
 
     def image(self, routed):
         """host_lat's host image: part 0 = routed (fp32 [T, L]; None: zeros), the other parts zeros. Sharded (one
-        part per card: card 0 adds routed) or, gathered, replicated (every card adds routed to part 0)."""
+        part per card: card 0 adds routed) or, in the rows form, replicated (every card adds routed to part 0)."""
         img = torch.zeros(self.tp, 1, self.T, self.latent)
         if routed is not None:
             img[0, 0] = routed
@@ -458,7 +447,7 @@ class CachePath:
         """Device bytes per card of the path's persistent buffers (table, records, host_lat)."""
         n = len(self.order) * EC.ROUTED_EXPERTS * 2
         for b in self.rows.values():
-            n += b.words * 4 + (b.T if b.rows else -(-b.T // 32) * 32) * self.latent * 4 * (self.tp if b.gathered else 1)
+            n += b.words * 4 + (b.T if b.rows else -(-b.T // 32) * 32) * self.latent * 4 * (self.tp if b.rows else 1)
         return n
 
     # ------------------------------------------------------------------------------------------- MoELayer hooks
@@ -471,13 +460,12 @@ class CachePath:
         return moe_route.Remap(self.table, moe.cache_row, self.buffers(T).record, lat)
 
     def host_lat(self, T: int, acc):
-        """host_lat in the layout of acc (the experts output): rows form or TILE, gathered parts or this card's."""
+        """host_lat in the layout of acc (the experts output): the rows form's gathered parts, or this card's in TILE."""
         from models.demos.blackhole.nc95.tt.fused import ar_rows
 
         b = self.buffers(T)
         rows = ar_rows.is_rows(acc)
-        gathered = rows and int(tuple(acc.shape)[0]) > 1
-        assert (b.rows, b.gathered) == (rows, gathered), (T, b.rows, b.gathered, rows, gathered)
+        assert b.rows == rows == (int(tuple(acc.shape)[0]) > 1), (T, b.rows, rows, tuple(acc.shape))
         return b.host_lat
 
     def cut(self, moe, T: int) -> None:

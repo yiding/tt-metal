@@ -31,8 +31,9 @@ MAX_ROWS = rust.MAX_ROWS
 
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, rows_out: bool = False, gather: bool = False):
-    """rows_out (N39): the output as row-major fp32 [1, 1, T, L] live rows (an all-reduce input, tt/fused/ar_rows).
-    gather (N49 / B1 stage 2, TP2, with rows_out): the TP2 all-gather rides in this program (tt/fused/line_gather):
+    """rows_out (N39): the output as row-major fp32 [1, 1, T, L] live rows (tt/fused/ar_rows). Without gather this is only the reference of the
+    checks (tools/n49_*.py: ttnn.all_gather of it) and the form of those on one card (rs_xidx_check and others); it stays for them.
+    gather (N49 / B1 stage 2, TP2, with rows_out), as the model has it: the TP2 all-gather rides in this program (tt/fused/line_gather):
     returns the gathered [2, 1, T, L] row-major, byte for byte ttnn.all_gather(dim 0)'s of the rows_out output."""
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
@@ -53,7 +54,6 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, rows_out: bool = False, gath
         return out
     from models.demos.blackhole.nc95.tt.fused import line_gather as LG
 
-    assert T <= LG.MAX_ROWS, T
     GH = LG.link_bytes(L)
     assert GH % 128 == 0, GH  # an owner's column tile (128 bytes of a row) never straddles the links
     links = LG.transport_cores(mesh, exclude=cs)

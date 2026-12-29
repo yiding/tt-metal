@@ -4,8 +4,8 @@
 """nc95 AR rows (N39, DP12 T1): decode all-reduce inputs as row-major fp32 live rows.
 
 A decode / verify / lanes all-reduce gathered whole fp32 tiles ([1, 1, T, N] TILE: 32 rows per tile row) for T <= 16
-live rows. Here the producers write only the live rows, the all-gather carries only them, and the fused residual program
-(tt/fused/resid) reads the parts into its tile slots. The values and the card-order fp32 sum are unchanged: bitwise.
+live rows. Here the producers write only the live rows and send them to the other card themselves (tt/fused/line_gather), and the
+fused residual program (tt/fused/resid) reads the parts into its tile slots. The values and the card-order fp32 sum are unchanged: bitwise.
 
 Producers:
   - `unshard`: a DRAM-sharded matmul's L1 width-sharded fp32 output -> `pages`: 12 tiles in a page, of each tile first its
@@ -37,8 +37,8 @@ PROGRAMS = rust_kept.Programs()
 
 
 def admit(T: int, tp: int) -> bool:
-    """rows form for a T-row all-reduce at TP tp (the gathered parts' consumer must be resid.run)"""
-    return ENABLED and tp > 1 and 1 <= T <= MAX_ROWS
+    """rows form for a T-row all-reduce at TP tp (the gathered parts' consumer must be resid.run): two cards, as line_gather"""
+    return ENABLED and tp == 2 and 1 <= T <= MAX_ROWS
 
 
 def is_rows(t) -> bool:
@@ -91,8 +91,9 @@ def link_of(core: int, tiles: int, N: int) -> int:
 
 def unshard(y, T: int | None = None, gather: bool = False):
     """y: fp32 [1, 1, T, N] TILE, L1 width-sharded (a DRAM-sharded matmul output) -> its rows 0..T-1 in `pages(1, T, N)`, fp32
-    ROW_MAJOR DRAM interleaved. gather (N49 / B1, TP2, T <= line_gather.MAX_ROWS): the all-gather rides in this
-    program (tt/fused/line_gather): returns both cards' parts, `pages(2, T, N)`, byte for byte ttnn.all_gather's."""
+    ROW_MAJOR DRAM interleaved. gather (N49 / B1, TP2), as the model has it: the all-gather rides in this
+    program (tt/fused/line_gather): returns both cards' parts, `pages(2, T, N)`, byte for byte ttnn.all_gather's.
+    Without gather it is only the reference of the checks (tools/n49_*.py), which gather its rows with ttnn.all_gather and compare; it stays for them."""
     assert y.dtype == FP32 and y.layout == ttnn.TILE_LAYOUT, (y.dtype, y.layout)
     sh = tuple(y.shape)
     T, N, mesh = T or int(sh[-2]), int(sh[-1]), y.device()

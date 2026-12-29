@@ -29,11 +29,8 @@ import ttnn
 from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-ENABLED = os.environ.get("NC95_AR_FUSED", "1") != "0"  # B1 off switch (separate ttnn.all_gather when 0)
-XIDX = os.environ.get("NC95_AR_FUSED_XIDX", "1") != "0"  # B1 stage 2 alone: the experts_idx (MoE latent) gather
 LINKS = 2
 READY_SEM = 4  # program semaphore id on producers + transport cores: producers raise it on their link's core
-MAX_ROWS = 16  # staging rows (decode / verify / lanes); more rows keep ttnn.all_gather
 KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 SEND = os.path.join(KERNELS, "send_rows.rs")
 _CARDS = fp.MeshCache()
@@ -50,10 +47,6 @@ def prepare(mesh) -> None:
     """``cards`` of a (1, 2) mesh: call at open, before any trace capture (it allocates in L1)"""
     if tuple(int(v) for v in mesh.shape) == (1, 2):
         cards(mesh)
-
-
-def admit(T: int, tp: int) -> bool:
-    return ENABLED and tp == 2 and 1 <= T <= MAX_ROWS
 
 
 def transport_cores(mesh, exclude=()) -> list:

@@ -70,8 +70,7 @@ class Ops:
         if self.tp == 2:
             from models.demos.blackhole.nc95.tt.fused import line_gather
 
-            if line_gather.ENABLED:
-                line_gather.prepare(mesh)  # N49 / B1: the fused gathers' global semaphores, made before any capture
+            line_gather.prepare(mesh)  # N49 / B1: the fused gathers' global semaphores, made before any capture
 
     # ------------------------------------------------------------------------------------------- dtype
     @staticmethod
@@ -120,9 +119,9 @@ class Ops:
 
     def linear_ar(self, x, w, parts=False):
         """fp32 x @ w, the TP partial of an all-reduce. parts (the gathered parts go to resid.run) and N39's rows form
-        admitted (tt/fused/ar_rows: TP > 1, T <= 16, a DRAM-sharded weight): row-major live rows (with N49's
-        line_gather admitted, TP2 and NC95_AR_FUSED: already gathered [tp, 1, T, N] by the unshard), else TILE. The input
-        side is linear's (N29: a producer-written activation shard is taken), only the output unshard differs."""
+        admitted (tt/fused/ar_rows: TP2, T <= 16, a DRAM-sharded weight): row-major live rows, already gathered by the
+        unshard (N49, `ar_rows.pages(2, T, N)`), else TILE. The input side is linear's (N29: a producer-written activation
+        shard is taken), only the output unshard differs."""
         from models.demos.blackhole.nc95.tt.fused import ar_rows
 
         T = int(tuple(x.shape)[-2])
@@ -186,11 +185,9 @@ class Ops:
         """Exact fp32 sum over the TP cards of a [1, 1, T, N] partial (all-gather on dim 0 + local sum). parts=True
         stops after the all-gather: [tp, 1, T, N] for a consumer that sums the parts itself in card order (the fused
         residual write, N6a)."""
-        if x.layout == ttnn.ROW_MAJOR_LAYOUT:  # N39 rows form (tt/fused/ar_rows): parts only, no row padding
-            assert parts and self.tp > 1 and x.dtype == ttnn.float32, (parts, self.tp, x.dtype)
-            if int(tuple(x.shape)[0]) == self.tp:  # N49 / B1: already gathered inside its producer (line_gather)
-                return x
-            return self.cc.all_gather(x, dim=0, memory_config=DRAM)
+        if x.layout == ttnn.ROW_MAJOR_LAYOUT:  # N39 rows form (tt/fused/ar_rows): already gathered inside its producer (line_gather)
+            assert parts and int(tuple(x.shape)[0]) == self.tp > 1 and x.dtype == ttnn.float32, (parts, self.tp, x.shape, x.dtype)
+            return x
         x = self.f32(x)
         if self.tp == 1:
             return x

@@ -170,8 +170,8 @@ def shard_x(x, plan: Plan):
 def linear(x, w, plan: Plan, *, dtype, ck, xs=None, rows=False):
     """x bf16 [1, 1, T, K] DRAM interleaved (T <= 32) -> [1, 1, T, N] DRAM interleaved. xs: x already in the plan's
     activation shard (shared by two linears of the same input). rows (N39, fp32, T <= 16): the output as row-major
-    live rows (tt/fused/ar_rows.unshard in place of the to_memory_config unshard) for an all-reduce; with N49's
-    line_gather admitted (TP2, NC95_AR_FUSED): the gathered [2, 1, T, N] rows, the all-gather inside the unshard."""
+    live rows of both cards for an all-reduce, `ar_rows.pages(2, T, N)`: tt/fused/ar_rows.unshard in place of the
+    to_memory_config unshard, with the all-gather inside (N49)."""
     assert not plan.spread, f"{plan}: ttnn's matmul reads width shards, only tt/fused/linears reads this weight for a step"
     own = xs is None
     if own:
@@ -181,12 +181,10 @@ def linear(x, w, plan: Plan, *, dtype, ck, xs=None, rows=False):
     if own:
         ttnn.deallocate(xs)
     if rows:
-        from models.demos.blackhole.nc95.tt import runtime as R
-        from models.demos.blackhole.nc95.tt.fused import ar_rows, line_gather
+        from models.demos.blackhole.nc95.tt.fused import ar_rows
 
         assert dtype == ttnn.float32 and int(tuple(y.shape)[-1]) == plan.n, (dtype, tuple(y.shape), plan.n)
-        # N49 / B1: with line_gather admitted the TP2 all-gather rides in the unshard (Ops.all_reduce passes it through)
-        out = ar_rows.unshard(y, gather=line_gather.admit(int(tuple(y.shape)[-2]), R.tp()))
+        out = ar_rows.unshard(y, gather=True)  # Ops.all_reduce passes it through
         ttnn.deallocate(y)
         return out
     out = ttnn.to_memory_config(y, DRAM)

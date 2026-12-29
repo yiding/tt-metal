@@ -19,7 +19,7 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt import banked_host as BH
-from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, line_gather, linears, moe_grouped, moe_route, resid, xlayout
+from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, linears, moe_grouped, moe_route, resid, xlayout
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 # calls with <= 16 rows: clamped relu^2 (+ bf16) and the latent norm as single programs (tt/fused/relu2, resid.norm;
@@ -152,14 +152,12 @@ class MoELayer:
     def experts_slots(self, lat, ids, w, rows=False, weights=None):
         """The routed experts of up to 16 rows. lat bf16 [1, 1, c, 768]; ids uint16 row-major [1, 1, 1, S], w fp32 [1, 1, S, 1]: the
         slots. Returns fp32 [1, 1, c, 768], this card's part of the sum. rows (N39): row-major fp32 live rows, of up to
-        experts_idx.MAX_ROWS rows (else TILE). weights (N38): the (w1, w2) to read instead of the layer's (a cached layer's slot
-        pair; ids are then slots)."""
+        experts_idx.MAX_ROWS rows (else TILE), with the all-gather inside (N49): the parts of both cards. weights (N38):
+        the (w1, w2) to read instead of the layer's (a cached layer's slot pair; ids are then slots)."""
         w1, w2 = (self.w1, self.w2) if weights is None else weights
         c, k, clamp = int(tuple(lat.shape)[-2]), self.k, self.d.relu2_clamp
         if c <= experts_idx.MAX_ROWS:
-            # N49 / B1 stage 2: the TP2 all-gather inside the experts program (Ops.all_reduce passes it through)
-            gather = bool(rows) and line_gather.XIDX and line_gather.admit(c, self.ops.tp)
-            return experts_idx.run(lat, ids, w, w1, w2, k, clamp, rows_out=rows, gather=gather)
+            return experts_idx.run(lat, ids, w, w1, w2, k, clamp, rows_out=rows, gather=rows)
         outs = []  # 13..16 rows: pieces of 8 (each row only reads its own k slots)
         for r0 in range(0, c, 8):
             r1 = min(c, r0 + 8)
@@ -251,7 +249,7 @@ class MoELayer:
         """N38: the indexed fused path of a cached layer (tt/cache_path): down before the route (the remapped route
         records lat), the expert cut after it, the cached experts and the shared expert in the device window, the resume
         cut, the host's miss sum (host_lat, in the experts output's layout: N39 rows or TILE) added before the latent
-        all-reduce, by the latent norm if the parts are gathered. Same ops as the resident path but this sum (probe: + 0.0) and
+        all-reduce, by the latent norm in the rows form. Same ops as the resident path but this sum (probe: + 0.0) and
         the order (down / gate; in the window the shared expert before the cached experts, CACHED_SHARED_FIRST: independent programs)."""
         ops, cache = self.ops, self.cache
         T, lat, ids, w = self._pre_route(xs)
@@ -271,12 +269,11 @@ class MoELayer:
         return self._combine(part, routed, zfold, parts, pg)
 
     def _routed_with(self, acc, host, fold):
-        """_routed of the experts' output plus the host's miss sum in the same form. Gathered rows (experts_idx up to 12 rows):
-        the latent norm adds host's part 0 itself. Other forms: ttnn.add."""
-        ops = self.ops
-        if fold and ar_rows.is_rows(acc) and int(tuple(acc.shape)[0]) == ops.tp:
+        """_routed of the experts' output plus the host's miss sum in the same form. The rows form, always gathered (experts_idx up to 12
+        rows, only asked for with fold): the latent norm adds host's part 0 itself. TILE, this card's part: ttnn.add before the all-reduce."""
+        if ar_rows.is_rows(acc):
             return self._routed(acc, host)
-        return self._routed(ops.all_reduce(ttnn.add(acc, host), parts=fold))
+        return self._routed(self.ops.all_reduce(ttnn.add(acc, host), parts=fold))
 
     def _routed(self, acc, host=None):
         ops = self.ops

@@ -152,7 +152,7 @@ DEFAULT_RESIDENT = "0-5,8,27"  # = resident_for(85, 20)
 WARM_FILE = str(Path(__file__).with_name("expert_cache_warm.json"))
 SUPPORTED_TP = 2
 # 4 lanes x (depth 2 + 1) = 12 rows per verify call: moe_route records T <= 16, and experts_idx's one program (N54
-# S3b, MAX_ROWS 12) gives the row-major live rows that cache_path.rows_form / gathered_form now expect up to 12 rows.
+# S3b, MAX_ROWS 12) gives the row-major live rows that cache_path.rows_form now expects up to 12 rows.
 # (Was 2 while rows_form still said TILE above 8: host_lat's layout assert would have failed mid-reply at 3-4 lanes.)
 SUPPORTED_MAX_LANES = 4
 

@@ -24,7 +24,7 @@ def test_admit_rows_window():
         pytest.skip("NC95_AR_ROWS=0")
     assert all(ar_rows.admit(T, 2) for T in range(1, 17))  # decode 1, verify 3, lanes 2 / 6, up to 16 rows
     assert not ar_rows.admit(17, 2) and not ar_rows.admit(32, 2)  # prefill / longer: tiles (CCL row buckets)
-    assert not ar_rows.admit(1, 1)  # TP1: no all-reduce
+    assert not ar_rows.admit(1, 1) and not ar_rows.admit(1, 4)  # TP1: no all-reduce; line_gather sends between two cards
     assert ar_rows.MAX_ROWS <= O.CCL_ROW_FREE  # rows never meet the CCL row buckets' padding
 
 
@@ -62,17 +62,6 @@ def test_linear_ar_routing(parts, T, tp, plan, want):
     o.linear = lambda x, w, dtype=None, rows=False, **kw: calls.append((dtype, rows)) or "y"
     assert o.linear_ar(_X(T), object(), parts=parts) == "y"
     assert calls == [(ttnn.float32, want)]
-
-
-def test_all_reduce_rows_gathers_unpadded():
-    got = []
-    o = O.Ops.__new__(O.Ops)
-    o.tp = 2
-    o.cc = types.SimpleNamespace(all_gather=lambda x, dim, memory_config: got.append((x, dim)) or "g")
-    x = types.SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32, shape=ar_rows.pages(1, 3, 3072))
-    assert o.all_reduce(x, parts=True) == "g" and got == [(x, 0)]
-    with pytest.raises(AssertionError):
-        o.all_reduce(x, parts=False)  # rows parts are summed only by resid.run
 
 
 def test_pages_shape_and_the_kernels_numbers():

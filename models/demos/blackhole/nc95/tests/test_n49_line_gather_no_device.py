@@ -14,6 +14,7 @@ import torch
 ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
+from models.demos.blackhole.nc95.tools import ar_pages  # noqa: E402
 from models.demos.blackhole.nc95.tt import dsmm  # noqa: E402
 from models.demos.blackhole.nc95.tt import ops as O  # noqa: E402
 from models.demos.blackhole.nc95.tt import runtime as R  # noqa: E402
@@ -95,7 +96,7 @@ def _ops(tp=2):
 
 def test_all_reduce_passes_gathered_rows():
     o, got = _ops()
-    x = types.SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32, shape=(2, 1, 3, 3072))
+    x = types.SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32, shape=ar_rows.pages(2, 3, 3072))
     assert o.all_reduce(x, parts=True) is x and got == []
     with pytest.raises(AssertionError):
         o.all_reduce(x, parts=False)  # rows parts are summed only by resid.run, gathered or not
@@ -103,14 +104,14 @@ def test_all_reduce_passes_gathered_rows():
 
 def test_all_reduce_still_gathers_local_rows():
     o, got = _ops()
-    x = types.SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32, shape=(1, 1, 3, 3072))
+    x = types.SimpleNamespace(layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32, shape=ar_rows.pages(1, 3, 3072))
     assert o.all_reduce(x, parts=True) == "g" and got == [(x, 0)]
 
 
 def test_page_layout_matches_all_gather():
-    """rank r's row t lands on page r*T + t of [2, 1, T, N] row-major: ttnn.all_gather(dim 0)'s layout; link l carries
+    """experts_idx's rows (for unshard's pages: test_both_cards_programs_of_unshard): rank r's row t lands on page r*T + t of [2, 1, T, N] row-major: ttnn.all_gather(dim 0)'s layout; link l carries
     bytes [l*H, (l+1)*H) of every row, and producer i's segment (NT tiles = NT*128 bytes of a row) never straddles"""
-    T, N, cores = 3, 3072, 8
+    T, N, cores = 3, 768, 24
     seg = (N // cores // 32) * 128
     H = LG.link_bytes(N)
     assert H % seg == 0
@@ -165,8 +166,8 @@ def exchanges(monkeypatch):
     return lib
 
 
-def _unshard(monkeypatch, T, N):
-    monkeypatch.setattr(ar_rows, "shard_cores", lambda y: ([ttnn.CoreCoord(x, 0) for x in range(8)], (32, N // 8)))
+def _unshard(monkeypatch, T, N, cores=8):
+    monkeypatch.setattr(ar_rows, "shard_cores", lambda y: ([ttnn.CoreCoord(x % 8, x // 8) for x in range(cores)], (32, N // cores)))
     ar_rows.unshard(_Tensor("y", 1, 1, 32, N, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), T, gather=True)
 
 
@@ -181,11 +182,11 @@ def _experts(monkeypatch, T, N=768):
 
 
 @pytest.mark.parametrize("T", [1, 3, 12])
-@pytest.mark.parametrize("call,N", [(_unshard, 3072), (_unshard, 768), (_experts, 768)])
-def test_both_cards_programs(monkeypatch, exchanges, call, N, T):
+def test_both_cards_programs(monkeypatch, exchanges, T):
     """What the library doesn't check, as it sees only one program at a time: the producers write only their card's half of the pages, each part of
     a row goes to the core that sends it, and as many producers raise a sender's semaphore as it waits for"""
-    call(monkeypatch, T, N)
+    N = 768
+    _experts(monkeypatch, T, N)
     (((one, two), semaphores, same),) = exchanges.exchanges
     assert same == {"rows": T}
     ends, H = [(10, 9), (9, 9)], LG.link_bytes(N)
@@ -195,14 +196,9 @@ def test_both_cards_programs(monkeypatch, exchanges, call, N, T):
         assert (sender["source"], sender["constants"], sender["shared"].rows if hasattr(sender["shared"], "rows") else sender["shared"]["rows"]) == (LG.SEND, {}, T)
         assert semaphores == {LG.READY_SEM: [*[c for c, _ in producer["args"]], *ends]} and not {c for c, _ in producer["args"]} & {*ends}
         got, first_pages = {e: [] for e in ends}, set()
-        if call is _unshard:  # out: shared first_page; core i has tiles 0..tiles-1 of its shard
-            first_pages.add(producer["shared"]["first_page"])
-            wide = producer["shared"]["tiles"] * 128
-            writes = [(a.shard * wide, wide, a.gather) for _, a in producer["args"]]
-        else:
-            owners = [a for _, a in producer["args"] if a.role.owner]
-            first_pages |= {a.role.first_page for a in owners}
-            writes = [(a.column * 128, 128, a.role.gather) for a in owners]
+        owners = [a for _, a in producer["args"] if a.role.owner]
+        first_pages |= {a.role.first_page for a in owners}
+        writes = [(a.column * 128, 128, a.role.gather) for a in owners]
         assert first_pages == {card * T}  # rows 0..ROWS-1 from there: this card's half
         for at, wide, to in writes:
             link = at // H
@@ -214,19 +210,67 @@ def test_both_cards_programs(monkeypatch, exchanges, call, N, T):
     assert exchanges.ran[-1] == "free staging" and exchanges.ran[0][-2:] == ["staging", "out"]
 
 
+@pytest.mark.parametrize("T", [1, 3, 12, 16])
+@pytest.mark.parametrize("cores", [8, 16])  # shards of 12 and 6 tiles, as the model's products have
+def test_both_cards_programs_of_unshard(monkeypatch, exchanges, cores, T):
+    """The same for unshard, whose rows for the senders are pieces of 6 tiles: 8 for each link, whatever T is. Every number's way: from its shard to the page of its own card, to the staging, and
+    from there to the other card's page as send_rows.rs sends it (page card * 8 + row, byte link * a piece). Both cards then have both parts in the order of tools/ar_pages.py"""
+    N, tiles, h, piece = 3072, 96 // cores, 8, 6 * 32 * T
+    _unshard(monkeypatch, T, N, cores)
+    ((parts_, semaphores, same),) = exchanges.exchanges
+    ends = [(10, 9), (9, 9)]
+    assert same == {"rows": h}
+    x = torch.arange(2 * T * N).reshape(2, 1, T, N)
+    out, staged = torch.full((2, 2 * h, 2 * piece), -1), torch.full((2, 2 * h, piece), -1)  # by card
+    for card, (producer, sender) in enumerate(parts_):
+        assert producer["constants"] == {} and producer["shared"] == dict(live=T, tiles=tiles, part=card, parts=2, rows=h) and producer["compute"] is None
+        assert (sender["source"], sender["constants"], sender["shared"]) == (LG.SEND, {}, {"rows": h})
+        assert producer["tensors"]["out"] is sender["tensors"]["gathered"] and tuple(producer["tensors"]["out"].shape) == ar_rows.pages(2, T, N) == (2, 1, h, 2 * piece)
+        assert producer["tensors"]["staging"] is sender["tensors"]["staging"] and tuple(sender["tensors"]["staging"].shape) == (2 * h, piece)
+        assert semaphores == {LG.READY_SEM: [*[c for c, _ in producer["args"]], *ends]} and not {c for c, _ in producer["args"]} & {*ends}
+        raised = {e: 0 for e in ends}
+        for _, a in producer["args"]:
+            raised[next(e for e in ends if NOC[e] == a.ready)] += 1
+            for first in range(a.shard * tiles, (a.shard + 1) * tiles, 6):  # unshard.rs, with `place` of the library
+                block = torch.cat([x[card, 0, :, 32 * t + 16 * side:32 * t + 16 * side + 16].reshape(-1) for t in range(first, first + 6) for side in (0, 1)])
+                page, at = card * h + first // 6 % h, first // (6 * h) * piece
+                assert (out[card, page, at:at + piece] == -1).all() and (staged[card, first // 6] == -1).all()
+                out[card, page, at:at + piece] = block
+                staged[card, first // 6] = block
+                assert NOC[ends[first // 6 // h]] == a.ready  # the core that has this page of the staging: shards of h pages
+        args = {c: (a.other, a.ready) for c, a in sender["args"]}
+        assert args == {e: (exchanges.Link(i), raised[e]) for i, e in enumerate(ends)}
+    for card in range(2):
+        for link in range(2):
+            for row in range(h):
+                to = out[1 - card, card * h + row, link * piece:(link + 1) * piece]
+                assert (to == -1).all()
+                to[:] = staged[card, link * h + row]
+    assert all(torch.equal(out[card].reshape(ar_rows.pages(2, T, N)), ar_pages.to_pages(x)) for card in range(2))
+    assert exchanges.ran[-1] == "free staging" and exchanges.ran[0] == ["y", "staging", "out"]
+
+
+def test_unshard_refuses_other_shards(monkeypatch, exchanges):
+    """a core writes whole pieces of 6 tiles, for one link"""
+    for cores in (32, 2 * 96, 1):  # 3 tiles; half a tile; all 96, for both links
+        with pytest.raises(AssertionError):
+            _unshard(monkeypatch, 3, 3072, cores)
+    assert not exchanges.exchanges
+
+
 def test_a_program_is_kept_for_each_form(monkeypatch, exchanges):
-    """a recording calls it for every layer: the second call renews the program of the first, with its own tensors"""
-    for T, N, kept in ((3, 3072, 1), (3, 3072, 1), (1, 3072, 2), (3, 768, 3), (3, 3072, 3)):
-        _unshard(monkeypatch, T, N)
+    """a recording calls it for every layer: the second call renews the program of the first, with its own tensors. unshard has one for all rows"""
+    for T, cores, kept in ((3, 8, 1), (3, 8, 1), (1, 8, 1), (16, 8, 1), (3, 16, 2), (3, 8, 2)):
+        _unshard(monkeypatch, T, 3072, cores)
         assert exchanges.kept_exchanges == kept
     first, again = (exchanges.exchanges[i][0][0][0]["tensors"] for i in (0, 1))
     assert first["y"] is not again["y"] and first["out"] is not again["out"]
     _experts(monkeypatch, 3)
     _experts(monkeypatch, 3)
-    assert exchanges.kept_exchanges == 4
+    assert exchanges.kept_exchanges == 3
     monkeypatch.setattr(LG.fp, "plans_mode", lambda: "off")
     _experts(monkeypatch, 3)
-    assert exchanges.kept_exchanges == 4 and len(exchanges.exchanges) == 8
+    assert exchanges.kept_exchanges == 3 and len(exchanges.exchanges) == 9
 
 
 # ---- the cores' arguments of experts_idx's form with the gather are made once for each form

@@ -68,6 +68,7 @@ def main():
     from models.demos.blackhole.nc95.tt.fused import experts_idx
     from models.demos.blackhole.nc95.tt.fused import line_gather as LG
     from models.demos.blackhole.nc95.tt.fused import resid
+    from models.demos.blackhole.nc95.tt.fused.ar_rows import pages
     from models.demos.blackhole.nc95.tt.fused.resid.rust import PAGE
 
     DR = ttnn.DRAM_MEMORY_CONFIG
@@ -213,7 +214,7 @@ def main():
                 ok_all &= not wrong
                 bad = 0
                 for ((_, rg), rs, ro), ((shape, ng), ns, no) in zip(want, results(f"R{T}_{sk}_fused")):
-                    shape_ok = shape == (2, 1, T, L if a.form == "xidx" else a.N)
+                    shape_ok = shape == ((2, 1, T, L) if a.form == "xidx" else pages(2, T, a.N))
                     same = shape_ok and all(torch.equal(p, q) for p, q in zip(rg, ng))
                     same &= len(ro) == len(no) and all(torch.equal(p, q) for o1, o2 in zip(ro, no) for p, q in zip(o1, o2))
                     same &= all(torch.equal(p, q) for p, q in zip(rs, ns))

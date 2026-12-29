@@ -102,11 +102,12 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     shards (N29, decode rows only): per read None or an L1 width-sharded memory config (the DRAM-sharded matmul's
     activation layout, tt/dsmm Plan.activation_memory_config): that read's tiles are also written there; the outputs
     are then (dram, shard) pairs for those reads. reads: [(f[3] host floats, norm_w replicated fp32 [1,1,32,D])].
-    y: [1|tp, 1, rows, D] or ZParts. A one-stream S (reads only) may be gathered partials [tp, 1, rows, D] (summed in
+    y: [1|tp, 1, rows, D] in tiles, or parts in ar_rows.pages, or ZParts of one of these. A one-stream S (reads only) may be gathered partials [tp, 1, rows, D] (summed in
     card order first; N18). More than MAX_ROWS rows (prefill): the rows form (run_rows).
-    add (N49, the one-stream fold of the MTP layer's ARs): S is the gathered parts [tp, 1, rows, D] (TILE or N39 rows)
+    add (N49, the one-stream fold of the MTP layer's ARs): S is the gathered parts ([tp, 1, rows, D] TILE, or ar_rows.pages)
     or a ZParts; v = sum_c (S_c [+ zs * z]) + add (add fp32 TILE [1, 1, rows, D]; ops.all_reduce's card-order sum, then
     ttnn.add) and the reads mix v; keep: v is also returned as S' fp32 [1, 1, rows, D] (else None)."""
+    from models.demos.blackhole.nc95.tt.fused.ar_rows import pages
     from models.demos.blackhole.nc95.tt.fused.resid import rust
 
     z = None
@@ -119,7 +120,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         assert not keep, "keep: a fold"
     mesh = S.device()
     sh = tuple(S.padded_shape)
-    rows = int(tuple(S.shape)[-2])
+    # A fold's S can come in ar_rows.pages, whose shape says neither the rows nor the hidden's size: they are add's.
+    rows = int(tuple(S.shape if add is None else add.shape)[-2])
     if isinstance(y, ZParts):
         if rows > MAX_ROWS:
             y = y.resolve()
@@ -131,15 +133,21 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         return run_rows(S, y=y, ret=ret, wr=wr, reads=reads, cores=cores)
     NS = sh[1]
     SP = sh[0]
-    s_rm = S.layout == ttnn.ROW_MAJOR_LAYOUT  # N39: gathered row-major parts (tt/fused/ar_rows)
+    s_rm = S.layout == ttnn.ROW_MAJOR_LAYOUT  # N39: gathered row-major parts: a fold's in ar_rows.pages, else (experts_idx's) a page for each row
     if s_rm:
         assert NS == 1 and SP > 1 and S.dtype == FP32 and y is None, (sh, S.dtype)  # (a fold's add is not y)
-        sh = (SP, 1, 32, sh[3])
+        if add is not None:
+            D = int(tuple(add.shape)[-1])
+            assert tuple(S.shape) == pages(SP, rows, D), (tuple(S.shape), rows, D)
+            sh = (SP, 1, 32, D)
+        else:
+            sh = (SP, 1, 32, sh[3])
     assert NS in (1, 3) and sh[2] == 32 and rows <= MAX_ROWS, sh
     assert SP == 1 or NS == 1 and y is None, "S parts: a one-stream read"
     assert NS == 3 or y is None, "one stream: reads only"
     fold = add is not None
     assert not fold or (NS == 1 and S.dtype == FP32 and tuple(add.shape)[1:] == (1, rows, sh[3])), (sh, tuple(add.shape))
+    assert not fold or s_rm or int(tuple(S.shape)[-2]) == rows, (tuple(S.shape), rows)
     D = sh[3]
     DT = D // 32
     N = cores or max(n for n in range(1, min(CORES, DT) + 1) if DT % n == 0)  # D = 768: 24
@@ -149,7 +157,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     assert write or nr > 0 and nr <= 2
     y_dtype = y.dtype if write else FP32  # a fold's add: fp32
     YP = int(tuple(y.shape)[0]) if write else 1  # gathered TP partials (ops.all_gather_parts): summed in order
-    assert not write or tuple(y.shape)[1:] == (1, rows, D), (tuple(y.shape), rows, D)
+    assert not write or tuple(y.shape) == ((YP, 1, rows, D) if y.layout != ttnn.ROW_MAJOR_LAYOUT else pages(YP, rows, D)), (tuple(y.shape), rows, D)
     refuse("resid.run", rust.unsupported_step(rows=rows, n=N, reads=nr, parts=SP, y_parts=YP, fp32=y_dtype == FP32))
     if z is not None:
         assert tuple(z.padded_shape) == (1, 1, 32, D) and z.dtype == FP32, (tuple(z.padded_shape), z.dtype)
@@ -171,7 +179,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         assert not sh_cores or (cs_r == sh_cores and sw // 32 == tpc), "shards of one program share the grid"
         sh_cores, tpc = cs_r, sw // 32
         sh_t[r] = fp.allocate([1, 1, rows, D], BF16, ttnn.TILE_LAYOUT, mesh, mc)
-    rust.step(S, y, add, z, Sn, reads, outs, sh_t, ret=ret, wr=wr, by=zs if z is not None else 0.0, n=N)
+    rust.step(S, y, add, z, Sn, reads, outs, sh_t, rows=rows, D=D, ret=ret, wr=wr, by=zs if z is not None else 0.0, n=N)
     for t in ([Sn] if Sn is not None else []) + outs + [t for t in sh_t if t is not None]:
         t.update_tensor_topology(S.tensor_topology())
     return Sn, [o if sh_t[r] is None else (o, sh_t[r]) for r, o in enumerate(outs)]

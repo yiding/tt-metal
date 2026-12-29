@@ -31,6 +31,7 @@ import zlib
 import torch
 
 from models.demos.blackhole.nc95.tools import recorded
+from models.demos.blackhole.nc95.tools.ar_pages import to_pages
 from models.demos.blackhole.nc95.tt import runtime as R
 
 FILLS = (0x7FC07F80, 0x7F61FF80, 0xFFFF7F61)  # NaN, inf and 3e38, as bf16 pairs and as fp32
@@ -151,7 +152,7 @@ class Step:
     """the residual program of a step"""
 
     name = "step"
-    # streams or parts of the one stream, parts of y (0: none), reads; m: these parts are row-major; z, a: with one; keep; shard: so many reads are written twice; d: the hidden
+    # streams or parts of the one stream, parts of y (0: none), reads; m: these parts are row-major, as their producers make them: in ar_rows.pages those of y and a fold's, a page for each row the latents'; z, a: with one; keep; shard: so many reads are written twice; d: the hidden
     FORMS = {"w1": dict(y=1, r=1), "w1pr": dict(y=2, m=True, r=1), "w2": dict(y=1, r=2), "w2pr": dict(y=2, m=True, r=2), "w2p": dict(y=2, r=2),
              "w1z": dict(y=2, m=True, z=True, r=1), "w2z": dict(y=2, m=True, z=True, r=2), "w1 shard": dict(y=2, m=True, r=1, shard=1),
              "w2 shard": dict(y=2, m=True, r=2, shard=2), "w2 one shard": dict(y=2, m=True, r=2, shard=1), "r1": dict(r=1), "r2": dict(r=2), "n1": dict(s=1, r=1), "n2": dict(s=1, r=2),
@@ -180,13 +181,17 @@ class Step:
         """whether input i is row-major: it has no other rows then"""
         return self.f["m"] and i == (0 if self.f["s"] else 1)
 
+    def laid(self, i, x):
+        """a row-major input as its producer lays it out"""
+        return to_pages(x) if self.lines(i) and (self.f["y"] or self.f["a"]) else x
+
     def hosts(self, xs):
         t = self.b.ttnn
-        return [self.b.host(x, t.float32, t.ROW_MAJOR_LAYOUT if self.lines(i) else None) for i, x in enumerate(xs)]
+        return [self.b.host(self.laid(i, x), t.float32, t.ROW_MAJOR_LAYOUT if self.lines(i) else None) for i, x in enumerate(xs)]
 
     def dev(self, xs, planted=False):
         t = self.b.ttnn
-        return [t.to_device(self.b.host(x, t.float32, t.ROW_MAJOR_LAYOUT), self.b.mesh, memory_config=t.DRAM_MEMORY_CONFIG) if self.lines(i)
+        return [t.to_device(self.b.host(self.laid(i, x), t.float32, t.ROW_MAJOR_LAYOUT), self.b.mesh, memory_config=t.DRAM_MEMORY_CONFIG) if self.lines(i)
                 else self.b.rows_dev(x, t.float32, planted) for i, x in enumerate(xs)]
 
     def config(self):

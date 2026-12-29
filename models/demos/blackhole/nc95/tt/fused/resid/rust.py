@@ -152,18 +152,20 @@ def ln(x, w_rep, b_rep, eps: float, *, n: int, shard=None):
     return out, sht
 
 
-def step(S, y, a, z, new, reads, outs, shards, *, ret, wr, by, n: int):
+def step(S, y, a, z, new, reads, outs, shards, *, rows: int, D: int, ret, wr, by, n: int):
     """The program of resid.run for a step. S: the streams, or the one stream's gathered parts. y, a, z, new: tensors or
-    None. reads: [(factors, fp32 norm weight)]. by: z's factor."""
+    None. reads: [(factors, fp32 norm weight)]. by: z's factor. rows, D: of the hidden, which the shape of parts in
+    ar_rows.pages doesn't say. Row-major: y and, with a, S in such pages; S without a: a page for each row."""
     mesh = S.device()
-    NS, D, rows, R = int(tuple(S.shape)[1]), int(tuple(S.shape)[-1]), int(tuple(S.shape)[-2]), len(reads)
-    in_lines = lambda t: t is not None and t.layout == ttnn.ROW_MAJOR_LAYOUT  # noqa: E731
-    both = lambda name, t: {name: None if in_lines(t) else t, f"{name}_lines": t if in_lines(t) else None}  # noqa: E731
+    NS, R = int(tuple(S.shape)[1]), len(reads)
+    row_major = lambda t: t is not None and t.layout == ttnn.ROW_MAJOR_LAYOUT  # noqa: E731
+    s_in, y_in = "s" if not row_major(S) else "s_lines" if a is None else "s_pages", "y_pages" if row_major(y) else "y"
     none, shards = [None] * (2 - R), list(shards)[:R]
     SP, YP = int(tuple(S.shape)[0]), int(tuple(y.shape)[0]) if y is not None else 1
-    tensors = dict(**both("s", S), **both("y", y), a=a, z=z, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none, shard=shards + none)
+    tensors = dict(s=None, s_lines=None, s_pages=None, y=None, y_pages=None)
+    tensors |= {s_in: S, y_in: y} | dict(a=a, z=z, weight=[w for _, w in reads] + none, new=new, out=list(outs) + none, shard=shards + none)
     form = dict(K=D // 32 // n, NS=NS, SP=SP, YP=YP, WRITE=int(y is not None), FOLD=int(a is not None), KEEP=int(a is not None and new is not None),
-                Z=int(z is not None), READS=R, FOURS=fours(rows), LINES=int(in_lines(S)) + 2 * int(in_lines(y)),
+                Z=int(z is not None), READS=R, FOURS=fours(rows), LINES={"s_lines": 1, "s_pages": 4}.get(s_in, 0) + 2 * int(y_in == "y_pages"),
                 SHARD=sum(1 << r for r, t in enumerate(shards) if t is not None), SIZE=D)
     inputs = NS * SP + (YP if y is not None else 0) + int(a is not None) + int(z is not None)
     factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < R else ()) for i in range(2)}, by=float(by))

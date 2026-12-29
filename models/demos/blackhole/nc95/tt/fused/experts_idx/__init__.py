@@ -64,7 +64,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, rows_out: bool = False, gath
     io = dict(latent=lat, w1=w1.t, w2=w2.t, ids=ids, weights=ws, staging=staging, out=out)
 
     producer, at, ends = rust.gather(io, cs, clamp, links)
-    LG.launch([lat, w1.t, w2.t, ids, ws, staging, out], producer, at, ends, per_link, staging=staging, out=out, T=T)
+    LG.launch([lat, w1.t, w2.t, ids, ws, staging, out], producer, at, ends, per_link, staging=staging, out=out, rows=T)
     ttnn.deallocate(staging)  # in queue order: the next program to take these L1 bytes runs after this one
     out.update_tensor_topology(lat.tensor_topology())
     return out

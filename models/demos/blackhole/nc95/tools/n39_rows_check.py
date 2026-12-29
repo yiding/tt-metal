@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """N39 op check (one device; sim or card): the AR rows form (tt/fused/ar_rows) against today's tile form, bitwise.
-  - unshard: dsmm.linear(..., rows=True) (row-major live rows) vs dsmm.linear (tile) rows 0..T-1, for the AR linears'
+  - unshard: dsmm.linear(..., rows=True) (ar_rows.pages) vs dsmm.linear (tile) rows 0..T-1, for the AR linears'
              plans (gdp wo / moe up 768x3072, dsa wo / sw2 2048x3072, dense w2 6144x3072)
   - experts: experts_idx.run(rows_out=True) vs the tile output rows 0..T-1 (T <= 8)
   - norm:    resid.norm of row-major gathered parts [tp, 1, T, 768] vs the same parts as tiles (MoE latent, N18 SP)
-  - write:   resid.run(S, y=row-major parts) vs tile parts; and ZParts(row-major g, z) vs ZParts(tile g, z)
+  - write:   resid.run(S, y=parts in ar_rows.pages) vs tile parts; and ZParts(such g, z) vs ZParts(tile g, z)
 Tile inputs get garbage (NaN / large) padding rows where it matters (--dirty), as the in-model tiles may.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh.so TT_METAL_DISABLE_SFPLOADMACRO=1 \\
@@ -19,6 +19,7 @@ import sys
 
 import torch
 
+from models.demos.blackhole.nc95.tools.ar_pages import from_pages, to_pages
 from models.demos.blackhole.nc95.tools.common import banked_experts
 from models.demos.blackhole.nc95.tt import runtime as R
 
@@ -93,8 +94,8 @@ def main():
                     tp0, ops.tp = ops.tp, 2  # the rows form's admission (one device here)
                     via = ops.linear_ar(x, w, parts=True)
                     ops.tp = tp0
-                    good = (yr.layout == ttnn.ROW_MAJOR_LAYOUT and tuple(yr.shape) == (1, 1, T, D)
-                            and eq(host(yt)[..., :T, :], host(yr)) and eq(host(yr), host(via)))
+                    good = (yr.layout == ttnn.ROW_MAJOR_LAYOUT and tuple(yr.shape) == (1, 1, D // 384, 384 * T)
+                            and eq(host(yt)[..., :T, :], from_pages(host(yr), T)) and eq(host(yr), host(via)))
                     r["unshard"][K] = good
                     ok &= good
             if "experts" in a.parts and T <= experts_idx.MAX_ROWS:
@@ -125,8 +126,8 @@ def main():
                 ret, wr = (0.9, 1.0, 0.7), (0.3, 0.0, 1.1)
                 f = (0.2, 0.5, 0.3)
                 outs = []
-                for y in (dirty_tile(p), dev(p, rm=True), resid.ZParts(dirty_tile(p), dev(z), 1.0 / a.tp),
-                          resid.ZParts(dev(p, rm=True), dev(z), 1.0 / a.tp)):
+                for y in (dirty_tile(p), dev(to_pages(p), rm=True), resid.ZParts(dirty_tile(p), dev(z), 1.0 / a.tp),
+                          resid.ZParts(dev(to_pages(p), rm=True), dev(z), 1.0 / a.tp)):
                     Sn, (o,) = resid.run(dev(S), y=y, ret=ret, wr=wr, reads=[(f, nwd)])
                     outs.append((host(Sn)[..., :T, :], host(o)))
                 r["write"] = [eq(outs[0][0], outs[1][0]), eq(outs[0][1], outs[1][1])]

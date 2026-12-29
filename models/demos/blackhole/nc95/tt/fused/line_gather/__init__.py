@@ -3,15 +3,16 @@
 
 """nc95 line_gather (N49 / B1): the all-gather of an all-reduce's rows between the two cards, inside the program that makes them.
 
-The producers (ar_rows.unshard, experts_idx) write fp32 row-major live rows, T of N numbers, for ``[2, 1, T, N]`` row-major in DRAM
-(page = one row; card c's rows are pages c*T ..). Each producer writes its part of a row twice: to its own card's pages, and into the
-L1 of one of two transport cores (link l has bytes [l*H, (l+1)*H) of every row, H = N*4 / links). kernels/send_rows.rs there sends
+The producers write fp32 "rows", which here are only pieces of bytes: experts_idx T live rows of N numbers, for ``[2, 1, T, N]``
+row-major in DRAM; ar_rows.unshard 8 pieces of 12 tiles, whatever T is (`ar_rows.pages`). A page is one row; card c's rows are pages
+c*rows .. . Each producer writes its part of a row twice: to its own card's pages, and into the L1 of one of two transport cores
+(link l has bytes [l*H, (l+1)*H) of every row, H = a row's bytes / links). kernels/send_rows.rs there sends
 them straight into the other card's pages, over the 1D fabric, and waits for the other card's rows. So there is no landing
 region and no unpack, and the gathered tensor is byte for byte ``ttnn.all_gather``'s.
 
 The exchange itself, its order, the connections, the check that both cards' programs fit together and that a sender waits for as many
 producers as raise READY_SEM are the Rust library's (``ttnn_rust.cards``, rust/safe/across.rs). It doesn't check that the
-producers write only their own card's half of the pages: they write rows 0..T-1 from page card*T on
+producers write only their own card's half of the pages: they write their rows from page card*rows on
 (tests/test_n49_line_gather_no_device.py), the senders only the other card's half.
 
 If a producer stops at a failed check, both cards wait, and the host's next wait raises the error with its card, core and line.
@@ -78,18 +79,18 @@ def staging_config(cores, T: int, H: int):
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
 
 
-def launch(io, producer, producers, links, raises, *, staging, out, T: int):
-    """Run the program of the producers and the senders on both cards. producer(card): the producers' ``part`` for that card, with T as its
-    constant ROWS. producers: their cores, links: the transport cores, both as (x, y). raises[l]: how many producers raise READY_SEM on
+def launch(io, producer, producers, links, raises, *, staging, out, rows: int):
+    """Run the program of the producers and the senders on both cards. producer(card): the producers' ``part`` for that card. rows: of
+    each card, a page of `out` each; the producers have it too, as a constant or a shared argument of that name. producers: their cores, links: the transport cores, both as (x, y). raises[l]: how many producers raise READY_SEM on
     link l's core. Only a warm-up or the recording of a trace comes here. A program is kept for each form (QWEN38_FUSED_PLANS=off: none);
     unlike in rust_kept, `renew` gets and compares all arguments, so nothing can be missing in this key (experts_idx keeps its arguments under
     one of its own, rust.gather)."""
     rust, mesh = helper(), out.device()
     k = kernel_of(rust, SEND)
     ends = [(c, k.Args(other=rust.Link(i), ready=n)) for i, (c, n) in enumerate(zip(links, raises))]
-    sender = k.part(dict(staging=staging, gathered=out), ends, shared=k.Shared(rows=T))
+    sender = k.part(dict(staging=staging, gathered=out), ends, shared=k.Shared(rows=rows))
     halves = [[producer(card), sender] for card in range(2)]
-    build, of, same = halves.__getitem__, {READY_SEM: [*producers, *links]}, {"rows": T}
+    build, of, same = halves.__getitem__, {READY_SEM: [*producers, *links]}, {"rows": rows}
     if fp.plans_mode() == "off":
         return fp.run_program(list(io), cards(mesh).program(build, of, same))
     first = halves[0][0]

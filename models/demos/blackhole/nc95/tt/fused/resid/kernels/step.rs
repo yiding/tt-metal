@@ -13,6 +13,8 @@
 use crate::safe::{*, sfpu::*};
 mod sums;
 mod norm;
+#[path = "../../kernels/ar_pages.rs"]
+mod ar_pages;
 use {norm::{check_rows, live, live_columns, send, ALL, GROUPS, TOP}, sums::*};
 
 pub const TILES: u32 = K;
@@ -29,11 +31,11 @@ const NEW: u32 = 3 * WRITE + KEEP;
 const READS_: usize = READS as usize;
 const SUMS: usize = READS_ + GROUPS;
 const NORMS: usize = 2 * READS_ + 1;
-const _: () = assert!((NS == 3 && SP == 1 || NS == 1 && WRITE == 0) && SP >= 1 && SP <= 2 && YP >= 1 && YP <= 2 && READS >= 1 && READS <= 2 && WRITE + FOLD <= 1 && KEEP <= FOLD && Z <= WRITE + FOLD);
+const _: () = assert!((NS == 3 && SP == 1 || NS == 1 && WRITE == 0) && SP >= 1 && SP <= 2 && YP >= 1 && YP <= 2 && READS >= 1 && READS <= 2 && WRITE + FOLD <= 1 && KEEP <= FOLD && Z <= WRITE + FOLD && LINES < 8 && LINES & 5 != 5 && (LINES & 2 == 0 || WRITE == 1));
 
 kernel! {
     step
-    // NS: streams. SP, YP: gathered parts of the one stream and of y. LINES: 1 if the parts of S are row-major, 2 if those of y are. FOURS: groups of 4 rows, see norm.rs. SHARD: bit r: write read r twice. SIZE: of the hidden
+    // NS: streams. SP, YP: gathered parts of the one stream and of y. LINES: how these parts come if not in tiles: 1: those of S with a page for each row, 2: those of y in ar_pages, 4: those of S in ar_pages. FOURS: groups of 4 rows, see norm.rs. SHARD: bit r: write read r twice. SIZE: of the hidden
     constants { K, NS, SP, YP, WRITE, FOLD, KEEP, Z, READS, FOURS, LINES, SHARD, SIZE }
     buffers {
         // All K tiles of the first place in Dst, then of the second
@@ -49,7 +51,7 @@ kernel! {
         found:  Found  = 24, Fp32, Statistics => Compute, push 1, pop 1, depth 1, unpack_to Dst;
     }
     links { statistic: Statistics, received by Reader: Found; }
-    tensors { s: Fp32, s_lines: Line<Fp32, SIZE>, y: Fp32, y_lines: Line<Fp32, SIZE>, a: Fp32, z: Fp32, weight: [Fp32; 2], sums: Line<Fp32, PAGE>, new: Fp32, out: [Bf16; 2], shard: [Bf16; 2] }
+    tensors { s: Fp32, s_lines: Line<Fp32, SIZE>, s_pages: ar_pages::Parts, y: Fp32, y_pages: ar_pages::Parts, a: Fp32, z: Fp32, weight: [Fp32; 2], sums: Line<Fp32, PAGE>, new: Fp32, out: [Bf16; 2], shard: [Bf16; 2] }
     // core: which one of the hidden's
     args { core: u32, added: Raise<ADDED>, keep: [f32; 3], add: [f32; 3], mix0: [f32; 3], mix1: [f32; 3], by: f32 }
     // Rows that this step has
@@ -64,6 +66,9 @@ fn step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| {
         check_rows(a.rows);
         let (x, weight) = (b.x.tx.reserve(dm), b.weight.tx.reserve(dm));
+        // These stop if the pages have another number of rows. The rows of a tile from there on are old: `live` and `no_other_rows` make them 0 in all that leaves this kernel.
+        let s_pages = if LINES & 4 != 0 { Some(t.s_pages.of_rows(a.rows)) } else { None };
+        let y_pages = if LINES & 2 != 0 { Some(t.y_pages.of_rows(a.rows)) } else { None };
         dm.scope(|s| {
             let x = s.start_reads(|r| r.tiles(x, |tile, i| {
                 let (place, column) = (i / K, first + i % K);
@@ -71,10 +76,10 @@ fn step(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 macro_rules! lines { ($t:expr, $part:expr) => { r.segments(tile, 0..a.rows, |row| $t.numbers::<32>($part * a.rows + row, 32 * column)) } }
                 macro_rules! tiles { ($t:expr, $part:expr) => { r.some_rows(tile, 0, $t.rows::<0, 16>($part * WIDTH + column)) } }
                 if place < STREAMS {
-                    if LINES & 1 != 0 { lines!(t.s_lines, place) } else { tiles!(t.s, place) }
+                    if let Some(s) = s_pages { r.halves(tile, s.place(place, SP, column)) } else if LINES & 1 != 0 { lines!(t.s_lines, place) } else { tiles!(t.s, place) }
                 } else if Z == 1 && place == Z_ as u32 { tiles!(t.z, 0) }
                 else if FOLD == 1 { tiles!(t.a, 0) }
-                else if LINES & 2 != 0 { lines!(t.y_lines, place - STREAMS) } else { tiles!(t.y, place - STREAMS) }
+                else if let Some(y) = y_pages { r.halves(tile, y.place(place - STREAMS, YP, column)) } else { tiles!(t.y, place - STREAMS) }
             }));
             let weight = s.start_reads(|r| r.tiles(weight, |tile, i| r.some_rows(tile, 0, t.weight.get(i / K).rows::<0, 16>(first + i % K))));
             zone!("inputs");

@@ -19,7 +19,9 @@ PORTS = [(0, 0), (0, 2), (0, 5), (0, 9), (7, 1), (7, 3), (7, 6), (7, 8)]
 CARD_PORTS = [(0, 9), (0, 1), (0, 7), (0, 3), (6, 9), (6, 1), (6, 6), (6, 4)]  # what our cards say for NoC 0
 OWNERS = {(x, 0) for x in range(8)}
 QKVZ, DB = dsmm.Plan(3072, 9216, 8, "r3w6"), dsmm.Plan(3072, 64, 8, "r1w12")
-BF8, BF16 = ttnn.bfloat8_b, ttnn.bfloat16
+BF8, BF16, FP32 = ttnn.bfloat8_b, ttnn.bfloat16, ttnn.float32
+DOWN, GATE = dsmm.Plan(3072, 768, 8, "r3w12"), dsmm.Plan(3072, 512, 8, "r2w12")
+PARTS = dict(AHEAD=8, HOLD=3, WHOLE=0)
 
 MESH = SimpleNamespace(id=lambda: 0, compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10), get_optimal_dram_bank_to_logical_worker_assignment=lambda noc: [ttnn.CoreCoord(*c) for c in PORTS])
 
@@ -59,14 +61,16 @@ def calls(library, monkeypatch):  # noqa: F811
 
 def test_forms():
     f = linears.form(QKVZ, BF8)
-    assert f.constants == dict(ROWS=6, GROUP=2, COLUMNS=6, WIDTH=3, WEIGHT_BITS=8) and (f.bank_tiles, f.readers, f.banks) == (36, 6, 8)
+    assert f.constants == dict(ROWS=6, GROUP=2, COLUMNS=6, WIDTH=3, WEIGHT_BITS=8, OUT_BITS=16, **PARTS) and (f.bank_tiles, f.readers, f.banks) == (36, 6, 8)
     f = linears.form(DB, BF16)
-    assert f.constants == dict(ROWS=12, GROUP=6, COLUMNS=1, WIDTH=1, WEIGHT_BITS=16) and (f.bank_tiles, f.readers, f.banks) == (1, 1, 2)
+    assert f.constants == dict(ROWS=12, GROUP=6, COLUMNS=1, WIDTH=1, WEIGHT_BITS=16, OUT_BITS=16, **PARTS) and (f.bank_tiles, f.readers, f.banks) == (1, 1, 2)
     f = linears.form(dsmm.Plan(3072, 2688, 8, "r3w12"), BF8)  # as ttnn's plan says
     assert f.readers == 3 and f.constants["COLUMNS"] * 3 == f.bank_tiles
+    f = linears.form(GATE, BF16, FP32)
+    assert f.constants == dict(ROWS=12, GROUP=6, COLUMNS=1, WIDTH=1, WEIGHT_BITS=16, OUT_BITS=32, AHEAD=3, HOLD=8, WHOLE=1) and (f.bank_tiles, f.readers, f.banks) == (2, 2, 8)
 
 
-@pytest.mark.parametrize("plans", [(QKVZ, DB), (dsmm.Plan(3072, 2688, 8, "r3w12"),), (dsmm.Plan(3072, 768, 8, "r3w12"), dsmm.Plan(3072, 512, 8, "r2w12"))])
+@pytest.mark.parametrize("plans", [(QKVZ, DB), (dsmm.Plan(3072, 2688, 8, "r3w12"),), (DOWN, GATE), (DOWN,), (QKVZ, GATE)])
 def test_every_column_has_one_core(plans):
     forms = [linears.form(p, BF8) for p in plans]
     placed = linears.place(PORTS, forms, (11, 10), OWNERS)
@@ -102,6 +106,36 @@ def test_the_kernels_of_a_step_are_sent_to_two_rectangles(ports):
     assert [sum(b is not None for _, b, _ in at) for at in placed] == [48, 2]
     # The cores with work are where they are without the rectangle
     assert [p for p in placed[0] if p[1] is not None] == linears._nearest(ports, forms[:1], set(GRID) - OWNERS)[0]
+
+
+@pytest.mark.parametrize("ports", [PORTS, CARD_PORTS])
+def test_down_and_gate_have_two_rectangles_each(ports):
+    placed = linears.place(ports, [linears.form(DOWN, BF8), linears.form(GATE, BF16, FP32)], (11, 10), OWNERS)
+    assert [rectangles(at) for at in placed] == [[(0, 1, 1, 9), (6, 1, 7, 9)], [(2, 1, 3, 9), (8, 1, 9, 9)]]
+    assert [sum(b is not None for _, b, _ in at) for at in placed] == [24, 16]
+
+
+def test_neighbours_begin_with_different_blocks_of_x(library):  # noqa: F811
+    """All owners of x are busy from the start, and each has as many cores at a time (a core that asks all owners at once, or all cores in the same order, takes twice as long for x)"""
+    seen = []
+    rust = SimpleNamespace(safe_program=SimpleNamespace(channels=lambda readers: seen.append(readers) or [bank & 3 for _, bank in readers]))
+    parts = linears.cores(rust, MESH, [linears.form(DOWN, BF8), linears.form(GATE, BF16, FP32)], OWNERS)
+    busy = [a for at in parts for _, a in at if a["work"]]
+    assert sorted(a["turn"] for a in busy) == sorted(list(range(8)) * 5) and all(a["x_channel"] == a["turn"] % 4 for a in busy)
+    assert [len(readers) for readers in seen] == [40]  # one table of channels: both weights are read in the same rows
+    parts = linears.cores(rust, MESH, [linears.form(QKVZ, BF8), linears.form(DB, BF16)], OWNERS)
+    assert [len(readers) for readers in seen[1:]] == [48, 2] and {a["turn"] for at in parts for _, a in at} == {0}
+
+
+def test_outputs_in_fp32(calls, monkeypatch):
+    made = []
+    monkeypatch.setattr(linears.fp, "allocate", lambda shape, dtype, *a: made.append(dtype) or Tensor(shape=tuple(shape), address=100 + shape[-1]))
+    linears.run(x_of(3), WEIGHTS, [DOWN, GATE], [BF16, FP32])
+    ((down, gate),) = calls.built
+    assert made == [BF16, FP32] and (len(down.cores), len(gate.cores)) == (36, 36)
+    for dtypes in ([BF16], [BF16, BF8]):
+        with pytest.raises(ValueError, match="linears: there is no kernel for this form"):
+            linears.run(x_of(3), WEIGHTS, [DOWN, GATE], dtypes)
 
 
 def test_without_room_beside_x_each_weight_has_only_the_cores_it_needs():

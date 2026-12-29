@@ -14,31 +14,36 @@ const GROUPS: u32 = ROWS / GROUP;
 const _: () = assert!(COLUMNS % WIDTH == 0 && ROWS % GROUP == 0, "the passes and the groups are whole");
 /// The tiles of W that the unpacker waits for
 const PIECE: u32 = GROUP * WIDTH;
-/// The requests for groups that are under way at the same time: the most that a processor can tell apart
-const AHEAD: usize = 8;
+/// The requests for blocks of x that are under way at the same time, if a core holds all of x
+const X_AHEAD: u32 = 3;
 
-type Weight = <Bits<WEIGHT_BITS> as Weights>::Format;
+type Weight = <Bits<WEIGHT_BITS> as Numbers>::Format;
+type Output = <Bits<OUT_BITS> as Numbers>::Format;
 pub struct Bits<const N: u32>;
-pub trait Weights { type Format: Format; }
-impl Weights for Bits<4> { type Format = Bfp4; }
-impl Weights for Bits<8> { type Format = Bfp8; }
-impl Weights for Bits<16> { type Format = Bf16; }
+pub trait Numbers { type Format: Format; }
+impl Numbers for Bits<4> { type Format = Bfp4; }
+impl Numbers for Bits<8> { type Format = Bfp8; }
+impl Numbers for Bits<16> { type Format = Bf16; }
+impl Numbers for Bits<32> { type Format = Fp32; }
 
 kernel! {
     linear
     // ROWS: of W, in a block. GROUP: of these, read with one another. COLUMNS: this core's. WIDTH: of these, added up at the same time.
-    constants { ROWS, GROUP, COLUMNS, WIDTH, WEIGHT_BITS }
+    // AHEAD: the requests for groups that are under way at the same time, at most 8. WHOLE 1: the core has room for all of x and of its weight, HOLD blocks, and gets the blocks of x from `turn` on;
+    // 0: room for 4 blocks of x and HOLD of the weight, and all cores get the blocks in the same order.
+    constants { ROWS, GROUP, COLUMNS, WIDTH, WEIGHT_BITS, OUT_BITS, AHEAD, HOLD, WHOLE }
     buffers {
-        x:       X    = 0,  Live<Bf16>, Writer => Compute, push ROWS, pop ROWS, depth 4 * ROWS;
-        weights: W    = 1,  Weight, Reader  => Compute, push PIECE, pop PIECE, depth 3 * ROWS * COLUMNS;
+        x:       X    = 0,  Live<Bf16>, Writer => Compute, push ROWS, pop ROWS, depth if WHOLE == 1 { HOLD * ROWS } else { 4 * ROWS };
+        weights: W    = 1,  Weight, Reader  => Compute, push PIECE, pop PIECE, depth HOLD * ROWS * COLUMNS;
         sums:    Sum  = 2,  Fp32,   Compute => Compute, push COLUMNS, pop COLUMNS, depth COLUMNS, unpack_to Dst;
-        out:     Out  = 16, Bf16,   Compute => Writer,  push WIDTH, pop WIDTH, depth COLUMNS;
-        zeros:   Zero = 17, Bf16,   Writer  => Writer,  push 1, pop 1, depth 1;
+        out:     Out  = 16, Output, Compute => Writer,  push WIDTH, pop WIDTH, depth COLUMNS;
+        zeros:   Zero = 17, Output, Writer  => Writer,  push 1, pop 1, depth 1;
     }
-    tensors { x: Bf16, weights: Weight, out: Bf16 }
+    tensors { x: Bf16, weights: Weight, out: Output }
     // work 0: a core that is only there so that the cores are one rectangle, to which the kernels are sent once. It returns at once.
     // The core's shard of W, its first column there, the page of the output for it, and the channel on which it asks for W: if all cores ask on the same one, more cores are slower than few.
-    args { work: u32, bank: u32, column: u32, page: u32, channel: Channel }
+    // turn, x_channel (only with WHOLE): the block of x to begin with, and the channel on which it asks for x.
+    args { work: u32, bank: u32, column: u32, page: u32, channel: Channel, turn: u32, x_channel: Channel }
     // The live rows of x. The others of the output are 0, whatever x has there.
     shared { rows: u32 }
 }
@@ -52,7 +57,7 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         zone!("weights");
         let (mut to, shard) = (b.weights.tx.blocks(dm), t.weights.shard(a.bank));
         dm.on_channel(a.channel, |dm| dm.scope(|s| {
-            let mut under_way = Queue::<_, AHEAD>::new();
+            let mut under_way = Queue::<_, { AHEAD as usize }>::new();
             for block in 0..blocks { for pass in 0..PASSES { for group in 0..GROUPS {
                 // Room comes only when what is there has been pushed.
                 under_way.poll();
@@ -100,21 +105,48 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         if a.work == 0 { return }
         {
             zone!("x");
-            // All cores need the same tiles of x at the same time. If one asks for all of it at once, the first ones come late: so only two blocks are under way.
-            let mut to = b.x.tx.blocks(dm);
-            dm.scope(|s| {
-                let mut under_way = Queue::<_, 2>::new();
-                for block in 0..blocks {
-                    under_way.poll();
-                    while !to.ready() { under_way.poll(); }
-                    let to = to.next(s);
-                    under_way.add(s.start_reads(|r| r.tiles(to, |tile, i| {
-                        let page = block * ROWS + i;
-                        if rows <= 16 { r.some_rows(tile, 0, t.x.rows::<0, 16>(page)) } else { r.some_rows(tile, 0, t.x.rows::<0, 32>(page)) }
-                    })));
-                }
-                while !under_way.poll() {}
-            });
+            if WHOLE == 1 {
+                // All cores want all of x at once, and its owners are few. If they ask on one channel, requests for an owner that is busy hold up those for the others on the links that they share, and x takes
+                // twice as long. So neighbours begin with different owners, use different channels, and only a few blocks are under way.
+                let mut room = b.x.tx.room::<{ if WHOLE == 1 { HOLD as usize } else { 1 } }>(dm);
+                dm.on_channel(a.x_channel, |dm| dm.scope(|s| {
+                    let mut under_way = [const { None }; HOLD as usize];
+                    let mut there = [const { None }; HOLD as usize];
+                    let mut to: [_; HOLD as usize] = core::array::from_fn(|_| Some(room.block()));
+                    let (mut next, mut asked, mut done, mut pushed) = (a.turn, 0, 0, 0);
+                    while pushed < blocks {
+                        if asked < blocks && asked - done < X_AHEAD && let Some(to) = to[next as usize].take() {
+                            under_way[next as usize] = Some(s.start_reads(|r| r.tiles(to, |tile, i| {
+                                let page = next * ROWS + i;
+                                if rows <= 16 { r.some_rows(tile, 0, t.x.rows::<0, 16>(page)) } else { r.some_rows(tile, 0, t.x.rows::<0, 32>(page)) }
+                            })));
+                            asked += 1;
+                            next = if next + 1 == blocks { 0 } else { next + 1 };
+                        }
+                        for (x, there) in under_way.iter_mut().zip(&mut there) {
+                            if let Some(y) = x && let Some(y) = y.poll() { *there = Some(y); *x = None; done += 1 }
+                        }
+                        // The products are added in the order of the blocks.
+                        while pushed < blocks && let Some(x) = there[pushed as usize].take() { x.push(); pushed += 1 }
+                    }
+                }));
+            } else {
+                // All cores need the same tiles of x at the same time. If one asks for all of it at once, the first ones come late: so only two blocks are under way.
+                let mut to = b.x.tx.blocks(dm);
+                dm.scope(|s| {
+                    let mut under_way = Queue::<_, 2>::new();
+                    for block in 0..blocks {
+                        under_way.poll();
+                        while !to.ready() { under_way.poll(); }
+                        let to = to.next(s);
+                        under_way.add(s.start_reads(|r| r.tiles(to, |tile, i| {
+                            let page = block * ROWS + i;
+                            if rows <= 16 { r.some_rows(tile, 0, t.x.rows::<0, 16>(page)) } else { r.some_rows(tile, 0, t.x.rows::<0, 32>(page)) }
+                        })));
+                    }
+                    while !under_way.poll() {}
+                });
+            }
         }
         // The last columns of W can be padding, without a page of the output.
         let pages = a.page..(a.page + COLUMNS).min(t.out.pages());

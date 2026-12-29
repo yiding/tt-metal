@@ -19,6 +19,7 @@ from models.demos.blackhole.nc95.tt import runtime as R
 
 TILE = 32
 # (name, K, N, format, plan): as tt/dsmm.py. The step runs only the first pair with this kernel.
+FP32 = ("gate",)  # outputs in fp32, the others in bf16
 PAIRS = dict(gdp=[("qkvz", 3072, 9216, "bfloat8_b", "r3w6"), ("db", 3072, 64, "bfloat16", "r1w12")],
              small=[("qkvz", 1536, 768, "bfloat8_b", "r3w6"), ("db", 1536, 64, "bfloat16", "r1w12")],
              dsa=[("qkv", 3072, 2688, "bfloat8_b", "r3w12")],  # its partner iwp is in one bank, which the kernel doesn't take yet
@@ -52,6 +53,7 @@ def main():
     ck = R.compute_configs(mesh)["hifi4"]
     if a.source:
         linears.SOURCE = os.path.abspath(a.source)
+    outs_in = [ttnn.float32 if p[0] in FP32 else ttnn.bfloat16 for p in PAIRS[a.pair]]
     k, names = PAIRS[a.pair][0][1], [p[0] for p in PAIRS[a.pair]]
     plans, dtypes = [dsmm.Plan(k, n, 8, v) for _, _, n, _, v in PAIRS[a.pair]], [getattr(ttnn, p[3]) for p in PAIRS[a.pair]]
 
@@ -89,26 +91,26 @@ def main():
                     x[:, :, rows:] = float(padding) if padding != "zero" else 0.0
                     x = ttnn.reshape(up(x.to(torch.bfloat16), ttnn.bfloat16, plans[0].activation_memory_config()), ttnn.Shape([1, 1, rows, k]), ttnn.Shape([1, 1, 32, k]))
                     if want is None:
-                        want = [host(dsmm.linear(None, w, p, dtype=ttnn.bfloat16, ck=ck, xs=x))[:rows] for w, p in zip(weights, plans)]
+                        want = [host(dsmm.linear(None, w, p, dtype=d, ck=ck, xs=x))[:rows] for w, p, d in zip(weights, plans, outs_in)]
                     # The outputs lie where NaN was, so that rows without a write show
-                    stale = [up(torch.full((1, 1, 32, p.n), float("nan")).to(torch.bfloat16), ttnn.bfloat16) for p in plans]
+                    stale = [up(torch.full((1, 1, 32, p.n), float("nan")).to(torch.bfloat16), d) for p, d in zip(plans, outs_in)]
                     at = [t.buffer_address() for t in stale]
                     [ttnn.deallocate(t) for t in stale]
-                    outs = linears.run(x, weights, plans)
+                    outs = linears.run(x, weights, plans, outs_in)
                     res["on_stale"] = res.get("on_stale", True) and at == [t.buffer_address() for t in outs]
                     got = [host(y) for y in outs]
                     for name, y, z in zip(names, got, want):
-                        bits = lambda v: v.contiguous().view(torch.int16)  # noqa: E731
+                        bits = lambda v: v.contiguous().view(torch.int32 if v.dtype == torch.float32 else torch.int16)  # noqa: E731
                         z = z[:, : y.shape[-1]]
                         note(f"{name} rows {rows} seed {seed} padding {padding}", differ=int((bits(y[:rows]) != bits(z)).sum()), of=z.numel(), numbers=len(torch.unique(z)),
                              unused_not_zero=int((bits(y[rows:]) != 0).sum()), finite=bool(torch.isfinite(z).all()))
                     if a.trace and padding in ("zero", "nan"):
                         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-                        many = [linears.run(x, weights, plans) for _ in range(3)]
+                        many = [linears.run(x, weights, plans, outs_in) for _ in range(3)]
                         ttnn.end_trace_capture(mesh, tid, cq_id=0)
                         for _ in range(20):
                             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
-                        same = all(torch.equal(host(y).view(torch.int16), z.view(torch.int16)) for ys in many for y, z in zip(ys, got))
+                        same = all(torch.equal(bits(host(y)), bits(z)) for ys in many for y, z in zip(ys, got))
                         ttnn.release_trace(mesh, tid)
                         note(f"trace rows {rows} seed {seed} padding {padding}", differ=int(not same), unused_not_zero=0)
                         [ttnn.deallocate(y) for ys in many for y in ys]

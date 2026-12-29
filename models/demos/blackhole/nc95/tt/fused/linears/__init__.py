@@ -31,13 +31,18 @@ NOC = (17, 12)  # the size of the NoC, whose links go round
 # Where the grid's columns are on it, on our cards. The numbers of the cores leave out the columns without cores, so they don't count the steps.
 PLACES = (1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15)
 BITS = {ttnn.bfloat4_b: 4, ttnn.bfloat8_b: 8, ttnn.bfloat16: 16}
+# The cores that read from one bank, by the weight's size in tiles, where it isn't the number of ttnn's plan. The weight lies in the same way. gdp's wqkvz: with 3 the products take as long
+# as the reads, and a core that has waited once can't catch up (note "2026-12-28 - nc95 own matmul in rust")
+READERS = {(96, 288): 6}
 
 Form = namedtuple("Form", "k n bank_tiles readers banks constants")  # k, n and bank_tiles in tiles. banks: how many have a part of the weight
 
 
 def form(plan, dtype) -> Form:
     """How the kernel works on a weight with this plan"""
-    k, n, readers = plan.k // TILE, math.ceil(plan.n / TILE), plan.readers
+    k, n = plan.k // TILE, math.ceil(plan.n / TILE)
+    readers = READERS.get((k, n), plan.readers)
+    assert plan.bank_tiles % readers == 0, f"{plan}: {readers} cores can't share the columns of a bank"
     rows, columns = int(re.fullmatch(r"r\d+w(\d+)", plan.variant)[1]), plan.bank_tiles // readers
     width = max(w for w in range(1, DST + 1) if columns % w == 0)
     group = max(g for g in range(1, rows + 1) if rows % g == 0 and (g == 1 or g * width <= PIECE))
@@ -89,12 +94,15 @@ def place(ports, forms, grid, taken) -> list:
     return out
 
 
-def cores(mesh, forms, taken) -> list:
-    """For each form [(logical core, arguments)]"""
+def cores(rust, mesh, forms, taken) -> list:
+    """For each form [(logical core, arguments)]. The channels: as ttnn's matmul chooses them, the best of five ways for the cores of the GDP step"""
     size = mesh.compute_with_storage_grid_size()
     ports = [(int(c.x), int(c.y)) for c in mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)]
-    return [[(c, dict(bank=bank, column=reader * f.constants["COLUMNS"], page=bank * f.bank_tiles + reader * f.constants["COLUMNS"])) for c, bank, reader in at]
-            for f, at in zip(forms, place(ports, forms, (int(size.x), int(size.y)), taken))]
+    out = []
+    for f, at in zip(forms, place(ports, forms, (int(size.x), int(size.y)), taken)):
+        columns, channels = f.constants["COLUMNS"], rust.safe_program.channels([(c, bank) for c, bank, _ in at])
+        out.append([(c, dict(bank=bank, column=reader * columns, page=bank * f.bank_tiles + reader * columns, channel=v)) for (c, bank, reader), v in zip(at, channels)])
+    return out
 
 
 def run(x, weights, plans) -> list:
@@ -112,7 +120,7 @@ def run(x, weights, plans) -> list:
                 for i, (k, w, out) in enumerate(zip(kernels, weights, outs))]
 
     key = (SOURCE, owners, *((f.n, f.bank_tiles, f.readers, *f.constants.values()) for f in forms))
-    fp.run_program([x, *weights, *outs], PROGRAMS.program(rust, mesh, key, parts, lambda: cores(mesh, forms, set(owners))))
+    fp.run_program([x, *weights, *outs], PROGRAMS.program(rust, mesh, key, parts, lambda: cores(rust, mesh, forms, set(owners))))
     for out in outs:
         out.update_tensor_topology(x.tensor_topology())
     return outs

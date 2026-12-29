@@ -50,6 +50,7 @@ WEIGHTS = [Tensor(dtype=BF8, address=2), Tensor(dtype=BF16, address=3)]
 @pytest.fixture
 def calls(library, monkeypatch):  # noqa: F811
     monkeypatch.setattr(linears, "helper", lambda: library)
+    library.safe_program = SimpleNamespace(channels=lambda readers: [bank & 3 for _, bank in readers])
     monkeypatch.setattr(linears, "PROGRAMS", rust_kept.Programs())
     monkeypatch.setattr(linears.fp, "allocate", lambda shape, *a: Tensor(shape=tuple(shape), address=100 + shape[-1]))
     return library
@@ -57,9 +58,11 @@ def calls(library, monkeypatch):  # noqa: F811
 
 def test_forms():
     f = linears.form(QKVZ, BF8)
-    assert f.constants == dict(ROWS=6, GROUP=2, COLUMNS=12, WIDTH=4, WEIGHT_BITS=8) and (f.bank_tiles, f.readers, f.banks) == (36, 3, 8)
+    assert f.constants == dict(ROWS=6, GROUP=2, COLUMNS=6, WIDTH=3, WEIGHT_BITS=8) and (f.bank_tiles, f.readers, f.banks) == (36, 6, 8)
     f = linears.form(DB, BF16)
     assert f.constants == dict(ROWS=12, GROUP=6, COLUMNS=1, WIDTH=1, WEIGHT_BITS=16) and (f.bank_tiles, f.readers, f.banks) == (1, 1, 2)
+    f = linears.form(dsmm.Plan(3072, 2688, 8, "r3w12"), BF8)  # as ttnn's plan says
+    assert f.readers == 3 and f.constants["COLUMNS"] * 3 == f.bank_tiles
 
 
 @pytest.mark.parametrize("plans", [(QKVZ, DB), (dsmm.Plan(3072, 2688, 8, "r3w12"),), (dsmm.Plan(3072, 768, 8, "r3w12"), dsmm.Plan(3072, 512, 8, "r2w12"))])
@@ -86,8 +89,9 @@ def test_one_program_for_all_rows(calls):
         outs = linears.run(x_of(rows, address=rows), WEIGHTS, [QKVZ, DB])
         assert [t.shape for t in outs] == [(1, 1, rows, 9216), (1, 1, rows, 64)] and all(t.topology == "of x" for t in outs)
     ((big, small),) = calls.built
-    assert big.source == small.source == linears.SOURCE and (len(big.cores), len(small.cores)) == (24, 2)
-    assert {a["page"] for _, a in small.cores} == {0, 1} and {a["page"] for _, a in big.cores} == set(range(0, 288, 12))
+    assert big.source == small.source == linears.SOURCE and (len(big.cores), len(small.cores)) == (48, 2)
+    assert {a["page"] for _, a in small.cores} == {0, 1} and {a["page"] for _, a in big.cores} == set(range(0, 288, 6))
+    assert {a["channel"] for _, a in big.cores} == {0, 1, 2, 3}
     assert [g[1]["rows"] for g in calls.given] == [3, 12, 1, 32]
     assert calls.ran[1][1] == [12, 2, 100 + 9216, 12]  # x, the weight, the output; the rows
 

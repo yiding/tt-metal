@@ -6,7 +6,7 @@
 //!
 //! How x comes and how the weights are read is taken from the Tensix project's kernel `projection`, which adds up all of W in Dst and so has other bits.
 //! The note "2026-12-28 - nc95 own matmul in rust" has the design and the numbers.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 use crate::safe::*;
 
 const PASSES: u32 = COLUMNS / WIDTH;
@@ -36,19 +36,10 @@ kernel! {
         zeros:   Zero = 17, Bf16,   Writer  => Writer,  push 1, pop 1, depth 1;
     }
     tensors { x: Bf16, weights: Weight, out: Bf16 }
-    // The core's shard of W, its first column there, and the page of the output for it.
-    args { bank: u32, column: u32, page: u32 }
+    // The core's shard of W, its first column there, the page of the output for it, and the channel on which it asks for W: if all cores ask on the same one, more cores are slower than few.
+    args { bank: u32, column: u32, page: u32, channel: Channel }
     // The live rows of x. The others of the output are 0, whatever x has there.
     shared { rows: u32 }
-}
-
-/// From now on, tiles are added to what is in L1 at their place, or written there.
-#[allow(unsafe_code)]
-#[inline(always)]
-fn packer_adds(_: &mut Pack, yes: bool) {
-    // SAFETY: on the compute cores, as `Pack` is only there, and it isn't set up for a block now. The library has nothing for this. It doesn't know either that a block which is added to has to have data:
-    // `linear` switches it on only after it has filled the block once, and off before it packs to another buffer.
-    unsafe { crate::raw::compute::pack_reconfig_l1_acc(yes as u32) }
 }
 
 fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
@@ -58,7 +49,7 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| {
         zone!("weights");
         let (mut to, shard) = (b.weights.tx.blocks(dm), t.weights.shard(a.bank));
-        dm.scope(|s| {
+        dm.on_channel(a.channel, |dm| dm.scope(|s| {
             let mut under_way = Queue::<_, AHEAD>::new();
             for block in 0..blocks { for pass in 0..PASSES { for group in 0..GROUPS {
                 // Room comes only when what is there has been pushed.
@@ -68,28 +59,22 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 under_way.add(s.start_reads(|r| r.runs(to, shard, GROUP, WIDTH, |i| (first + i, a.column + pass * WIDTH))));
             } } }
             while !under_way.poll() {}
-        });
+        }));
     });
 
     k.compute(|c| {
-        for block in 0..blocks - 1 {
+        c.pack.adding(b.sums.tx.reserve(&c.on), |sums| for _ in 0..blocks - 1 {
             zone!("block");
             let x = b.x.rx.wait(&c.on);
-            if block < 2 { packer_adds(&mut c.pack, block == 1) }
-            let mut sums = c.pack.to(b.sums.tx.reserve(&c.on)).in_steps();
             let mut matmul = c.unpack.matmul_rows::<X, W, { Fidelity::HiFi4 }>(WIDTH);
-            for _ in 0..PASSES {
-                c.dst.fill_next(&mut sums, WIDTH, |sums| for group in 0..GROUPS {
+            sums.round(|to| for _ in 0..PASSES {
+                c.dst.fill_next(to, WIDTH, |sums| for group in 0..GROUPS {
                     let w = b.weights.rx.wait(&c.on);
                     for i in 0..GROUP { matmul.add(sums, &x, group * GROUP + i, &w, i) }
                 });
-            }
-            let sums = sums.done();
-            // Without `push` the next block has the same place, and is added to it.
-            if block + 2 == blocks { sums.push() }
-        }
+            });
+        }).push();
         zone!("last block");
-        packer_adds(&mut c.pack, false);
         let (x, sums) = (b.x.rx.wait(&c.on), b.sums.rx.wait(&c.on));
         for pass in 0..PASSES {
             let to = c.pack.to(b.out.tx.reserve(&c.on));

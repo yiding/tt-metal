@@ -12,6 +12,8 @@ use crate::safe::*;
 const PASSES: u32 = COLUMNS / WIDTH;
 const GROUPS: u32 = ROWS / GROUP;
 const _: () = assert!(COLUMNS % WIDTH == 0 && ROWS % GROUP == 0, "the passes and the groups are whole");
+// There are 8 IDs for groups, and a full queue starts the next group before it lets go of the oldest one.
+const _: () = assert!(AHEAD < 8, "one ID is free for the next group");
 /// The tiles of W that the unpacker waits for
 const PIECE: u32 = GROUP * WIDTH;
 /// The requests for blocks of x that are under way at the same time, if a core holds all of x
@@ -48,7 +50,7 @@ impl Way for Lies<1> {
 kernel! {
     linear
     // ROWS: of W, in a block. GROUP: of these, read with one another. COLUMNS: this core's. WIDTH: of these, added up at the same time.
-    // AHEAD: the requests for groups that are under way at the same time, at most 8. WHOLE 1: the core has room for all of x and of its weight, HOLD blocks, and gets the blocks of x from `turn` on;
+    // AHEAD: the requests for groups that are under way at the same time, at most 7: an eighth can be started only when the first has come. WHOLE 1: the core has room for all of x and of its weight, HOLD blocks, and gets the blocks of x from `turn` on;
     // 0: room for 4 blocks of x and HOLD of the weight, and all cores get the blocks in the same order.
     // SPREAD 0: W lies in width shards; else it is interleaved, and that is how many tiles a row of it has. OUTS: the columns of W can be spread over several outputs, each core's belong to one.
     constants { ROWS, GROUP, COLUMNS, WIDTH, WEIGHT_BITS, OUT_BITS, AHEAD, HOLD, WHOLE, SPREAD, OUTS }

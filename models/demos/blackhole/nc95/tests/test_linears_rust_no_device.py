@@ -22,7 +22,7 @@ OWNERS = {(x, 0) for x in range(8)}
 QKVZ, DB = dsmm.Plan(3072, 9216, 8, "r3w6"), dsmm.Plan(3072, 64, 8, "r1w12")
 BF8, BF16, FP32 = ttnn.bfloat8_b, ttnn.bfloat16, ttnn.float32
 DOWN, GATE = dsmm.Plan(3072, 768, 8, "r3w12"), dsmm.Plan(3072, 512, 8, "r2w12")
-PARTS = dict(AHEAD=8, HOLD=3, WHOLE=0, SPREAD=0, OUTS=1)
+PARTS = dict(AHEAD=3, HOLD=3, WHOLE=0, SPREAD=0, OUTS=1)
 QKV, IWP = dsmm.Plan(3072, 2688, 8, "r3w12"), dsmm.Plan(3072, 32, 8, "r1w12", spread=True)
 PARTS_OF_QKV = (2048, 256, 256, 128)
 

@@ -56,7 +56,7 @@ def form(plan, dtype, out=ttnn.bfloat16, outs=1) -> Form:
     group = max(g for g in range(1, rows + 1) if rows % g == 0 and (g == 1 or g * width <= PIECE))
     return Form(k, n, plan.bank_tiles, readers, math.ceil(n / plan.bank_tiles),
                 dict(ROWS=rows, GROUP=group, COLUMNS=columns, WIDTH=width, WEIGHT_BITS=BITS[dtype], OUT_BITS=OUT_BITS[out],
-                     **(dict(AHEAD=3, HOLD=WHOLE, WHOLE=1) if (k, n) in OWN_COLUMNS or (k, n) in HOLD_ALL else dict(AHEAD=8, HOLD=3, WHOLE=0)),
+                     AHEAD=3, **(dict(HOLD=WHOLE, WHOLE=1) if (k, n) in (*OWN_COLUMNS, *HOLD_ALL) else dict(HOLD=3, WHOLE=0)),
                      SPREAD=n if plan.spread else 0, OUTS=outs))
 
 

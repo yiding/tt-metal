@@ -43,6 +43,8 @@ def main():
             wi = mk()
             assert ops.ds.relayout(W, ["ds"]) == ["ds"]
             for T in a.rows:
+                if plan.spread and T <= 32:  # only tt/fused/linears reads it then (tools/linears_rust_check.py)
+                    continue
                 x = ttnn.from_torch(torch.randn(1, 1, T, k, generator=g), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                     device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                 for od in (ttnn.bfloat16, ttnn.float32):

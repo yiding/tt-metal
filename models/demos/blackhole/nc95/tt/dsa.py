@@ -24,6 +24,7 @@ import os
 import torch
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused import linears
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 NEG = float("-inf")
@@ -124,12 +125,17 @@ class DSALayer:
         T = int(tuple(x.shape)[-2])
         nq = self.Hq * self.hd
         xs = ops.ds_shard(x, self.wqkv, self.iwp)  # one activation shard for both DRAM-sharded linears (or None)
-        P = ops.linear(x, self.wqkv, xs=xs)  # [1, 1, T, nq + 256 + 256 + 128]
-        q = ttnn.slice(P, [0, 0, 0, 0], [1, 1, T, nq])
-        k = ttnn.slice(P, [0, 0, 0, nq], [1, 1, T, nq + self.hd])
-        v = ttnn.slice(P, [0, 0, 0, nq + self.hd], [1, 1, T, nq + 2 * self.hd])
-        ikr = ttnn.slice(P, [0, 0, 0, nq + 2 * self.hd], [1, 1, T, nq + 2 * self.hd + self.ihd])
-        ttnn.deallocate(P)
+        if xs is None:  # more than 32 rows, or weights that aren't DRAM-sharded
+            P, w = ops.linear(x, self.wqkv), None  # [1, 1, T, nq + 256 + 256 + 128]
+            q = ttnn.slice(P, [0, 0, 0, 0], [1, 1, T, nq])
+            k = ttnn.slice(P, [0, 0, 0, nq], [1, 1, T, nq + self.hd])
+            v = ttnn.slice(P, [0, 0, 0, nq + self.hd], [1, 1, T, nq + 2 * self.hd])
+            ikr = ttnn.slice(P, [0, 0, 0, nq + 2 * self.hd], [1, 1, T, nq + 2 * self.hd + self.ihd])
+            ttnn.deallocate(P)
+        else:
+            weights = [self.wqkv, self.iwp]
+            (q, k, v, ikr), w = linears.run(xs, weights, [ops.ds.plan(u) for u in weights], splits=[(nq, self.hd, self.hd, self.ihd), None])
+            ttnn.deallocate(xs)
         if LN_FUSED and T <= 16:
             from models.demos.blackhole.nc95.tt.fused import ln
 
@@ -139,9 +145,7 @@ class DSALayer:
         else:
             qi = ops.linear(ops.layer_norm(x, self.iq_w, self.iq_b, self.idx_eps), self.iwq)
             ki = ops.bf16(ops.layer_norm(ikr, self.ik_w, self.ik_b, self.idx_eps))
-        w = ops.f32(ops.linear(x, self.iwp, xs=xs))
-        if xs is not None:
-            ttnn.deallocate(xs)
+        w = ops.f32(ops.linear(x, self.iwp) if w is None else w)
         wts = ttnn.multiply(ttnn.slice(w, [0, 0, 0, 0], [1, 1, T, self.ih]), self.w_scale)
         return q, k, v, qi, ki, wts
 

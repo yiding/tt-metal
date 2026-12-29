@@ -45,7 +45,7 @@ LIN = {  # name: (K, N, bytes/elem) per card
     "mtp_eh": (6144, 3072, BF8), "head": (3072, 131072, BF8),
 }
 LIN_B = {k: K * N * b for k, (K, N, b) in LIN.items()}
-SEQ = {"gdp": ["gdp_qkvz", "gdp_db", "gdp_wo"], "dsa": ["dsa_qkv", "dsa_iwq", "dsa_iwp", "dsa_wo"],
+SEQ = {"gdp": ["gdp_qkvz", "gdp_db", "gdp_wo"], "dsa": ["dsa_qkv", "dsa_iwp", "dsa_iwq", "dsa_wo"],
        "moe": ["moe_gate", "moe_down", "moe_up", "moe_sw1", "moe_sw2"], "dense": ["ffn_w1", "ffn_w2"], "none": []}
 EXPERT_B = (768 * 4096 * 2) * BF4
 GDP_STATE_B = 12 * 128 * 64 * 4
@@ -71,8 +71,8 @@ def family(op, comp, site, kind):
     if site == "moe_route.run":
         return "moe_route"
     if site == "linears.run":
-        # tt/fused/linears: two of linear_seq's names in one program, wqkvz and wdb or the MoE's down and gate
-        return "moe_linears" if comp.startswith("moe") else "gdp_linears"
+        # tt/fused/linears: two of linear_seq's names in one program: wqkvz and wdb, the MoE's down and gate, or the DSA's wqkv and iwp
+        return next((f"{c}_linears" for c in ("moe", "dsa") if comp.startswith(c)), "gdp_linears")
     if site == "gdp_step.run":
         return "gdp_step"
     if site == "gdp_commit.run":
@@ -148,6 +148,9 @@ def analyze_step(progs, labels, chip, f, rows, ctx_w, epc):
         elif fm == "moe_linears":
             pos[key] += 2
             b = LIN_B["moe_down"] + LIN_B["moe_gate"]
+        elif fm == "dsa_linears":
+            pos[key] += 2
+            b = LIN_B["dsa_qkv"] + LIN_B["dsa_iwp"]
         elif fm == "lm_head":
             b = LIN_B["head"]
         elif fm == "experts_idx":

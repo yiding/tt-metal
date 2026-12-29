@@ -4,6 +4,8 @@
 """Linears of a decode step that have the same input, as one program (kernels/linear.rs, safe Rust): x [1, 1, T <= 32, K] times each weight of a list. Each weight
 has cores of its own, which read it from its width shards in DRAM (tt/dsmm.py: the plan of the weight says how many cores a bank has and how many rows a block has).
 
+A weight can also be interleaved (a plan with `spread`), and its columns can go to several outputs (`splits`), if no core has columns of two of them.
+
 x: bf16 in dsmm's width shard in L1. The outputs: bf16 or fp32 in tiles, interleaved in DRAM, with the bits of ttnn.matmul on these weights. Their rows from T on are 0.
 T and K are numbers at run time: the kernels don't depend on them."""
 
@@ -32,17 +34,20 @@ BITS = {ttnn.bfloat4_b: 4, ttnn.bfloat8_b: 8, ttnn.bfloat16: 16}
 OUT_BITS = {ttnn.bfloat16: 16, ttnn.float32: 32}
 # The cores that read from one bank, by the weight's size in tiles, where it isn't the number of ttnn's plan. The weight lies in the same way. gdp's wqkvz: with 3 the products take as long
 # as the reads, and a core that has waited once can't catch up (note "2026-12-28 - nc95 own matmul in rust")
-READERS = {(96, 288): 6}
+# The DSA layer's wqkv: 4 and 12 are slower (same note, "DSA").
+READERS = {(96, 288): 6, (96, 84): 6}
 # Weights whose cores hold all of x and all of their columns at once, by size in tiles, and the grid's columns for them, below the row with x: two rectangles each, as the kernels are sent once
 # for each rectangle. The MoE layers' down and gate. Measured on our cards (same note): from these cores the weights come as fast as the banks can send them
 OWN_COLUMNS = {(96, 24): (0, 1, 6, 7), (96, 16): (2, 3, 8, 9)}
+# Weights whose cores hold as much as those of OWN_COLUMNS, but which lie where `place` puts them: the DSA layer's wqkv and iwp
+HOLD_ALL = {(96, 84), (96, 1)}
 WHOLE = 8  # the most blocks of x that a core holds
 
 Form = namedtuple("Form", "k n bank_tiles readers banks constants")  # k, n and bank_tiles in tiles. banks: how many have a part of the weight
 
 
-def form(plan, dtype, out=ttnn.bfloat16) -> Form:
-    """How the kernel works on a weight with this plan"""
+def form(plan, dtype, out=ttnn.bfloat16, outs=1) -> Form:
+    """How the kernel works on a weight with this plan. outs: the outputs that its columns go to"""
     k, n = plan.k // TILE, math.ceil(plan.n / TILE)
     readers = READERS.get((k, n), plan.readers)
     assert plan.bank_tiles % readers == 0, f"{plan}: {readers} cores can't share the columns of a bank"
@@ -51,26 +56,32 @@ def form(plan, dtype, out=ttnn.bfloat16) -> Form:
     group = max(g for g in range(1, rows + 1) if rows % g == 0 and (g == 1 or g * width <= PIECE))
     return Form(k, n, plan.bank_tiles, readers, math.ceil(n / plan.bank_tiles),
                 dict(ROWS=rows, GROUP=group, COLUMNS=columns, WIDTH=width, WEIGHT_BITS=BITS[dtype], OUT_BITS=OUT_BITS[out],
-                     **(dict(AHEAD=3, HOLD=WHOLE, WHOLE=1) if (k, n) in OWN_COLUMNS else dict(AHEAD=8, HOLD=3, WHOLE=0))))
+                     **(dict(AHEAD=3, HOLD=WHOLE, WHOLE=1) if (k, n) in OWN_COLUMNS or (k, n) in HOLD_ALL else dict(AHEAD=8, HOLD=3, WHOLE=0)),
+                     SPREAD=n if plan.spread else 0, OUTS=outs))
 
 
-def unsupported(x, weights, plans, dtypes) -> str | None:
+def unsupported(x, weights, plans, dtypes, splits) -> str | None:
     """What there is no kernel for, or None"""
     shape = tuple(x.shape)
     if x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT or any(v != 1 for v in shape[:-2]) or shape[-2] > 32:
         return f"x: {x.dtype}, {x.layout}, {shape}"
     if not weights or not len(weights) == len(plans) == len(dtypes) or any(d not in OUT_BITS for d in dtypes):
         return f"{len(weights)} weights, {len(plans)} plans, outputs {dtypes}"
-    for w, plan in zip(weights, plans):
+    if len(splits) != len(weights):
+        return f"{len(weights)} weights, splits {splits}"
+    for w, plan, split in zip(weights, plans, splits):
         if plan is None or plan.pipeline:
             return f"a weight with the plan {plan}"
         rows = int(plan.variant.split("w")[1])
         if w.dtype not in BITS or plan.k != shape[-1] or plan.k // TILE % rows or plan.k // TILE < 2 * rows:
             return f"{w.dtype}, {plan}, x {shape}"
-        if plan.bank_tiles * TILE >= plan.n:  # ttnn describes such a tensor with one dimension, and then the library takes all of it for one row
+        if plan.bank_tiles * TILE >= plan.n and not plan.spread:  # ttnn describes such a tensor with one dimension, and then the library takes all of it for one row
             return f"a weight that is in one bank, {plan}"
-        if (plan.k // TILE, math.ceil(plan.n / TILE)) in OWN_COLUMNS and plan.k // TILE // rows > WHOLE:
+        if (plan.k // TILE, math.ceil(plan.n / TILE)) in (*OWN_COLUMNS, *HOLD_ALL) and plan.k // TILE // rows > WHOLE:
             return f"more than {WHOLE} blocks of x, {plan}"
+        columns = form(plan, w.dtype).constants["COLUMNS"]
+        if sum(split) != plan.n or len(split) > 1 and any(n % (columns * TILE) for n in split):
+            return f"{plan} into outputs of {split}, {columns} columns for a core"
     return None
 
 
@@ -121,7 +132,15 @@ def _nearest(ports, forms, free) -> list:
     return out
 
 
-def cores(rust, mesh, forms, taken) -> list:
+def _outputs(split, page) -> dict:
+    """The output that has this column of the weight, and its page there"""
+    for i, n in enumerate(split):
+        if page < math.ceil(n / TILE) or i == len(split) - 1:  # behind the last one's columns is padding
+            return dict(output=i, page=page)
+        page -= n // TILE
+
+
+def cores(rust, mesh, forms, taken, splits) -> list:
     """For each form [(logical core, arguments)]. The channels: as ttnn's matmul chooses them, the best of five ways for the cores of the GDP step"""
     size = mesh.compute_with_storage_grid_size()
     ports = [(int(c.x), int(c.y)) for c in mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)]
@@ -130,34 +149,37 @@ def cores(rust, mesh, forms, taken) -> list:
     together = all(f.constants["WHOLE"] for f in forms)  # the weights have cores in the same rows
     channels = [rust.safe_program.channels([(c, bank) for at in some for c, bank, _ in at]) for some in ([busy] if together else [[at] for at in busy])]
     channels, turn, out = iter([v for some in channels for v in some]), 0, []
-    for f, at, idle in zip(forms, busy, placed):
+    for f, at, idle, split in zip(forms, busy, placed, splits):
         columns, blocks = f.constants["COLUMNS"], f.k // f.constants["ROWS"]
         out.append([])
         for c, bank, reader in at:
             first = turn % blocks if f.constants["WHOLE"] else 0
-            out[-1].append((c, dict(work=1, bank=bank, column=reader * columns, page=bank * f.bank_tiles + reader * columns, channel=next(channels), turn=first, x_channel=first % 4)))
+            out[-1].append((c, dict(work=1, bank=bank, column=reader * columns, **_outputs(split, bank * f.bank_tiles + reader * columns), channel=next(channels), turn=first, x_channel=first % 4)))
             turn += 1
-        out[-1] += [(c, dict(work=0, bank=0, column=0, page=0, channel=0, turn=0, x_channel=0)) for c, bank, _ in idle if bank is None]
+        out[-1] += [(c, dict(work=0, bank=0, column=0, output=0, page=0, channel=0, turn=0, x_channel=0)) for c, bank, _ in idle if bank is None]
     return out
 
 
-def run(x, weights, plans, dtypes=None) -> list:
-    """The output of each weight. dtypes: the format of each output, bf16 (without: all of them) or fp32"""
+def run(x, weights, plans, dtypes=None, splits=None) -> list:
+    """The output of each weight. dtypes: the format of each output, bf16 (without: all of them) or fp32. splits: for each weight None, or the widths of the outputs that its columns go to:
+    then its place in the list has a list of these outputs"""
     dtypes = dtypes or [ttnn.bfloat16] * len(plans)
-    refuse("linears", unsupported(x, weights, plans, dtypes))
+    widths = [(p and p.n,) if s is None else tuple(s) for p, s in zip(plans, splits or [None] * len(plans))]
+    refuse("linears", unsupported(x, weights, plans, dtypes, widths))
     rust, mesh, rows = helper(), x.device(), int(tuple(x.shape)[-2])
-    forms = [form(p, w.dtype, d) for p, w, d in zip(plans, weights, dtypes)]
+    forms = [form(p, w.dtype, d, len(s)) for p, w, d, s in zip(plans, weights, dtypes, widths)]
     kernels = [kernel_of(rust, SOURCE, **f.constants) for f in forms]
-    outs = [fp.allocate([1, 1, rows, p.n], d, ttnn.TILE_LAYOUT, mesh) for p, d in zip(plans, dtypes)]
+    outs = [[fp.allocate([1, 1, rows, n], d, ttnn.TILE_LAYOUT, mesh) for n in s] for s, d in zip(widths, dtypes)]
     owners = tuple((int(c.x), int(c.y)) for c in ttnn.corerange_to_cores(x.memory_config().shard_spec.grid))
     compute = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
 
     def parts(*of):
-        return [k.part(dict(x=x, weights=w, out=out), of[i] if of else None, compute=compute, shared=dict(rows=rows))
+        return [k.part(dict(x=x, weights=w, outs=out), of[i] if of else None, compute=compute, shared=dict(rows=rows))
                 for i, (k, w, out) in enumerate(zip(kernels, weights, outs))]
 
-    key = (SOURCE, owners, *((f.n, f.bank_tiles, f.readers, *f.constants.values()) for f in forms))
-    fp.run_program([x, *weights, *outs], PROGRAMS.program(rust, mesh, key, parts, lambda: cores(rust, mesh, forms, set(owners))))
-    for out in outs:
-        out.update_tensor_topology(x.tensor_topology())
-    return outs
+    key = (SOURCE, owners, *widths, *((f.n, f.bank_tiles, f.readers, *f.constants.values()) for f in forms))
+    every = [t for out in outs for t in out]
+    fp.run_program([x, *weights, *every], PROGRAMS.program(rust, mesh, key, parts, lambda: cores(rust, mesh, forms, set(owners), widths)))
+    for t in every:
+        t.update_tensor_topology(x.tensor_topology())
+    return [out if splits and splits[i] is not None else out[0] for i, out in enumerate(outs)]

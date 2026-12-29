@@ -65,7 +65,7 @@ def step_groups(progs, labels, chip, f, kind_rows):
             pos[key] += 1
             name = seq[i] if i < len(seq) else f"?{i}"
             last_lin = name
-        elif fm in ("gdp_linears", "moe_linears"):
+        elif fm in ("gdp_linears", "moe_linears", "dsa_linears"):
             pos[key] += 2
         elif fm == "dsa_scoregather":
             fm = "ar_unshard" if last_lin == "dsa_wo" else ("dsa_gather" if last_fm == "dsa_topk" else "dsa_score")

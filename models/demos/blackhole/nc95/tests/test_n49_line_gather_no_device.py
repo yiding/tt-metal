@@ -60,7 +60,7 @@ def test_transport_cores_avoid_producers():
 
 
 class _Plan:
-    n = 3072
+    n, spread = 3072, False
 
     def program_config(self):
         return None

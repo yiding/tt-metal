@@ -38,6 +38,7 @@ class Plan:
     n: int
     cores: int  # activation (and output) width-shard cores
     variant: str
+    spread: bool = False  # only for tt/fused/linears: the weight is interleaved, so all banks have a part of it, see `spread`
 
     @property
     def readers(self) -> int:
@@ -89,8 +90,8 @@ PLANS: dict[tuple[int, int, str], Plan] = {}
 
 def set_plans(rows):
     PLANS.clear()
-    for k, n, dt, cores, variant in rows:
-        PLANS[(k, n, dt)] = Plan(k, n, cores, variant)
+    for k, n, dt, cores, variant, *more in rows:  # more: spread
+        PLANS[(k, n, dt)] = Plan(k, n, cores, variant, *more)
 
 
 set_plans([
@@ -102,7 +103,7 @@ set_plans([
     (768, 3072, "bf8", 8, "r3w12"),    # gdp wo, moe up 21.1 -> 13.2
     (3072, 2688, "bf8", 8, "r3w12"),   # dsa qkv        63.6 -> 29.8 (bitwise)
     (3072, 512, "bf8", 8, "r2w12"),    # dsa indexer q  43.2 -> 13.6 (bitwise)
-    (3072, 32, "bf16", 8, "r1w12"),    # dsa indexer w  26.5 -> 12.3 (bitwise)
+    (3072, 32, "bf16", 8, "r1w12", True),  # dsa indexer w  26.5 -> 12.3 (bitwise); interleaved since it is read with dsa qkv in one program (tt/fused/linears)
     (2048, 3072, "bf8", 8, "r3w8"),    # dsa wo, moe sw2 48.5 -> 23.5
     (3072, 512, "bf16", 8, "r2w12"),   # moe gate       43.8 -> 13.8
     (3072, 768, "bf8", 8, "r3w12"),    # moe down       43.3 -> 14.3 (bitwise)
@@ -131,7 +132,7 @@ class Registry:
             plan = PLANS.get((k, n, dtype_tag(w.dtype)))
             if plan is None:
                 continue
-            ws = ttnn.to_memory_config(w, plan.weight_memory_config())
+            ws = spread(w, plan) if plan.spread else ttnn.to_memory_config(w, plan.weight_memory_config())
             ttnn.deallocate(w)
             W[name] = ws
             self.by_id[id(ws)] = (ws, plan)
@@ -141,6 +142,15 @@ class Registry:
     def plan(self, w):
         e = self.by_id.get(id(w))
         return e[1] if e is not None and e[0] is w else None
+
+
+def spread(w, plan: Plan):
+    """w, DRAM interleaved [.., K, N], for a plan with `spread`: interleaved, with so many rows of zeros behind it that each bank gives as much room as for the plan's width shards. DRAM is
+    given out at the same address in all banks, so a weight in the first bank only takes that room in the others too, and everything behind it stays where it is."""
+    k, n = plan.k // TILE, math.ceil(plan.n / TILE)
+    rows = plan.bank_tiles * BANKS // n * k
+    assert plan.bank_tiles * BANKS % n == 0, plan
+    return ttnn.pad(w, [(0, rows * TILE - plan.k), (0, 0)], 0.0)  # its last two dimensions: the model's weights have no others
 
 
 def act_config(k: int, cores: int):
@@ -162,6 +172,7 @@ def linear(x, w, plan: Plan, *, dtype, ck, xs=None, rows=False):
     activation shard (shared by two linears of the same input). rows (N39, fp32, T <= 16): the output as row-major
     live rows (tt/fused/ar_rows.unshard in place of the to_memory_config unshard) for an all-reduce; with N49's
     line_gather admitted (TP2, NC95_AR_FUSED): the gathered [2, 1, T, N] rows, the all-gather inside the unshard."""
+    assert not plan.spread, f"{plan}: ttnn's matmul reads width shards, only tt/fused/linears reads this weight for a step"
     own = xs is None
     if own:
         xs = shard_x(x, plan)
@@ -186,8 +197,18 @@ def linear(x, w, plan: Plan, *, dtype, ck, xs=None, rows=False):
     return out
 
 
+def weight_rows(w, k: int):
+    """A DRAM interleaved copy of the weight w for a matmul with x [.., K = k]; the caller frees it. Of a weight with rows of zeros behind its own (`spread`) only the first k rows, which are whole
+    tiles: nothing behind them is read, so it doesn't matter what is there."""
+    *more, rows, n = (int(s) for s in tuple(w.shape))
+    if rows == k:
+        return ttnn.to_memory_config(w, DRAM)
+    assert rows > k and k % TILE == 0, (tuple(w.shape), k)
+    return ttnn.slice(w, [0] * len(more) + [0, 0], [*more, k, n], memory_config=DRAM)
+
+
 def prefill_linear(x, w, *, dtype, ck):
-    wi = ttnn.to_memory_config(w, DRAM)
+    wi = weight_rows(w, int(tuple(x.shape)[-1]))
     try:
         from models.demos.blackhole.nc95.tt import mmcfg
 

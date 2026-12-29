@@ -26,12 +26,32 @@ impl Numbers for Bits<8> { type Format = Bfp8; }
 impl Numbers for Bits<16> { type Format = Bf16; }
 impl Numbers for Bits<32> { type Format = Fp32; }
 
+/// How W lies: 0 in width shards, one for each bank, 1 interleaved. The library refuses a shard of an interleaved tensor when it compiles, so only the way that is used may be there.
+pub struct Lies<const N: u32>;
+pub trait Way {
+    /// Read GROUP rows of WIDTH tiles, from (row, column) on. The column is that of the bank's shard, or of W
+    fn read<'a: 'env, 'env, const N: usize>(r: &Reads<'env, Reader>, to: Reserved<'a, W, InOrder>, w: &'a Tensor<Weight, N>, bank: u32, row: u32, column: u32) -> Pending<'a, W, InOrder>;
+}
+impl Way for Lies<0> {
+    #[inline(always)]
+    fn read<'a: 'env, 'env, const N: usize>(r: &Reads<'env, Reader>, to: Reserved<'a, W, InOrder>, w: &'a Tensor<Weight, N>, bank: u32, row: u32, column: u32) -> Pending<'a, W, InOrder> {
+        r.runs(to, w.shard(bank), GROUP, WIDTH, |i| (row + i, column))
+    }
+}
+impl Way for Lies<1> {
+    #[inline(always)]
+    fn read<'a: 'env, 'env, const N: usize>(r: &Reads<'env, Reader>, to: Reserved<'a, W, InOrder>, w: &'a Tensor<Weight, N>, _: u32, row: u32, column: u32) -> Pending<'a, W, InOrder> {
+        r.pages(to, w, |i| (row + i / WIDTH) * SPREAD + column + i % WIDTH)
+    }
+}
+
 kernel! {
     linear
     // ROWS: of W, in a block. GROUP: of these, read with one another. COLUMNS: this core's. WIDTH: of these, added up at the same time.
     // AHEAD: the requests for groups that are under way at the same time, at most 8. WHOLE 1: the core has room for all of x and of its weight, HOLD blocks, and gets the blocks of x from `turn` on;
     // 0: room for 4 blocks of x and HOLD of the weight, and all cores get the blocks in the same order.
-    constants { ROWS, GROUP, COLUMNS, WIDTH, WEIGHT_BITS, OUT_BITS, AHEAD, HOLD, WHOLE }
+    // SPREAD 0: W lies in width shards; else it is interleaved, and that is how many tiles a row of it has. OUTS: the columns of W can be spread over several outputs, each core's belong to one.
+    constants { ROWS, GROUP, COLUMNS, WIDTH, WEIGHT_BITS, OUT_BITS, AHEAD, HOLD, WHOLE, SPREAD, OUTS }
     buffers {
         x:       X    = 0,  Live<Bf16>, Writer => Compute, push ROWS, pop ROWS, depth if WHOLE == 1 { HOLD * ROWS } else { 4 * ROWS };
         weights: W    = 1,  Weight, Reader  => Compute, push PIECE, pop PIECE, depth HOLD * ROWS * COLUMNS;
@@ -39,11 +59,11 @@ kernel! {
         out:     Out  = 16, Output, Compute => Writer,  push WIDTH, pop WIDTH, depth COLUMNS;
         zeros:   Zero = 17, Output, Writer  => Writer,  push 1, pop 1, depth 1;
     }
-    tensors { x: Bf16, weights: Weight, out: Output }
+    tensors { x: Bf16, weights: Weight, outs: [Output; OUTS as usize] }
     // work 0: a core that is only there so that the cores are one rectangle, to which the kernels are sent once. It returns at once.
-    // The core's shard of W, its first column there, the page of the output for it, and the channel on which it asks for W: if all cores ask on the same one, more cores are slower than few.
+    // The core's shard of W, its first column there, the output and its page for it, and the channel on which it asks for W: if all cores ask on the same one, more cores are slower than few.
     // turn, x_channel (only with WHOLE): the block of x to begin with, and the channel on which it asks for x.
-    args { work: u32, bank: u32, column: u32, page: u32, channel: Channel, turn: u32, x_channel: Channel }
+    args { work: u32, bank: u32, column: u32, output: u32, page: u32, channel: Channel, turn: u32, x_channel: Channel }
     // The live rows of x. The others of the output are 0, whatever x has there.
     shared { rows: u32 }
 }
@@ -55,7 +75,7 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
     k.reader(|dm| {
         if a.work == 0 { return }
         zone!("weights");
-        let (mut to, shard) = (b.weights.tx.blocks(dm), t.weights.shard(a.bank));
+        let mut to = b.weights.tx.blocks(dm);
         dm.on_channel(a.channel, |dm| dm.scope(|s| {
             let mut under_way = Queue::<_, { AHEAD as usize }>::new();
             for block in 0..blocks { for pass in 0..PASSES { for group in 0..GROUPS {
@@ -63,7 +83,7 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 under_way.poll();
                 while !to.ready() { under_way.poll(); }
                 let (to, first) = (to.next(s), block * ROWS + group * GROUP);
-                under_way.add(s.start_reads(|r| r.runs(to, shard, GROUP, WIDTH, |i| (first + i, a.column + pass * WIDTH))));
+                under_way.add(s.start_reads(|r| <Lies<{ (SPREAD > 0) as u32 }> as Way>::read(r, to, &t.weights, a.bank, first, a.column + pass * WIDTH)));
             } } }
             while !under_way.poll() {}
         }));
@@ -148,21 +168,22 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                 });
             }
         }
+        let out_pages = t.outs.get(a.output);
         // The last columns of W can be padding, without a page of the output.
-        let pages = a.page..(a.page + COLUMNS).min(t.out.pages());
+        let pages = a.page..(a.page + COLUMNS).min(out_pages.pages());
         if rows < 32 {
             zone!("unused rows");
             let [zero] = b.zeros.tx.reserve(dm).tiles();
             Filled::of([zero.fill(Element::new(0.0))]).push();
             let zero = b.zeros.rx.wait(dm);
-            dm.writes(|w| for page in pages.clone() { w.same_rows(&zero, 0, rows..32, &t.out, page) });
+            dm.writes(|w| for page in pages.clone() { w.same_rows(&zero, 0, rows..32, &out_pages, page) });
         }
         for pass in 0..PASSES {
             let out = { zone!("wait for out"); b.out.rx.wait(dm) };
             zone!("write out");
             dm.writes(|w| for i in 0..WIDTH {
                 let page = a.page + pass * WIDTH + i;
-                if page < pages.end { w.same_rows(&out, i, 0..rows, &t.out, page) }
+                if page < pages.end { w.same_rows(&out, i, 0..rows, &out_pages, page) }
             });
         }
     });

@@ -152,6 +152,7 @@ def main():
     mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
     import ttnn
 
+    from models.demos.blackhole.nc95.tt import draft_head
     from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder, bucket
     from models.demos.blackhole.nc95.tt.lanes import LaneDriver
     from models.demos.blackhole.nc95.tt.model import NC95Device
@@ -164,15 +165,21 @@ def main():
         st = states[0]
         rng = np.random.default_rng(a.seed)
 
-        def last_logits(toks):
+        def forward(toks):
+            """m.forward of a context of any length. The kernels take whole tiles of rows: tokens 0 behind it, which no row before them sees (the state is reset before each use)"""
             m.reset_state(st)
-            h = m.forward(toks, st)
+            return m.forward(list(toks) + [0] * (-len(toks) % 32), st)
+
+        def last_logits(toks):
+            h = forward(toks)
             P = len(toks)
             hl = ttnn.slice(h, [0, 0, P - 1, 0], [1, 1, P, m.d.dim])
             lg = m.logits(hl).reshape(-1).double()
             return h, hl, lg
 
         od = Decoder(m, st, use_trace=False)  # eager one-row steps: the decode-path oracle
+        if any(not arm.endswith("off") for arm in a.arms):
+            out["draft_head"] = draft_head.place(m)  # as open_serving does: the laws of what the server's draft passes read
 
         def dec_logits(toks, seq):
             """logits after decoding seq (t0, x1, ..) one row at a time on top of the prefill of toks"""
@@ -232,8 +239,7 @@ def main():
             return ts
 
         if a.auto:  # one forward over the source; per row: greedy token, kept count and entropy under the law
-            m.reset_state(st)
-            h = m.forward(src, st)
+            h = forward(src)
             T = len(src)
             am, kept, ent = [], [], []
             for c0 in range(0, T, 128):

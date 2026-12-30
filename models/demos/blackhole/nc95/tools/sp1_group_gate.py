@@ -11,7 +11,10 @@ backend, called as the plugin calls it. The note 2026-12-26 - nc95 sp1 prompts i
                per lane: the GDP states and the KV rows; per stream: every token; the program cache, the residency
                counters. With the switch off each prompt is a step of its own (today's schedule, with no decode step
                between so that both arms see the same expert cache); with it on they are one call. --ref: the other
-               arm's json; the run then also has to equal it. --poison nan / big: free memory, free pool blocks and stale
+               arm's json; the run then also has to equal it. A joined pass
+               of more new rows than tt/short_pass.py's limit has its experts uploaded, though each prompt alone would take the
+               short way: in these rounds the arm with the switch off is held on the long way, too, so that the bits compare
+               the joining alone (verdict ways: each round took the way that the sum of its rows says). --poison nan / big: free memory, free pool blocks and stale
                verify scratch filled before every prefill and step (tools/pad_poison_gate.py).
 --mode time    seconds. One process with the switch on; each point off / on / on / off, --reps times: k follow-ups on
                8192 cached tokens arrive together while one reply runs (none at 4 prompts). off: one prompt per step, a
@@ -204,6 +207,12 @@ ROUNDS = (("cold4", [4], {"cold"}), ("follow", [4], {"own", "copy", "cold"}), ("
           ("host", [3], {"host"}), ("grid", [2], set()), ("shared", [2], set()), ("logits", [2], {"cold"}),
           ("equal4", [4], {"cold"}))
 MODES = {"cold", "own", "lane", "host", "copy"}  # over all rounds
+ROWS = dict(cold4=2920, follow=820, deep=495, host=500, grid=420, shared=500, logits=210, equal4=1000)  # new rows of a round's largest joined pass, about
+
+
+def goes_short(name: str, limit: int) -> bool:
+    """whether the joined passes of a round take the short way (tt/short_pass.py): the sum of their new rows decides"""
+    return ROWS[name] <= limit
 
 
 def check(a, m, be, ad, out):
@@ -283,6 +292,10 @@ def check(a, m, be, ad, out):
             continue
         ss = streams(name)
         c0, n0 = TR.counters(m, be), dict(ad.counters)
+        short = m.cache_path.short
+        limit, p0, brief = short.limit, short.passes, goes_short(name, short.limit)
+        if ad.join_limits is None and not brief:  # alone they'd have few enough rows: the same way as the joined pass, whose bits are compared
+            short.limit = 0
         t0 = time.time()
         if ad.join_limits is not None:
             srv.prefill(ss)
@@ -290,6 +303,7 @@ def check(a, m, be, ad, out):
             for s in ss:
                 srv.prefill([s])
         t1 = time.time()
+        short.limit, passes = limit, short.passes - p0
         got = cap.take()
         rec = {"prompts": {s.id: {k: got[s.slot].get(k) for k in ("P", "start", "mode", "lane", "h_last", "drafter")}
                            for s in ss}, "first": {s.id: s.gen[0] for s in ss}, "points": store_points(be),
@@ -312,6 +326,7 @@ def check(a, m, be, ad, out):
         mine = {r["mode"] for r in rec["prompts"].values()}
         seen |= mine
         out["info"][name] = {**n, "prefill_s": round(t1 - t0, 3), "uploads": d.get("stream_uploads"), "want": want,
+                             "short_passes": passes, "way_ok": (passes > 0) is brief and (not brief or not d.get("stream_uploads")),
                              "groups_ok": n == ({"prefill_groups": len(want), "prefill_joined": sum(want)}
                                                 if ad.join_limits is not None else dict.fromkeys(n, 0)),
                              "modes_ok": modes <= mine, "captures": d.get("captures"), "mismatch": d.get("mismatch")}
@@ -323,6 +338,7 @@ def check(a, m, be, ad, out):
     v = out["verdict"]
     v["groups"] = all(i["groups_ok"] for i in out["info"].values()) and not out["group_failures"]
     v["starts"] = all(i["modes_ok"] for i in out["info"].values()) and (bool(a.rounds) or MODES <= seen)
+    v["ways"] = all(i["way_ok"] for i in out["info"].values())
     nb = out["null_block"] = dev.null_check()
     v["null_zero"] = not nb["bad"] and nb["checked"] > 0
     v["no_recording"] = not any(i["captures"] or i["mismatch"] for i in out["info"].values())

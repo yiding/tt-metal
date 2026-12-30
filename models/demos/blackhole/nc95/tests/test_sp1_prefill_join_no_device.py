@@ -593,6 +593,27 @@ class LongOps(GroupOps):
     def __init__(self, lanes):
         super().__init__(lanes)
         self.seg, self.room = GRID, 262144
+        self.short, self.grouped, self.uploads = SimpleNamespace(limit=512, passes=0), False, 0
+
+    def count(self, jobs):
+        """the passes that take the short way (tt/short_pass.py), and the uploads of the others"""
+        plans = [[n for _, _, n, _ in plan_continue(len(t), self.st[lane]["pos"], self.seg, self.room)] for lane, t in jobs]
+        for i in range(max(map(len, plans))):
+            brief = sum(p[i] for p in plans if i < len(p)) <= self.short.limit
+            self.short.passes, self.uploads = self.short.passes + brief, self.uploads + (not brief)
+
+    def prefill(self, lane, tokens, *a, **kw):
+        if not self.grouped:
+            self.count([(lane, tokens)])
+        return super().prefill(lane, tokens, *a, **kw)
+
+    def prefill_group(self, jobs, mtp):
+        self.count([(lane, t) for lane, t, _, _ in jobs])
+        self.grouped = True
+        try:
+            return super().prefill_group(jobs, mtp)
+        finally:
+            self.grouped = False
 
 
 def _gate(monkeypatch, tmp_path, join, tokens=8192, run=True):
@@ -637,8 +658,9 @@ def _gate(monkeypatch, tmp_path, join, tokens=8192, run=True):
     pool._release_idle = release_idle
     be.m._pools = SimpleNamespace(pool=pool, sync=lambda: None)
     be.m._first_token = lambda *a: None
+    be.m.cache_path = SimpleNamespace(short=ops.short)
     m = Adapter(be, lanes=4, depth=2, speculative=True, max_model_len=262144 - 100, vocab=4000)
-    monkeypatch.setattr(SG.TR, "counters", lambda m_, be_: {"captures": 0, "mismatch": 0})
+    monkeypatch.setattr(SG.TR, "counters", lambda m_, be_: {"captures": 0, "mismatch": 0, "stream_uploads": ops.uploads})
     pending = set()  # as on the cards (N29): a decode step leaves its commit pending; the state can't be read before it is settled
 
     def digest(m_, be_):
@@ -690,6 +712,8 @@ def test_the_card_gates_rounds_have_the_groups_and_starts_they_name(monkeypatch,
     print({n: (r["prefill_groups"], r["prefill_joined"]) for n, r in many["info"].items()}, many["modes"])
     assert all(one["verdict"].values()) and all(many["verdict"].values()), (one["verdict"], many["verdict"], many["info"])
     assert not SG.differences(one["rounds"], many["rounds"])
+    for x in (one, many):  # both arms take the same way in each round
+        assert {n: r["short_passes"] > 0 for n, r in x["info"].items()} == dict(cold4=False, follow=False, deep=True, host=True, grid=True, shared=True, logits=True, equal4=False)
     assert SG.differences({"a": [1, 2]}, {"a": [1, 3]}) == ["/a[1]"] and SG.differences({}, {"b": 1}) == ["/b missing"]
 
 

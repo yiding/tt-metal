@@ -158,6 +158,8 @@ def unsupported_gemm(lat_rm, routing, w1, w2, geo, clamp: float) -> str | None:
     # Half of the 128 hidden tiles of an expert, w2 in units of 32
     if (a.BW, a.KS, a.order) != (1, 1, 0) or (b.BW, b.KS, b.order) != (1, 2, 0) or (a.NT, b.KT) != (64, 64):
         return f"weights in the banks as {a}, {b}"
+    if a.bits != b.bits:
+        return f"w1 of {a.bits} and w2 of {b.bits} bits"
     if (lat_rm.dtype, lat_rm.layout) != (ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT) or (routing.dtype, routing.layout) != (ttnn.float32, ttnn.TILE_LAYOUT):
         return f"latent rows in {lat_rm.dtype}, routing weights in {routing.dtype}"
     if clamp != LIMIT:
@@ -170,12 +172,13 @@ def unsupported_gemm(lat_rm, routing, w1, w2, geo, clamp: float) -> str | None:
 def gemm(lat_rm, d, routing, w1, w2, out_sorted):
     """The sorted rows. A core for each column of jobs"""
     from models.demos.blackhole.nc95.tt import fused as F
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     mesh, geo = lat_rm.device(), d.geo
     tensors = dict(latent=lat_rm, jobs=d.schedule, tokens=d.sorted_tokens, routing=routing, w1=w1.t, w2=w2.t, sorted=out_sorted)
-    p = program("gemm", tensors, {},
+    p = program("gemm", tensors, dict(WEIGHT_BITS=w1.layout.bits),
                 dict(columns=geo.columns, rows=geo.rows, capacity=geo.cap_tiles), grid(mesh, geo.columns), mesh,
-                compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, fp32_dest_acc_en=True))
+                compute=ttnn.ComputeConfigDescriptor(math_fidelity=XL.FIDELITY[w1.layout.bits], fp32_dest_acc_en=True))
     F.run([*tensors.values()], p)
 
 

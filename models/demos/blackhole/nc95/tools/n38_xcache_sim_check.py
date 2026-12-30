@@ -27,6 +27,7 @@ from models.demos.blackhole.nc95.tt import runtime as R
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--slots", type=int, default=5)
+    ap.add_argument("--format", choices=["bf4", "bf8"], default="bf4", help="of the experts' weights")
     ap.add_argument("--staged", type=int, default=3, help="experts of the first copy")
     ap.add_argument("--out")
     a = ap.parse_args()
@@ -40,11 +41,11 @@ def main():
     res = []
     entries = []
     try:
-        lays = {k: BH.half_layout(k, a.slots) for k in ("w1", "w2")}
-        run = XC.expert_run(XL.Layout(**{f: getattr(lays["w1"], f) for f in ("E", "KT", "NT", "BW", "KS", "order")}))
+        lays = {k: BH.half_layout(k, a.slots, {"bf4": 4, "bf8": 8}[a.format]) for k in ("w1", "w2")}
+        run = XC.expert_run(XL.Layout(**{f: getattr(lays["w1"], f) for f in ("E", "KT", "NT", "BW", "KS", "order", "bits")}))
         copier = XC.SlotCopier(mesh, 1, run, capacity=2 * a.staged)
         for kind, blay in lays.items():
-            lay = XL.Layout(blay.E, blay.KT, blay.NT, blay.BW, blay.KS, blay.order)
+            lay = XL.Layout(blay.E, blay.KT, blay.NT, blay.BW, blay.KS, blay.order, blay.bits)
             r = {"case": kind, "slots": a.slots, "run": run}
             slots = XC.banked_twin(mesh, 1, lay)
             img = rng.integers(0, 256, size=(8, blay.bank_bytes), dtype=np.uint8)
@@ -56,7 +57,7 @@ def main():
             stage = []
             ref = img.copy()
             for j in range(-(-a.staged // 2)):
-                t = XC.banked_twin(mesh, 1, XL.Layout(2, lay.KT, lay.NT, lay.BW, lay.KS, lay.order))
+                t = XC.banked_twin(mesh, 1, XL.Layout(2, lay.KT, lay.NT, lay.BW, lay.KS, lay.order, lay.bits))
                 t.views[0][:] = rng.integers(0, 256, size=t.views[0].size, dtype=np.uint8)
                 t.write()
                 stage.append(t)

@@ -16,7 +16,8 @@ Layouts (in1 = W^T [K, N]; bfp blocks along N exactly as the N1 dev arms emulate
   every card's slice), iwq [3072, 512] bfp8, iwp [3072, 32] bf16 (4 used), wo [2048, 3072] bfp8.
 - MoE: gate [3072, 512] bf16 (router GEMM in fp32 accumulate), down [3072, 768] / up [768, 3072] bfp8 replicated,
   shared sw1 [3072, 2048 per card] / sw2 [2048, 3072] bfp8, experts w1 [1, 256, 768, 4096] / w2 [1, 256, 4096, 768]
-  bfp4 (expert parallel: card c owns experts 256c..256c+255), from the exact MXFP4 dequant.
+  bfp4 (expert parallel: card c owns experts 256c..256c+255), from the exact MXFP4 dequant. The trunk's experts also in bfp8
+  (NC95_EXPERT_FORMAT=bf8), in a directory of their own (`config.expert_cache_dir`) with the same names.
 - dense FFN w1 [3072, 6144 per card] / w2 [6144, 3072] bfp8; LM head [3072, 131072 per card] bfp8; mtp_linear
   [6144, 3072] bfp8 replicated.
 Vectors (norm weights, residual scalars, conv taps, decay params, router bias) are read from the checkpoint at load.
@@ -52,7 +53,8 @@ def _cols(w, start, n):
 class Specs:
     """name -> (device dtype, per-card builder(ckpt, card) -> torch [.., K, N])."""
 
-    def __init__(self, d: C.NC95Dims, tp: int):
+    def __init__(self, d: C.NC95Dims, tp: int, experts: str = "bf4"):
+        """experts: the format of the trunk's experts; the drafter's are always bf4"""
         self.d, self.tp = d, tp
         self.items: dict[str, tuple[str, callable]] = {}
         for b in d.blocks:
@@ -62,11 +64,11 @@ class Specs:
             else:
                 self._dsa(f"layers.{mi}.attention.", f"L{mi}.dsa")
             if b["ffn"] == "moe":
-                self._moe(f"layers.{mi}.", f"L{mi}.moe")
+                self._moe(f"layers.{mi}.", f"L{mi}.moe", experts)
             elif b["ffn"] == "dense":
                 self._dense_ffn(f"layers.{b['ffn_idx']}.ffn.ffn.", f"L{b['ffn_idx']}.ffn")
         self._dsa("mtp_layers.0.attention.", "mtp.dsa")
-        self._moe("mtp_layers.0.", "mtp.moe")
+        self._moe("mtp_layers.0.", "mtp.moe", C.DRAFTER_EXPERTS)
         self.items["mtp.linear"] = ("bf8", lambda ck, c: _t(ck.get("mtp_linear.weight")))
         V = d.vocab // tp
         self.items["head"] = ("bf8", lambda ck, c: _t(_rows(ck.get("output.weight"), V * c, V)))
@@ -118,7 +120,7 @@ class Specs:
         self.items[n + ".iwp"] = ("bf16", iwp)
         self.items[n + ".wo"] = ("bf8", lambda ck, c: _t(_cols(ck.get(a + "wo.weight"), c * Hq * hd, Hq * hd)))
 
-    def _moe(self, p, n):
+    def _moe(self, p, n, form):
         d, tp = self.d, self.tp
         Hs = d.shared_hidden // tp
         E = d.n_experts // tp
@@ -142,8 +144,8 @@ class Specs:
 
             return build
 
-        self.items[n + ".w1"] = ("bf4", experts("w1"))
-        self.items[n + ".w2"] = ("bf4", experts("w2"))
+        self.items[n + ".w1"] = (form, experts("w1"))
+        self.items[n + ".w2"] = (form, experts("w2"))
 
     def _dense_ffn(self, p, n):
         Hd = self.d.dense_hidden // self.tp
@@ -183,7 +185,7 @@ def convert_one(name: str, dtype: str, build, tp: int, cache: str, ck) -> dict:
 
 
 def _worker(args):
-    names, tp, cache = args
+    names, tp, cache, experts = args
     import os as _os
 
     assert _os.environ.get("TT_METAL_SIMULATOR"), "host-only conversion: set TT_METAL_SIMULATOR"
@@ -191,7 +193,7 @@ def _worker(args):
     from models.demos.blackhole.nc95.reference.checkpoint import Checkpoint
 
     ck = Checkpoint(C.CHECKPOINT_DIR)
-    specs = Specs(C.load_dims(), tp)
+    specs = Specs(C.load_dims(), tp, experts)
     out = []
     for n in names:
         dt, b = specs.items[n]
@@ -200,36 +202,39 @@ def _worker(args):
     return out
 
 
-def convert(tp: int, workers: int = 4, only: list[str] | None = None) -> str:
-    """Build the keyed cache (idempotent; finished tensors are skipped). Returns the cache dir."""
+def convert(tp: int, workers: int = 4, only: list[str] | None = None, experts: str = "bf4") -> str:
+    """Build the keyed cache (idempotent; finished tensors are skipped). Returns the cache dir.
+    experts bf8: only the trunk's experts, in their own directory."""
     from concurrent.futures import ProcessPoolExecutor
     import multiprocessing as mp
 
     assert os.environ.get("TT_METAL_SIMULATOR"), "host-only conversion: set TT_METAL_SIMULATOR"
-    cache = C.cache_dir(tp)
+    cache = C.expert_cache_dir(tp, experts)
     os.makedirs(cache, exist_ok=True)
-    specs = Specs(C.load_dims(), tp)
-    names = [n for n in specs.items if only is None or any(n.startswith(o) for o in only)]
-    heavy = [n for n in names if specs.items[n][0] == "bf4" or n == "head"]
+    specs = Specs(C.load_dims(), tp, experts)
+    every = [n for n in specs.items if experts == "bf4" or C.is_trunk_expert(n)]
+    names = [n for n in every if only is None or any(n.startswith(o) for o in only)]
+    heavy = [n for n in names if n.endswith((".moe.w1", ".moe.w2")) or n == "head"]
     light = [n for n in names if n not in heavy]
     jobs = [[n] for n in heavy] + [light[i::workers] for i in range(workers)]
     res = []
     with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as ex:
-        for r in ex.map(_worker, [(j, tp, cache) for j in jobs if j]):
+        for r in ex.map(_worker, [(j, tp, cache, experts) for j in jobs if j]):
             res.extend(r)
     if only is None:
-        missing = [n for n in specs.items if not os.path.exists(tensor_path(cache, n))]
+        missing = [n for n in every if not os.path.exists(tensor_path(cache, n))]
         assert not missing, missing
-        man = {"key": C.weight_cache_key(tp), "hub_revision": C.HUB_REVISION, "version": C.CONVERSION_VERSION, "tp": tp}
-        man["tensors"] = {n: specs.items[n][0] for n in specs.items}
+        man = {"key": os.path.basename(cache), "hub_revision": C.HUB_REVISION, "version": C.CONVERSION_VERSION, "tp": tp}
+        man["tensors"] = {n: specs.items[n][0] for n in every}
         with open(os.path.join(cache, "manifest.json.tmp"), "w") as f:
             json.dump(man, f, indent=1)
         os.replace(os.path.join(cache, "manifest.json.tmp"), os.path.join(cache, "manifest.json"))
     return cache
 
 
-def load(mesh, tp: int, names: list[str] | None = None, cache: str | None = None) -> dict:
-    """Device tensors {name: ttnn.Tensor} from the keyed cache (all of them, or `names`)."""
+def load(mesh, tp: int, names: list[str] | None = None, cache: str | None = None, experts: str = "bf4") -> dict:
+    """Device tensors {name: ttnn.Tensor} from the keyed cache (all of them, or `names`). experts: the format of the trunk's experts,
+    which come from their own directory if it isn't bf4."""
     import ttnn
 
     cache = cache or C.cache_dir(tp)
@@ -238,8 +243,11 @@ def load(mesh, tp: int, names: list[str] | None = None, cache: str | None = None
             names = list(json.load(f)["tensors"])
     out = {}
     for n in names:
-        p = tensor_path(cache, n)
+        other = experts != "bf4" and C.is_trunk_expert(n)
+        p = tensor_path(C.expert_cache_dir(tp, experts) if other else cache, n)
         if not os.path.exists(p):
             raise FileNotFoundError(f"{p}: run tools/n3_convert.py first")
         out[n] = ttnn.load_tensor(p, device=mesh)
+        if n.endswith((".moe.w1", ".moe.w2")) and out[n].dtype != _ttnn_dtype(experts if other else "bf4"):
+            raise ValueError(f"{p} has {out[n].dtype}, not {experts if other else 'bf4'}")
     return out

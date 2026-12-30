@@ -264,9 +264,10 @@ class _Rows:
 CPU_THREADS_ENV = "NC95_EXPERT_CACHE_CPU_THREADS"  # the CPU MoE's workers (default: nc95.cpu.moe.default_threads())
 
 
-def open_cpu(root, names: dict):
+def open_cpu(root, names: dict, bits: int = 4):
     """The CPU MoE of the built cached layers (S4): ``nc95.cpu.Nc95CpuMoE`` over the banked host images (layout 2, the
-    slot uploads' source: one page-cache copy), layer key = the cached ordinal, both cards' images (global ids)."""
+    slot uploads' source: one page-cache copy), layer key = the cached ordinal, both cards' images (global ids).
+    bits: of the experts' format."""
     import os
 
     from models.demos.blackhole.nc95.cpu.moe import Nc95CpuMoE
@@ -274,7 +275,7 @@ def open_cpu(root, names: dict):
     env = os.environ.get(CPU_THREADS_ENV)
     stems = {o: n[: -len(".moe")] if n.endswith(".moe") else n for o, n in names.items()}
     return Nc95CpuMoE(root, layers=sorted(stems), threads=int(env) if env else None, resolver=stems.__getitem__,
-                      banked=True)
+                      banked=True, bits=bits)
 
 
 class CachePath:
@@ -326,9 +327,9 @@ class CachePath:
             from models.demos.blackhole.nc95.tt import cache_manager as CM
 
             names = CM.image_names(m, sorted(self.layers))
-            images = CM.Images(CM.image_root(m), names, self.tp)
+            images = CM.Images(CM.image_root(self.tp, config.experts), names, self.tp, config.bits)
             if not config.no_cpu:
-                self.cpu = open_cpu(images.root, names)
+                self.cpu = open_cpu(images.root, names, config.bits)
                 self.replayer.wake = self.cpu.wake
             self.manager = CM.CacheManager(self, images, cpu=self.cpu)
             self.manager.boundary_nb = CM.boundary_nb_from_env()
@@ -339,7 +340,7 @@ class CachePath:
                 missing = [o for o, moe in self.layers.items() if not moe.streamed]
                 if missing:
                     raise ValueError(f"expert cache: cached layers {missing} hold full weights with streaming on")
-                ST.require_stream_launch(cqs, len(self.layers), self.tp)
+                ST.require_stream_launch(cqs, len(self.layers), self.tp, bits=config.bits)
                 self.streamer = ST.Streamer(self.mesh, self.tp, images, sorted(self.layers), 1 if cqs > 1 else 0)
                 from models.demos.blackhole.nc95.tt import runtime as RT
 

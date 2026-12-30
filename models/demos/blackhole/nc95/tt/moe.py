@@ -113,7 +113,7 @@ class MoELayer:
 
     def _halves(self, w, kind):
         """[1, 256, ...] whole experts per card (consumed) -> this card's hidden columns of all 512, banked. Tiles are moved, never changed."""
-        cc, lay = self.ops.cc, BH.half_layout(kind)
+        cc, lay = self.ops.cc, BH.half_layout(kind)  # the format is w's
         every = cc.all_gather(w, dim=1, memory_config=DRAM)
         ttnn.deallocate(w)
         half = cc.mesh_partition(every, dim=3 if kind == "w1" else 2, memory_config=DRAM)

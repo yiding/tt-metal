@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """nc95 N16 banked expert layout (kernels/relayout.rs): expert matrices relaid on the device at load so that each read
-unit of the expert kernels is one contiguous run in one DRAM bank (the interleaved layout puts every 576 B tile page in
+unit of the expert kernels is one contiguous run in one DRAM bank (the interleaved layout puts every tile's page in
 the next bank, so a kernel issues one NoC read per tile).
 
-A [1, E, K, N] bfp4_b matrix = E x (KT x NT) tiles is cut into units: column block j (BW columns) x k part p (KT / KS
+A [1, E, K, N] matrix of bfloat4_b (tiles of 576 bytes) or bfloat8_b (1088) = E x (KT x NT) tiles is cut into units: column block j (BW columns) x k part p (KT / KS
 tiles), u = j * KS + p, U = (NT / BW) * KS per expert, unit tiles in order [kt][c] (ORDER 0) or [c][kt] (ORDER 1).
-Global unit g = e * U + u sits in bank g % 8 at offset (g // 8) * unit_tiles * 576 from the bank buffer's address
+Global unit g = e * U + u sits in bank g % 8 at offset (g // 8) * unit_tiles * tile_bytes from the bank buffer's address
 (a DRAM WIDTH_SHARDED tensor, one shard per bank). The weight cache keeps the interleaved tensors (no conversion
 change); the relayout is a tile copy, bitwise.
 """
@@ -18,11 +18,17 @@ from dataclasses import dataclass
 
 import ttnn
 
+from models.demos.blackhole.nc95.config import tile_bytes
 from models.demos.blackhole.nc95.tt import fused as F
 from models.demos.blackhole.nc95.tt.fused.xlayout import rust
 
 BANKS = 8
-TB = 576  # bfp4_b tile bytes
+BITS = {ttnn.bfloat4_b: 4, ttnn.bfloat8_b: 8}
+DTYPE = {bits: dtype for dtype, bits in BITS.items()}
+# What a product of bf16 (in SrcB) and these weights (in SrcA) needs to lose nothing (tt-isa-documentation, SrcASrcB.md "Fidelity
+# phases"). Phases 0 and 2 multiply the weight's first 5 bits, with SrcB's first 7 and its last one; phases 1 and 3 do the same with
+# the weight's last 3 bits. bf4 has only 3 bits and needs phases 0 and 2, so up to HiFi3; bf8 has all 8 and needs all four phases
+FIDELITY = {4: ttnn.MathFidelity.HiFi3, 8: ttnn.MathFidelity.HiFi4}
 
 
 @dataclass(frozen=True)
@@ -33,6 +39,11 @@ class Layout:
     BW: int
     KS: int
     order: int = 0
+    bits: int = 4  # of the weights' format: 4 (bfloat4_b) or 8 (bfloat8_b)
+
+    @property
+    def tile_bytes(self) -> int:
+        return tile_bytes(self.bits)
 
     @property
     def U(self) -> int:
@@ -49,7 +60,7 @@ class Layout:
     def unit(self, e: int, j: int, p: int) -> tuple[int, int]:
         """(bank, byte offset) of unit (e, j, p)."""
         g = e * self.U + j * self.KS + p
-        return g % BANKS, (g // BANKS) * self.unit_tiles * TB
+        return g % BANKS, (g // BANKS) * self.unit_tiles * self.tile_bytes
 
     def tile(self, e: int, kt: int, n: int) -> tuple[int, int]:
         """(bank, byte offset) of tile (e, kt, n)."""
@@ -57,7 +68,7 @@ class Layout:
         j, c, p, k = n // self.BW, n % self.BW, kt // kp, kt % kp
         bank, off = self.unit(e, j, p)
         local = k * self.BW + c if self.order == 0 else c * kp + k
-        return bank, off + local * TB
+        return bank, off + local * self.tile_bytes
 
 
 @dataclass
@@ -79,20 +90,20 @@ class Banked:
 
 
 def bank_buffer(layout: Layout, mesh):
-    """DRAM WIDTH_SHARDED bfp4_b tensor with bank_units * unit_tiles tiles per bank (one 32-row shard per bank)."""
+    """DRAM WIDTH_SHARDED tensor of the layout's format with bank_units * unit_tiles tiles per bank (one 32-row shard per bank)."""
     per_bank = layout.bank_units * layout.unit_tiles
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(BANKS - 1, 0))])
     spec = ttnn.ShardSpec(grid, (32, 32 * per_bank), ttnn.ShardOrientation.ROW_MAJOR)
     mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, spec)
-    return ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 32 * per_bank * BANKS]), ttnn.bfloat4_b,
+    return ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 32 * per_bank * BANKS]), DTYPE[layout.bits],
                                           ttnn.TILE_LAYOUT, mesh, mc)
 
 
 def relayout(w, bw: int, ks: int = 1, order: int = 0, cores: int = 64):
-    """Banked copy of an interleaved bfp4_b [1, E, K, N] expert tensor: (bank buffer tensor, Layout)."""
+    """Banked copy of an interleaved [1, E, K, N] expert tensor, bfloat4_b or bfloat8_b: (bank buffer tensor, Layout)."""
     mesh = w.device()
     _, E, K, N = (int(v) for v in tuple(w.shape))
-    lay = Layout(E, K // 32, N // 32, bw, ks, order)
+    lay = Layout(E, K // 32, N // 32, bw, ks, order, BITS[w.dtype])
     assert lay.NT % bw == 0 and lay.KT % ks == 0, lay
     out = bank_buffer(lay, mesh)
     total = E * lay.U

@@ -4,21 +4,25 @@
 //! The reader collects the tiles of a unit while the writer writes the one before.
 #![forbid(unsafe_code)]
 use crate::safe::*;
+#[path = "../../kernels/expert_format.rs"]
+mod expert_format;
+use expert_format::*;
 
 /// Rows of tiles of a unit, its tiles, and the units of an expert
 const ROWS: u32 = KT / KS;
 const UNIT: u32 = BW * ROWS;
 const UNITS: u32 = NT / BW * KS;
 const BANKS: u32 = 8;
+type Weight = <Bits<WEIGHT_BITS> as ExpertFormat>::Format;
 /// Units in L1: one that is read, one that waits and one that is written. So the reader has one under way at most when it wants room for the next: with two the writer would wait for them, and they for its room
 const DEPTH: u32 = 3;
 
 kernel! {
     relayout
-    // KT, NT: tiles of an expert. BW: columns of a unit. KS: into how many parts the rows are cut. ORDER: 0 row by row, 1 column by column
-    constants { KT, NT, BW, KS, ORDER }
-    buffers { units: Units = 0, Bfp4, Reader => Writer, push UNIT, pop UNIT, depth DEPTH * UNIT; }
-    tensors { weights: Bfp4, banked: Bfp4 }
+    // KT, NT: tiles of an expert. BW: columns of a unit. KS: into how many parts the rows are cut. ORDER: 0 row by row, 1 column by column. WEIGHT_BITS: the experts' format, 4 (Bfp4) or 8 (Bfp8)
+    constants { KT, NT, BW, KS, ORDER, WEIGHT_BITS }
+    buffers { units: Units = 0, Weight, Reader => Writer, push UNIT, pop UNIT, depth DEPTH * UNIT; }
+    tensors { weights: Weight, banked: Weight }
     args { first: u32, end: u32 }
 }
 

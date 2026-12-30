@@ -13,11 +13,11 @@ cached / streamed layer never holds the full interleaved tensor on the device, s
 - **one expert's runs** (:func:`expert_runs`): with ``U % 8 == 0`` (w1 U = 128, w2 U = 96, halves 64 and 48) an expert's units
   fill one contiguous run per bank, at the same offset in every bank.
 
-Layout (``xlayout``): a [1, E, K, N] bfp4_b matrix = E x (KT x NT) tiles is cut into units (column block j of BW
+Layout (``xlayout``): a [1, E, K, N] matrix of bfloat4_b (tiles of 576 bytes) or bfloat8_b (1088) = E x (KT x NT) tiles is cut into units (column block j of BW
 columns x k part p of KT / KS tiles), u = j * KS + p, U = (NT / BW) * KS per expert, unit tiles [kt][c] (order 0) or
-[c][kt] (order 1). Global unit g = e * U + u sits in bank g % 8 at byte offset (g // 8) * unit_tiles * 576.
+[c][kt] (order 1). Global unit g = e * U + u sits in bank g % 8 at byte offset (g // 8) * unit_tiles * tile_bytes.
 
-Image bytes = the bank buffers concatenated bank-major, each ``bank_units * unit_tiles * 576`` bytes (the tile order
+Image bytes = the bank buffers concatenated bank-major, each ``bank_units * unit_tiles * tile_bytes`` bytes (the tile order
 of ``xlayout.bank_buffer``'s [1, 1, 32, 32 * per_bank * 8] WIDTH_SHARDED tensor: shard b = tile columns
 [b * per_bank, (b + 1) * per_bank)). The interleaved source (the weight cache's tensorbin shard of a card) holds each
 expert's tiles in row-major tile order: tile (e, kt, n) at index (e * KT + kt) * NT + n.
@@ -36,9 +36,11 @@ from pathlib import Path
 
 import numpy as np
 
+from models.demos.blackhole.nc95.config import EXPERT_BITS, tile_bytes
+
 BANKS = 8
-TB = 576  # bfp4_b tile bytes
 LAT, HID = 768, 4096
+DTYPE_BFLOAT8_B = 3  # ttnn.flatbuffer.DataType.BFloat8B
 CARD_EXPERTS = 256  # of a file
 ALL_EXPERTS = 512  # half experts of a layer that a card has
 FORMAT = "nc95-banked-v1"
@@ -59,6 +61,11 @@ class Layout:
     BW: int
     KS: int
     order: int = 0
+    bits: int = 4  # of the weights' format: 4 (bfloat4_b) or 8 (bfloat8_b)
+
+    @property
+    def tile_bytes(self) -> int:
+        return tile_bytes(self.bits)
 
     @property
     def U(self) -> int:
@@ -70,7 +77,7 @@ class Layout:
 
     @property
     def unit_bytes(self) -> int:
-        return self.unit_tiles * TB
+        return self.unit_tiles * self.tile_bytes
 
     @property
     def bank_units(self) -> int:
@@ -93,38 +100,38 @@ class Layout:
         j, c, p, k = n // self.BW, n % self.BW, kt // kp, kt % kp
         bank, off = self.unit(e, j, p)
         local = k * self.BW + c if self.order == 0 else c * kp + k
-        return bank, off + local * TB
+        return bank, off + local * self.tile_bytes
 
     def with_experts(self, E: int) -> "Layout":
-        return Layout(E, self.KT, self.NT, self.BW, self.KS, self.order)
+        return Layout(E, self.KT, self.NT, self.BW, self.KS, self.order, self.bits)
 
 
-def matrix_layout(kind: str, E: int = CARD_EXPERTS) -> Layout:
+def matrix_layout(kind: str, E: int = CARD_EXPERTS, bits: int = 4) -> Layout:
     """The layouts of a file, with whole experts."""
 
     if kind == "w1":
-        return Layout(E, LAT // 32, HID // 32, 1, 1, 0)
+        return Layout(E, LAT // 32, HID // 32, 1, 1, 0, bits)
     if kind == "w2":
-        return Layout(E, HID // 32, LAT // 32, 1, W2_Q, 0)
+        return Layout(E, HID // 32, LAT // 32, 1, W2_Q, 0, bits)
     raise ValueError(f"kind must be w1 or w2, got {kind!r}")
 
 
-def half_layout(kind: str, E: int = ALL_EXPERTS) -> Layout:
+def half_layout(kind: str, E: int = ALL_EXPERTS, bits: int = 4) -> Layout:
     """The layouts of a card's half experts on the device: ``matrix_layout``'s units, half as many."""
 
     if kind == "w1":
-        return Layout(E, LAT // 32, HALF_HID // 32, 1, 1, 0)
+        return Layout(E, LAT // 32, HALF_HID // 32, 1, 1, 0, bits)
     if kind == "w2":
-        return Layout(E, HALF_HID // 32, LAT // 32, 1, W2_Q // CARDS, 0)
+        return Layout(E, HALF_HID // 32, LAT // 32, 1, W2_Q // CARDS, 0, bits)
     raise ValueError(f"kind must be w1 or w2, got {kind!r}")
 
 
 @lru_cache
-def half_pieces(kind: str) -> tuple:
+def half_pieces(kind: str, bits: int = 4) -> tuple:
     """Where a whole expert's bytes go. Per bank of the file, in the order of the expert's run there: ``(card, bank, byte offset in the
     half expert's run, size)``, neighbours joined."""
 
-    whole, half = matrix_layout(kind, 1), half_layout(kind, 1)
+    whole, half = matrix_layout(kind, 1, bits), half_layout(kind, 1, bits)
     out = []
     for units in range(BANKS):  # one bank's units u = units, units + 8, ...
         pieces = []
@@ -140,15 +147,15 @@ def half_pieces(kind: str) -> tuple:
     return tuple(out)
 
 
-def read_halves(fd: int, kind: str, first: int, count: int, views, slot: int, slots: int) -> None:
+def read_halves(fd: int, kind: str, first: int, count: int, views, slot: int, slots: int, bits: int = 4) -> None:
     """Experts ``first`` to ``first + count`` of a file (0..255) into ``slot`` and the next ones of both cards' tensors of ``slots`` half
     experts. ``views``: a uint8 memoryview for each card, bank after bank. Every byte is read once, to its place."""
 
-    whole, half = matrix_layout(kind), half_layout(kind, slots)
+    whole, half = matrix_layout(kind, bits=bits), half_layout(kind, slots, bits)
     if not (0 <= first and first + count <= whole.E and 0 <= slot and slot + count <= slots):
         raise ValueError(f"experts {first} to {first + count} into slot {slot} of {slots}")
     run, size = half.U // BANKS * half.unit_bytes, whole.U // BANKS * whole.unit_bytes
-    for bank, pieces in enumerate(half_pieces(kind)):
+    for bank, pieces in enumerate(half_pieces(kind, bits)):
         at = bank * whole.bank_bytes + first * size
         targets = [views[card][b * half.bank_bytes + s * run + off :][:n] for s in range(slot, slot + count) for card, b, off, n in pieces]
         for i in range(0, len(targets), IOV_MAX):
@@ -166,13 +173,13 @@ def read_halves(fd: int, kind: str, first: int, count: int, views, slot: int, sl
 
 
 def banked_image(tiles: np.ndarray, lay: Layout) -> np.ndarray:
-    """Interleaved tiles of E experts (uint8, ``E * KT * NT * 576`` bytes, row-major tile order per expert) -> the
+    """Interleaved tiles of E experts (uint8, ``E * KT * NT`` tiles, row-major tile order per expert) -> the
     banked image (uint8 ``[8, bank_bytes]``; pad units past ``E * U`` are zero)."""
 
     E, KT, NT, BW, KS = lay.E, lay.KT, lay.NT, lay.BW, lay.KS
     kp = KT // KS
     assert NT % BW == 0 and KT % KS == 0, lay
-    t = np.ascontiguousarray(tiles, dtype=np.uint8).reshape(E, KS, kp, NT // BW, BW, TB)  # e, p, k, j, c, byte
+    t = np.ascontiguousarray(tiles, dtype=np.uint8).reshape(E, KS, kp, NT // BW, BW, lay.tile_bytes)  # e, p, k, j, c, byte
     axes = (0, 3, 1, 2, 4, 5) if lay.order == 0 else (0, 3, 1, 4, 2, 5)  # unit (e, j, p), tiles [k][c] or [c][k]
     units = t.transpose(axes).reshape(E * lay.U, lay.unit_bytes)
     out = np.zeros((lay.bank_units * BANKS, lay.unit_bytes), dtype=np.uint8)
@@ -184,16 +191,16 @@ def banked_image(tiles: np.ndarray, lay: Layout) -> np.ndarray:
 
 
 def interleaved_from_image(image: np.ndarray, lay: Layout) -> np.ndarray:
-    """The inverse of :func:`banked_image` (for checks): uint8 ``E * KT * NT * 576`` row-major tiles."""
+    """The inverse of :func:`banked_image` (for checks): uint8, ``E * KT * NT`` row-major tiles."""
 
     E, KT, NT, BW, KS = lay.E, lay.KT, lay.NT, lay.BW, lay.KS
     kp = KT // KS
     units = np.asarray(image, np.uint8).reshape(BANKS, lay.bank_units, lay.unit_bytes).transpose(1, 0, 2)
     units = units.reshape(lay.bank_units * BANKS, lay.unit_bytes)[: E * lay.U]
     if lay.order == 0:
-        t = units.reshape(E, NT // BW, KS, kp, BW, TB).transpose(0, 2, 3, 1, 4, 5)
+        t = units.reshape(E, NT // BW, KS, kp, BW, lay.tile_bytes).transpose(0, 2, 3, 1, 4, 5)
     else:
-        t = units.reshape(E, NT // BW, KS, BW, kp, TB).transpose(0, 2, 4, 1, 3, 5)
+        t = units.reshape(E, NT // BW, KS, BW, kp, lay.tile_bytes).transpose(0, 2, 4, 1, 3, 5)
     return np.ascontiguousarray(t).reshape(-1)
 
 
@@ -247,26 +254,26 @@ def image_path(out_dir, name: str, card: int) -> Path:
     return Path(out_dir) / f"{name}.c{card}.banked"
 
 
-def card_shards(path: str | Path, kind: str) -> list[tuple[int, int]]:
+def card_shards(path: str | Path, kind: str, bits: int = 4) -> list[tuple[int, int]]:
     """(file offset, size) of a TP2 expert tensorbin's card shards in mesh order, validated."""
 
     from models.demos.blackhole.qwen38_flash_next.cpu.cache_format import DTYPE_BFLOAT4_B, read_tensorbin_header
 
     h = read_tensorbin_header(path)
     shape = (1, CARD_EXPERTS, LAT, HID) if kind == "w1" else (1, CARD_EXPERTS, HID, LAT)
-    size = CARD_EXPERTS * LAT * HID // 1024 * TB
-    if tuple(h.shape) != shape or h.dtype != DTYPE_BFLOAT4_B or any(s.size != size for s in h.shards):
-        raise ValueError(f"{path}: shape {h.shape} dtype {h.dtype}, expected {shape} bfloat4_b, {size} B per shard")
+    size = CARD_EXPERTS * LAT * HID // 1024 * tile_bytes(bits)
+    if tuple(h.shape) != shape or h.dtype != {4: DTYPE_BFLOAT4_B, 8: DTYPE_BFLOAT8_B}[bits] or any(s.size != size for s in h.shards):
+        raise ValueError(f"{path}: shape {h.shape} dtype {h.dtype}, expected {shape} bfloat{bits}_b, {size} B per shard")
     return [(s.offset, s.size) for s in sorted(h.shards, key=lambda s: s.mesh_coordinate)]
 
 
-def write_matrix(src: str | Path, kind: str, out_dir: Path, name: str) -> list[Path]:
+def write_matrix(src: str | Path, kind: str, out_dir: Path, name: str, bits: int = 4) -> list[Path]:
     """One expert matrix's banked images, one file per card (skipped when present with the right size)."""
 
-    lay = matrix_layout(kind)
+    lay = matrix_layout(kind, bits=bits)
     paths = []
     mm = np.memmap(src, np.uint8, mode="r")
-    for card, (offset, size) in enumerate(card_shards(src, kind)):
+    for card, (offset, size) in enumerate(card_shards(src, kind, bits)):
         dst = image_path(out_dir, name, card)
         paths.append(dst)
         if dst.exists() and dst.stat().st_size == lay.image_bytes:
@@ -278,7 +285,7 @@ def write_matrix(src: str | Path, kind: str, out_dir: Path, name: str) -> list[P
     return paths
 
 
-def build(device_cache: str, layers: list[str], out: str | None = None) -> Path:
+def build(device_cache: str, layers: list[str], out: str | None = None, bits: int = 4) -> Path:
     """Banked images of ``layers`` (checkpoint MoE names such as ``L18``) from the device weight cache."""
 
     out_dir = Path(out) if out else default_dir(device_cache)
@@ -286,7 +293,7 @@ def build(device_cache: str, layers: list[str], out: str | None = None) -> Path:
     for layer in layers:
         for kind in ("w1", "w2"):
             name = f"{layer}.moe.{kind}"
-            write_matrix(Path(device_cache) / f"{name}.tensorbin", kind, out_dir, name)
+            write_matrix(Path(device_cache) / f"{name}.tensorbin", kind, out_dir, name, bits)
         print(f"{layer}: done", flush=True)
     man_path = out_dir / "manifest.json"
     man = json.loads(man_path.read_text()) if man_path.exists() else {"format": FORMAT, "source": device_cache, "layers": []}
@@ -305,9 +312,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--layers", nargs="+", required=True, help="checkpoint MoE layer names, e.g. L18 L21")
     p.add_argument("--device-cache", default=None)
+    p.add_argument("--format", choices=tuple(EXPERT_BITS), default="bf4", help="the experts' format (NC95_EXPERT_FORMAT)")
     p.add_argument("--out", default=None)
     a = p.parse_args()
-    print(build(a.device_cache or C.cache_dir(2), a.layers, a.out))
+    print(build(a.device_cache or C.expert_cache_dir(2, a.format), a.layers, a.out, EXPERT_BITS[a.format]))
 
 
 if __name__ == "__main__":

@@ -71,15 +71,16 @@ class Images:
     """The banked host images of the cached layers: ``names[ordinal]`` (the layer's weight name, e.g. ``L18.moe``) ->
     ``<root>/<name>.<kind>.c<card>.banked`` (``banked_host.build``). Files are opened lazily, read with ``preadv``."""
 
-    def __init__(self, root, names: dict[int, str], tp: int) -> None:
+    def __init__(self, root, names: dict[int, str], tp: int, bits: int = 4) -> None:
+        self.bits = bits  # of the experts' format; a file of the other one has another size
         self.root, self.names, self.tp = Path(root), dict(names), int(tp)
-        self.lay = {k: BH.matrix_layout(k) for k in KINDS}
+        self.lay = {k: BH.matrix_layout(k, bits=bits) for k in KINDS}
         missing = sorted({n.split(".")[0] for o, n in self.names.items() for k in KINDS for d in range(self.tp)
                           if not self._ok(self.path(o, k, d), k)})
         if missing:
             raise FileNotFoundError(
                 f"expert cache: banked host images missing under {self.root} for {missing}; write them once with "
-                f"python -m models.demos.blackhole.nc95.tt.banked_host --layers {' '.join(missing)} --out {self.root}")
+                f"python -m models.demos.blackhole.nc95.tt.banked_host --layers {' '.join(missing)} --format bf{bits} --out {self.root}")
         self._fds: dict[tuple[int, str, int], int] = {}
 
     def path(self, ordinal: int, kind: str, card: int) -> Path:
@@ -99,11 +100,11 @@ class Images:
         """``expert``'s (0..511) halves into ``slot`` of each card's tensor of ``slots`` half experts (``views``: a uint8 memoryview
         per card, bank after bank)."""
         file, local = divmod(expert, self.lay[kind].E)
-        BH.read_halves(self.fd(ordinal, kind, file), kind, local, 1, views, slot, slots)
+        BH.read_halves(self.fd(ordinal, kind, file), kind, local, 1, views, slot, slots, self.bits)
 
     def expert_bytes(self, ordinal: int, kind: str, expert: int) -> list:
         """each card's half, uint8 [8, run] (assert-mode checks)."""
-        lay = BH.half_layout(kind, 1)
+        lay = BH.half_layout(kind, 1, self.bits)
         out = [np.zeros((BH.BANKS, lay.bank_bytes), dtype=np.uint8) for _ in range(self.tp)]
         self.read_expert(ordinal, kind, expert, [memoryview(x.reshape(-1)) for x in out], 0, 1)
         return out
@@ -120,13 +121,14 @@ def image_names(m, ordinals: Sequence[int]) -> dict[int, str]:
     return {o: f"L{m.d.blocks[blocks[o]]['mixer_idx']}.moe" for o in ordinals}
 
 
-def image_root(m) -> Path:
+def image_root(tp: int, experts: str = "bf4") -> Path:
+    """experts: their format (config.expert_format)"""
     env = os.environ.get("NC95_EXPERT_CACHE_IMAGES")
     if env:
         return Path(env)
     from models.demos.blackhole.nc95 import config as C
 
-    return BH.default_dir(C.cache_dir(m.tp))
+    return BH.default_dir(C.expert_cache_dir(tp, experts))
 
 
 def forced_ranks(used: dict, policy) -> dict[int, list[int]]:
@@ -166,7 +168,7 @@ class ExpertStager:
         for _ in range(self.staged):
             pos = {}
             for k in KINDS:
-                pos[k] = XC.banked_twin(mesh, self.tp, device_layout(k, self.PAIR))
+                pos[k] = XC.banked_twin(mesh, self.tp, device_layout(k, self.PAIR, images.bits))
             self.positions.append(pos)
         self._mv = [{k: [memoryview(v) for v in pos[k].views] for k in KINDS} for pos in self.positions]
         run = {XC.expert_run(pos[k].layout) for pos in self.positions for k in KINDS}
@@ -227,12 +229,12 @@ class ExpertStager:
             self._pool = None
 
 
-def device_layout(kind: str, experts: int):
+def device_layout(kind: str, experts: int, bits: int = 4):
     """The ``xlayout.Layout`` of a tensor of so many half experts"""
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
-    b = BH.half_layout(kind, experts)
-    return XL.Layout(b.E, b.KT, b.NT, b.BW, b.KS, b.order)
+    b = BH.half_layout(kind, experts, bits)
+    return XL.Layout(b.E, b.KT, b.NT, b.BW, b.KS, b.order, b.bits)
 
 
 def fill_slots(mesh, tp: int, images: Images, layer: int, experts: Sequence[int], pool=None):
@@ -243,7 +245,7 @@ def fill_slots(mesh, tp: int, images: Images, layer: int, experts: Sequence[int]
 
     out = {}
     for k in KINDS:
-        twin = XC.banked_twin(mesh, tp, device_layout(k, len(experts)))
+        twin = XC.banked_twin(mesh, tp, device_layout(k, len(experts), images.bits))
         views = [memoryview(v) for v in twin.views]
         jobs = [(j, int(e)) for j, e in enumerate(experts) if e >= 0]
 

@@ -56,6 +56,7 @@ def main():
     ap.add_argument("--sizes", type=int, nargs="*", default=[8192, 1024, 256, 32])
     ap.add_argument("--routes", default="mixed", choices=ROUTES)
     ap.add_argument("--limits", type=int, nargs="*", default=[], choices=[1, 2, 3, 4, 5], help="also with jobs of at most this many tile rows")
+    ap.add_argument("--format", choices=["bf4", "bf8"], default="bf4", help="of the experts' weights")
     ap.add_argument("--expect-diff", action="store_true", help="for TT_METAL_RUST_FLAGS=--wrong")
     recorded.arguments(ap)
     ap.add_argument("--out", required=True)
@@ -65,10 +66,11 @@ def main():
     try:
         b = Bench(mesh, 0)
         t, MG, rust = b.ttnn, b.MG, b.rust
-        w = weights(b)
+        w = weights(b, a.format)
         for rows in a.sizes:
             key = f"{rows} rows, {a.routes}, {EXPERTS} experts"
             seed = zlib.crc32(key.encode())
+            key += ", bf8" * (a.format == "bf8")
             on_host = latent(rows, seed), torch.rand(1, 1, rows, EXPERTS, generator=torch.Generator().manual_seed(seed)) * 0.5 + 0.05
             ids = routes(a.routes, rows, np.random.default_rng(seed))
             lat = t.to_layout(t.from_torch(on_host[0].view(1, 1, rows, 768), dtype=t.bfloat16, layout=t.TILE_LAYOUT, device=mesh), t.ROW_MAJOR_LAYOUT)

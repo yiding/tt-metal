@@ -18,6 +18,9 @@
 //! Each sum has its order from the slot's rank and the quarter, so a row doesn't depend on other rows, on where its slots are in h, or on when something arrives.
 #![forbid(unsafe_code)]
 use crate::safe::{*, sfpu::*};
+#[path = "../../kernels/expert_format.rs"]
+mod expert_format;
+use expert_format::*;
 
 /// Experts of a row, tiles of a latent, quarters, hidden columns (tiles) in a quarter, each on a core of its own, and the experts (or slots of the cache) that a card can have.
 const K: u32 = 10;
@@ -44,18 +47,19 @@ const HOLD_ROUTE: bool = ROWS >= 6;
 const FILLED: u32 = 32;
 /// Banks of DRAM. All of an expert's parts go round them, so a core's parts of all experts are in one bank.
 const BANKS: u32 = 8;
+type Weight = <Bits<WEIGHT_BITS> as ExpertFormat>::Format;
 
 kernel! {
     experts_idx
-    // FORM: see `Form`. CLAMP is an f32.
-    constants { ROWS, FORM, CLAMP }
+    // FORM: see `Form`. CLAMP is an f32. WEIGHT_BITS: the experts' format, 4 (Bfp4) or 8 (Bfp8). ../rust.py says which fidelity it needs.
+    constants { ROWS, FORM, CLAMP, WEIGHT_BITS }
     buffers {
         ids:      Ids      = 0,  Live<U16>,  Reader  => Reader,  push 1, pop 1, depth 1;
         slots:    SlotW    = 1,  Fp32,       Reader  => Reader,  push TILES, pop TILES, depth TILES;
         plan:     Plan     = 2,  Line<U32, { WORDS }>, Reader => Compute, push 1, pop 1, depth 1, also plan2: Plan2 = 3 => Writer, pop 1;
         latent:   Latent   = 4,  Bf16,       Writer  => Compute, push LATENT, pop LATENT, depth LATENT;
-        w1:       W1       = 5,  Bfp4,       Reader  => Compute, push LATENT, pop LATENT, depth EARLY as u32 * LATENT;
-        w2:       W2       = 6,  Bfp4,       Reader  => Compute, push HIDDEN, pop HIDDEN, depth 2 * PIECE;
+        w1:       W1       = 5,  Weight,       Reader  => Compute, push LATENT, pop LATENT, depth EARLY as u32 * LATENT;
+        w2:       W2       = 6,  Weight,       Reader  => Compute, push HIDDEN, pop HIDDEN, depth 2 * PIECE;
         // A hidden column: of all rows for one expert, of 32 slots, and these after relu^2.
         product:  Product  = 7,  Live<Bf16>, Compute => Writer,  push 1, pop 1, depth 4;
         compact:  Compact  = 8,  Live<Bf16>, Writer  => Compute, push 1, pop 1, depth 2;
@@ -78,7 +82,7 @@ kernel! {
         get_partials: Partials, received by Reader: Partials_;
         send_partial: Partials, scattered by Writer: Partial;
     }
-    tensors { latent: Bf16, w1: Bfp4, w2: Bfp4, ids: Line<U16, SLOTS>, weights: Fp32, staging: <Form<FORM> as Output_>::Format, out: <Form<FORM> as Output_>::Out }
+    tensors { latent: Bf16, w1: Weight, w2: Weight, ids: Line<U16, SLOTS>, weights: Fp32, staging: <Form<FORM> as Output_>::Format, out: <Form<FORM> as Output_>::Out }
     args { own: Option<HiddenColumn>, column: u32, quarter: u32, role: Role }
 }
 link! {
@@ -154,7 +158,7 @@ struct Part { bank: u32, first: u32, step: u32 }
 const fn part(unit: u32, units: u32, tiles: u32, from: u32) -> Part { Part { bank: unit % BANKS, first: unit / BANKS * tiles + from, step: units / BANKS * tiles } }
 /// Read this part of one expert after the other, and do something else while a read is under way or there is no room.
 #[inline(always)]
-fn read_parts<'env, 'a: 'env, B: Buffer<Format = Bfp4, From = Reader>, const N: usize>(s: &mut Scope<'_, 'env, Reader>, to: &mut Blocks<'a, B>, from: &Tensor<Bfp4, N>, Part { bank, first, step }: Part, experts: &[u16], idle: &mut impl FnMut()) {
+fn read_parts<'env, 'a: 'env, B: Buffer<Format = Weight, From = Reader>, const N: usize>(s: &mut Scope<'_, 'env, Reader>, to: &mut Blocks<'a, B>, from: &Tensor<Weight, N>, Part { bank, first, step }: Part, experts: &[u16], idle: &mut impl FnMut()) {
     let bank = from.shard(bank);
     for &expert in experts {
         while !to.ready() { idle() }

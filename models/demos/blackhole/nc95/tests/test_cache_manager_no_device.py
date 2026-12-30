@@ -116,7 +116,7 @@ def _warm(layers):
 def _fake_cache(log, *, stage, tail_cq, mode="lru", layers=(3, 7), slots=8, staged=8, budget=6.0):
     tp = 2
     cache = CM.CacheManager.__new__(CM.CacheManager)
-    cache.config = EC.ExpertCacheConfig(slots=slots, mode=mode, window=0, budget_mb=budget * EC.EXPERT_MB, stage=stage)
+    cache.config = EC.ExpertCacheConfig(slots=slots, mode=mode, window=0, budget_mb=budget * EC.expert_mb(4), stage=stage)
     cache.policy = EC.ExpertCachePolicy(layers, cache.config.half_slots, 1, budget=2 * budget, window=0, mode=mode,
                                         warm=_warm(layers))
     cache.tp, cache.layers, cache.stage, cache.tail_cq = tp, tuple(layers), stage, tail_cq
@@ -364,20 +364,23 @@ def test_images_refuse_missing_files_with_the_build_command(tmp_path):
     assert CM.Images.__new__(CM.Images) is not None and lay.image_bytes == 8 * lay.bank_bytes
 
 
-@pytest.fixture
-def small_images(tmp_path, monkeypatch):
+@pytest.fixture(params=[4, 8], ids=["bf4", "bf8"])
+def small_images(tmp_path, monkeypatch, request):
     """Images of one layer with 4 experts per file, and what each card must have of every expert: {kind: [card][expert] uint8 [8, run]}"""
-    monkeypatch.setattr(BH, "matrix_layout", lambda kind, E=4, real=BH.matrix_layout: real(kind, E))
+    monkeypatch.setattr(BH, "matrix_layout", lambda kind, E=4, bits=4, real=BH.matrix_layout: real(kind, E, bits))
+    bits = request.param
     rng, want = np.random.default_rng(1), {}
     for k in CM.KINDS:
-        lay = BH.matrix_layout(k)
-        tiles = [rng.integers(0, 256, size=lay.E * lay.KT * lay.NT * BH.TB, dtype=np.uint8) for _ in range(2)]
+        lay = BH.matrix_layout(k, bits=bits)
+        tiles = [rng.integers(0, 256, size=lay.E * lay.KT * lay.NT * lay.tile_bytes, dtype=np.uint8) for _ in range(2)]
         for d, t in enumerate(tiles):
             BH.banked_image(t, lay).tofile(BH.image_path(tmp_path, f"L18.moe.{k}", d))
-        halves = np.split(np.concatenate(tiles).reshape(8, lay.KT, lay.NT, BH.TB), 2, axis=2 if k == "w1" else 1)
-        images = [BH.banked_image(h.reshape(-1), BH.half_layout(k, 8)) for h in halves]
-        want[k] = [[BH.expert_bytes(i, BH.half_layout(k, 8), e) for e in range(8)] for i in images]
-    im = CM.Images(tmp_path, {6: "L18.moe"}, 2)
+        halves = np.split(np.concatenate(tiles).reshape(8, lay.KT, lay.NT, lay.tile_bytes), 2, axis=2 if k == "w1" else 1)
+        images = [BH.banked_image(h.reshape(-1), BH.half_layout(k, 8, bits)) for h in halves]
+        want[k] = [[BH.expert_bytes(i, BH.half_layout(k, 8, bits), e) for e in range(8)] for i in images]
+    with pytest.raises(FileNotFoundError, match=f"--format bf{12 - bits}"):  # files of the other format
+        CM.Images(tmp_path, {6: "L18.moe"}, 2, 12 - bits)
+    im = CM.Images(tmp_path, {6: "L18.moe"}, 2, bits)
     yield im, want
     im.close()
 
@@ -398,7 +401,7 @@ def test_warm_fill_and_staging_put_the_halves_in_their_places(small_images, monk
     twins = []
 
     def twin(mesh, tp, lay):
-        t = SimpleNamespace(layout=lay, views=[np.zeros(8 * lay.bank_units * lay.unit_tiles * BH.TB, np.uint8) for _ in range(tp)],
+        t = SimpleNamespace(layout=lay, views=[np.zeros(8 * lay.bank_units * lay.unit_tiles * lay.tile_bytes, np.uint8) for _ in range(tp)],
                             write=lambda cq_id=0: None)
         t.banked = t
         twins.append(t)
@@ -417,7 +420,7 @@ def test_warm_fill_and_staging_put_the_halves_in_their_places(small_images, monk
             assert np.array_equal(at(got[k], card, 0), want[k][card][5]) and np.array_equal(at(got[k], card, 2), want[k][card][0])
             assert not at(got[k], card, 1).any()
     st = CM.ExpertStager(None, 2, im, staged=2)
-    assert (st.room, st.copier.capacity, st.run) == (4, 8, 110592)
+    assert (st.room, st.copier.capacity, st.run) == (4, 8, {4: 110592, 8: 208896}[im.bits])
     assert st.stage([(6, 7, 9), (6, 2, 1), (6, 4, 3)]) == [(0, 6, 9), (1, 6, 1), (2, 6, 3)]
     for j, e in enumerate((7, 2, 4)):
         for k in CM.KINDS:

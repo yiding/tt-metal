@@ -6,7 +6,7 @@
 Port of q38fn ``ttnn/fused/expert_cache`` (``SlotCopier``: a fixed program reading its items from a device work list)
 to the N16 banked layout (tt/fused/xlayout): a half expert of a banked matrix with ``U % 8 == 0`` (nc95 w1 U = 64, w2
 U = 48) is one contiguous run in each of the 8 DRAM banks at the same bank offset, ``e * run`` from the buffer's bank
-address (``run`` = 110,592 B for both nc95 matrices). So a copy item is ``(bank, source, destination)``, each a tensor's
+address (``run`` = 110,592 B for both nc95 matrices with bf4, 208,896 B with bf8). So a copy item is ``(bank, source, destination)``, each a tensor's
 number in the program and an expert in it (rust.py), and one program serves all tensors of the same run size (staging
 position -> slot, and slot -> staging for the assert-mode read-back). q38fn's remap kernel has no counterpart: the
 remap is in the fused ``moe_route`` (ROUTE_REMAP).
@@ -30,14 +30,14 @@ from models.demos.blackhole.nc95.tt.fused.xcache import rust
 
 BANKS = XL.BANKS
 CORES = 16  # copy cores (column-major prefix of the grid)
-CHUNK = 27648  # bytes (48 bf4 tiles; 110,592 = 4 of them); a core copies in quarters of it, see rust.py
+CHUNK = 27648  # bytes; a core copies in quarters of it, in whole tiles (12 of bf4, 6 of bf8), see rust.py
 
 
 def expert_run(lay) -> int:
     """Bytes of one expert per bank of a banked matrix of layout ``lay`` (``xlayout.Layout``)."""
     if lay.U % BANKS:
         raise ValueError(f"{lay}: U = {lay.U} is not a multiple of {BANKS}: an expert is not one run per bank")
-    return lay.U // BANKS * lay.unit_tiles * XL.TB
+    return lay.U // BANKS * lay.unit_tiles * lay.tile_bytes
 
 
 def _writable(host, d: int) -> np.ndarray:
@@ -73,11 +73,11 @@ def banked_twin(mesh, tp: int, lay) -> BankedTwin:
     """A zeroed host twin and an (unwritten) bank buffer of layout ``lay`` on ``mesh``."""
     per_bank = lay.bank_units * lay.unit_tiles
     shape = (1, 1, 32, 32 * per_bank * BANKS)
-    shards = [ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+    shards = [ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), dtype=XL.DTYPE[lay.bits], layout=ttnn.TILE_LAYOUT)
               for _ in range(tp)]
     host = ttnn.from_host_shards(shards, ttnn.MeshShape(1, tp)) if tp > 1 else shards[0]
     views = [_writable(host, d) for d in range(tp)]
-    want = BANKS * per_bank * XL.TB
+    want = BANKS * per_bank * lay.tile_bytes
     if any(v.size != want for v in views):
         raise RuntimeError(f"banked twin {lay}: host bytes {[v.size for v in views]} != {want}")
     t = XL.bank_buffer(lay, mesh)

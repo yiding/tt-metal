@@ -20,7 +20,7 @@ independent of the table.
 Layers are **MoE ordinals** (0..27, the order of the MoE blocks; :func:`moe_blocks` maps them to block indices).
 
 This module is host only (no ttnn import at module level): ids, tables, configuration, the LRU policy (verbatim
-q38fn ``ExpertCachePolicy``, ``EXPERT_MB`` = nc95's expert) and the warm ranks. The device-side manager (slots,
+q38fn ``ExpertCachePolicy``, ``expert_mb`` = nc95's expert) and the warm ranks. The device-side manager (slots,
 stager, boundary / tail protocol) is ``tt/cache_manager.py`` (N38 S3).
 """
 
@@ -34,18 +34,23 @@ from typing import Sequence
 
 import numpy as np
 
+from models.demos.blackhole.nc95.config import EXPERT_BITS, expert_format, tile_bytes
+
 ROUTED_EXPERTS = 512
 TOP_K = 10
 MOE_LAYERS = 28  # trunk MoE layers (config.NC95Dims.n_moe; a no-device test keeps them equal)
 NOT_CACHED = 0xFFFF  # table entry: the expert is not in the slots
 HALVES = 2  # cards that share an expert
 MAX_SLOTS = ROUTED_EXPERTS // HALVES  # whole experts that a card has memory for in a full layer (K = 256: all are cached, the probe form)
-# one whole expert's w1 + w2, bfp4_b: 2 x 768 x 4096 values at 0.5 + 1/16 bytes; a card has half of them
-EXPERT_BYTES = 2 * 768 * 4096 // 1024 * 576
-EXPERT_MB = EXPERT_BYTES / 1e6  # 3.538944
 HALF_LIFE = 64.0  # passes: the decayed miss frequency that ranks candidates across layers (q38fn / dynsim)
 DECAY = 0.5 ** (1.0 / HALF_LIFE)
 MODES = ("lru", "frozen", "reset")
+
+
+def expert_mb(bits: int) -> float:
+    """One whole expert's w1 and w2, 2 x 768 x 4096 numbers: 3.538944 MB with 4 bits, 6.684672 with 8. A card has half of them"""
+
+    return 2 * 768 * 4096 // 1024 * tile_bytes(bits) / 1e6
 
 
 def experts_per_card(tp_size: int) -> int:
@@ -208,18 +213,24 @@ def resident_for(slots: int, cached_layers: int) -> tuple[int, ...]:
 
 
 # --------------------------------------------------------------------------------------- memory ledger (per card)
-LAYER_GB = MAX_SLOTS * EXPERT_MB / 1e3  # a fully resident layer's routed experts per card: 0.906 GB
 STREAM_BUFFERS = 2  # prefill: two full-layer banked buffers per card (S5)
 MISC_GB = 0.03  # table, records, host_lat, new kernel binaries, the 2nd CQ (S2 measured 0.4-0.6 MB; rounded up)
 
 
-def ledger(slots: int, cached_layers: int, staged: int = 8, stream: bool = True) -> dict:
-    """Device DRAM per card the cache frees and costs, GB: experts freed by K-slot layers, minus the prefill stream
-    buffers, the staging positions and the small buffers. ``net`` adds to today's free DRAM after the state."""
+def layer_gb(bits: int) -> float:
+    """A fully resident layer's routed experts per card: 0.906 GB with 4 bits, 1.711 with 8"""
 
-    freed = int(cached_layers) * (MAX_SLOTS - int(slots)) * EXPERT_MB / 1e3
-    stream_gb = STREAM_BUFFERS * LAYER_GB if stream and cached_layers else 0.0
-    staging = int(staged) * EXPERT_MB / 1e3 if cached_layers else 0.0
+    return MAX_SLOTS * expert_mb(bits) / 1e3
+
+
+def ledger(slots: int, cached_layers: int, staged: int = 8, stream: bool = True, bits: int = 4) -> dict:
+    """Device DRAM per card the cache frees and costs, GB: experts freed by K-slot layers, minus the prefill stream
+    buffers, the staging positions and the small buffers. ``net`` adds to today's free DRAM after the state,
+    if its experts have the same format."""
+
+    freed = int(cached_layers) * (MAX_SLOTS - int(slots)) * expert_mb(bits) / 1e3
+    stream_gb = STREAM_BUFFERS * layer_gb(bits) if stream and cached_layers else 0.0
+    staging = int(staged) * expert_mb(bits) / 1e3 if cached_layers else 0.0
     misc = MISC_GB if cached_layers else 0.0
     return {"slots": int(slots), "cached": int(cached_layers), "freed": freed, "stream": stream_gb,
             "staging": staging, "misc": misc, "net": freed - stream_gb - staging - misc}
@@ -248,6 +259,11 @@ class ExpertCacheConfig:
     stage: str = "tail"
     no_cpu: bool = False
     stream: bool = True  # S5: the cached layers' full weights live on the host and stream for prefill (not the probe)
+    experts: str = "bf4"  # the format of the trunk's experts (config.expert_format): on the cards, in the stream and for the CPU
+
+    @property
+    def bits(self) -> int:
+        return EXPERT_BITS[self.experts]
 
     @property
     def cached(self) -> tuple[int, ...]:
@@ -265,7 +281,7 @@ class ExpertCacheConfig:
     def budget_experts(self) -> float:
         """Upload credit per pass (experts, half of each to a card)."""
 
-        return HALVES * self.budget_mb / EXPERT_MB
+        return HALVES * self.budget_mb / expert_mb(self.bits)
 
 
 def config_from_env(environ=None) -> ExpertCacheConfig | None:
@@ -315,6 +331,7 @@ def config_from_env(environ=None) -> ExpertCacheConfig | None:
         stage=stage,
         no_cpu=(environ.get(NO_CPU_ENV) or "0").strip() == "1",
         stream=not probe and (environ.get(STREAM_ENV) or "1").strip() != "0",
+        experts=expert_format(environ),
     )
 
 

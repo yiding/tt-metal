@@ -12,6 +12,7 @@ import ttnn
 
 from models.demos.blackhole.nc95.tt import runtime
 from models.demos.blackhole.nc95.tt.fused import resid, rust_kept
+from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_of
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
@@ -90,8 +91,9 @@ def core_args(kernel, noc, *, rows: int, rank: int = 0, links=(), hidden_of=HIDD
 
 def _part(tensors: dict, form: int, clamp: float):
     """The kernel of this form, and `part(args)` with these tensors"""
-    k = kernel_of(helper(), SOURCE, ROWS=int(tuple(tensors["latent"].shape)[-2]), FORM=form, CLAMP=struct.unpack("<I", struct.pack("<f", clamp))[0])
-    return k, lambda of=None: k.part(tensors, of, ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True))
+    bits = XL.BITS[tensors["w1"].dtype]
+    k = kernel_of(helper(), SOURCE, ROWS=int(tuple(tensors["latent"].shape)[-2]), FORM=form, CLAMP=struct.unpack("<I", struct.pack("<f", clamp))[0], WEIGHT_BITS=bits)
+    return k, lambda of=None: k.part(tensors, of, ttnn.ComputeConfigDescriptor(math_fidelity=XL.FIDELITY[bits], math_approx_mode=False, fp32_dest_acc_en=True))
 
 
 def program(tensors: dict, cs, form: int, clamp: float):

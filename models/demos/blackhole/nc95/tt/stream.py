@@ -4,12 +4,12 @@
 """nc95 N38 S5: streamed prefill of the cached MoE layers (q38fn's streamed prefill, banked form).
 
 With the expert cache on (not the probe), a cached layer holds only its K slots on the device; its full banked weights
-(``(w1, w2)``, 0.906 GB per card) are not loaded. A prefill pass (rows > 16: the grouped experts) needs every expert of
+(``(w1, w2)``, 0.906 GB per card with bf4, 1.711 with bf8) are not loaded. A prefill pass (rows > 16: the grouped experts) needs every expert of
 every layer, so the cached layers' full weights stream through two full-layer bank buffers per card:
 
 - **open**: the two buffer pairs are allocated with the resident layers' banked layout (``xlayout.bank_buffer``, each card's
   half of all 512 experts), and one host tensor per cached layer and matrix holds the layer's banked image (``tt/banked_host``: read
-  once from the image files, every byte to the card that has it; host memory 1.81 GB per layer for both cards). Nothing is allocated later.
+  once from the image files, every byte to the card that has it; host memory per layer for both cards: 1.81 GB with bf4, 3.42 with bf8). Nothing is allocated later.
 - **a pass**: ``begin()`` (the model's forward of > 16 rows) enqueues the uploads of the first two cached layers on the
   upload queue (cq 1 with two CQs); at cached layer j, ``weights()`` makes queue 0 wait for layer j's upload and hands
   buffer j % 2 to the grouped experts; ``done()`` records queue 0's event after them and enqueues layer j + 2's upload
@@ -81,12 +81,13 @@ def nonblocking_upload_supported() -> bool:
     return ok
 
 
-def pinned_cache_bytes(cached_layers: int, margin_layers: int = 2) -> int:
+def pinned_cache_bytes(cached_layers: int, margin_layers: int = 2, bits: int = 4) -> int:
     """TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES for ``cached_layers`` streamed layers (both cards' host images of w1
-    and w2) plus a margin, rounded up to a GiB (q38fn qwen38_pinned_cache.sh's rule). 14 layers: 27 GiB."""
+    and w2) plus a margin, rounded up to a GiB (q38fn qwen38_pinned_cache.sh's rule). 14 layers of bf4: 27 GiB.
+    bits: of the experts' format."""
     from models.demos.blackhole.nc95.tt import banked_host as BH
 
-    per_layer = 2 * sum(BH.matrix_layout(k).image_bytes for k in KINDS)
+    per_layer = 2 * sum(BH.matrix_layout(k, bits=bits).image_bytes for k in KINDS)
     n = (cached_layers + margin_layers) * per_layer
     return -(-n // (1 << 30)) << 30
 
@@ -95,11 +96,11 @@ PINNED_ENV = "TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES"
 TT_DEFAULT_PINNED = 4 << 30  # tt-metal rtoptions' default (tt_metal/llrt/rtoptions.hpp)
 
 
-def host_bytes_for(layers: int, tp: int) -> int:
+def host_bytes_for(layers: int, tp: int, bits: int = 4) -> int:
     """Streamer.host_bytes() before the Streamer exists: ``layers`` cached layers' w1 + w2 banked images per card"""
     from models.demos.blackhole.nc95.tt import banked_host as BH
 
-    return int(layers) * int(tp) * sum(BH.matrix_layout(k).image_bytes for k in KINDS)
+    return int(layers) * int(tp) * sum(BH.matrix_layout(k, bits=bits).image_bytes for k in KINDS)
 
 
 def pinned_limit_bytes(environ=None) -> int:
@@ -108,7 +109,7 @@ def pinned_limit_bytes(environ=None) -> int:
     return int(v, 0) if v else TT_DEFAULT_PINNED
 
 
-def require_stream_launch(cqs: int, layers: int, tp: int, environ=None) -> None:
+def require_stream_launch(cqs: int, layers: int, tp: int, environ=None, bits: int = 4) -> None:
     """N38 (T2, 12-25): streaming with one command queue or a pinned cache below the host images does not fail, it
     slows every prompt pass (T2: the server's mesh had one queue and the 4 GiB default: ~1.05 s more per pass, 35 s on
     a 250k prompt). Refuse the open instead, naming the settings."""
@@ -117,12 +118,12 @@ def require_stream_launch(cqs: int, layers: int, tp: int, environ=None) -> None:
             f"expert cache streaming needs 2 command queues (uploads on cq 1 under cq 0's prefill); this mesh has "
             f"{int(cqs)}. vLLM: additional_config tt.num_command_queues = 2 (nc95_vllm_serve.sh sets it with "
             f"NC95_EXPERT_CACHE on); tools: tt/runtime.open_mesh opens 2 with the cache on")
-    need, have = host_bytes_for(layers, tp), pinned_limit_bytes(environ)
+    need, have = host_bytes_for(layers, tp, bits), pinned_limit_bytes(environ)
     if have < need:
         raise ValueError(
             f"expert cache streaming pins {need / 2**30:.1f} GiB of host images ({layers} layers x {tp} cards) but "
             f"{PINNED_ENV} is {have / 2**30:.1f} GiB: the pins would be evicted and redone every pass. Set it to at "
-            f"least {need} (stream.pinned_cache_bytes({layers}) = {pinned_cache_bytes(layers)}; nc95_vllm_serve.sh "
+            f"least {need} (stream.pinned_cache_bytes({layers}, bits={bits}) = {pinned_cache_bytes(layers, bits=bits)}; nc95_vllm_serve.sh "
             f"sets it with NC95_EXPERT_CACHE on)")
 
 
@@ -133,10 +134,11 @@ def host_image(tp: int, lay):
     import ttnn
 
     from models.demos.blackhole.nc95.tt.fused import xcache as XC
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     per_bank = lay.bank_units * lay.unit_tiles
     shape = (1, 1, 32, 32 * per_bank * XC.BANKS)
-    shards = [ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+    shards = [ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), dtype=XL.DTYPE[lay.bits], layout=ttnn.TILE_LAYOUT)
               for _ in range(tp)]
     host = ttnn.from_host_shards(shards, ttnn.MeshShape(1, tp)) if tp > 1 else shards[0]
     with warnings.catch_warnings():
@@ -211,7 +213,7 @@ class Streamer:
 
         self.mesh, self.tp, self.images, self.cq = mesh, int(tp), images, int(upload_cq)
         self.plan = Plan(order)
-        self.lay = {k: CM.device_layout(k, BH.ALL_EXPERTS) for k in KINDS}
+        self.lay = {k: CM.device_layout(k, BH.ALL_EXPERTS, images.bits) for k in KINDS}
         # device: the two buffer pairs, allocated now (the open), never again
         self.buffers = [{k: XL.Banked(XL.bank_buffer(self.lay[k], mesh), self.lay[k]) for k in KINDS}
                         for _ in range(STREAM_BUFFERS)]
@@ -281,14 +283,14 @@ class Streamer:
         from models.demos.blackhole.nc95.tt import banked_host as BH
 
         o, k, file, views = job
-        BH.read_halves(self.images.fd(o, k, file), k, 0, BH.CARD_EXPERTS, views, file * BH.CARD_EXPERTS, BH.ALL_EXPERTS)
+        BH.read_halves(self.images.fd(o, k, file), k, 0, BH.CARD_EXPERTS, views, file * BH.CARD_EXPERTS, BH.ALL_EXPERTS, self.lay[k].bits)
 
     def _image_bytes(self) -> int:
         """one layer's w1 + w2 banked images per card (self.lay holds xlayout.Layout, which has no image_bytes: the
         same fields through banked_host.Layout's math)"""
         from models.demos.blackhole.nc95.tt import banked_host as BH
 
-        return sum(BH.Layout(*(getattr(self.lay[k], f) for f in ("E", "KT", "NT", "BW", "KS", "order"))).image_bytes
+        return sum(BH.Layout(*(getattr(self.lay[k], f) for f in ("E", "KT", "NT", "BW", "KS", "order", "bits"))).image_bytes
                    for k in KINDS)
 
     def bytes_per_card(self) -> int:

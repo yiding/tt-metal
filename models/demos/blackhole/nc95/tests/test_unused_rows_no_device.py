@@ -123,7 +123,7 @@ def test_the_planted_read_of_the_buffers_is_a_copy_of_the_served_kernel(tmp_path
 @pytest.mark.parametrize("rows", [1, 3, 12])
 def test_the_copy_is_a_kernel_with_the_same_buffers(rows):
     ttnn_rust = pytest.importorskip("ttnn_rust")
-    kernels = [ttnn_rust.kernel(s, ROWS=rows, FORM=XI.rust.GATHER, CLAMP=0x41800000) for s in (XI.rust.SOURCE, *(U.experts_source(XI.rust.SOURCE, x) for x in (False, True)))]
+    kernels = [ttnn_rust.kernel(s, ROWS=rows, FORM=XI.rust.GATHER, CLAMP=0x41800000, WEIGHT_BITS=4) for s in (XI.rust.SOURCE, *(U.experts_source(XI.rust.SOURCE, x) for x in (False, True)))]
     assert kernels[0].KERNEL["buffers"] == kernels[1].KERNEL["buffers"] == kernels[2].KERNEL["buffers"]
 
 

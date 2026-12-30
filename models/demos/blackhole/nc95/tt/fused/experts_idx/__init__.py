@@ -11,8 +11,8 @@ send its relu^2'd compact column (row s = slot s) to the LT cores of its k quart
 m, k quarter q) (w2 over 16 k tiles); the q > 0 cores send their weighted partial to the q = 0 core of m,
 which sums the quarters in order and writes the output. The A cores are B cores 0..NA-1.
 
-lat bf16 [1, 1, T, L] (T <= MAX_ROWS), ids uint16 row-major [1, 1, 1, S], ws fp32 [1, 1, S, 1] (moe_route), w1 bfp4
-[1, E, L, H], w2 bfp4 [1, E, H, L] (xlayout.Banked: w1 one-column units, w2 (column, half of the k tiles) units, of which two cores read a half each). H 2048: each card has half of the
+lat bf16 [1, 1, T, L] (T <= MAX_ROWS), ids uint16 row-major [1, 1, 1, S], ws fp32 [1, 1, S, 1] (moe_route), w1 [1, E, L, H]
+and w2 [1, E, H, L], both bfp4 or both bfp8 (xlayout.Banked: w1 one-column units, w2 (column, half of the k tiles) units, of which two cores read a half each). H 2048: each card has half of the
 hidden columns of every expert, so ids and ws are the same on both cards. Returns fp32 [1, 1, T, L], this card's part of the sum (the tile's
 padding rows T..31 are written as zeros).
 """
@@ -41,7 +41,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, rows_out: bool = False, gath
     T, L = (int(v) for v in tuple(lat.shape)[-2:])
     H = int(tuple(w1.shape)[-1])
     refuse("experts_idx", rust.unsupported(banked=isinstance(w1, XL.Banked) and isinstance(w2, XL.Banked), rows=T, k=k, L=L, H=H))
-    assert tuple(w2.shape)[-2:] == (H, L), (tuple(w1.shape), tuple(w2.shape))
+    assert tuple(w2.shape)[-2:] == (H, L) and w1.layout.bits == w2.layout.bits, (w1.layout, w2.layout)
     assert (w1.layout.BW, w1.layout.KS, w1.layout.order, w2.layout.BW, w2.layout.KS, w2.layout.order) == (1, 1, 0, 1, H // 32 // rust.PIECE, 0), (w1.layout, w2.layout)
     N = L // 32 * rust.QUARTERS
     cs = rust.ordered(resid.cores_for(mesh, N))

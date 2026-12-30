@@ -239,15 +239,20 @@ def test_prefix_jobs_have_numbers_of_caches(small):
 
 
 def test_the_copier_refuses_a_tensor_that_it_does_not_know(small):
-    banked = lambda i: SimpleNamespace(t=Tensor((1,), i), buffer_address=lambda: 1000 + i)  # noqa: E731
+    banked = lambda i, bits=4: SimpleNamespace(t=Tensor((1,), i), buffer_address=lambda: 1000 + i, layout=SimpleNamespace(bits=bits))  # noqa: E731
     staging, slots = [banked(i) for i in range(4)], [banked(i) for i in range(10, 16)]
     c = SimpleNamespace(run=576 * 24, row_words=16, list=Tensor((1,), 0), mesh=Tensor((1,), 0).device(), cores=64)
     p = copier.Program(c, staging, slots, 576 * 8)
     assert [p.place(staging[1], 0), p.place(slots[0], 77), p.place(slots[5], 1)] == [1 << 16, 4 << 16 | 77, 9 << 16 | 1]
-    assert small.built[0][1] == dict(STAGING=4, SLOTS=6, RUN=24, CHUNK=2, WORDS=16)
+    assert small.built[0][1] == dict(STAGING=4, SLOTS=6, RUN=24, CHUNK=2, WORDS=16, WEIGHT_BITS=4)
     with pytest.raises(ValueError, match="not one that the copy program has"):
         p.place(banked(99), 0)
     with pytest.raises(ValueError, match="addresses"):
         copier.Program(c, staging, [*slots, staging[0]], 576 * 8)
     with pytest.raises(ValueError, match="pairs"):
         copier.Program(c, staging, slots, 576 * 32)
+    with pytest.raises(ValueError, match="formats"):
+        copier.Program(c, staging, [*slots, banked(20, 8)], 576 * 8)
+    c.run = 1088 * 192  # half an expert of bf8 in a bank
+    copier.Program(c, [banked(i, 8) for i in range(4)], [banked(i, 8) for i in range(10, 16)], 27648)
+    assert small.built[-1][1] == dict(STAGING=4, SLOTS=6, RUN=192, CHUNK=6, WORDS=16, WEIGHT_BITS=8)

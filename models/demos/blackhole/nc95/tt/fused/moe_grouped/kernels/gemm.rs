@@ -12,6 +12,9 @@
 //! So are those behind the last expert's, which nobody reads: each core writes a part of them whenever it waits for a product.
 #![forbid(unsafe_code)]
 use crate::safe::{*, sfpu::*};
+#[path = "../../kernels/expert_format.rs"]
+mod expert_format;
+use expert_format::*;
 mod relu_square;
 use relu_square::*;
 
@@ -27,8 +30,10 @@ const JOB: u32 = 5;
 const BANKS: u32 = 8;
 const PIECE: u32 = 32;
 const PIECES: u32 = HIDDEN / PIECE;
-/// Columns of w2 that are read together, always 4 pieces
-const COLUMNS: u32 = 4 / PIECES;
+/// Columns of w2 that are read together: 4 pieces of Bfp4 or 2 of Bfp8, about as many bytes. L1 has no room for more: beside the served model 63,712 bytes were left with Bfp4
+/// (note "2026-12-28 - nc95 experts split by hidden columns")
+const COLUMNS: u32 = 16 / WEIGHT_BITS / PIECES;
+type Weight = <Bits<WEIGHT_BITS> as ExpertFormat>::Format;
 /// Rows of the routing weights that are read together
 const ROUTES: u32 = 8;
 /// Numbers of a page of jobs, and the most jobs, as in map.rs
@@ -43,7 +48,8 @@ const NONE: u32 = u32::MAX;
 
 kernel! {
     moe_gemm
-    constants { }
+    // The experts' format: 4 (Bfp4) or 8 (Bfp8). ../rust.py says which fidelity it needs.
+    constants { WEIGHT_BITS }
     buffers {
         jobs:    Jobs    = 0,  Line<U32, { JOBS_PAGE }>, Reader => Reader, push 1, pop 1, depth 1;
         // How many jobs, then first sorted row and rows of each
@@ -54,8 +60,8 @@ kernel! {
         lines:   Lines   = 5,  Line<Bf16, { LATENT * 32 }>, Reader => Compute, push 32, pop 32, depth 32;
         // x, product and h have only the tile rows that the job has, one after the other without gaps.
         x:       X       = 6,  Bf16,       Compute => Compute, push LATENT, pop LATENT * JOB, depth LATENT * JOB;
-        w1:      W1      = 7,  Bfp4,       Reader  => Compute, push LATENT, pop LATENT, depth 3 * LATENT;
-        w2:      W2      = 8,  Bfp4,       Reader  => Compute, push HIDDEN * COLUMNS, pop HIDDEN, depth 2 * HIDDEN * COLUMNS;
+        w1:      W1      = 7,  Weight,       Reader  => Compute, push LATENT, pop LATENT, depth 3 * LATENT;
+        w2:      W2      = 8,  Weight,       Reader  => Compute, push HIDDEN * COLUMNS, pop HIDDEN, depth 2 * HIDDEN * COLUMNS;
         product: Product = 9,  Bf16,       Compute => Compute, push 1, pop GROUP, depth 2 * GROUP;
         // The columns in the order in which they are computed, the job's tile rows of each
         h:       H       = 10, Bf16,       Compute => Compute, push 1, pop HIDDEN * JOB, depth HIDDEN * JOB;
@@ -65,7 +71,7 @@ kernel! {
         // A sorted row of zeros
         zeros:   Zeros   = 14, Line<Fp32, { LATENT * 32 }>, Writer => Writer, push 1, pop 1, depth 1;
     }
-    tensors { latent: Line<Bf16, { LATENT * 32 }>, jobs: Line<U32, { JOBS_PAGE }>, tokens: Line<U32, 32>, routing: Fp32, w1: Bfp4, w2: Bfp4, sorted: Line<Fp32, { LATENT * 32 }> }
+    tensors { latent: Line<Bf16, { LATENT * 32 }>, jobs: Line<U32, { JOBS_PAGE }>, tokens: Line<U32, 32>, routing: Fp32, w1: Weight, w2: Weight, sorted: Line<Fp32, { LATENT * 32 }> }
     args { core: u32 }
     // rows: of the prompt's form. capacity: tile rows of the sorted rows
     shared { columns: u32, rows: u32, capacity: u32 }

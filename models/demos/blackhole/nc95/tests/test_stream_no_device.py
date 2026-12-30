@@ -92,9 +92,10 @@ def test_streamed_blocks_follow_the_config():
 def test_buffer_bytes_match_the_ledger():
     from models.demos.blackhole.nc95.tt import banked_host as BH
 
-    per_card = ST.STREAM_BUFFERS * sum(BH.half_layout(k).image_bytes for k in ST.KINDS)
     assert ST.STREAM_BUFFERS == EC.STREAM_BUFFERS
-    assert per_card / 1e9 == pytest.approx(EC.STREAM_BUFFERS * EC.LAYER_GB, rel=1e-3)
+    for bits in (4, 8):
+        per_card = ST.STREAM_BUFFERS * sum(BH.half_layout(k, bits=bits).image_bytes for k in ST.KINDS)
+        assert per_card / 1e9 == pytest.approx(EC.STREAM_BUFFERS * EC.layer_gb(bits), rel=1e-3)
 
 
 class _Ev:
@@ -185,12 +186,14 @@ def test_break_controls_drop_exactly_one_wait(monkeypatch):
 def test_pinned_cache_covers_the_streamed_layers():
     b = ST.pinned_cache_bytes(14)
     assert b == 27 << 30 == 16 * 4 * 452_984_832  # 14 layers + 2 margin, both cards, w1 + w2
+    assert ST.host_bytes_for(23, 2, 8) == 23 * 4 * 855_638_016 <= ST.pinned_cache_bytes(23, bits=8) == 80 << 30
 
 
-def test_summary_sizes_the_device_layouts_the_streamer_holds():
+@pytest.mark.parametrize("bits,one,buffers,host_gb", [(4, 905_969_664, 1.812, 25.37), (8, 1_711_276_032, 3.423, 47.92)])
+def test_summary_sizes_the_device_layouts_the_streamer_holds(bits, one, buffers, host_gb):
     """Streamer.lay holds fused.xlayout.Layout (no image_bytes); summary() (n38_probe_check / n38_tf_rows / serving
     logs) sized it through banked_host's math and crashed at the end of a streamed run (sim S5 arm B, 2026-12-25).
-    Per card: two buffer pairs of one layer's w1 + w2 = 2 x 0.906 GB; host: 14 layers x 2 cards."""
+    Per card with bf4: two buffer pairs of one layer's w1 + w2 = 2 x 0.906 GB; host: 14 layers x 2 cards."""
     pytest.importorskip("ttnn")
     from models.demos.blackhole.nc95.tt import banked_host as BH
     from models.demos.blackhole.nc95.tt import cache_manager as CM
@@ -198,11 +201,10 @@ def test_summary_sizes_the_device_layouts_the_streamer_holds():
 
     s = ST.Streamer.__new__(ST.Streamer)
     s.tp, s.cq, s.plan = 2, 1, ST.Plan(list(range(14)))
-    s.lay = {k: CM.device_layout(k, BH.ALL_EXPERTS) for k in ST.KINDS}
+    s.lay = {k: CM.device_layout(k, BH.ALL_EXPERTS, bits) for k in ST.KINDS}
     assert all(isinstance(v, XL.Layout) for v in s.lay.values())
     s._init_state(False)
-    one = sum(BH.matrix_layout(k).image_bytes for k in ST.KINDS)
-    assert one == 905_969_664
+    assert one == sum(BH.matrix_layout(k, bits=bits).image_bytes for k in ST.KINDS)
     assert s.bytes_per_card() == 2 * one and s.host_bytes() == 14 * 2 * one
     sm = s.summary()
-    assert sm["buffers_gb_per_card"] == 1.812 and sm["host_gb"] == 25.37 and sm["uploads"] == 0
+    assert sm["buffers_gb_per_card"] == buffers and sm["host_gb"] == host_gb and sm["uploads"] == 0

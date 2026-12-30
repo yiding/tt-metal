@@ -156,12 +156,12 @@ def _unshard(monkeypatch, T, N, cores=8):
 
 
 def _experts(monkeypatch, T, N=768):
-    layout = types.SimpleNamespace(BW=1, KS=1, order=0)
+    layout = types.SimpleNamespace(BW=1, KS=1, order=0, bits=4)
     banked = lambda name, *shape: xlayout.Banked.__new__(xlayout.Banked)  # noqa: E731
     w1, w2 = banked("w1"), banked("w2")
     monkeypatch.setattr(xlayout.Banked, "shape", property(lambda s: s.__dict__["_shape"]), raising=False)
     for w, shape, KS in ((w1, (1, 512, 768, 2048), 1), (w2, (1, 512, 2048, 768), 2)):
-        w.__dict__.update(_shape=shape, t=_Tensor("w"), layout=types.SimpleNamespace(**{**vars(layout), "KS": KS}))
+        w.__dict__.update(_shape=shape, t=_Tensor("w", dtype=ttnn.bfloat4_b), layout=types.SimpleNamespace(**{**vars(layout), "KS": KS}))
     experts_idx.run(_Tensor("latent", 1, 1, T, N), _Tensor("ids"), _Tensor("weights"), w1, w2, 10, 16.0, rows_out=True, gather=True)
 
 
@@ -264,11 +264,11 @@ CORES, ENDS = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)], [ttnn.CoreCo
 SWAPPED = [CORES[1], CORES[0], *CORES[2:]]
 
 
-def _gather(rows=3, cores=CORES, links=ENDS, clamp=16.0, mesh=MESH):
+def _gather(rows=3, cores=CORES, links=ENDS, clamp=16.0, mesh=MESH, bits=ttnn.bfloat4_b):
     """the producers' arguments of card 0 and 1"""
     latent = _Tensor("latent", 1, 1, rows, 768)
     latent.device = lambda: mesh
-    part, at, ends = XR.gather(dict(latent=latent), cores, clamp, links)
+    part, at, ends = XR.gather(dict(latent=latent, w1=_Tensor("w1", dtype=bits)), cores, clamp, links)
     assert (at, ends) == tuple(tuple((c.x, c.y) for c in x) for x in (cores, links))
     return [part(card)["args"] for card in range(2)]
 
@@ -281,7 +281,7 @@ def made(monkeypatch, exchanges):
     return made
 
 
-CHANGES = dict(rows=dict(rows=4), cores=dict(cores=SWAPPED), links=dict(links=ENDS[::-1]), clamp=dict(clamp=8.0))
+CHANGES = dict(rows=dict(rows=4), cores=dict(cores=SWAPPED), links=dict(links=ENDS[::-1]), clamp=dict(clamp=8.0), bits=dict(bits=ttnn.bfloat8_b))
 
 
 @pytest.mark.parametrize("what", CHANGES)
@@ -290,7 +290,7 @@ def test_kept_arguments_follow_each_part_of_the_key(monkeypatch, made, what):
     assert _gather() == first and made == [0, 1]  # a call for each layer, made once
     assert first[0] != first[1]  # the cards write to their own pages
     other = _gather(**CHANGES[what])
-    assert made == [0, 1, 0, 1] and (other == first) == (what == "clamp")  # a constant of the kernel, in no argument
+    assert made == [0, 1, 0, 1] and (other == first) == (what in ("clamp", "bits"))  # constants of the kernel, in no argument
     monkeypatch.setattr(LG.fp, "plans_mode", lambda: "off")
     assert _gather(**CHANGES[what]) == other and _gather() == first and made == [0, 1] * 4  # as made for this call alone
 
@@ -325,7 +325,7 @@ def test_the_library_refuses_the_arguments_of_another_form(monkeypatch, exchange
     def program(made_for, cores=CORES, links=ENDS):
         across = [lib.replace(send.Args(other=lib.Link(i), ready=12), (0,) * lib.check_links.SIZE["Across"]) for i in range(2)]
         sender = send.part({}, list(zip(at(links), across)), shared=send.Shared(rows=3))
-        producer = XR._part(dict(latent=_Tensor("latent", 1, 1, 3, 768)), XR.GATHER, 16.0)[1](made_for)
+        producer = XR._part(dict(latent=_Tensor("latent", 1, 1, 3, 768), w1=_Tensor("w1", dtype=ttnn.bfloat4_b)), XR.GATHER, 16.0)[1](made_for)
         return lib.fused([producer, sender], {LG.READY_SEM: [*at(cores), *at(links)]})
 
     right = _gather()[0]

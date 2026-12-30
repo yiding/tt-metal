@@ -310,8 +310,9 @@ def test_dims_agree_with_the_config():
 
     d = C.load_dims()
     assert d.n_moe == ec.MOE_LAYERS and d.n_experts == ec.ROUTED_EXPERTS and d.topk_experts == ec.TOP_K
-    per_expert = sum(bh.matrix_layout(k, 1).U * bh.matrix_layout(k, 1).unit_bytes for k in ("w1", "w2"))
-    assert per_expert == ec.EXPERT_BYTES == 2 * d.latent * d.expert_hidden * 9 // 16
+    for bits, sixteenths in ((4, 9), (8, 17)):
+        per_expert = sum(bh.matrix_layout(k, 1, bits).U * bh.matrix_layout(k, 1, bits).unit_bytes for k in ("w1", "w2"))
+        assert per_expert == round(ec.expert_mb(bits) * 1e6) == 2 * d.latent * d.expert_hidden * sixteenths // 16
     blocks = ec.moe_blocks(d.blocks)
     resident = ec.config_from_env({ec.CACHE_ENV: "85"}).resident
     assert [blocks[l] for l in resident] == [3, 4, 5, 7, 8, 9, 13, 37]
@@ -371,7 +372,38 @@ def test_memory_ledger_k85_and_k128():
     need = 262144 * 11520e-9 + 3 * 0.104
     assert abs(0.865 + k128[14]["net"] - need - 2.00) < 0.02 and abs(0.865 + k128[20]["net"] - need - 4.72) < 0.02
     assert ec.fit_cached_layers(128, need - 0.865) == 10 and ec.fit_cached_layers(128, 100.0) is None
-    assert ec.ledger(128, 14, stream=False)["net"] - k128[14]["net"] == pytest.approx(2 * ec.LAYER_GB)
+    assert ec.ledger(128, 14, stream=False)["net"] - k128[14]["net"] == pytest.approx(2 * ec.layer_gb(4))
+
+
+def test_the_format_of_the_experts():
+    """NC95_EXPERT_FORMAT: bf4 unless it says bf8, anything else is refused by its name; the memory, the upload credit and the sizes follow it"""
+    from models.demos.blackhole.nc95 import config as C
+
+    for env in ({}, {C.EXPERT_FORMAT_ENV: ""}, {C.EXPERT_FORMAT_ENV: "bf4"}):
+        assert ec.config_from_env({ec.CACHE_ENV: "on", **env}) == ec.config_from_env({ec.CACHE_ENV: "on"}) and C.expert_format(env) == "bf4"
+    for bad in ("bf16", "BF8", "8", "bfp8"):
+        with pytest.raises(ValueError, match="NC95_EXPERT_FORMAT"):
+            ec.config_from_env({ec.CACHE_ENV: "on", C.EXPERT_FORMAT_ENV: bad})
+    four, eight = (ec.config_from_env({ec.CACHE_ENV: "87", ec.LAYERS_ENV: "23", C.EXPERT_FORMAT_ENV: f}) for f in ("bf4", "bf8"))
+    assert (four.bits, eight.bits) == (4, 8) and four.cached == eight.cached and eight.resident == (0, 1, 2, 3, 4)
+    assert ec.expert_mb(4) == 3.538944 and ec.expert_mb(8) == 6.684672 and ec.layer_gb(8) == pytest.approx(1.711, abs=1e-3)
+    assert four.budget_experts / eight.budget_experts == pytest.approx(17 / 9)
+    parts = [ec.ledger(87, 23, bits=b) for b in (4, 8)]
+    assert all(parts[1][k] == pytest.approx(parts[0][k] * 17 / 9) for k in ("freed", "stream", "staging")) and parts[0]["misc"] == parts[1]["misc"]
+
+
+def test_the_drafters_experts_are_bf4_and_the_formats_are_apart():
+    from models.demos.blackhole.nc95 import config as C
+    from models.demos.blackhole.nc95.tt import weights as W
+
+    d = C.load_dims()
+    four, eight = W.Specs(d, 2).items, W.Specs(d, 2, "bf8").items
+    changed = {n for n in four if four[n][0] != eight[n][0]}
+    assert changed == {n for n in four if C.is_trunk_expert(n)} and len(changed) == 2 * d.n_moe
+    assert {eight[n][0] for n in changed} == {"bf8"} and eight["mtp.moe.w1"][0] == eight["mtp.moe.w2"][0] == "bf4"
+    assert C.expert_cache_dir(2, "bf4") == C.cache_dir(2) != C.expert_cache_dir(2, "bf8")
+    assert C.weight_placement("layers.5.experts.3.w1.weight", "bf8") == ("bf8", "ep")
+    assert C.weight_placement("mtp_layers.0.experts.3.w1.weight", "bf8") == C.weight_placement("layers.5.experts.3.w1.weight") == ("bf4", "ep")
 
 
 def test_decode_rows_cover_four_lanes():

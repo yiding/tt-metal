@@ -48,8 +48,8 @@ def main():
             core = ttnn.CoreCoord(0, 0)
             crs = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
             kern = F.reader(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "bank_copy.cpp"), crs, F.accessor_args(out), [(core, rt)],
-                            named={"tile_bytes": XL.TB})
-            F.run([wb, out], F.program([kern], [F.cb(0, ttnn.bfloat4_b, XL.TB, 1, crs)]))
+                            named={"tile_bytes": lay.tile_bytes})
+            F.run([wb, out], F.program([kern], [F.cb(0, ttnn.bfloat4_b, lay.tile_bytes, 1, crs)]))
             got = ttnn.to_torch(out).float().reshape(32, len(picks), 32)
             ref = ttnn.to_torch(w).float()
             good = all(torch.equal(got[:, i, :], ref[0, e, kt * 32:(kt + 1) * 32, n * 32:(n + 1) * 32])

@@ -53,6 +53,7 @@ def experts_source(served: str, unfilled: bool) -> str:
     change("w.segment(from, (0, row),", "w.segment(from, (0, of),", 3)
     if unfilled:
         change("const FILLED: u32 = 32;", "const FILLED: u32 = LIVE;", 1)
+    change('#[path = "../../kernels/', f'#[path = "{os.path.abspath(os.path.join(os.path.dirname(served), "../../kernels"))}/', 1)  # the copy is elsewhere
     folder = os.path.join(tempfile.gettempdir(), f"nc95-unused-rows-{os.getuid()}", hashlib.sha256(text.encode()).hexdigest()[:16])
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "experts_idx.rs")

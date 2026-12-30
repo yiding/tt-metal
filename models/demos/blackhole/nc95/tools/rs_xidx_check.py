@@ -76,6 +76,8 @@ def reference(lat, ids, ws, w1, w2, clamp=16.0):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--experts", type=int, default=64)
+    ap.add_argument("--format", choices=["bf4", "bf8"], default="bf4", help="of the experts' weights")
+    ap.add_argument("--fidelity", choices=["LoFi", "HiFi2", "HiFi3", "HiFi4"], help="not the one that the kernel runs with (xlayout.FIDELITY)")
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 2, 3, 4, 6, 8, 9, 12])
     ap.add_argument("--groups", type=int, nargs="*", default=[0, 1, 5, 1000], help="more than there can be: the most")
     ap.add_argument("--shapes", nargs="*", default=["all", "miss"])
@@ -104,6 +106,9 @@ def main(argv=None) -> int:
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
     from models.demos.blackhole.nc95.tt.moe import MoELayer
 
+    bits8, dtype = a.format == "bf8", ttnn.bfloat8_b if a.format == "bf8" else ttnn.bfloat4_b
+    if a.fidelity:
+        XL.FIDELITY[8 if bits8 else 4] = getattr(ttnn.MathFidelity, a.fidelity)
     unused = UnusedRows(None, ("buffers",) if a.plant == "read" else (), "buffers" if a.plant == "leak" else None).install()
     records = Records("experts_idx", a.record, a.unrecorded)
     g = torch.Generator().manual_seed(a.seed)
@@ -157,14 +162,14 @@ def main(argv=None) -> int:
     try:
         def weights(*shape, high):  # by the host, so that they are the same on the simulator and on the cards
             x = torch.empty(1, a.experts, *shape).uniform_(-high, high, generator=g)
-            return ttnn.from_torch(x, dtype=ttnn.bfloat4_b, layout=TILE, device=mesh, memory_config=DRAM, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            return ttnn.from_torch(x, dtype=dtype, layout=TILE, device=mesh, memory_config=DRAM, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
         w1, w2 = weights(L, H, high=0.08), weights(H, L, high=0.03)
         q1, q2 = (ttnn.to_torch(ttnn.get_device_tensors(w)[0])[0].double() for w in (w1, w2))
         mats = [(q1[..., c * H // 2 : (c + 1) * H // 2], q2[:, c * H // 2 : (c + 1) * H // 2]) for c in range(a.tp)]  # what each card has
         for w in (w1, w2):
             ttnn.deallocate(w)
-        w1, w2 = (ttnn.to_device(host(torch.stack([m[i] for m in mats]).float(), ttnn.bfloat4_b, TILE, per_card=True), mesh, memory_config=DRAM) for i in (0, 1))
+        w1, w2 = (ttnn.to_device(host(torch.stack([m[i] for m in mats]).float(), dtype, TILE, per_card=True), mesh, memory_config=DRAM) for i in (0, 1))
         back = [[ttnn.to_torch(t)[0].double() for t in ttnn.get_device_tensors(w)] for w in (w1, w2)]
         assert all(torch.equal(back[i][c], mats[c][i]) for i in (0, 1) for c in range(a.tp)), "the halves were rounded again"
         w1b, w2b = XL.Banked(*XL.relayout(w1, 1, 1, 0)), XL.Banked(*XL.relayout(w2, 1, w1.shape[-1] // 1024, 0))
@@ -214,7 +219,7 @@ def main(argv=None) -> int:
                     live = got[0].view(torch.float32).reshape(-1, L)[: want.shape[0]].double()
                     pad = [int((y.view(torch.float32).reshape(-1, L)[want.shape[0]:].contiguous().view(torch.int32) != 0).sum()) for y in got]
                     r = {"rows": T, "form": form, "shape": shape, "groups": [len(set(ids[w != 0].tolist())) for w in ws],
-                         "same": records.same(f"tp{a.tp} E{a.experts} seed{a.seed} halves rows{T} {form} {shape} {groups}", [lat, ids, ws, q1[0], q2[0]], got),
+                         "same": records.same(f"tp{a.tp} E{a.experts} seed{a.seed} halves rows{T} {form} {shape} {groups}" + " bf8" * bits8, [lat, ids, ws, q1[0], q2[0]], got),
                          "padding_not_0": sum(pad), "finite": bool(live.isfinite().all()),
                          "err": float((live - want).abs().max() / want.abs().max().clamp(min=1e-30)),
                          "cache_miss": not first_call and missed}

@@ -407,7 +407,7 @@ def main():
                 want = BH.banked_image(source, lay)
                 # The places in all banks that have a unit
                 units = np.arange(lay.bank_units * 8).reshape(lay.bank_units, 8).T < E * lay.U
-                there = np.repeat(units, lay.unit_tiles * XL.TB, axis=1)
+                there = np.repeat(units, lay.unit_tiles * lay.tile_bytes, axis=1)
 
                 def relay(old):
                     x = XL.bank_buffer(lay, mesh)  # noqa: B023

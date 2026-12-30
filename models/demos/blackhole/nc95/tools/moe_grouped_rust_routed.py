@@ -100,6 +100,8 @@ def main():
     ap.add_argument("--cases", nargs="*", default=["40:64", "96:96"])
     ap.add_argument("--routes", default="mixed", choices=ROUTES)
     ap.add_argument("--tp", type=int, default=1, choices=[1, 2])
+    ap.add_argument("--format", choices=["bf4", "bf8"], default="bf4", help="of the experts' weights")
+    ap.add_argument("--fidelity", choices=["LoFi", "HiFi2", "HiFi3", "HiFi4"], help="not the one that the kernel runs with (xlayout.FIDELITY)")
     ap.add_argument("--columns", type=int, help="cores of the product (default: all)")
     ap.add_argument("--poison", action="store_true")
     ap.add_argument("--trace", action="store_true")
@@ -112,6 +114,9 @@ def main():
 
     from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG, xlayout as XL
 
+    bits8 = a.format == "bf8"
+    if a.fidelity:
+        XL.FIDELITY[8 if bits8 else 4] = getattr(ttnn.MathFidelity, a.fidelity)
     records = recorded.Records("moe_grouped", a.record, a.unrecorded)
     mesh, res = R.open_mesh(a.tp, trace_region_size=32 << 20) if a.trace else R.open_mesh(a.tp), {"args": vars(a), "runs": [], "ok": False}
     try:
@@ -121,7 +126,7 @@ def main():
         w, values = [], []
         for dim, shape, q in ((3, (MG.LATENT, 2 * MG.HIDDEN), 1), (2, (2 * MG.HIDDEN, MG.LATENT), 2)):  # whole experts, of which each card gets its half
             x = torch.randn(1, FEW, *shape, generator=g) * 0.05
-            few = dev(torch.cat(x.split(MG.HIDDEN, dim)[: a.tp]), ttnn.bfloat4_b, to=own)
+            few = dev(torch.cat(x.split(MG.HIDDEN, dim)[: a.tp]), ttnn.bfloat8_b if bits8 else ttnn.bfloat4_b, to=own)
             values.append([ttnn.to_torch(y).float()[0] for y in ttnn.get_device_tensors(few)])
             all_ = ttnn.concat([few] * (EXPERTS // FEW), dim=1)
             w.append(XL.Banked(*XL.relayout(all_, 1, q, 0)))
@@ -149,7 +154,7 @@ def main():
 
         cases = [tuple(int(x) for x in case.split(":")) for case in a.cases]
         for n, T in cases:
-            key = f"{n}:{T}, {EXPERTS} experts on each of {a.tp}, {a.routes}, seed {a.seed}"
+            key = f"{n}:{T}, {EXPERTS} experts on each of {a.tp}, {a.routes}, seed {a.seed}" + ", bf8" * bits8
             (xs, ins), bad = inputs(key, T), {}
             ref = want(xs)
             for turn in ("first", "again"):

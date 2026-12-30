@@ -92,14 +92,14 @@ def over(runs, stop):
     return [[r["rows"], r["layer"], r["us of a launch"]] for r in runs if r["program"] == "map" and r["rows"] == 8192 and r["us of a launch"] > stop]
 
 
-def weights(b):
+def weights(b, form="bf4"):
     """w1 and w2 of all experts, in the order of the banks as served: a few random experts, repeated, and of these the first half of their hidden columns"""
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     t, MG, g, out = b.ttnn, b.MG, torch.Generator().manual_seed(1), []
     for dim, shape, q in ((3, (MG.LATENT, 2 * MG.HIDDEN), 1), (2, (2 * MG.HIDDEN, MG.LATENT), 2)):
         x = (torch.randn(1, 8, *shape, generator=g) * 0.02).narrow(dim, 0, MG.HIDDEN).contiguous()
-        few = t.from_torch(x, dtype=t.bfloat4_b, layout=t.TILE_LAYOUT, device=b.mesh)
+        few = t.from_torch(x, dtype=t.bfloat8_b if form == "bf8" else t.bfloat4_b, layout=t.TILE_LAYOUT, device=b.mesh)
         all_ = t.concat([few] * (EXPERTS // 8), dim=1)
         out.append(XL.Banked(*XL.relayout(all_, 1, q, 0)))
         t.deallocate(all_)
@@ -112,6 +112,7 @@ def main():
     ap.add_argument("--layers", type=int, nargs="*", default=[2, 12, 22])
     ap.add_argument("--sizes", type=int, nargs="*", default=[8192, 2048, 1024, 256, 32], help="rows")
     ap.add_argument("--programs", nargs="*", default=["dispatch", "gemm", "combine"], choices=["dispatch", "gemm", "combine"])
+    ap.add_argument("--format", choices=["bf4", "bf8"], default="bf4", help="of the experts' weights")
     ap.add_argument("--calls", type=int, default=100)
     ap.add_argument("--gemm-calls", type=int, default=10)
     ap.add_argument("--reps", type=int, default=20)
@@ -124,7 +125,7 @@ def main():
         b = Bench(mesh, 0)
         t, MG, rec = b.ttnn, b.MG, Recorder(b)
         ids_of = torch.load(a.dump, map_location="cpu", weights_only=False)["prompt_ids"].long().numpy() & 511 if a.dump else None
-        w = weights(b) if "gemm" in a.programs else None
+        w = weights(b, a.format) if "gemm" in a.programs else None
 
         def note(r):
             res["runs"].append(r)

@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import os
 
+from models.demos.blackhole.nc95.config import tile_bytes
 from models.demos.blackhole.nc95.tt import fused as F
 from models.demos.blackhole.nc95.tt.fused import small_rust
 from models.demos.blackhole.nc95.tt.fused.rust_toolchain import kernel_of
 
 KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "slot_copy.rs")
-TILE_BYTES = 576
 
 
 class Program:
@@ -30,10 +30,14 @@ class Program:
             raise ValueError(f"xcache: {len(staging)} staging tensors and {len(slots)} slot tensors at {len(self.number)} addresses")
         # Two data movement cores copy, each every second chunk, with three in L1: 41 KB of L1 in all.
         # With chunks of twice the size a copy took 5 to 17 us longer
-        run, chunk = copier.run // TILE_BYTES, chunk_bytes // TILE_BYTES // 4
+        formats = {b.layout.bits for b in (*staging, *slots)}
+        if len(formats) != 1:
+            raise ValueError(f"xcache: tensors of {len(formats)} formats ({sorted(formats)} bits), a program copies one")
+        (bits,) = formats
+        run, chunk = copier.run // tile_bytes(bits), chunk_bytes // tile_bytes(bits) // 4
         if run % (2 * chunk):
             raise ValueError(f"xcache: {run} tiles of an expert in a bank are not a whole number of pairs of {chunk} tiles")
-        k = kernel_of(small_rust.helper(), KERNEL, STAGING=len(staging), SLOTS=len(slots), RUN=run, CHUNK=chunk, WORDS=copier.row_words)
+        k = kernel_of(small_rust.helper(), KERNEL, STAGING=len(staging), SLOTS=len(slots), RUN=run, CHUNK=chunk, WORDS=copier.row_words, WEIGHT_BITS=bits)
         tensors = dict(list=copier.list, staging=[b.t for b in staging], slots=[b.t for b in slots])
         self.descriptor = k.program(tensors, [((w.core.x, w.core.y), {"row": w.index}) for w in F.grid_cores(copier.mesh, copier.cores)])
 

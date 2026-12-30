@@ -27,7 +27,8 @@ KERNELS = [
     ("tt/fused/dsa_select/kernels/dealer.rs", "LANES=1 ROWS=1 CORES=109 CHUNKS=128"),
     ("tt/fused/dsa_select/kernels/score.rs", "WIDTH=262144 TABLE=128"),
     ("tt/fused/dsa_select/kernels/select.rs", "LANES=1 ROWS=1 CHUNKS=128 WIDTH=262144 TABLE=128"),
-    ("tt/fused/experts_idx/kernels/experts_idx.rs", "ROWS=3 FORM=2 CLAMP=1098907648"),
+    ("tt/fused/experts_idx/kernels/experts_idx.rs", "ROWS=3 FORM=2 CLAMP=1098907648 WEIGHT_BITS=4"),
+    ("tt/fused/experts_idx/kernels/experts_idx.rs", "ROWS=3 FORM=2 CLAMP=1098907648 WEIGHT_BITS=8"),
     ("tt/fused/gdp_commit/kernels/commit.rs", "STATES=32"),
     ("tt/fused/gdp_prefill/kernels/post.rs", "HEADS=12 WIDTH=288 Z=264"),
     ("tt/fused/gdp_prefill/kernels/pre.rs", "HEADS=12 WIDTH=288"),
@@ -53,7 +54,8 @@ KERNELS = [
     ("tt/fused/moe_grouped/kernels/combine.rs", ""),
     ("tt/fused/moe_grouped/kernels/count.rs", "BYTES=4"),
     ("tt/fused/moe_grouped/kernels/expert.rs", ""),
-    ("tt/fused/moe_grouped/kernels/gemm.rs", ""),
+    ("tt/fused/moe_grouped/kernels/gemm.rs", "WEIGHT_BITS=4"),
+    ("tt/fused/moe_grouped/kernels/gemm.rs", "WEIGHT_BITS=8"),
     ("tt/fused/moe_grouped/kernels/map.rs", ""),
     ("tt/fused/moe_route/kernels/rows.rs", "ROWS=3 SCALE=1078607217 REMAP=0 LAT=1 RECORD=8 TABLE=32"),
     ("tt/fused/moe_route/kernels/tiles.rs", "ROWS=1 LINES=1"),
@@ -74,8 +76,10 @@ KERNELS = [
     ("tt/fused/sparse_attend/kernels/o_rows.rs", ""),
     ("tt/fused/sparse_attend/kernels/q_rows.rs", ""),
     ("tt/fused/spec_ctl/kernels/ctl.rs", "LANES=1 ROWS=3 CARDS=2 EMBEDS=1"),
-    ("tt/fused/xcache/kernels/slot_copy.rs", "STAGING=16 SLOTS=28 RUN=192 CHUNK=12 WORDS=64"),
-    ("tt/fused/xlayout/kernels/relayout.rs", "KT=24 NT=64 BW=1 KS=1 ORDER=0"),
+    ("tt/fused/xcache/kernels/slot_copy.rs", "STAGING=16 SLOTS=28 RUN=192 CHUNK=12 WORDS=64 WEIGHT_BITS=4"),
+    ("tt/fused/xcache/kernels/slot_copy.rs", "STAGING=16 SLOTS=28 RUN=192 CHUNK=6 WORDS=64 WEIGHT_BITS=8"),
+    ("tt/fused/xlayout/kernels/relayout.rs", "KT=24 NT=64 BW=1 KS=1 ORDER=0 WEIGHT_BITS=4"),
+    ("tt/fused/xlayout/kernels/relayout.rs", "KT=24 NT=64 BW=1 KS=1 ORDER=0 WEIGHT_BITS=8"),
 ]
 
 

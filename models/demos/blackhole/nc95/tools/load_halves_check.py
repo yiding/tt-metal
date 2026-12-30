@@ -24,18 +24,19 @@ from models.demos.blackhole.nc95.tt import banked_host as BH
 from models.demos.blackhole.nc95.tt import runtime as R
 
 
-def want(shards, kind):
+def want(shards, kind, bits=4):
     """Each card's bank buffer, from the tiles of whole experts [experts, rows, columns, bytes of a tile], card after card"""
-    lay = BH.matrix_layout(kind, 1)
-    every = np.concatenate([s.reshape(-1, lay.KT, lay.NT, BH.TB) for s in shards])
+    lay = BH.matrix_layout(kind, 1, bits)
+    every = np.concatenate([s.reshape(-1, lay.KT, lay.NT, lay.tile_bytes) for s in shards])
     for c in range(BH.CARDS):
         half = np.split(every, BH.CARDS, axis=2 if kind == "w1" else 1)[c]
-        yield BH.banked_image(np.ascontiguousarray(half), BH.half_layout(kind, len(every))).reshape(-1)
+        yield BH.banked_image(np.ascontiguousarray(half), BH.half_layout(kind, len(every), bits)).reshape(-1)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--experts", type=int, default=4, help="of a card's file, without --names")
+    ap.add_argument("--format", choices=["bf4", "bf8"], default="bf4", help="of the experts' weights")
     ap.add_argument("--names", nargs="*", default=[])
     ap.add_argument("--repeats", type=int, default=2)
     ap.add_argument("--wrong", action="store_true", help="two tiles of the expected bytes change places: the check must notice it")
@@ -49,9 +50,11 @@ def main():
     from models.demos.blackhole.nc95.tt.fused import xcache as XC
     from models.demos.blackhole.nc95.tt.moe import MoELayer
 
-    root = BH.default_dir(weights.C.cache_dir(BH.CARDS))
+    bits = weights.C.EXPERT_BITS[a.format]
+    tile = weights.C.tile_bytes(bits)
+    root = CM.image_root(BH.CARDS, a.format)
     files = {n: i for i, n in enumerate(a.names) if BH.image_path(root, f"{n}.w1", 0).exists()}
-    images = CM.Images(root, {i: n for n, i in files.items()}, BH.CARDS)
+    images = CM.Images(root, {i: n for n, i in files.items()}, BH.CARDS, bits)
     layer = MoELayer.__new__(MoELayer)
     layer.ops = SimpleNamespace(cc=R.collectives())
     res = {"args": vars(a), "load": load_avg(), "runs": [], "ok": False}
@@ -67,11 +70,11 @@ def main():
                 for _ in range(a.repeats):
                     t0 = time.perf_counter()
                     if a.names:
-                        w = weights.load(mesh, BH.CARDS, [f"{name}.{kind}"])[f"{name}.{kind}"]
+                        w = weights.load(mesh, BH.CARDS, [f"{name}.{kind}"], experts=a.format)[f"{name}.{kind}"]
                     else:
                         lay = BH.matrix_layout(kind, 1)
                         x = torch.randn(1, BH.CARDS * a.experts, 32 * lay.KT, 32 * lay.NT, generator=torch.Generator().manual_seed(7))
-                        w = ttnn.from_torch(x, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        w = ttnn.from_torch(x, dtype=ttnn.bfloat8_b if a.format == "bf8" else ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                             mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
                     ttnn.synchronize_device(mesh)
                     t1 = time.perf_counter()
@@ -81,9 +84,9 @@ def main():
                     ttnn.synchronize_device(mesh)
                     r["seconds"].append({"load": round(t1 - t0, 3), "exchange": round(time.perf_counter() - t2, 3)})
                     if before is not None:
-                        got, expect = shards(out.t), list(want(before, kind))
+                        got, expect = shards(out.t), list(want(before, kind, bits))
                         if a.wrong:
-                            expect[1][: 2 * BH.TB] = np.roll(expect[1][: 2 * BH.TB], BH.TB)
+                            expect[1][: 2 * tile] = np.roll(expect[1][: 2 * tile], tile)
                         r["bytes"] = [len(g) for g in got]
                         r["same"] = [bool(np.array_equal(g, e)) for g, e in zip(got, expect)]
                         if name in files:

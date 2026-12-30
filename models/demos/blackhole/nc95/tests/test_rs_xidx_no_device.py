@@ -82,7 +82,7 @@ def test_each_part_is_done_once(rows, rank, links):
 def test_the_kernel_declares_what_the_host_gives(rows, form):
     import ttnn_rust
 
-    k = ttnn_rust.kernel(XR.SOURCE, ROWS=rows, FORM=form, CLAMP=0x41800000)
+    k = ttnn_rust.kernel(XR.SOURCE, ROWS=rows, FORM=form, CLAMP=0x41800000, WEIGHT_BITS=4)
     assert list(k.KERNEL["tensors"]) == ["latent", "w1", "w2", "ids", "weights", "staging", "out"]
     l1 = sum(b["depth"] * b["page_size"] for b in k.KERNEL["buffers"].values() if "shares" not in b)
     assert l1 <= 600 * 1024, l1

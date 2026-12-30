@@ -289,13 +289,14 @@ class NC95Device:
         # free block 0.940 -> 0.748 GB, B=2 prefill segment 8192 -> 4096)
         # N38 S5: the streamed (cached) MoE layers' full expert weights stay on the host (tt/stream); never loaded
         self._xcfg = expert_cache.config_from_env()
+        experts_format = C.expert_format()  # of the trunk's experts; the drafter's are always bf4
         streamed = expert_cache.streamed_blocks(self._xcfg, d.blocks)
         skip = {f"L{d.blocks[bi]['mixer_idx']}.moe{s}" for bi in streamed if bi in sel for s in (".w1", ".w2")}
         names = [n for n in names if n not in skip]
         head_first = "head" in names and head_mod.enabled()
         W = Wt.load(mesh, self.tp, ["head"], cache) if head_first else {}
         self.head_ds = head_mod.relayout(W) if head_first else False
-        W.update(Wt.load(mesh, self.tp, [n for n in names if not (head_first and n == "head")], cache))
+        W.update(Wt.load(mesh, self.tp, [n for n in names if not (head_first and n == "head")], cache, experts_format))
         self.W = W
         if dsmm.ENABLED:  # N8 item 2: the dense decode linears' weights DRAM-sharded (device relayout, cache unchanged)
             dense = (".wqkvz", ".wdb", ".wo", ".wqkv", ".iwq", ".iwp", ".gate", ".down", ".up", ".sw1", ".sw2")

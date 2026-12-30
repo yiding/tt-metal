@@ -79,8 +79,9 @@ def test_gemm_forms():
     w1, w2 = w(24, 64, 1), w(64, 24, 2)
     ok = dict(lat_rm=lat, routing=rl, w1=w1, w2=w2, geo=geometry(1024), clamp=16.0)
     assert rust.unsupported_gemm(**ok) is None and all(rust.unsupported_gemm(**ok | dict(geo=geometry(n))) is None for n in check.FORMS)
+    assert rust.unsupported_gemm(**ok | dict(w1=w(24, 64, 1, bits=8), w2=w(64, 24, 2, bits=8))) is None
     whole = dict(w1=w(24, 128, 1), w2=w(128, 24, 4))
-    for kw in (whole, dict(w1=whole["w1"]), dict(w2=whole["w2"]), dict(w1=w(24, 32, 1), w2=w(32, 24, 1)), dict(w1=w1.t), dict(w2=w(64, 24, 4)), dict(w2=w(64, 24, 1)), dict(w1=w(24, 64, 1, BW=2)), dict(w2=w(64, 24, 2, order=1)), dict(lat_rm=rl), dict(routing=lat), dict(clamp=8.0),
+    for kw in (whole, dict(w1=whole["w1"]), dict(w2=whole["w2"]), dict(w1=w(24, 32, 1), w2=w(32, 24, 1)), dict(w1=w1.t), dict(w2=w(64, 24, 4)), dict(w2=w(64, 24, 1)), dict(w1=w(24, 64, 1, BW=2)), dict(w2=w(64, 24, 2, order=1)), dict(w1=w(24, 64, 1, bits=8)), dict(lat_rm=rl), dict(routing=lat), dict(clamp=8.0),
                dict(geo=geometry(1024, columns=120))):
         assert rust.unsupported_gemm(**ok | kw), kw
 

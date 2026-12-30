@@ -487,7 +487,7 @@ def prep(args):
 
 def timing(args):
     enc, out = image_encoder(), {"runs": []}
-    ims = {f"{h}x{w}": preprocess(photo(h, w), enc)[1] for h, w in SIZES}
+    ims = {f"{h}x{w}": preprocess(photo(h, w), enc)[1] for h, w in SIZES[: args.sizes]}
     plan = [("cuda", 24, p) for p in args.precisions]
     plan += [("cpu", t, p) for p in args.precisions if p in ("bf16", "fp32") for t in args.cpu_threads]
     for dev, threads, precision in plan:
@@ -509,11 +509,18 @@ def timing(args):
             ts = []
             load = os.getloadavg()[0]
             e.encode(None, im)  # the first call of a size apart
-            for _ in range(args.repeats):
+            slow = dev == "cpu" and precision == "fp32" and im.shape[1] * im.shape[2] > 2e6
+            for _ in range(3 if slow else args.repeats):
                 t0 = time.perf_counter()
                 e.encode(None, im)
                 ts.append(time.perf_counter() - t0)
-            r = {"median_s": statistics.median(ts), "min_s": min(ts), "max_s": max(ts), "load": load}
+            r = {
+                "median_s": statistics.median(ts),
+                "min_s": min(ts),
+                "max_s": max(ts),
+                "calls": len(ts),
+                "load": [load, os.getloadavg()[0]],
+            }
             if dev == "cuda":
                 r["peak_mb"] = torch.cuda.max_memory_allocated() / 2**20
                 r["held_mb"] = torch.cuda.memory_allocated() / 2**20

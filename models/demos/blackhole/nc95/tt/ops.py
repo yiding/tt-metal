@@ -86,7 +86,7 @@ class Ops:
         """x @ w. A weight relaid DRAM-sharded (tt/dsmm.py) runs the DRAM-sharded program for T <= 32 rows (xs: x
         already in its activation shard, from ds_shard) and an interleaved copy of the weight for longer inputs.
         rows (N39, via linear_ar only): the DS output unsharded as row-major fp32 live rows (tt/fused/ar_rows)."""
-        if isinstance(w, ChunkedHead):  # N31: the column-chunked DRAM-sharded LM head (tt/head.py)
+        if isinstance(w, ChunkedHead):  # the LM head in chunks of columns (tt/head.py)
             assert not rows
             own = self.ds_take(x, w.plan) if self._ds_att else None  # its shard, written by the producer of x (ds_attach)
             if own is None:

@@ -161,7 +161,7 @@ def test_pick_is_one_program_for_any_row(small):
 
 
 def test_chosen_is_one_program_for_any_rows_and_width(small, ran, monkeypatch):
-    plan = dsmm.Plan(3072, 32768, 48, "r3w2")
+    plan = dsmm.Plan(3072, 32768, 8, "r8w2")
     monkeypatch.setattr(row_pick.ttnn, "allocate_tensor_on_device", lambda shape, dt, layout, mesh, mc: shards.append(mc) or Padded(tuple(shape), 99))
     shards = []
 
@@ -177,8 +177,8 @@ def test_chosen_is_one_program_for_any_rows_and_width(small, ran, monkeypatch):
     assert call(12).address == 99 and call(4).address == 99
     ((source, constants, tensors, at, shared),) = small.built
     assert (source, constants, shared) == (pick.CHOSEN, {}, dict(tiles=2, lanes=4, rows=12, sharded=True))
-    # Core i has shard i, so one rectangle of 8 x 6 and no way over the chip to the shards
-    assert [c for c, _ in at] == [(c.x, c.y) for c in ttnn.corerange_to_cores(shards[0].shard_spec.grid, None, True)] and [a for _, a in at] == [dict(core=i) for i in range(48)]
+    # One rectangle of 8 x 6 cores, which write to the 8 shards that the head reads
+    assert shards[0].shard_spec.grid.num_cores() == 8 and [c for c, _ in at] == [(i % 8, i // 8) for i in range(48)] and [a for _, a in at] == [dict(core=i) for i in range(48)]
     assert [t.address for t in ran[0][0]] == [1, 10, 11, 12, 13, 2, 99]
     # Without a head that reads shards there is none. A tensor of another width takes other cores
     assert call(12, plan=None) is None and [t.address for t in ran[-1][0]] == [1, 10, 11, 12, 13, 2]

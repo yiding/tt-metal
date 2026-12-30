@@ -25,6 +25,7 @@ DOWN, GATE = dsmm.Plan(3072, 768, 8, "r3w12"), dsmm.Plan(3072, 512, 8, "r2w12")
 PARTS = dict(AHEAD=3, HOLD=3, WHOLE=0, SPREAD=0, OUTS=1)
 QKV, IWP = dsmm.Plan(3072, 2688, 8, "r3w12"), dsmm.Plan(3072, 32, 8, "r1w12", spread=True)
 PARTS_OF_QKV = (2048, 256, 256, 128)
+HEAD = dsmm.Plan(3072, 32768, 8, "r8w2")  # a chunk of the LM head
 
 MESH = SimpleNamespace(id=lambda: 0, compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10), get_optimal_dram_bank_to_logical_worker_assignment=lambda noc: [ttnn.CoreCoord(*c) for c in PORTS])
 
@@ -78,7 +79,7 @@ def test_forms():
     assert f.constants == dict(ROWS=12, GROUP=6, COLUMNS=1, WIDTH=1, WEIGHT_BITS=16, OUT_BITS=32, **whole, SPREAD=0, OUTS=1) and (f.bank_tiles, f.readers, f.banks) == (2, 2, 8)
 
 
-@pytest.mark.parametrize("plans", [(QKVZ, DB), (QKV,), (QKV, IWP), (DOWN, GATE), (DOWN,), (QKVZ, GATE)])
+@pytest.mark.parametrize("plans", [(QKVZ, DB), (QKV,), (QKV, IWP), (DOWN, GATE), (DOWN,), (QKVZ, GATE), (HEAD,)])
 def test_every_column_has_one_core(plans):
     forms = [linears.form(p, BF8) for p in plans]
     placed = linears.place(PORTS, forms, (11, 10), OWNERS)
@@ -163,13 +164,41 @@ def test_one_program_for_all_rows(calls):
     assert {a["page"] for _, a in small.cores} == {0, 1} and sorted(a["page"] for _, a in big.cores if a["work"]) == list(range(0, 288, 6))
     assert {a["channel"] for _, a in big.cores} == {0, 1, 2, 3}
     assert [g[1]["rows"] for g in calls.given] == [3, 12, 1, 32]
-    assert calls.ran[1][1] == [12, 2, 100 + 9216, 12]  # x, the weight, the output; the rows
+    assert calls.ran[1][1] == [12, 2, 100 + 9216, 12, 0]  # x, the weight, the output; the rows, the output's first page
 
 
 @pytest.mark.parametrize("ports", [PORTS, CARD_PORTS])
 def test_qkv_and_iwp_have_one_rectangle_each(ports):
     placed = linears.place(ports, [linears.form(QKV, BF8, outs=4), linears.form(IWP, BF16)], (11, 10), OWNERS)
     assert [rectangles(at) for at in placed] == [[(0, 1, 10, 9)], [(8, 0, 8, 0)]] and [sum(b is not None for _, b, _ in at) for at in placed] == [42, 1]
+
+
+@pytest.mark.parametrize("ports", [PORTS, CARD_PORTS])
+def test_the_head_has_one_rectangle(ports):
+    (at,) = linears.place(ports, [linears.form(HEAD, BF8, FP32)], (11, 10), OWNERS)
+    assert rectangles(at) == [(0, 1, 10, 9)] and sum(b is not None for _, b, _ in at) == 64
+
+
+def test_several_weights_in_one_output(calls):
+    """The chunks of the head and all numbers of rows: one program. The output's first page for a weight is a number at run time"""
+    for rows in (3, 12):
+        lg = Tensor(shape=(1, 1, rows, 131072), dtype=FP32, address=50)
+        for i in range(4):
+            assert linears.run(x_of(rows), WEIGHTS[:1], [HEAD], [FP32], into=[(lg, i * 32768)]) == [lg]
+    ((_, _, _, cores, _),) = calls.built
+    assert [(g[1]["rows"], g[1]["start"]) for g in calls.given] == [(rows, 1024 * i) for rows in (3, 12) for i in range(4)] and lg.topology == "of x"
+    assert calls.ran[1] == ([x_of(3), *WEIGHTS[:1], Tensor(shape=(1, 1, 3, 131072), dtype=FP32, address=50, topology="of x")], [1, 2, 50, 3, 1024])
+    assert sorted(a["page"] for _, a in cores if a["work"]) == list(range(0, 1024, 16))
+    linears.run(x_of(3), WEIGHTS[:1], [HEAD], [FP32])
+    assert calls.given[-1][1]["start"] == 0  # an output of its own
+
+
+def test_an_output_that_the_columns_do_not_fit_into(calls):
+    lg = lambda **more: Tensor(**dict(shape=(1, 1, 3, 131072), dtype=FP32, address=50) | more)  # noqa: E731
+    for to, split in (((lg(), 131072 - 32768 + 32), None), ((lg(), 16), None), ((lg(dtype=BF16), 0), None), ((lg(shape=(1, 1, 4, 131072)), 0), None), ((lg(), 0), (16384, 16384))):
+        with pytest.raises(ValueError, match="linears: there is no kernel for this form"):
+            linears.run(x_of(3), WEIGHTS[:1], [HEAD], [FP32], splits=[split], into=[to])
+    assert not calls.ran
 
 
 def test_columns_of_a_weight_in_several_outputs(calls):

@@ -162,22 +162,27 @@ def cores(rust, mesh, forms, taken, splits) -> list:
     return out
 
 
-def run(x, weights, plans, dtypes=None, splits=None) -> list:
+def run(x, weights, plans, dtypes=None, splits=None, into=None) -> list:
     """The output of each weight. dtypes: the format of each output, bf16 (without: all of them) or fp32. splits: for each weight None, or the widths of the outputs that its columns go to:
-    then its place in the list has a list of these outputs"""
+    then its place in the list has a list of these outputs. into: for each weight None, or (a tensor in tiles that the caller has, a column of it that begins a tile): the output is that tensor's
+    columns from there on"""
     dtypes = dtypes or [ttnn.bfloat16] * len(plans)
     widths = [(p and p.n,) if s is None else tuple(s) for p, s in zip(plans, splits or [None] * len(plans))]
     refuse("linears", unsupported(x, weights, plans, dtypes, widths))
     rust, mesh, rows = helper(), x.device(), int(tuple(x.shape)[-2])
+    into = into or [None] * len(plans)
+    for s, d, to in zip(widths, dtypes, into):
+        if to is not None and (len(s) > 1 or to[0].dtype != d or tuple(to[0].shape)[:-1] != (1, 1, rows) or to[1] % TILE or to[1] + s[0] > tuple(to[0].shape)[-1]):
+            refuse("linears", f"{s[0]} columns of {d} from {to[1]} on into {to[0].dtype}, {tuple(to[0].shape)}")
     forms = [form(p, w.dtype, d, len(s)) for p, w, d, s in zip(plans, weights, dtypes, widths)]
     kernels = [kernel_of(rust, SOURCE, **f.constants) for f in forms]
-    outs = [[fp.allocate([1, 1, rows, n], d, ttnn.TILE_LAYOUT, mesh) for n in s] for s, d in zip(widths, dtypes)]
+    outs = [[to[0]] if to is not None else [fp.allocate([1, 1, rows, n], d, ttnn.TILE_LAYOUT, mesh) for n in s] for s, d, to in zip(widths, dtypes, into)]
     owners = tuple((int(c.x), int(c.y)) for c in ttnn.corerange_to_cores(x.memory_config().shard_spec.grid))
     compute = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
 
     def parts(*of):
-        return [k.part(dict(x=x, weights=w, outs=out), of[i] if of else None, compute=compute, shared=dict(rows=rows))
-                for i, (k, w, out) in enumerate(zip(kernels, weights, outs))]
+        return [k.part(dict(x=x, weights=w, outs=out), of[i] if of else None, compute=compute, shared=dict(rows=rows, start=0 if to is None else to[1] // TILE))
+                for i, (k, w, out, to) in enumerate(zip(kernels, weights, outs, into))]
 
     key = (SOURCE, owners, *widths, *((f.n, f.bank_tiles, f.readers, *f.constants.values()) for f in forms))
     every = [t for out in outs for t in out]

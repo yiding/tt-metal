@@ -24,7 +24,7 @@ TT = Path(__file__).resolve().parents[1] / "tt"
 def test_the_pick_is_one_launch_and_no_arithmetic(monkeypatch, sharded):
     from models.demos.blackhole.nc95.tt.fused import row_pick
 
-    log, plan = [], SimpleNamespace(k=3072, cores=48)
+    log, plan = [], SimpleNamespace(k=3072, cores=8)
     head = object.__new__(H.ChunkedHead)
     head.plan = plan
     monkeypatch.setattr(row_pick, "chosen", lambda g, ones, out, p: log.append((g, ones, out, p)) or ("xs" if p else None))
@@ -33,7 +33,7 @@ def test_the_pick_is_one_launch_and_no_arithmetic(monkeypatch, sharded):
     ops = SimpleNamespace(bf16=lambda x: x, ds_attach=lambda *a: log.append(a) or a[0])
     m = SimpleNamespace(W=dict(head=head if sharded else "interleaved"), ops=ops)
     assert DEC.pick_rows(m, "g", ["one0", "one1"], "Hc") == "Hc"
-    assert log == ([("g", ["one0", "one1"], "Hc", plan), ("Hc", "xs", 3072, 48)] if sharded else [("g", ["one0", "one1"], "Hc", None)])
+    assert log == ([("g", ["one0", "one1"], "Hc", plan), ("Hc", "xs", 3072, 8)] if sharded else [("g", ["one0", "one1"], "Hc", None)])
 
 
 def test_no_product_of_rows_left_in_the_decoders():

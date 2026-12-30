@@ -64,8 +64,8 @@ def family(op, comp, site, kind):
         return "ds_linear"
     if site in ("dsmm.linear", "dsmm.shard_x") and o == "to_memory_config":
         return "ds_conv"
-    if (site == "ops.linear" and o == "matmul") or (site == "head.__call__" and o == "matmul") or site == "head_unshard.run":
-        return "lm_head"  # N31 chunked head (+ its unshard)
+    if (site == "ops.linear" and o == "matmul") or (site == "head.__call__" and o == "matmul") or (site == "linears.run" and comp == "ops.linear"):
+        return "lm_head"  # tt/head.py
     if site in ("experts_idx.run",):
         return "experts_idx"
     if site == "moe_route.run":

@@ -16,7 +16,7 @@ from models.demos.blackhole.nc95.tt import fused as F
 from models.demos.blackhole.nc95.tt.fused.row_pick import rust
 
 MAX_CORES = 32
-CORES = 48  # `chosen` without a plan
+CORES = 48  # `chosen`
 
 
 def run(x, r: int):
@@ -49,5 +49,5 @@ def chosen(x, ones, out, plan=None):
         shard = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, lanes, W]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
                                                plan.activation_memory_config())
         shard.update_tensor_topology(x.tensor_topology())
-    F.run([x, *ones, out, *([] if shard is None else [shard])], rust.chosen(x, ones, out, shard, plan.cores if plan else CORES))
+    F.run([x, *ones, out, *([] if shard is None else [shard])], rust.chosen(x, ones, out, shard, CORES))
     return shard

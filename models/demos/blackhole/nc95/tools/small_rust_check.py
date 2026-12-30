@@ -327,7 +327,7 @@ def main():
 
     def chosen():
         for lanes, R_, W, sharded in ((1, 3, 3072, True), (2, 3, 3072, True), (3, 3, 3072, True), (4, 3, 3072, True), (4, 1, 3072, False), (1, 16, 3072, True), (4, 4, 640, False)):
-            n, plan = lanes * R_, dsmm.Plan(W, 32768, 48, "r3w2") if sharded else None
+            n, plan = lanes * R_, dsmm.Plan(W, 32768, 8, "r8w2") if sharded else None
             x, full = bits(1, 1, 32, W), ttnn.Shape([1, 1, 32, W])
             t = ttnn.reshape(up(x), ttnn.Shape([1, 1, n, W]), full)
             for none in (None, lanes - 1):

@@ -3,7 +3,7 @@
 
 """Does a kernel of the sampler use rows of the logits or of the draft laws (qcache) that hold nothing? One device, simulator or card.
 
-Rows without data, as the server has them: rows T to 31 of the logits' tiles, which head_unshard leaves as they were allocated, and
+Rows without data, as the server has them: rows T to 31 of the logits' tiles, which the head writes as 0, and
 of qcache every row but that of a lane's rejected draft with a law (samp_ctl's qbuf slot is valid). They are filled with 0, and then
 with each of --fills; head_argmax, head_sample's rows, residual and draft forms run on them, each on the outputs of the one before.
 All output tiles, their unused rows too, must be those with 0, bit for bit. The logits and qcache must stay as they are, but for the

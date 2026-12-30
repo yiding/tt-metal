@@ -66,8 +66,8 @@ kernel! {
     // The core's shard of W, its first column there, the output and its page for it, and the channel on which it asks for W: if all cores ask on the same one, more cores are slower than few.
     // turn, x_channel (only with WHOLE): the block of x to begin with, and the channel on which it asks for x.
     args { work: u32, bank: u32, column: u32, output: u32, page: u32, channel: Channel, turn: u32, x_channel: Channel }
-    // The live rows of x. The others of the output are 0, whatever x has there.
-    shared { rows: u32 }
+    // rows: the live ones of x. The others of the output are 0, whatever x has there. start: the output's page that has the weight's first column, if the output has the columns of several weights.
+    shared { rows: u32, start: u32 }
 }
 
 fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
@@ -172,7 +172,8 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         }
         let out_pages = t.outs.get(a.output);
         // The last columns of W can be padding, without a page of the output.
-        let pages = a.page..(a.page + COLUMNS).min(out_pages.pages());
+        let first = a.start + a.page;
+        let pages = first..(first + COLUMNS).min(out_pages.pages());
         if rows < 32 {
             zone!("unused rows");
             let [zero] = b.zeros.tx.reserve(dm).tiles();
@@ -184,7 +185,7 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let out = { zone!("wait for out"); b.out.rx.wait(dm) };
             zone!("write out");
             dm.writes(|w| for i in 0..WIDTH {
-                let page = a.page + pass * WIDTH + i;
+                let page = first + pass * WIDTH + i;
                 if page < pages.end { w.same_rows(&out, i, 0..rows, &out_pages, page) }
             });
         }

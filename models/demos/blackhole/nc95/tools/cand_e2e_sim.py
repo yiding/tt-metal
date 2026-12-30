@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Integration-candidate end-to-end check (simulator-sized), one arm per process: the knobs are read at import, so an
-arm is the environment it runs in (e.g. OFF = NC95_HEAD_DS=0 NC95_RESID_LIVE_ROWS=0 NC95_KERNEL_CONFIG_EXTRA_KIB=0
+arm is the environment it runs in (e.g. OFF = NC95_RESID_LIVE_ROWS=0 NC95_KERNEL_CONFIG_EXTRA_KIB=0
 NC95_DEVPOS_MASK=always vs ON = defaults). On a block subset (gdp + dense, dsa + moe, gdp + moe) plus the MTP layer and
 the LM head: prefill the prompt, then eager decode units of rows 1 / 3 / 6 (StepInputs + devpos, _forward_fused_resid,
 mtp_x, head_pair on the trunk output). Records the live-row bytes (sha1) of every resid.run / ln.run output, of the
 hidden rows, of the head logits and of the gathered greedy pairs. `--cmp a.json b.json` compares two dumps.
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh_x2.so python .../cand_e2e_sim.py --out on.json
-    NC95_HEAD_DS=0 ... python .../cand_e2e_sim.py --out off.json
+    ... python .../cand_e2e_sim.py --out off.json
     python .../cand_e2e_sim.py --cmp off.json on.json
 """
 
@@ -23,7 +23,7 @@ import time
 import torch
 
 CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
-KNOBS = ("NC95_HEAD_DS", "NC95_KERNEL_CONFIG_EXTRA_KIB", "NC95_DEVPOS_MASK")
+KNOBS = ("NC95_KERNEL_CONFIG_EXTRA_KIB", "NC95_DEVPOS_MASK")
 
 
 def cmp(fa, fb):
@@ -93,7 +93,6 @@ def main():
     t0 = time.time()
     try:
         m = NC95Device(mesh, max_ctx=a.max_ctx, blocks=a.blocks, load_mtp=True, load_head=True)
-        out["head_ds"] = bool(getattr(m, "head_ds", False))
         out["ring_kib"] = getattr(mesh, "nc95_kernel_config_extra_kib", None)
         st = m.new_state(mtp=True)
         from models.demos.blackhole.nc95.tt.dsa import DSALayer

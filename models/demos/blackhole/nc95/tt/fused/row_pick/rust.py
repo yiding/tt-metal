@@ -24,8 +24,7 @@ def program(x, out, row: int, work):
 
 
 def chosen(x, ones, out, shard, most: int):
-    """most: how many cores there are for it, in rows of 8, the order of the head's shards: so each core writes its own shard. A narrow
-    tensor takes the first of them."""
+    """most: how many cores there are for it, in rows of 8. A narrow tensor takes the first of them. They needn't be those that have the shards."""
     lanes, rows = len(ones), int(tuple(x.shape)[-2])
     columns = int(tuple(x.shape)[-1]) // 32
     tiles = -(-columns // most)

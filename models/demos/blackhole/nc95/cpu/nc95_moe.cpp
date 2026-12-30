@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // CPU routed experts of nc95 (latent MoE: 512 experts, top-10, latent 768 -> 4096 -> 768, clamped relu^2, no gate),
-// computed straight from the device's bfp4_b expert tiles (N37). Port of qwen38_flash_next/cpu/bf4_moe.cpp: the same
+// computed straight from the device's bfp4_b or bfp8_b expert tiles (N37). Port of qwen38_flash_next/cpu/bf4_moe.cpp: the same
 // micro-kernel, thread pool, caller-idle calls, expert-major work lists and fixed-order reduction; the section tables
 // of q38fn's ring-8 moe_compute layout are replaced by the plain interleaved TILE layout of nc95's weight cache.
 //
@@ -14,13 +14,14 @@
 // each quarter's slot-weighted sum as mul then add in slot order (fp32), then the quarters added in order.
 //
 // Weight layout (nc95 tt/weights.py, the device cache tensorbins `L<i>.moe.w1` / `.w2`, mesh shards = cards):
-//   w1 shard [1, 256, 768, 4096] bfp4_b TILE: expert e's 24 x 128 tiles row-major (tile (kt, nt) at (kt*128+nt)*576)
-//   w2 shard [1, 256, 4096, 768] bfp4_b TILE: expert e's 128 x 24 tiles row-major
+//   w1 shard [1, 256, 768, 4096] TILE: expert e's 24 x 128 tiles row-major (tile (kt, nt) at (kt*128+nt)*tile bytes)
+//   w2 shard [1, 256, 4096, 768] TILE: expert e's 128 x 24 tiles row-major
 // Bfp4_b tile: 64 shared exponents (one per 16-wide face row) then 64 x 8 bytes of sign/3-bit-magnitude nibbles; a face
-// row is 16 consecutive output columns n at one input index k, value = (-1)^s * m * 2^(E-129). A layer slot holds one
+// row is 16 consecutive output columns n at one input index k, value = (-1)^s * m * 2^(E-129). Bfp8_b (a layer slot with 8 bits):
+// 64 x 16 bytes of sign/7-bit magnitude instead, value = (-1)^s * m * 2^(E-133). A layer slot holds one
 // pointer per expert (both matrices), so a slot may point anywhere (device cache files, test buffers, virtual layers).
 //
-// Work: a "group" is 4 consecutive output tiles (128 columns) over a k range, read as one 2304-byte run per k tile.
+// Work: a "group" is 4 consecutive output tiles (128 columns) over a k range, read as one run of 4 tiles per k tile (2304 bytes of bfp4_b).
 //   phase 1 units (expert, w1 groups g0 .. g0+w-1 of one quarter): h columns of the group, activation applied in the
 //            unit's epilogue (elementwise), stored as bf16; the last unit of an (expert, quarter) releases it;
 //   phase 2 units (expert, quarter q, column groups c0 .. c0+w-1): o_q columns (32 k tiles), each waits for its
@@ -79,17 +80,12 @@ constexpr int TOPK = 10;
 constexpr int NUM_EXPERTS = 512;
 constexpr int MAX_ROWS = 128;
 constexpr int MAX_PAIRS = MAX_ROWS * TOPK;
-constexpr int TILE_BYTES = 576;
-constexpr uint64_t EXPERT_BYTES = uint64_t(LT) * HT * TILE_BYTES;  // 1,769,472 per matrix
-constexpr uint64_t W1_ROW = uint64_t(HT) * TILE_BYTES;              // 73,728: one k tile row of w1
-constexpr uint64_t W2_ROW = uint64_t(LT) * TILE_BYTES;              // 13,824: one k tile row of w2
 constexpr int QUARTERS = 4;                                          // device experts_idx Q (k quarters of w2)
 constexpr int KQ = HT / QUARTERS;                                    // 32 w2 k tiles per quarter
 constexpr int W1_GROUPS = HT / 4;                                    // 32 groups of 4 h tiles
 constexpr int W1_GROUPS_Q = W1_GROUPS / QUARTERS;                    // 8 per quarter
 constexpr int W2_GROUPS = LT / 4;                                    // 6 groups of 4 output tiles
 constexpr int BANKS = 8;                                             // N16 banked layout (layout 2)
-constexpr uint64_t BANK_RUN = uint64_t(LT) * HT * TILE_BYTES / BANKS;  // 221,184: one expert's run per bank (w1 and w2)
 constexpr int SUM_BLOCK = 8;  // k tiles per register accumulation block (then added to the group total)
 constexpr int MAX_ROW_BLOCK = 12;
 constexpr float CLAMP = 16.0f;
@@ -114,9 +110,43 @@ inline __m512 decode_face_row(const uint8_t* p, __m512i ctrl, __m512 lut) {
     return _mm512_permutexvar_ps(idx, lut);
 }
 
+// The weights' formats: bytes of a tile and of a face row (16 numbers), 2^(E-127) times SCALE is what a mantissa of 1 is worth,
+// and Row, which makes 16 floats of a face row's mantissas.
+struct Bfp4 {
+    static constexpr int TILE_BYTES = 576, ROW_BYTES = 8;
+    static constexpr float SCALE = 0.25f;
+    struct Row {
+        __m512i ctrl = nibble_ctrl();
+        __m512 lut = _mm512_load_ps(kCodeLut);
+        __m512 operator()(const uint8_t* p) const { return decode_face_row(p, ctrl, lut); }
+    };
+};
+
+struct Bfp8 {
+    static constexpr int TILE_BYTES = 1088, ROW_BYTES = 16;
+    static constexpr float SCALE = 1.0f / 64;
+    struct Row {
+        __m512i magnitude = _mm512_set1_epi32(0x7f), sign = _mm512_set1_epi32(int(0x80000000u));
+        __m512 operator()(const uint8_t* p) const {
+            const __m512i v = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+            const __m512i m = _mm512_castps_si512(_mm512_cvtepi32_ps(_mm512_and_si512(v, magnitude)));
+            return _mm512_castsi512_ps(_mm512_ternarylogic_epi32(m, _mm512_slli_epi32(v, 24), sign, 0xf8));  // m | (v & sign)
+        }
+    };
+};
+
+template <typename Fmt>
+constexpr uint64_t EXPERT_BYTES = uint64_t(LT) * HT * Fmt::TILE_BYTES;  // per matrix: 1,769,472 or 3,342,336
+template <typename Fmt>
+constexpr uint64_t W1_ROW = uint64_t(HT) * Fmt::TILE_BYTES;  // one k tile row of w1
+template <typename Fmt>
+constexpr uint64_t W2_ROW = uint64_t(LT) * Fmt::TILE_BYTES;  // one k tile row of w2
+constexpr uint64_t expert_bytes(int bits) { return bits == 8 ? EXPERT_BYTES<Bfp8> : EXPERT_BYTES<Bfp4>; }
+
+template <typename Fmt>
 inline __m512 face_scales(const uint8_t* e) {
     const __m512i v = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(e)));
-    return _mm512_mul_ps(_mm512_castsi512_ps(_mm512_slli_epi32(v, 23)), _mm512_set1_ps(0.25f));
+    return _mm512_mul_ps(_mm512_castsi512_ps(_mm512_slli_epi32(v, 23)), _mm512_set1_ps(Fmt::SCALE));
 }
 
 inline __m512 load16(const float* p) { return _mm512_loadu_ps(p); }
@@ -129,7 +159,9 @@ inline __m512 load16(const uint16_t* p) {
 // receives its FMAs in the same order whatever JT and NR are (rows are bitwise independent of the blocking).
 // Tile addressing of one span (N38 S4): tile (k step t, column j). RunAddr: RW consecutive tiles per k step (layouts 0
 // and 1, one run at p0 + t * stride); ColAddr: one pointer per column, its k tiles consecutive (layout 2, banked).
+template <typename Fmt>
 struct RunAddr {
+    static constexpr int TILE_BYTES = Fmt::TILE_BYTES;
     const uint8_t* p0;
     uint64_t stride;
     const uint8_t* tile(int t, int j) const { return p0 + uint64_t(t) * stride + uint64_t(j) * TILE_BYTES; }
@@ -140,8 +172,9 @@ struct RunAddr {
     }
 };
 
-template <int RW>
+template <typename Fmt, int RW>
 struct ColAddr {
+    static constexpr int TILE_BYTES = Fmt::TILE_BYTES;
     const uint8_t* col[RW];
     const uint8_t* tile(int t, int j) const { return col[j] + uint64_t(t) * TILE_BYTES; }
     template <int RW2>
@@ -152,9 +185,9 @@ struct ColAddr {
     }
 };
 
-template <int JT, int NR, typename XT, typename A>
-inline void tile_part(const A& ad, int t_, const XT* const* x, int kt, int j0, __m512 (&acc)[JT][2][NR], __m512i ctrl,
-                      __m512 lut) {
+template <typename Fmt, int JT, int NR, typename XT, typename A>
+inline void tile_part(const A& ad, int t_, const XT* const* x, int kt, int j0, __m512 (&acc)[JT][2][NR],
+                      const typename Fmt::Row& row) {
     alignas(64) float a[NR][JT][64];
     const int k0 = kt * 32;
 #pragma GCC unroll 4
@@ -162,7 +195,7 @@ inline void tile_part(const A& ad, int t_, const XT* const* x, int kt, int j0, _
         const uint8_t* t = ad.tile(t_, j0 + jj);
 #pragma GCC unroll 4
         for (int f = 0; f < 4; ++f) {
-            const __m512 sc = face_scales(t + 16 * f);
+            const __m512 sc = face_scales<Fmt>(t + 16 * f);
 #pragma GCC unroll 16
             for (int r = 0; r < NR; ++r)
                 _mm512_store_ps(&a[r][jj][16 * f], _mm512_mul_ps(sc, load16(x[r] + k0 + (f >> 1) * 16)));
@@ -177,7 +210,7 @@ inline void tile_part(const A& ad, int t_, const XT* const* x, int kt, int j0, _
 #pragma GCC unroll 2
                 for (int h = 0; h < 2; ++h) {
                     const int fr = 16 * (2 * fp + h) + i;
-                    const __m512 w = decode_face_row(ad.tile(t_, j0 + jj) + 64 + 8 * fr, ctrl, lut);
+                    const __m512 w = row(ad.tile(t_, j0 + jj) + 64 + Fmt::ROW_BYTES * fr);
 #pragma GCC unroll 16
                     for (int r = 0; r < NR; ++r)
                         acc[jj][h][r] = _mm512_fmadd_ps(w, _mm512_set1_ps(a[r][jj][fr]), acc[jj][h][r]);
@@ -195,10 +228,9 @@ std::atomic<int> g_row_block{MAX_ROW_BLOCK};
 // SUM_BLOCK k tiles accumulate from zero in registers (JT tiles per pass; passes after the first read the block from
 // L1/L2) and are added to the total in block order. Every accumulator's FMA chain and block order is independent of
 // RW, JT and NR, so the results are bitwise independent of how columns and rows are spanned and blocked.
-template <int RW, int JT, int NR, typename XT, typename A>
+template <typename Fmt, int RW, int JT, int NR, typename XT, typename A>
 void run_group(const A& ad, int nk, int kt0, const XT* const* x, __m512 (&total)[RW][2][NR]) {
-    const __m512i ctrl = nibble_ctrl();
-    const __m512 lut = _mm512_load_ps(kCodeLut);
+    const typename Fmt::Row row;
     const int pf = g_prefetch_rows.load(std::memory_order_relaxed);
     auto prefetch = [&](int t) { ad.template prefetch<RW>(t); };
     for (int t = 0; t < pf && t < nk; ++t) prefetch(t);
@@ -212,7 +244,7 @@ void run_group(const A& ad, int nk, int kt0, const XT* const* x, __m512 (&total)
             for (int i = 0; i < nb; ++i) {
                 const int t = b0 + i;
                 if (j0 == 0 && pf > 0 && t + pf < nk) prefetch(t + pf);
-                tile_part<JT, NR, XT>(ad, t, x, kt0 + t, j0, acc, ctrl, lut);
+                tile_part<Fmt, JT, NR, XT>(ad, t, x, kt0 + t, j0, acc, row);
             }
             for (int j = 0; j < JT; ++j)
                 for (int h = 0; h < 2; ++h)
@@ -467,6 +499,7 @@ struct LayerSlot {
     // pointer is its run in bank 0; bank b's run is bank_bytes further per bank. w1 h column n = unit n (24 k tiles) in
     // bank n % 8 at unit n / 8 of the run; w2 (output column j, quarter q) = unit 4 j + q (32 k tiles), same rule.
     int layout = 0;
+    int bits = 4;  // the tiles' format: 4 (Bfp4) or 8 (Bfp8)
     uint64_t bank_bytes = 0;
     bool masked = false;  // q38fn M5 C1 layer mask: experts computed elsewhere (the device's cache slots)
     uint8_t cached[NUM_EXPERTS] = {};
@@ -548,45 +581,45 @@ struct Engine {
 
     // ---- phase 1: (expert u, w1 groups g0 .. g0 + w1w - 1) -------------------------------------------------------
     // S groups (4S tiles) per span: one contiguous 4S-tile run per k tile.
-    template <int S, int NR, typename XT>
+    template <typename Fmt, int S, int NR, typename XT>
     void w1_span_rows(const uint8_t* wb, int g, const XT* const* x, uint16_t* const* h) {
         alignas(64) __m512 total[4 * S][2][NR];
         if (layer->layout == 2) {  // banked: h column n in bank n % 8, unit n / 8 (24 k tiles each)
-            ColAddr<4 * S> ad;
+            ColAddr<Fmt, 4 * S> ad;
             for (int j = 0; j < 4 * S; ++j) {
                 const int n = g * 4 + j;
-                ad.col[j] = wb + uint64_t(n % BANKS) * layer->bank_bytes + uint64_t(n / BANKS) * LT * TILE_BYTES;
+                ad.col[j] = wb + uint64_t(n % BANKS) * layer->bank_bytes + uint64_t(n / BANKS) * LT * Fmt::TILE_BYTES;
             }
-            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(ad, LT, 0, x, total);
+            run_group<Fmt, 4 * S, jt_for<4 * S, NR>(), NR, XT>(ad, LT, 0, x, total);
         } else if (layer->layout == 1)
-            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(RunAddr{wb + uint64_t(g) * LT * 4 * TILE_BYTES, 4 * TILE_BYTES},
+            run_group<Fmt, 4 * S, jt_for<4 * S, NR>(), NR, XT>(RunAddr<Fmt>{wb + uint64_t(g) * LT * 4 * Fmt::TILE_BYTES, 4 * Fmt::TILE_BYTES},
                                                          LT, 0, x, total);
         else
-            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(RunAddr{wb + uint64_t(g) * 4 * TILE_BYTES, W1_ROW}, LT, 0, x,
+            run_group<Fmt, 4 * S, jt_for<4 * S, NR>(), NR, XT>(RunAddr<Fmt>{wb + uint64_t(g) * 4 * Fmt::TILE_BYTES, W1_ROW<Fmt>}, LT, 0, x,
                                                          total);
         for (int r = 0; r < NR; ++r)
             for (int j = 0; j < 4 * S; ++j)
                 for (int hh = 0; hh < 2; ++hh) store_bf16x16(h[r] + (g * 4 + j) * 32 + 16 * hh, act16(total[j][hh][r]));
     }
 
-    template <int S, typename XT>
+    template <typename Fmt, int S, typename XT>
     void w1_span(const uint8_t* wb, int g, const XT* const* x, uint16_t* const* h, int n) {
         switch (n) {
-            case 1: w1_span_rows<S, 1, XT>(wb, g, x, h); break;
-            case 2: w1_span_rows<S, 2, XT>(wb, g, x, h); break;
-            case 3: w1_span_rows<S, 3, XT>(wb, g, x, h); break;
+            case 1: w1_span_rows<Fmt, S, 1, XT>(wb, g, x, h); break;
+            case 2: w1_span_rows<Fmt, S, 2, XT>(wb, g, x, h); break;
+            case 3: w1_span_rows<Fmt, S, 3, XT>(wb, g, x, h); break;
             default: {  // more rows per pass: one group at a time (compute-bound, no span gain)
                 for (int s = 0; s < S; ++s) {
                     switch (n) {
-                        case 4: w1_span_rows<1, 4, XT>(wb, g + s, x, h); break;
-                        case 5: w1_span_rows<1, 5, XT>(wb, g + s, x, h); break;
-                        case 6: w1_span_rows<1, 6, XT>(wb, g + s, x, h); break;
-                        case 7: w1_span_rows<1, 7, XT>(wb, g + s, x, h); break;
-                        case 8: w1_span_rows<1, 8, XT>(wb, g + s, x, h); break;
-                        case 9: w1_span_rows<1, 9, XT>(wb, g + s, x, h); break;
-                        case 10: w1_span_rows<1, 10, XT>(wb, g + s, x, h); break;
-                        case 11: w1_span_rows<1, 11, XT>(wb, g + s, x, h); break;
-                        default: w1_span_rows<1, 12, XT>(wb, g + s, x, h); break;
+                        case 4: w1_span_rows<Fmt, 1, 4, XT>(wb, g + s, x, h); break;
+                        case 5: w1_span_rows<Fmt, 1, 5, XT>(wb, g + s, x, h); break;
+                        case 6: w1_span_rows<Fmt, 1, 6, XT>(wb, g + s, x, h); break;
+                        case 7: w1_span_rows<Fmt, 1, 7, XT>(wb, g + s, x, h); break;
+                        case 8: w1_span_rows<Fmt, 1, 8, XT>(wb, g + s, x, h); break;
+                        case 9: w1_span_rows<Fmt, 1, 9, XT>(wb, g + s, x, h); break;
+                        case 10: w1_span_rows<Fmt, 1, 10, XT>(wb, g + s, x, h); break;
+                        case 11: w1_span_rows<Fmt, 1, 11, XT>(wb, g + s, x, h); break;
+                        default: w1_span_rows<Fmt, 1, 12, XT>(wb, g + s, x, h); break;
                     }
                 }
             }
@@ -596,7 +629,7 @@ struct Engine {
     // A unit's last count (cnt1 here, cnt2 / remaining in phase 2) may be what lets the call complete: the caller then
     // returns and may plan the next one while this worker is still in the function. So a unit reads everything it needs
     // of the call (the width too) into locals first and reads nothing of the plan after that count.
-    template <typename XT>
+    template <typename Fmt, typename XT>
     void phase1_unit(uint32_t unit) {
         const int u = int(unit >> 8);
         const int g0 = int(unit & 0xff);
@@ -619,9 +652,9 @@ struct Engine {
                 const int chunks = (left + block - 1) / block;
                 const int n = (left + chunks - 1) / chunks;
                 if (span >= 2)
-                    w1_span<2, XT>(wb, g, x + done, h + done, n);
+                    w1_span<Fmt, 2, XT>(wb, g, x + done, h + done, n);
                 else
-                    w1_span<1, XT>(wb, g, x + done, h + done, n);
+                    w1_span<Fmt, 1, XT>(wb, g, x + done, h + done, n);
                 done += n;
             }
         }
@@ -629,50 +662,51 @@ struct Engine {
     }
 
     // ---- phase 2: (expert u, quarter q, column groups c0 .. c0 + w2w - 1) ----------------------------------------
-    template <int S, int NR>
+    template <typename Fmt, int S, int NR>
     void w2_span_rows(const uint8_t* wb, int q, int c, const uint16_t* const* x, float* const* y) {
         alignas(64) __m512 total[4 * S][2][NR];
         if (layer->layout == 2) {  // banked: (output column j, quarter q) = unit u = 4 j + q in bank u % 8, unit u / 8
-            ColAddr<4 * S> ad;
+            ColAddr<Fmt, 4 * S> ad;
             for (int jj = 0; jj < 4 * S; ++jj) {
                 const int u = (c * 4 + jj) * QUARTERS + q;
-                ad.col[jj] = wb + uint64_t(u % BANKS) * layer->bank_bytes + uint64_t(u / BANKS) * KQ * TILE_BYTES;
+                ad.col[jj] = wb + uint64_t(u % BANKS) * layer->bank_bytes + uint64_t(u / BANKS) * KQ * Fmt::TILE_BYTES;
             }
-            run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(ad, KQ, q * KQ, x, total);
+            run_group<Fmt, 4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(ad, KQ, q * KQ, x, total);
         } else if (layer->layout == 1)
-            run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
-                RunAddr{wb + uint64_t(q * W2_GROUPS + c) * KQ * 4 * TILE_BYTES, 4 * TILE_BYTES}, KQ, q * KQ, x, total);
+            run_group<Fmt, 4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
+                RunAddr<Fmt>{wb + uint64_t(q * W2_GROUPS + c) * KQ * 4 * Fmt::TILE_BYTES, 4 * Fmt::TILE_BYTES}, KQ, q * KQ, x, total);
         else
-            run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
-                RunAddr{wb + uint64_t(q) * KQ * W2_ROW + uint64_t(c) * 4 * TILE_BYTES, W2_ROW}, KQ, q * KQ, x, total);
+            run_group<Fmt, 4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
+                RunAddr<Fmt>{wb + uint64_t(q) * KQ * W2_ROW<Fmt> + uint64_t(c) * 4 * Fmt::TILE_BYTES, W2_ROW<Fmt>}, KQ, q * KQ, x, total);
         for (int r = 0; r < NR; ++r)
             for (int j = 0; j < 4 * S; ++j)
                 for (int hh = 0; hh < 2; ++hh) _mm512_storeu_ps(y[r] + (c * 4 + j) * 32 + 16 * hh, total[j][hh][r]);
     }
 
-    template <int S>
+    template <typename Fmt, int S>
     void w2_span(const uint8_t* wb, int q, int c, const uint16_t* const* x, float* const* y, int n) {
         switch (n) {
-            case 1: w2_span_rows<S, 1>(wb, q, c, x, y); break;
-            case 2: w2_span_rows<S, 2>(wb, q, c, x, y); break;
-            case 3: w2_span_rows<S, 3>(wb, q, c, x, y); break;
+            case 1: w2_span_rows<Fmt, S, 1>(wb, q, c, x, y); break;
+            case 2: w2_span_rows<Fmt, S, 2>(wb, q, c, x, y); break;
+            case 3: w2_span_rows<Fmt, S, 3>(wb, q, c, x, y); break;
             default:
                 for (int s = 0; s < S; ++s) {
                     switch (n) {
-                        case 4: w2_span_rows<1, 4>(wb, q, c + s, x, y); break;
-                        case 5: w2_span_rows<1, 5>(wb, q, c + s, x, y); break;
-                        case 6: w2_span_rows<1, 6>(wb, q, c + s, x, y); break;
-                        case 7: w2_span_rows<1, 7>(wb, q, c + s, x, y); break;
-                        case 8: w2_span_rows<1, 8>(wb, q, c + s, x, y); break;
-                        case 9: w2_span_rows<1, 9>(wb, q, c + s, x, y); break;
-                        case 10: w2_span_rows<1, 10>(wb, q, c + s, x, y); break;
-                        case 11: w2_span_rows<1, 11>(wb, q, c + s, x, y); break;
-                        default: w2_span_rows<1, 12>(wb, q, c + s, x, y); break;
+                        case 4: w2_span_rows<Fmt, 1, 4>(wb, q, c + s, x, y); break;
+                        case 5: w2_span_rows<Fmt, 1, 5>(wb, q, c + s, x, y); break;
+                        case 6: w2_span_rows<Fmt, 1, 6>(wb, q, c + s, x, y); break;
+                        case 7: w2_span_rows<Fmt, 1, 7>(wb, q, c + s, x, y); break;
+                        case 8: w2_span_rows<Fmt, 1, 8>(wb, q, c + s, x, y); break;
+                        case 9: w2_span_rows<Fmt, 1, 9>(wb, q, c + s, x, y); break;
+                        case 10: w2_span_rows<Fmt, 1, 10>(wb, q, c + s, x, y); break;
+                        case 11: w2_span_rows<Fmt, 1, 11>(wb, q, c + s, x, y); break;
+                        default: w2_span_rows<Fmt, 1, 12>(wb, q, c + s, x, y); break;
                     }
                 }
         }
     }
 
+    template <typename Fmt>
     void phase2_unit(uint32_t unit, int ways) {
         const int u = int(unit >> 8);
         const int q = int((unit >> 4) & 0xf);
@@ -704,10 +738,10 @@ struct Engine {
                 const int chunks = (left + block - 1) / block;
                 const int n = (left + chunks - 1) / chunks;
                 switch (span) {
-                    case 6: w2_span<6>(wb, q, c, x + done, y + done, n); break;
-                    case 3: w2_span<3>(wb, q, c, x + done, y + done, n); break;
-                    case 2: w2_span<2>(wb, q, c, x + done, y + done, n); break;
-                    default: w2_span<1>(wb, q, c, x + done, y + done, n); break;
+                    case 6: w2_span<Fmt, 6>(wb, q, c, x + done, y + done, n); break;
+                    case 3: w2_span<Fmt, 3>(wb, q, c, x + done, y + done, n); break;
+                    case 2: w2_span<Fmt, 2>(wb, q, c, x + done, y + done, n); break;
+                    default: w2_span<Fmt, 1>(wb, q, c, x + done, y + done, n); break;
                 }
                 done += n;
             }
@@ -740,16 +774,24 @@ struct Engine {
         }
     }
 
+    template <typename Fmt>
+    void phase1_format(uint32_t unit) {
+        if (lat_dtype == DT_BF16)
+            phase1_unit<Fmt, uint16_t>(unit);
+        else
+            phase1_unit<Fmt, float>(unit);
+    }
+
     // One claim of phase-1 units; false if none is left.
     bool run_phase1(int ways) {
         int count = 0;
         const int i = list1.claim(ways, count);
         if (i < 0) return false;
         for (int j = i; j < i + count; ++j) {
-            if (lat_dtype == DT_BF16)
-                phase1_unit<uint16_t>(units1[j]);
+            if (layer->bits == 8)
+                phase1_format<Bfp8>(units1[j]);
             else
-                phase1_unit<float>(units1[j]);
+                phase1_format<Bfp4>(units1[j]);
         }
         return true;
     }
@@ -759,7 +801,12 @@ struct Engine {
         while (run_phase1(ways)) {
         }
         for (int i; (i = list2.claim(ways, count)) >= 0;)
-            for (int j = i; j < i + count; ++j) phase2_unit(units2[j], ways);
+            for (int j = i; j < i + count; ++j) {
+                if (layer->bits == 8)
+                    phase2_unit<Bfp8>(units2[j], ways);
+                else
+                    phase2_unit<Bfp4>(units2[j], ways);
+            }
     }
 
     void wait_complete() {
@@ -1006,7 +1053,7 @@ int nc95_populate(const void* addr, uint64_t size) {
     return 0;
 }
 
-// Register a layer slot: per global expert e its w1 tiles ([768, 4096], 1,769,472 bytes) and w2 tiles ([4096, 768]),
+// Register a layer slot: per global expert e its w1 tiles ([768, 4096], nc95_expert_bytes) and w2 tiles ([4096, 768]),
 // each in row-major TILE order. A null pair marks an expert the slot cannot compute (a call routing to it fails).
 int nc95_set_layer(void* h, int slot, const uint8_t* const* w1, const uint8_t* const* w2) {
     auto* eng = static_cast<Engine*>(h);
@@ -1027,16 +1074,28 @@ int nc95_set_layer(void* h, int slot, const uint8_t* const* w1, const uint8_t* c
     return 0;
 }
 
+// Format of a layer slot's tiles: 4 (Bfp4, default) or 8 bits (Bfp8). Before its layout, which is checked against it.
+int nc95_set_layer_bits(void* h, int slot, int bits) {
+    auto* eng = static_cast<Engine*>(h);
+    if (slot < 0 || size_t(slot) >= eng->layers.size() || (bits != 4 && bits != 8)) {
+        g_last_error = "layer slot out of range, or a format of neither 4 nor 8 bits";
+        return -1;
+    }
+    eng->layers[size_t(slot)].bits = bits;
+    return 0;
+}
+
 // Tile order of a layer slot's expert pointers: 0 = device row-major TILE order (default), 1 = unit-major, 2 = banked
-// (bank_bytes: the byte distance between consecutive banks of the image; a multiple of the 221,184-byte expert run).
+// (bank_bytes: the byte distance between consecutive banks of the image; a multiple of an expert's run, an eighth of nc95_expert_bytes).
 int nc95_set_layer_layout2(void* h, int slot, int layout, uint64_t bank_bytes) {
     auto* eng = static_cast<Engine*>(h);
     if (slot < 0 || size_t(slot) >= eng->layers.size() || layout < 0 || layout > 2) {
         g_last_error = "layer slot or layout out of range";
         return -1;
     }
-    if (layout == 2 && (bank_bytes == 0 || bank_bytes % BANK_RUN != 0)) {
-        g_last_error = "banked layout: bank_bytes must be a positive multiple of " + std::to_string(BANK_RUN);
+    const uint64_t run = expert_bytes(eng->layers[size_t(slot)].bits) / BANKS;
+    if (layout == 2 && (bank_bytes == 0 || bank_bytes % run != 0)) {
+        g_last_error = "banked layout: bank_bytes must be a positive multiple of " + std::to_string(run);
         return -1;
     }
     eng->layers[size_t(slot)].layout = layout;
@@ -1107,6 +1166,6 @@ void nc95_set_spans(int w1_span, int w2_span) {
     g_w2_span.store(std::clamp(w2_span, 1, 6));
 }
 int nc95_max_rows() { return MAX_ROWS; }
-uint64_t nc95_expert_bytes() { return EXPERT_BYTES; }
+uint64_t nc95_expert_bytes(int bits) { return expert_bytes(bits); }
 
 }  // extern "C"

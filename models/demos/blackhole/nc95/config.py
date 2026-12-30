@@ -25,6 +25,28 @@ CONVERSION_VERSION = "n2-1"
 
 # bytes per element on device (Blackhole block floats: 16-element blocks share one exponent byte)
 BYTES = {"bf4": 0.5 + 1 / 16, "bf8": 1 + 1 / 16, "bf16": 2.0, "fp32": 4.0}
+# The routed experts' format on the cards, in the streamed prompts and for the CPU's misses. The drafter's experts are always bf4
+EXPERT_FORMAT_ENV = "NC95_EXPERT_FORMAT"  # bf4 (default) | bf8
+EXPERT_BITS = {"bf4": 4, "bf8": 8}
+DRAFTER_EXPERTS = "bf4"
+
+
+def expert_format(environ=None) -> str:
+    """The trunk's experts' format that NC95_EXPERT_FORMAT asks for"""
+    value = (os.environ if environ is None else environ).get(EXPERT_FORMAT_ENV)
+    value = "bf4" if value is None or not value.strip() else value.strip()
+    if value not in EXPERT_BITS:
+        raise ValueError(f"{EXPERT_FORMAT_ENV} must be bf4 or bf8, got {value!r}")
+    return value
+
+
+def tile_bytes(bits: int) -> int:
+    """Bytes of a tile of block floats: 576 with 4 bits, 1088 with 8"""
+    if bits not in EXPERT_BITS.values():
+        raise ValueError(f"block floats of {bits!r} bits: 4 or 8")
+    return 64 + 1024 * bits // 8
+
+
 # usable DRAM per p150 card (32 GiB GDDR6 less firmware/dispatch reservations, as budgeted for q38fn)
 CARD_DRAM_BYTES = 34.2e9
 
@@ -162,11 +184,12 @@ class TPPlacement:
         return d.att_heads // self.tp
 
 
-def weight_placement(name: str) -> tuple[str, str]:
+def weight_placement(name: str, experts: str = "bf4") -> tuple[str, str]:
     """(device dtype, placement) for a checkpoint tensor; placement in {col, row, rep, ep, host, none}.
 
     col = output dim split over cards, row = input dim split (partial sums all-reduced), rep = replicated,
-    ep = expert parallel (whole experts per card), host = kept on the host, none = not loaded (vision)."""
+    ep = expert parallel (whole experts per card), host = kept on the host, none = not loaded (vision).
+    experts: the trunk's routed experts' format (:func:`expert_format`)."""
     if name.startswith(("vision_", "patch_merger", "pre_mm_projector")):
         return "none", "none"
     if name == "tok_embeddings.weight":
@@ -174,7 +197,9 @@ def weight_placement(name: str) -> tuple[str, str]:
     if name == "output.weight":
         return "bf8", "col"  # vocab split
     if ".experts." in name:
-        return ("bf4", "ep") if name.endswith(".weight") else ("none", "none")  # MXFP4 scales fold into bf4
+        if not name.endswith(".weight"):
+            return "none", "none"  # MXFP4 scales fold into the block floats
+        return DRAFTER_EXPERTS if name.startswith("mtp_layers.") else experts, "ep"
     if name.endswith(".qscale_weight"):
         return "none", "none"  # runtime MXFP8 scales of the reference serving path: unused on device
     leaf = name.split(".")
@@ -225,12 +250,12 @@ def _init_dsa_layers(d: NC95Dims) -> None:
 
 
 # ------------------------------------------------------------------------------------------------- memory budget
-def per_card_weight_bytes(header: dict, d: NC95Dims, tp: int = 2) -> dict[str, float]:
+def per_card_weight_bytes(header: dict, d: NC95Dims, tp: int = 2, experts: str = "bf4") -> dict[str, float]:
     """Per-card device bytes by family, from tensor shapes in the safetensors header ({name: shape})."""
     _init_dsa_layers(d)
     fam: dict[str, float] = {}
     for name, shape in header.items():
-        dtype, place = weight_placement(name)
+        dtype, place = weight_placement(name, experts)
         if place in ("none", "host"):
             continue
         n = 1
@@ -289,10 +314,10 @@ def read_header(path: str = CHECKPOINT_DIR) -> dict:
     return out
 
 
-def budget_table(contexts=(32768, 131072, 262144), seqs=(1, 2), tp: int = 2, workspace_gb: float = 1.5):
+def budget_table(contexts=(32768, 131072, 262144), seqs=(1, 2), tp: int = 2, workspace_gb: float = 1.5, experts: str = "bf4"):
     """Per-card budget rows: weights (fixed) + KV + GDP state + activation workspace, vs CARD_DRAM_BYTES."""
     d = load_dims()
-    fam = per_card_weight_bytes(read_header(), d, tp)
+    fam = per_card_weight_bytes(read_header(), d, tp, experts)
     weights = sum(fam.values())
     rows = []
     for ctx in contexts:
@@ -314,6 +339,17 @@ def weight_cache_key(tp: int, extra: str = "") -> str:
 
 def cache_dir(tp: int, extra: str = "") -> str:
     return os.path.join(CACHE_ROOT, weight_cache_key(tp, extra))
+
+
+def expert_cache_dir(tp: int, experts: str) -> str:
+    """The cache directory with the trunk's experts in this format. bf4: they are with all other weights. bf8: a directory of its own,
+    with nothing else, so neither can be read as the other"""
+    return cache_dir(tp, extra="" if experts == "bf4" else f"experts-{experts}")
+
+
+def is_trunk_expert(name: str) -> bool:
+    """Of a tensor in the weight cache, such as L18.moe.w1 (the drafter's are mtp.moe.w1 and .w2)"""
+    return name.startswith("L") and name.endswith((".moe.w1", ".moe.w2"))
 
 
 if __name__ == "__main__":

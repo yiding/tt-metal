@@ -28,6 +28,7 @@ from pathlib import Path
 
 import torch
 
+from models.demos.blackhole.nc95.config import tile_bytes
 from models.demos.blackhole.nc95.cpu.build import library_path
 from models.demos.blackhole.qwen38_flash_next.cpu.cache_format import read_tensorbin_header
 
@@ -36,9 +37,7 @@ HID = 4096
 TOP_K = 10
 NUM_EXPERTS = 512
 CARD_EXPERTS = 256
-EXPERT_BYTES = 768 * 4096 // 1024 * 576  # one matrix of one expert in bfp4_b tiles: 1,769,472
-DTYPE_BFLOAT4_B = 4
-BANKED_RUN = EXPERT_BYTES // 8  # 221,184: one expert's run per bank of an N16 banked image (w1 and w2)
+DTYPES = {4: 4, 8: 3}  # ttnn.flatbuffer.DataType of the formats: BFloat4B, BFloat8B
 DEFAULT_CALLER_IDLE_ROWS = 10
 MAX_ROWS = 128
 _DT_F32, _DT_BF16, _DT_I16, _DT_I32, _DT_I64, _DT_U16 = range(6)
@@ -48,6 +47,11 @@ _INDEX_DTYPES = {torch.int16: _DT_I16, torch.int32: _DT_I32, torch.int64: _DT_I6
 if hasattr(torch, "uint16"):
     _INDEX_DTYPES[torch.uint16] = _DT_U16
 _LIB = None
+
+
+def expert_bytes(bits: int) -> int:
+    """One matrix of one expert: 1,769,472 bytes with 4 bits, 3,342,336 with 8"""
+    return LAT * HID // 1024 * tile_bytes(bits)
 
 
 def _lib() -> ctypes.CDLL:
@@ -87,11 +91,14 @@ def _lib() -> ctypes.CDLL:
         lib.nc95_set_layer_layout2.argtypes = [vp, i, i, u64]
         lib.nc95_set_layer_layout2.restype = i
         lib.nc95_max_rows.restype = i
+        lib.nc95_set_layer_bits.argtypes = [vp, i, i]
+        lib.nc95_set_layer_bits.restype = i
+        lib.nc95_expert_bytes.argtypes = [i]
         lib.nc95_expert_bytes.restype = u64
         if lib.nc95_default_caller_idle_rows() != DEFAULT_CALLER_IDLE_ROWS:
             raise RuntimeError("nc95_moe DEFAULT_CALLER_IDLE_ROWS mismatch")
-        if lib.nc95_max_rows() != MAX_ROWS or lib.nc95_expert_bytes() != EXPERT_BYTES:
-            raise RuntimeError("nc95_moe MAX_ROWS / EXPERT_BYTES mismatch")
+        if lib.nc95_max_rows() != MAX_ROWS or any(lib.nc95_expert_bytes(b) != expert_bytes(b) for b in DTYPES):
+            raise RuntimeError("nc95_moe MAX_ROWS / expert_bytes mismatch")
         if not lib.nc95_cpu_supported():
             raise RuntimeError("Nc95CpuMoE needs AVX-512 F/BW/VBMI")
         _LIB = lib
@@ -141,18 +148,18 @@ class CacheFormatError(RuntimeError):
     pass
 
 
-def expert_shards(path: str | Path, kind: str) -> list[int]:
-    """Validate an nc95 expert tensorbin (``kind`` w1 [1, 256, 768, 4096] / w2 [1, 256, 4096, 768] bfp4_b per card)
+def expert_shards(path: str | Path, kind: str, bits: int = 4) -> list[int]:
+    """Validate an nc95 expert tensorbin (``kind`` w1 [1, 256, 768, 4096] / w2 [1, 256, 4096, 768] per card, bfp4_b or bfp8_b)
     and return its card shards' file offsets in mesh order."""
     h = read_tensorbin_header(path)
     shape = (1, CARD_EXPERTS, LAT, HID) if kind == "w1" else (1, CARD_EXPERTS, HID, LAT)
-    if tuple(h.shape) != shape or h.dtype != DTYPE_BFLOAT4_B:
-        raise CacheFormatError(f"{path}: shape {h.shape} dtype {h.dtype}, expected {shape} bfloat4_b")
+    if tuple(h.shape) != shape or h.dtype != DTYPES[bits]:
+        raise CacheFormatError(f"{path}: shape {h.shape} dtype {h.dtype}, expected {shape} bfloat{bits}_b")
     if len(h.shards) * CARD_EXPERTS != NUM_EXPERTS:
         raise CacheFormatError(f"{path}: {len(h.shards)} shards, expected {NUM_EXPERTS // CARD_EXPERTS} (TP2 cache)")
     for s in h.shards:
-        if s.size != CARD_EXPERTS * EXPERT_BYTES:
-            raise CacheFormatError(f"{path}: shard of {s.size} bytes, expected {CARD_EXPERTS * EXPERT_BYTES}")
+        if s.size != CARD_EXPERTS * expert_bytes(bits):
+            raise CacheFormatError(f"{path}: shard of {s.size} bytes, expected {CARD_EXPERTS * expert_bytes(bits)}")
     return [s.offset for s in sorted(h.shards, key=lambda s: s.mesh_coordinate)]
 
 
@@ -162,7 +169,7 @@ def layer_files(cache_dir: str | Path, layer: str) -> tuple[Path, Path]:
 
 
 class Nc95CpuMoE:
-    """Routed experts of selected nc95 MoE layers on the CPU, reading the device cache's bfp4 tiles in place.
+    """Routed experts of selected nc95 MoE layers on the CPU, reading the device cache's bfp4 or bfp8 tiles in place.
 
     Args:
         cache_dir: the nc95 weight cache (``config.cache_dir(2)``), or None with ``resolver``.
@@ -176,6 +183,7 @@ class Nc95CpuMoE:
             ~16 % faster per call than the device cache's TILE order) from ``cache_dir`` instead of the device cache.
         banked: read the N38 banked host images (``tt/banked_host``: ``<cache_dir>/<layer>.moe.<w1|w2>.c<card>.banked``,
             one file per card and matrix, the expert cache's upload and stream source) from ``cache_dir`` (layout 2).
+        bits: the format of all layers' tiles, 4 (bfp4) or 8 (bfp8); the files must have it.
     """
 
     def __init__(
@@ -191,8 +199,10 @@ class Nc95CpuMoE:
         share_mappings: bool = True,
         unit_major: bool = False,
         banked: bool = False,
+        bits: int = 4,
     ):
         self._lib = _lib()
+        self.bits, size = bits, expert_bytes(bits)  # of one expert's matrix
         self.layers = tuple(layers)
         if len(set(self.layers)) != len(self.layers):
             raise ValueError(f"duplicate layers: {self.layers}")
@@ -220,16 +230,16 @@ class Nc95CpuMoE:
                 w1p, w2p = resolve(layer)
                 ptrs = {}
                 for kind, path in (("w1", w1p), ("w2", w2p)):
-                    if unit_major:  # raw [512][EXPERT_BYTES] (cpu_cache.py)
-                        if Path(path).stat().st_size != NUM_EXPERTS * EXPERT_BYTES:
+                    if unit_major:  # raw [512][size] (cpu_cache.py)
+                        if Path(path).stat().st_size != NUM_EXPERTS * size:
                             raise CacheFormatError(f"{path}: not a {NUM_EXPERTS}-expert unit-major file")
-                        offsets = [0, CARD_EXPERTS * EXPERT_BYTES]
+                        offsets = [0, CARD_EXPERTS * size]
                     else:
-                        offsets = expert_shards(path, kind)
-                    base, size = self._map(path, layer if not share_mappings else None)
-                    ptrs[kind] = [base + offsets[e // CARD_EXPERTS] + (e % CARD_EXPERTS) * EXPERT_BYTES
+                        offsets = expert_shards(path, kind, bits)
+                    base, _ = self._map(path, layer if not share_mappings else None)
+                    ptrs[kind] = [base + offsets[e // CARD_EXPERTS] + (e % CARD_EXPERTS) * size
                                   for e in range(NUM_EXPERTS)]
-                    regions += [(base + off, CARD_EXPERTS * EXPERT_BYTES) for off in offsets]
+                    regions += [(base + off, CARD_EXPERTS * size) for off in offsets]
                 self._set_layer(self._slot[layer], ptrs["w1"], ptrs["w2"])
                 if unit_major and self._lib.nc95_set_layer_layout(self._handle, self._slot[layer], 1):
                     raise RuntimeError(self._lib.nc95_last_error().decode())
@@ -241,16 +251,16 @@ class Nc95CpuMoE:
 
     def _map_banked(self, root, layer, name, share_mappings: bool) -> list[tuple[int, int]]:
         """Map layer ``name``'s four banked images (w1 / w2 x card) as layer key ``layer`` (layout 2): expert e's
-        pointer is its run in bank 0 of card e // 256's image (``banked_host.expert_runs``: offset (e % 256) * 221,184).
+        pointer is its run in bank 0 of card e // 256's image (``banked_host.expert_runs``: offset (e % 256) runs).
         With ``banked``, a ``resolver`` maps a layer key to the image name (benchmarks: virtual layers)."""
         from models.demos.blackhole.nc95.tt import banked_host as BH
 
         regions, ptrs, bank = [], {}, None
         for kind in ("w1", "w2"):
-            lay = BH.matrix_layout(kind)
+            lay = BH.matrix_layout(kind, bits=self.bits)
             run = lay.U // BH.BANKS * lay.unit_bytes
-            if run != BANKED_RUN or lay.bank_bytes != CARD_EXPERTS * BANKED_RUN:
-                raise CacheFormatError(f"banked {kind}: run {run}, bank {lay.bank_bytes} (expected {BANKED_RUN} per expert)")
+            if run != expert_bytes(self.bits) // BH.BANKS or lay.bank_bytes != CARD_EXPERTS * run:
+                raise CacheFormatError(f"banked {kind}: run {run}, bank {lay.bank_bytes} (expected {expert_bytes(self.bits) // BH.BANKS} per expert)")
             bases = []
             for card in range(NUM_EXPERTS // CARD_EXPERTS):
                 path = BH.image_path(root, f"{name}.moe.{kind}", card)
@@ -259,7 +269,7 @@ class Nc95CpuMoE:
                 base, _ = self._map(path, layer if not share_mappings else None)
                 bases.append(base)
                 regions.append((base, lay.image_bytes))
-            ptrs[kind] = [bases[e // CARD_EXPERTS] + (e % CARD_EXPERTS) * BANKED_RUN for e in range(NUM_EXPERTS)]
+            ptrs[kind] = [bases[e // CARD_EXPERTS] + (e % CARD_EXPERTS) * run for e in range(NUM_EXPERTS)]
             bank = lay.bank_bytes
         slot = self._slot[layer]
         self._set_layer(slot, ptrs["w1"], ptrs["w2"])
@@ -293,7 +303,7 @@ class Nc95CpuMoE:
     def _set_layer(self, slot: int, w1: Sequence[int | None], w2: Sequence[int | None]) -> None:
         a = (ctypes.c_void_p * NUM_EXPERTS)(*w1)
         b = (ctypes.c_void_p * NUM_EXPERTS)(*w2)
-        if self._lib.nc95_set_layer(self._handle, slot, a, b) != 0:
+        if self._lib.nc95_set_layer(self._handle, slot, a, b) or self._lib.nc95_set_layer_bits(self._handle, slot, self.bits):
             raise RuntimeError(f"nc95_set_layer failed: {self._lib.nc95_last_error().decode()}")
 
     def _populate(self, regions) -> None:
@@ -306,11 +316,11 @@ class Nc95CpuMoE:
 
     @classmethod
     def from_pointers(cls, layer_pointers: Sequence[tuple[Sequence[int | None], Sequence[int | None]]],
-                      threads: int | None = None, **kwargs) -> "Nc95CpuMoE":
+                      threads: int | None = None, bits: int = 4, **kwargs) -> "Nc95CpuMoE":
         """Engine over caller-owned memory (tests): ``layer_pointers[i] = (w1_ptrs[512], w2_ptrs[512])``, each an
-        expert's row-major bfp4 tiles (None: the expert is absent). The caller keeps the memory alive."""
+        expert's row-major tiles of this format (None: the expert is absent). The caller keeps the memory alive."""
         self = cls.__new__(cls)
-        self._lib = _lib()
+        self._lib, self.bits = _lib(), bits
         self.layers = tuple(range(len(layer_pointers)))
         self._create(threads, kwargs.pop("pin", False), kwargs.pop("spin_us", 1000.0))
         if kwargs:
@@ -346,7 +356,7 @@ class Nc95CpuMoE:
             self._lib.nc95_wake(self._live_handle())
 
     def set_prefetch(self, runs: int) -> None:
-        """Software prefetch distance in 4-tile runs (2304 B; default 2). Process-wide."""
+        """Software prefetch distance in 4-tile runs (default 2). Process-wide."""
         self._lib.nc95_set_prefetch(int(runs))
 
     def set_caller_idle_rows(self, rows: int) -> None:

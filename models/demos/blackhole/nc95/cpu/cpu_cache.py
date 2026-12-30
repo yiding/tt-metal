@@ -24,10 +24,11 @@ import numpy as np
 import torch
 
 from models.demos.blackhole.nc95.cpu import reference as ref
-from models.demos.blackhole.nc95.cpu.moe import CARD_EXPERTS, EXPERT_BYTES, NUM_EXPERTS, expert_shards, layer_files
+from models.demos.blackhole.nc95.cpu.moe import CARD_EXPERTS, NUM_EXPERTS, expert_bytes, expert_shards, layer_files
 
 FORMAT = "nc95-cpu-unit-major-v1"
 ROOT = "/data/models/nc95-cache/cpu"
+EXPERT_BYTES = expert_bytes(4)  # this copy is only made of bf4
 
 
 def default_dir(device_cache: str) -> Path:

@@ -20,11 +20,12 @@ import torch
 
 from models.demos.blackhole.nc95.cpu import reference as ref
 from models.demos.blackhole.nc95.cpu.moe import (
-    EXPERT_BYTES,
     LAT,
+    CacheFormatError,
     Nc95CpuMoE,
     default_threads,
     default_units,
+    expert_bytes,
     expert_shards,
     layer_files,
 )
@@ -34,7 +35,8 @@ NE = 8  # distinct synthetic experts (global expert e uses buffer e % NE)
 
 
 class _Synthetic:
-    def __init__(self, seed=0, n=NE, absent=()):
+    def __init__(self, seed=0, n=NE, absent=(), bits=4):
+        self.bits = bits
         g = torch.Generator().manual_seed(seed)
         self.bufs, self.vals = [], []
         for i in range(n):
@@ -42,9 +44,9 @@ class _Synthetic:
             a = torch.randn(768, 4096, generator=g) * (0.02 + 0.03 * i / n)
             b = torch.randn(4096, 768, generator=g) * 0.02
             a[:, :32] *= 8.0  # a few large h columns (tanh saturation)
-            pa, pb = ref.pack_bfp4_tiles(a), ref.pack_bfp4_tiles(b)
+            pa, pb = ref.pack_tiles(a, bits), ref.pack_tiles(b, bits)
             self.bufs += [pa, pb]
-            self.vals.append((ref.unpack_bfp4_tiles(pa, 768, 4096), ref.unpack_bfp4_tiles(pb, 4096, 768)))
+            self.vals.append((ref.unpack_tiles(pa, 768, 4096, bits), ref.unpack_tiles(pb, 4096, 768, bits)))
         self.absent = set(absent)
         self.w1 = [None if e in self.absent else self.bufs[2 * (e % n)].data_ptr() for e in range(512)]
         self.w2 = [None if e in self.absent else self.bufs[2 * (e % n) + 1].data_ptr() for e in range(512)]
@@ -54,12 +56,12 @@ class _Synthetic:
         return self.vals[e % self.n]
 
     def engine(self, threads=8, **kw):
-        return Nc95CpuMoE.from_pointers([(self.w1, self.w2)], threads=threads, **kw)
+        return Nc95CpuMoE.from_pointers([(self.w1, self.w2)], threads=threads, bits=self.bits, **kw)
 
 
-@pytest.fixture(scope="module")
-def syn():
-    return _Synthetic()
+@pytest.fixture(scope="module", params=[4, 8], ids=["bf4", "bf8"])
+def syn(request):
+    return _Synthetic(bits=request.param)
 
 
 @pytest.fixture(scope="module")
@@ -100,14 +102,15 @@ def _close(out, r, rel=2e-3, med=1e-5):
 
 
 # ---------------------------------------------------------------------------------------------- packing
-def test_pack_unpack_is_bfp_round():
+@pytest.mark.parametrize("bits", [4, 8])
+def test_pack_unpack_is_bfp_round(bits):
     g = torch.Generator().manual_seed(1)
     w = torch.randn(64, 96, generator=g) * torch.exp2(torch.randint(-20, 4, (64, 1), generator=g).float())
     w[3] = 0.0
     w[5, 17] = -1e-30
-    p = ref.pack_bfp4_tiles(w)
-    assert p.numel() == 2 * 3 * 576
-    assert torch.equal(ref.unpack_bfp4_tiles(p, 64, 96), nx.bfp_round(w, 3))
+    p = ref.pack_tiles(w, bits)
+    assert p.numel() == 2 * 3 * {4: 576, 8: 1088}[bits]
+    assert torch.equal(ref.unpack_tiles(p, 64, 96, bits), nx.bfp_round(w, bits - 1))
 
 
 # ---------------------------------------------------------------------------------------------- accuracy
@@ -267,12 +270,12 @@ def test_bitwise_across_threads_idle_caller_widths_blocking(syn):
 
 def test_unit_major_layout_is_bitwise_the_device_order(syn):
     """layout 1 (cpu_cache.py's unit-major copy of the same tiles) computes the same bits as the device TILE order."""
-    um = [(ref.to_unit_major(syn.bufs[2 * i], "w1"), ref.to_unit_major(syn.bufs[2 * i + 1], "w2")) for i in range(syn.n)]
+    um = [(ref.to_unit_major(syn.bufs[2 * i], "w1", syn.bits), ref.to_unit_major(syn.bufs[2 * i + 1], "w2", syn.bits)) for i in range(syn.n)]
     w1 = [um[e % syn.n][0].data_ptr() for e in range(512)]
     w2 = [um[e % syn.n][1].data_ptr() for e in range(512)]
     g = torch.Generator().manual_seed(13)
     cases = _cases(g, [1, 3, 6, 12, 13, 40])
-    with syn.engine(threads=6) as a, Nc95CpuMoE.from_pointers([(w1, w2)], threads=6) as b:
+    with syn.engine(threads=6) as a, Nc95CpuMoE.from_pointers([(w1, w2)], threads=6, bits=syn.bits) as b:
         b.set_layer_layout(0, 1)
         assert all(torch.equal(x, y) for x, y in zip(_run(a, cases), _run(b, cases)))
         for cfg in ((0, 1, 1, 8, 6), (512, 2, 3, 1, 1)):
@@ -287,7 +290,7 @@ def _banked_pointers(syn):
 
     out, keep = {}, []
     for k, kind in enumerate(("w1", "w2")):
-        lay = BH.matrix_layout(kind, E=syn.n)
+        lay = BH.matrix_layout(kind, syn.n, syn.bits)
         tiles = np.concatenate([syn.bufs[2 * i + k].numpy().view(np.uint8).reshape(-1) for i in range(syn.n)])
         img = torch.from_numpy(BH.banked_image(tiles, lay).reshape(-1).copy())
         keep.append(img)
@@ -304,7 +307,7 @@ def test_banked_layout_is_bitwise_the_device_order(syn):
     p, keep = _banked_pointers(syn)
     g = torch.Generator().manual_seed(21)
     cases = _cases(g, [1, 2, 3, 6, 9, 12, 13, 40])
-    with syn.engine(threads=6) as a, Nc95CpuMoE.from_pointers([(p["w1"], p["w2"])], threads=6) as b:
+    with syn.engine(threads=6) as a, Nc95CpuMoE.from_pointers([(p["w1"], p["w2"])], threads=6, bits=syn.bits) as b:
         b.set_layer_layout(0, 2, p["w1_bank"])
         assert all(torch.equal(x, y) for x, y in zip(_run(a, cases), _run(b, cases)))
         try:
@@ -320,12 +323,13 @@ def test_banked_layout_is_bitwise_the_device_order(syn):
 
 
 def test_banked_layout_rejects_bad_bank_stride(syn):
-    with Nc95CpuMoE.from_pointers([(syn.w1, syn.w2)], threads=2) as b:
-        for bad in (0, 1000, 221184 + 576):
+    with Nc95CpuMoE.from_pointers([(syn.w1, syn.w2)], threads=2, bits=syn.bits) as b:
+        # a run of the other format too
+        for bad in (0, 1000, expert_bytes(syn.bits) // 8 + 576, expert_bytes(12 - syn.bits) // 8):
             with pytest.raises(RuntimeError, match="bank_bytes"):
                 b.set_layer_layout(0, 2, bad)
         with pytest.raises(RuntimeError):
-            b.set_layer_layout(0, 3, 221184)
+            b.set_layer_layout(0, 3, expert_bytes(syn.bits) // 8)
 
 
 def test_rows_are_independent_of_the_call(syn, eng):
@@ -403,7 +407,7 @@ from models.demos.blackhole.nc95.cpu import build, moe, reference as ref
 lib = build.library_path(("-DNC95_MOE_TEST_HOLD_US=300",))
 moe.library_path = lambda: lib
 g = torch.Generator().manual_seed(32)
-a, b = (ref.pack_bfp4_tiles(torch.randn(*s, generator=g) * 0.02) for s in ((768, 4096), (4096, 768)))
+a, b = (ref.pack_tiles(torch.randn(*s, generator=g) * 0.02) for s in ((768, 4096), (4096, 768)))
 lat, w = torch.randn(1, 768, generator=g), torch.rand(1, 10, generator=g)
 idx = torch.randperm(512, generator=g)[:10].view(1, 10)
 with moe.Nc95CpuMoE.from_pointers([([a.data_ptr()] * 512, [b.data_ptr()] * 512)], threads=2) as e:
@@ -500,10 +504,12 @@ def _real():
         from models.demos.blackhole.nc95 import config as C
         from models.demos.blackhole.nc95.reference.checkpoint import Checkpoint
 
-        cache = C.cache_dir(2)
-        if not os.path.exists(layer_files(cache, "L5")[0]) or not os.path.isdir(C.CHECKPOINT_DIR):
+        # The drafter's experts are bf4 in both
+        caches = {b: C.expert_cache_dir(2, f"bf{b}") for b in (4, 8)}
+        have = {b: c for b, c in caches.items() if os.path.exists(layer_files(c, "L5")[0])}
+        if not have or not os.path.isdir(C.CHECKPOINT_DIR):
             return None
-        return cache, Checkpoint(C.CHECKPOINT_DIR)
+        return have, Checkpoint(C.CHECKPOINT_DIR)
     except Exception:
         return None
 
@@ -511,28 +517,39 @@ def _real():
 REAL = _real()
 needs_real = pytest.mark.skipif(REAL is None, reason="nc95 checkpoint or TP2 weight cache missing")
 REAL_LAYERS = (("L5", "layers.5."), ("L66", "layers.66."), ("mtp", "mtp_layers.0."))
+BOTH = pytest.mark.parametrize("bits", [4, 8], ids=["bf4", "bf8"])
+
+
+def real(bits):
+    caches, ck = REAL
+    if bits not in caches:
+        pytest.skip(f"no bf{bits} experts (tools/n3_convert.py --experts bf{bits})")
+    return caches[bits], ck
 
 
 @needs_real
-@pytest.mark.parametrize("layer,prefix", REAL_LAYERS)
-def test_device_cache_bytes_are_the_nc95_quantizer(layer, prefix):
-    """The CPU reads the device cache's tiles; sampled experts (both cards) decode bitwise to nc95's bfp4 conversion of
+@pytest.mark.parametrize("layer,prefix,bits", [(*l, 4) for l in REAL_LAYERS] + [(*l, 8) for l in REAL_LAYERS[:2]])
+def test_device_cache_bytes_are_the_nc95_quantizer(layer, prefix, bits):
+    """The CPU reads the device cache's tiles; sampled experts (both cards) decode bitwise to nc95's bfp4 / bfp8 conversion of
     the checkpoint (tt/weights.py -> numerics.bfp_round along N), and re-pack to the same bytes."""
     import numpy as np
 
-    cache, ck = REAL
+    cache, ck = real(bits)
+    size = expert_bytes(bits)
     f1, f2 = layer_files(cache, layer)
-    o1, o2 = expert_shards(f1, "w1"), expert_shards(f2, "w2")
+    o1, o2 = expert_shards(f1, "w1", bits), expert_shards(f2, "w2", bits)
+    with pytest.raises(CacheFormatError):  # never read as the other format
+        expert_shards(f1, "w1", 12 - bits)
     m1, m2 = np.memmap(f1, np.uint8, mode="r"), np.memmap(f2, np.uint8, mode="r")
     g = torch.Generator().manual_seed(hash(layer) % 1000)
     for e in [0, 255, 256, 511] + torch.randint(0, 512, (4,), generator=g).tolist():
-        W1t, W2t = ref.device_expert(ck, prefix + "experts.", e)
+        W1t, W2t = ref.device_expert(ck, prefix + "experts.", e, bits)
         c, local = divmod(e, 256)
-        b1 = torch.from_numpy(np.array(m1[o1[c] + local * EXPERT_BYTES : o1[c] + (local + 1) * EXPERT_BYTES]))
-        b2 = torch.from_numpy(np.array(m2[o2[c] + local * EXPERT_BYTES : o2[c] + (local + 1) * EXPERT_BYTES]))
-        assert torch.equal(ref.unpack_bfp4_tiles(b1, 768, 4096), W1t), e
-        assert torch.equal(ref.unpack_bfp4_tiles(b2, 4096, 768), W2t), e
-        assert torch.equal(ref.pack_bfp4_tiles(W1t), b1) and torch.equal(ref.pack_bfp4_tiles(W2t), b2), e
+        b1 = torch.from_numpy(np.array(m1[o1[c] + local * size : o1[c] + (local + 1) * size]))
+        b2 = torch.from_numpy(np.array(m2[o2[c] + local * size : o2[c] + (local + 1) * size]))
+        assert torch.equal(ref.unpack_tiles(b1, 768, 4096, bits), W1t), e
+        assert torch.equal(ref.unpack_tiles(b2, 4096, 768, bits), W2t), e
+        assert torch.equal(ref.pack_tiles(W1t, bits), b1) and torch.equal(ref.pack_tiles(W2t, bits), b2), e
 
 
 def real_inputs(ck, prefix, rows, seed):
@@ -553,7 +570,7 @@ def test_real_cpu_cache_is_bitwise_the_device_cache():
     """The unit-major CPU cache (cpu_cache.py), where built, computes the device cache's bits."""
     from models.demos.blackhole.nc95.cpu.cpu_cache import cpu_layer_files, default_dir
 
-    cache, ck = REAL
+    cache, ck = real(4)
     cdir = default_dir(cache)
     layers = [l for l in ("L5", "L30", "L57") if cpu_layer_files(cdir, l)[0].exists()]
     if not layers:
@@ -569,19 +586,20 @@ def test_real_cpu_cache_is_bitwise_the_device_cache():
 
 
 @needs_real
-def test_real_banked_images_are_bitwise_the_device_cache():
+@BOTH
+def test_real_banked_images_are_bitwise_the_device_cache(bits):
     """N38 S4: the banked host images (tt/banked_host, the expert cache's), where built, compute the device cache's bits
     through ``Nc95CpuMoE(banked=True)`` (both cards' images, global ids)."""
     from models.demos.blackhole.nc95.tt import banked_host as BH
 
-    cache, ck = REAL
+    cache, ck = real(bits)
     root = BH.default_dir(cache)
     layers = [l for l in ("L25", "L18", "L64") if BH.image_path(root, f"{l}.moe.w2", 1).exists()][:2]
     if not layers:
         pytest.skip("no banked host images built (python -m models.demos.blackhole.nc95.tt.banked_host)")
     g = torch.Generator().manual_seed(22)
-    with Nc95CpuMoE(cache, layers, threads=8, populate=False) as a, \
-            Nc95CpuMoE(root, layers, threads=8, populate=False, banked=True) as b:
+    with Nc95CpuMoE(cache, layers, threads=8, populate=False, bits=bits) as a, \
+            Nc95CpuMoE(root, layers, threads=8, populate=False, banked=True, bits=bits) as b:
         for layer in layers:
             for rows in (1, 3, 12):
                 lat = _lat(g, rows)
@@ -592,25 +610,26 @@ def test_real_banked_images_are_bitwise_the_device_cache():
 @needs_real
 @pytest.mark.parametrize("layer,prefix", REAL_LAYERS[:2])
 @pytest.mark.parametrize("rows", [1, 3, 6, 12])
-def test_real_layer_matches_reference_and_dev_bf4_oracle(layer, prefix, rows):
-    cache, ck = REAL
+@BOTH
+def test_real_layer_matches_reference_and_dev_oracle(bits, layer, prefix, rows):
+    cache, ck = real(bits)
     lat, idx, w = real_inputs(ck, prefix, rows, rows)
     cache_exp = {}
 
     def expert(e):
         if e not in cache_exp:
-            cache_exp[e] = ref.device_expert(ck, prefix + "experts.", e)
+            cache_exp[e] = ref.device_expert(ck, prefix + "experts.", e, bits)
         return cache_exp[e]
 
-    with Nc95CpuMoE(cache, [layer], threads=8, populate=False) as cpu:
+    with Nc95CpuMoE(cache, [layer], threads=8, populate=False, bits=bits) as cpu:
         out = cpu.routed(layer, lat, idx, w)
         m = (torch.rand(rows, 10, generator=torch.Generator().manual_seed(rows)) < 0.5).to(torch.uint8)
         outm = cpu.routed(layer, lat, idx, w, miss=m)
     _close(out, ref.routed_reference(lat, idx, w, None, expert))
     _close(outm, ref.routed_reference(lat, idx, w, m, expert))
-    oracle = ref.routed_dev_bf4_oracle(ck, prefix + "experts.", lat, idx, w)
+    oracle = ref.routed_dev_oracle(ck, prefix + "experts.", lat, idx, w, bits=bits)
     _close(out, oracle, rel=4e-3, med=2e-5)
-    _close(outm, ref.routed_dev_bf4_oracle(ck, prefix + "experts.", lat, idx, w, m), rel=4e-3, med=2e-5)
+    _close(outm, ref.routed_dev_oracle(ck, prefix + "experts.", lat, idx, w, m, bits), rel=4e-3, med=2e-5)
 
 
 def test_no_ttnn_import():
@@ -622,7 +641,7 @@ def test_no_ttnn_import():
     code = (
         "import sys, torch\n"
         "from models.demos.blackhole.nc95.cpu import moe, reference\n"
-        "p = reference.pack_bfp4_tiles(torch.ones(768, 4096) * 0.01); q = reference.pack_bfp4_tiles(torch.ones(4096, 768) * 0.01)\n"
+        "p = reference.pack_tiles(torch.ones(768, 4096) * 0.01); q = reference.pack_tiles(torch.ones(4096, 768) * 0.01)\n"
         "e = moe.Nc95CpuMoE.from_pointers([([p.data_ptr()] * 512, [q.data_ptr()] * 512)], threads=2)\n"
         "e.routed(0, torch.ones(1, 768), torch.arange(10).view(1, 10), torch.ones(1, 10)); e.close()\n"
         "assert 'ttnn' not in sys.modules, 'ttnn imported'\n"

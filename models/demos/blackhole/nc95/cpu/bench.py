@@ -32,13 +32,17 @@ import time
 
 import torch
 
-from models.demos.blackhole.nc95.cpu.moe import Nc95CpuMoE, default_threads, layer_files
+from models.demos.blackhole.nc95.cpu.moe import Nc95CpuMoE, default_threads, expert_bytes, layer_files
 
 DUMPS = "/data/q38fn-ws/validation/nc95-n14/dumps"
 NC95_CACHE = "/data/models/nc95-cache/caches/n2-1-tp2-575bfb0129ad"
 Q38_ROOT = "/data/models/qwen38-cache/caches/bf4-pairs/16734777e25681e34d99f240ec684618b16cc93f71749215832aa6929c3f078a"
-NC95_EXPERT_BYTES = 2 * 1_769_472
+NC95_CACHE_BF8 = "/data/models/nc95-cache/caches/n2-1-tp2-378cc21276b4"
 Q38_EXPERT_BYTES = 2_764_800
+
+
+def layout_bits(layout: str) -> int:
+    return 8 if layout == "banked8" else 4
 
 
 def loadavg() -> str:
@@ -97,12 +101,12 @@ def spin(ns):
 def nc95_engine(args, threads, layout="unit"):
     real = args.real_layers
     unit_major = layout == "unit"
-    if layout == "banked":  # N38 S4: the expert cache's banked host images (tt/banked_host)
+    if layout in ("banked", "banked8"):  # N38 S4: the expert cache's banked host images (tt/banked_host)
         from models.demos.blackhole.nc95.tt import banked_host as BH
 
-        return Nc95CpuMoE(BH.default_dir(NC95_CACHE), layers=range(args.virtual_layers), threads=threads,
+        return Nc95CpuMoE(BH.default_dir(NC95_CACHE_BF8 if layout == "banked8" else NC95_CACHE), layers=range(args.virtual_layers), threads=threads,
                           resolver=lambda v: real[v % len(real)], share_mappings=False, spin_us=args.spin_us,
-                          banked=True)
+                          banked=True, bits=layout_bits(layout))
     if unit_major:
         from models.demos.blackhole.nc95.cpu.cpu_cache import cpu_layer_files, default_dir
 
@@ -165,9 +169,10 @@ def main():
     p.add_argument("--real-layers", nargs="+", default=["L5", "L30", "L57"])
     p.add_argument("--q38-real-layers", type=int, nargs="+", default=[0, 20, 40])
     p.add_argument("--q38fn", action="store_true", help="ABAB against q38fn's Qwen38CpuMoE")
-    p.add_argument("--layouts", nargs="+", default=["unit"], choices=["unit", "device", "banked"],
+    p.add_argument("--layouts", nargs="+", default=["unit"], choices=["unit", "device", "banked", "banked8"],
                    help="nc95 weight layouts to time: unit = the CPU cache (cpu_cache.py), device = the device cache, "
-                        "banked = the expert cache's banked host images (N38 S4; built layers only)")
+                        "banked = the expert cache's banked host images (N38 S4; built layers only), banked8 = the same with "
+                        "bf8 experts")
     p.add_argument("--items", type=int, default=40)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--units", type=int, nargs=5, default=None, help="nc95 set_units (fine_max fw1 fw2 cw1 cw2)")
@@ -260,7 +265,7 @@ def main():
                     r[k] = stats(t[k])
                     line += f" | {k} med {r[k]['median_us']:7.1f} p90 {r[k]['p90_us']:7.1f}"
                     if M:
-                        r[k]["GBps"] = M * NC95_EXPERT_BYTES / (r[k]["median_us"] * 1e3)
+                        r[k]["GBps"] = M * 2 * expert_bytes(layout_bits(k.removeprefix("nc95_"))) / (r[k]["median_us"] * 1e3)
                         line += f" ({r[k]['GBps']:5.1f} GB/s)"
                 if q38 is not None:
                     r["q38fn"] = stats(b)

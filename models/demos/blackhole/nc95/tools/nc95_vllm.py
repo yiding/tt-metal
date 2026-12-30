@@ -810,10 +810,7 @@ def open_vision(images: bool) -> Any:
                                  "sets both")
     if not images:
         return None
-    encoder = nc95_vllm_vision.HostEncoder(setting)
-    logger.info("nc95 images: on, the encoder runs on %s (%s=%s), at most %d per prompt by default", encoder.device,
-                nc95_vllm_vision.DEVICE_ENV, setting, nc95_vllm_vision.IMAGE_LIMIT)
-    return nc95_vllm_vision.VisionInputs(encoder)
+    return nc95_vllm_vision.VisionInputs(nc95_vllm_vision.open_encoder(setting))
 
 
 class NC95ForCausalLM(core.NC95VLLMAdapter):

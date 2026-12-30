@@ -17,8 +17,8 @@ pixels and where the places are. Here (VisionInputs, in the engine):
     images that the cached prefix doesn't cover.
 
 NC95_VLLM_VISION_DEVICE: auto (the launcher's default: CUDA if there is one, else the CPU), cuda, cpu, off (text only; also
-when nothing is set, without the launcher). An image that fails on CUDA is encoded on the CPU; after CUDA_FAILURES in a row the CPU keeps the job until
-the server restarts. If the CPU fails too, the request can't be served, and the prefill raises.
+when nothing is set, without the launcher). The device is chosen once, at the start (open_encoder), and stays. If it fails
+later, the prefill raises.
 """
 
 from __future__ import annotations
@@ -33,7 +33,6 @@ import torch
 
 from models.demos.blackhole.nc95.tools.nc95_vision_host import (
     SETTINGS,
-    NC95VisionDeviceError,
     NC95VisionEncoder,
     NC95VisionError,
 )
@@ -44,7 +43,6 @@ logger = logging.getLogger("vllm.nc95")
 DEVICE_ENV = "NC95_VLLM_VISION_DEVICE"
 IMAGE_LIMIT = 32  # images per prompt (earlier turns included) unless --limit-mm-per-prompt says otherwise
 IMG, IMG_BREAK, IMG_END = 10, 12, 13
-CUDA_FAILURES = 3
 NO_HOST = "none.invalid"  # the launcher's --allowed-media-domains: a name that can't exist (RFC 2606)
 CONNECTOR = "nc95"  # VLLM_MEDIA_CONNECTOR, set by the launcher
 FIELDS = ("images", "mm_placeholder_offsets", "mm_placeholder_lengths")  # what the plugin hands over per row
@@ -136,53 +134,18 @@ def request_refusal(processed: Mapping[str, Any], limit: int | None = None) -> s
     return None
 
 
-# ------------------------------------------------------------------------------------------------ the encoder
-class HostEncoder:
-    """NC95VisionEncoder with the CPU behind CUDA. key: the image's digest. The two devices don't give the same bits for an
-    image: after a change its rows can differ from the ones a cached prefix was made with, which stays valid."""
-
-    def __init__(self, setting: str, make=NC95VisionEncoder):
-        self.setting, self.make = setting, make
-        self.main = make(setting)
-        self.in_a_row, self.cpu_only = 0, False
-        self.stats = {"cuda_failures": 0, "cpu_instead": 0}
-
-    @property
-    def device(self) -> str:
-        return self.main.device
-
-    @cached_property
-    def cpu(self):
-        return self.make("cpu")
-
-    def encode(self, digest: bytes, image: torch.Tensor) -> torch.Tensor:
-        key = digest.hex()
-        if self.main.device != "cuda":
-            return self.main.encode(key, image)
-        if not self.cpu_only:
-            try:
-                x = self.main.encode(key, image)
-                self.in_a_row = 0
-                return x
-            except NC95VisionDeviceError as e:
-                self.in_a_row += 1
-                self.stats["cuda_failures"] += 1
-                logger.warning("nc95 images: %s; this image is encoded on the CPU", e)
-                if self.in_a_row >= CUDA_FAILURES:
-                    self.cpu_only = True
-                    logger.error("nc95 images: CUDA failed %d times in a row: the CPU encodes every image until the server "
-                                 "restarts", self.in_a_row)
-        self.stats["cpu_instead"] += 1
-        return self.cpu.encode(key, image)
-
-    def counters(self) -> dict:
-        out = {**self.main.stats(), **self.stats, "cpu_only": self.cpu_only}
-        if "cpu" in self.__dict__:
-            out["cpu"] = self.cpu.stats()
-        return out
-
-
 # ------------------------------------------------------------------------------------------------ in the engine
+def open_encoder(setting: str) -> NC95VisionEncoder:
+    """The encoder on its device, loaded, and asked for one small image: what is wrong with the device or the checkpoint
+    stops the server's start, not its first image."""
+    t = time.perf_counter()
+    encoder = NC95VisionEncoder(setting)
+    encoder.encode(None, torch.zeros(3, encoder.config.cell, encoder.config.cell))
+    logger.info("nc95 images: on, the encoder runs on %s (%s=%s, ready in %.1f s), at most %d per prompt by default",
+                encoder.device, DEVICE_ENV, setting, time.perf_counter() - t, IMAGE_LIMIT)
+    return encoder
+
+
 class VisionInputs:
     """prefill_forward's images -> token lists with image ids and their PromptImages"""
 
@@ -193,7 +156,7 @@ class VisionInputs:
 
     def _encode(self, digest: bytes, image: torch.Tensor) -> torch.Tensor:
         t = time.perf_counter()
-        x = self.encoder.encode(digest, pixels(image))
+        x = self.encoder.encode(digest.hex(), pixels(image))
         s = time.perf_counter() - t
         self.stats["encoded"] += 1
         self.stats["encode_s"] += s
@@ -241,8 +204,7 @@ class VisionInputs:
 
     def counters(self) -> dict:
         s = {k: round(v, 4) if isinstance(v, float) else v for k, v in self.stats.items()}
-        c = getattr(self.encoder, "counters", None)
-        return {**s, "encoder": c() if c is not None else None}
+        return {**s, "encoder": self.encoder.stats() if self.encoder is not None else None}
 
 
 # ------------------------------------------------------------------------------------------------ vLLM

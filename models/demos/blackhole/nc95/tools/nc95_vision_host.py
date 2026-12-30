@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""nc95's image encoder on the host (CUDA, or the CPU as fallback): one preprocessed image in, one row of 3072 values
+"""nc95's image encoder on the host (CUDA or the CPU): one preprocessed image in, one row of 3072 values
 per [IMG] place out. The cards only ever see these rows. Needs torch and numpy only (no vLLM, no ttnn).
 
 The math is ported from the reference (/data/nemochonk-eval/ref, vllm/model_executor/models/pixtral.py, and the wrapper

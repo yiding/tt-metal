@@ -81,7 +81,8 @@
 # NC95_VLLM_VISION_DEVICE* (auto: default; cuda; cpu; off): images in chats. The encoder runs on the host, on CUDA or the
 #   CPU (auto: CUDA if there is one; cuda without one stops the launch), the cards see its rows only. auto and cuda start
 #   the vLLM environment with CUDA's torch, /data/venvs/vllm-q38fn-cuda, unless NC95_VLLM_VENV names another (auto: the one
-#   without CUDA where that isn't installed). At most 32 images per prompt, those of earlier turns included
+#   without CUDA where that isn't installed). The device is chosen and loaded at the start and stays; if it fails there, the
+#   launch ends. At most 32 images per prompt, those of earlier turns included
 #   (--limit-mm-per-prompt changes it), up to 1540 x 1540 pixels each (larger ones are shrunk); no video, no audio. A picture
 #   must be inside the request (a data: URL). Web addresses are a 400 and nothing is fetched, unless you pass
 #   --allowed-media-domains HOST ...: vLLM would otherwise fetch any address a client names, from this machine. The launcher

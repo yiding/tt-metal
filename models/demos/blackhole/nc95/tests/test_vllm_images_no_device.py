@@ -28,6 +28,7 @@ from models.demos.blackhole.nc95.tests import test_sp1_prefill_join_no_device as
 from models.demos.blackhole.nc95.tests.test_prefix_cache_no_device import ROOM, SEG, _t0, _toks  # noqa: E402
 from models.demos.blackhole.nc95.tools import nc95_vllm_core as core  # noqa: E402
 from models.demos.blackhole.nc95.tools import nc95_vllm_guard as guard  # noqa: E402
+from models.demos.blackhole.nc95.tools import nc95_vision_host as VH  # noqa: E402
 from models.demos.blackhole.nc95.tools import nc95_vllm_vision as V  # noqa: E402
 from models.demos.blackhole.nc95.tt import image_ids as IM  # noqa: E402
 from models.demos.blackhole.nc95.tt import model as M  # noqa: E402
@@ -65,6 +66,9 @@ class Encoder:
             raise RuntimeError("out of memory")
         assert image.dtype == torch.float32, "the encoder is given pixels, not their bits"
         return rows_of(image)
+
+    def stats(self):
+        return {"calls": self.calls}
 
 
 # ------------------------------------------------------------------------------------------------------- identity
@@ -687,44 +691,52 @@ def test_the_rows_keep_the_type_the_encoder_gives(dtype):
 
 # ------------------------------------------------------------------------------------------------------ the encoder
 class Device:
-    def __init__(self, setting, broken):
-        self.device = "cuda" if setting in ("auto", "cuda") else "cpu"
-        self.broken, self.calls = broken, 0
+    """NC95VisionEncoder's stand-in: fails from call `fails` on"""
+
+    def __init__(self, setting, fails=99):
+        self.device, self.fails, self.asked = "cuda" if setting in ("auto", "cuda") else "cpu", fails, []
+        self.config = SimpleNamespace(cell=28)
 
     def encode(self, key, image):
-        self.calls += 1
-        if self.broken.get(self.device):
-            self.broken[self.device] -= 1
-            raise V.NC95VisionDeviceError(f"the image encoder failed on {self.device} (out of memory)")
-        return self.device
+        self.asked.append((key, tuple(image.shape)))
+        if len(self.asked) >= self.fails:
+            raise VH.NC95VisionDeviceError(f"the image encoder failed on {self.device} (out of memory)")
+        return torch.ones(image.shape[1] * image.shape[2] // 784, DIM)
 
     def stats(self):
-        return {"calls": self.calls}
+        return {"device": self.device, "encoded": len(self.asked)}
 
 
-def test_the_cpu_takes_over_when_cuda_fails(caplog):
-    broken = {"cuda": 0}
-    e = V.HostEncoder("auto", lambda s: Device(s, broken))
-    assert e.encode(b"a", None) == "cuda" and "cpu" not in e.__dict__  # not even made
-    with caplog.at_level(logging.WARNING, logger="vllm.nc95"):
-        broken["cuda"] = 2
-        assert [e.encode(b"a", None) for _ in range(3)] == ["cpu", "cpu", "cuda"]  # two in a row, then it works again
-        broken["cuda"] = 9
-        assert [e.encode(b"a", None) for _ in range(5)] == ["cpu"] * 5
-    assert broken["cuda"] == 9 - V.CUDA_FAILURES and e.cpu_only
-    assert e.counters()["cuda_failures"] == 5 and e.counters()["cpu_instead"] == 7
-    assert sum("until the server restarts" in r.getMessage() for r in caplog.records) == 1
+def made(monkeypatch, **kw):
+    out = []
+    monkeypatch.setattr(V, "NC95VisionEncoder", lambda setting: out.append(Device(setting, **kw)) or out[-1])
+    return out
 
 
-def test_a_failure_on_both_goes_on_and_a_refusal_never_changes_the_device():
-    e = V.HostEncoder("cuda", lambda s: Device(s, {"cuda": 1, "cpu": 1}))
-    with pytest.raises(V.NC95VisionDeviceError, match="cpu"):
-        e.encode(b"a", None)
-    e = V.HostEncoder("cuda", lambda s: Device(s, {}))
-    e.main.encode = lambda *a: (_ for _ in ()).throw(V.NC95VisionError("not finite"))
-    with pytest.raises(V.NC95VisionError):
-        e.encode(b"a", None)
-    assert e.in_a_row == 0 and "cpu" not in e.__dict__
+@pytest.mark.parametrize("setting,device", [("auto", "cuda"), ("cuda", "cuda"), ("cpu", "cpu")])
+def test_the_encoder_is_loaded_and_asked_once_at_the_start(setting, device, monkeypatch, caplog):
+    all_ = made(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="vllm.nc95"):
+        e = V.open_encoder(setting)
+    assert all_ == [e] and e.asked == [(None, (3, 28, 28))]
+    assert f"the encoder runs on {device} ({V.DEVICE_ENV}={setting}, ready in" in caplog.text
+
+
+def test_a_device_that_fails_stops_the_start(monkeypatch):
+    all_ = made(monkeypatch, fails=1)
+    with pytest.raises(VH.NC95VisionDeviceError, match="failed on cuda"):
+        V.open_encoder("auto")
+    assert len(all_) == 1  # no other device is tried
+
+
+def test_a_device_that_fails_later_is_not_replaced(monkeypatch):
+    all_ = made(monkeypatch, fails=2)
+    v = V.VisionInputs(V.open_encoder("auto"), grid=lambda x: (1, 1))
+    _, images = v.prompt([5, 10, 13], {"images": [[picture(1, 1, 1)]], "mm_placeholder_offsets": [[1]], "mm_placeholder_lengths": [[2]]}, 0, 1)
+    for _ in range(2):
+        with pytest.raises(IM.ImageRowsError, match="failed on cuda"):
+            images.ready(0)
+    assert len(all_) == 1 and v.counters()["encoder"] == {"device": "cuda", "encoded": 3}
 
 
 def test_the_setting():
@@ -777,8 +789,8 @@ def test_pixels_come_as_the_bits_of_fp32(monkeypatch):
 
 
 def test_the_server_takes_the_encoders_own_precision():
-    e = V.HostEncoder("cpu")
-    assert e.main.precision == "bf16" and e.main.round_rows
+    e = V.NC95VisionEncoder("cpu")
+    assert e.precision == "bf16" and e.round_rows
 
 
 def test_the_guard_lets_images_pass(images_on):

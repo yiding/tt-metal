@@ -4,6 +4,9 @@
 //!
 //! The tokens are dealt in units of 8. A token has all K slots or, behind the prompt's end, none; then its row is 0. Each slot's row is in a tile of its own.
 //!
+//! HOST: with the expert cache a token has only the slots whose expert is in it. The host computes the others and gives their sum, a row for each token, which comes
+//! first here. A token that has all slots doesn't need it, and a row before `front` or from `real` on is 0 whatever the host's rows have there.
+//!
 //! Rows are read with one request each, so number i of a row is number i of the tile, quarter after quarter. The packer gives the tile's rows. So the SFPU moves the numbers of the sum to
 //! where the packer takes them in the order of the page, and it is written with one request, too. With 48 requests for 16 numbers each, 1024 rows took 20.6k cycles
 //! instead of 10.8k on the simulator.
@@ -24,7 +27,8 @@ const PLACES: usize = 4;
 
 kernel! {
     moe_combine
-    constants { }
+    // HOST: 1 with the host's rows
+    constants { HOST }
     buffers {
         map:    Map    = 1, Line<U32, 16>, Reader => Reader, push UNIT, pop UNIT, depth 2 * UNIT;
         // For each unit, see `Unit`
@@ -34,13 +38,13 @@ kernel! {
         // A token's sum, as the 32 rows of a tile
         out:    Out    = 5, Line<Fp32, 1024>, Compute => Writer, push 1, pop 1, depth 4;
     }
-    tensors { sorted: Line<Fp32, LATENT>, map: Line<U32, 16>, out: Line<Fp32, LATENT> }
-    // sorted: rows of the sorted buffer
+    tensors { sorted: Line<Fp32, LATENT>, map: Line<U32, 16>, out: Line<Fp32, LATENT>, host: Line<Fp32, LATENT> }
+    // sorted: rows of the sorted buffer. front, real: the tokens that count, only for HOST
     args { core: u32 }
-    shared { cores: u32, rows: u32, sorted: u32 }
+    shared { cores: u32, rows: u32, sorted: u32, front: u32, real: u32 }
 }
 
-/// What the reader tells the others about a unit: how many units come, with this one; its first row; and a bit for each token, if it has slots
+/// What the reader tells the others about a unit: how many units come, with this one; its first row; and how many rows each token has to add, 4 bits for each
 struct Unit { left: u32, row: u32, slots: u32 }
 impl Unit {
     #[inline(always)]
@@ -67,13 +71,29 @@ fn moe_combine(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             let map = b.map.rx.wait(s);
             if unit + 1 < mine { next = Some(s.start_reads(|r| r.pages(maps.next(r), &t.map, |i| row(unit + 1) + i))) }
             let map = map.lines(s);
-            let have = (0..UNIT).fold(0, |have, i| have | ((map.get(i, 0).value() != NONE) as u32) << i);
+            let has = |i: u32, slot: u32| map.get(i, slot).value() != NONE;
+            // For HOST: a token's slots, and whether it has the host's row, too
+            let from_host = |i: u32| { let token = row(unit) + i; token >= a.front && token < a.real && !(0..K).all(|slot| has(i, slot)) };
+            let rows_of = |i: u32| if HOST == 1 { (0..K).filter(|slot| has(i, *slot)).count() as u32 + from_host(i) as u32 } else if has(i, 0) { K } else { 0 };
+            let have = (0..UNIT).fold(0, |have, i| have | rows_of(i) << 4 * i);
             Unit { left: mine - unit, row: row(unit), slots: have }.tell(units.next(s));
             // A token without slots takes its turn, too: otherwise rows of tokens before it are never pushed while the compute core waits for them.
             for i in 0..UNIT {
                 // TT_METAL_RUST_FLAGS=--wrong exchanges the last two slots of the first unit's tokens, for the check.
                 let slot = |slot: u32| if cfg!(wrong) && a.core == 0 && unit == 0 && slot >= K - 2 { 2 * K - 3 - slot } else { slot };
-                let new = (have >> i & 1 != 0).then(|| s.start_reads(|r| from_fn::<_, { K as usize }, _>(|n| r.segment(slots.next(r), t.sorted.numbers::<LATENT>(map.get(i, slot(n as u32)).value(), 0)))));
+                let count = have >> 4 * i & 15;
+                let new = (count != 0).then(|| s.start_reads(|r| {
+                    let (mut next, mut host) = (0, HOST == 1 && from_host(i));
+                    from_fn::<_, { K as usize }, _>(|n| {
+                        if HOST == 1 {
+                            if n as u32 >= count { return None }
+                            if host { host = false; return Some(r.segment(slots.next(r), t.host.numbers::<LATENT>(row(unit) + i, 0))) }
+                            while !has(i, slot(next)) { next += 1 }
+                        }
+                        next += 1;
+                        Some(r.segment(slots.next(r), t.sorted.numbers::<LATENT>(map.get(i, slot(next - 1)).value(), 0)))
+                    })
+                }));
                 if let Some(x) = core::mem::replace(&mut under_way[oldest], new) { push(x) }
                 oldest = if oldest + 1 == AHEAD { 0 } else { oldest + 1 };
             }
@@ -90,13 +110,17 @@ fn moe_combine(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             for i in 0..UNIT {
                 c.dst.section(|[sum, x, y, z]: [_; PLACES]| {
                     let sfpu = &mut c.sfpu;
-                    if unit.slots >> i & 1 == 0 { let [sum] = sfpu.whole([sum], #[inline(always)] |v| nothing(v)); return sum.into() }
+                    let mut left = unit.slots >> 4 * i & 15;
+                    if left == 0 { let [sum] = sfpu.whole([sum], #[inline(always)] |v| nothing(v)); return sum.into() }
                     let mut copy = c.unpack.copy::<Slots>();
                     let mut get = |to| copy.tile(to, &b.slots.rx.wait(&c.on), 0);
                     let (mut sum, mut free) = (get(Spent::from(sum)), [x.into(), y.into(), z.into()]);
                     const { assert!(K % 3 == 1) }
+                    left -= 1;
                     for _ in 0..K / 3 {
-                        let [x, y, z] = free.map(&mut get);
+                        if HOST == 1 && left == 0 { break }
+                        // Places for which there is no row are 0.
+                        let [x, y, z] = free.map(|to| if HOST == 0 || left > 0 { left -= 1; get(to) } else { let [x] = sfpu.whole([to], #[inline(always)] |v| nothing(v)); x });
                         let [all, x, y, z] = sfpu.whole([sum, x, y, z], #[inline(always)] |v| add_up(v));
                         (sum, free) = (all, [x.spent(), y.spent(), z.spent()]);
                     }
@@ -123,7 +147,7 @@ fn moe_combine(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
 
 /// The rows of a token go to the compute core.
 #[inline(always)]
-fn push(x: Started<[Pending<Slots, InOrder>; K as usize]>) { for x in x.wait() { x.push() } }
+fn push(x: Started<[Option<Pending<Slots, InOrder>>; K as usize]>) { for x in x.wait() { if let Some(x) = x { x.push() } } }
 
 /// Add the other values to value 0, in their order. A row's numbers fill three quarters of the tile.
 #[inline(always)]

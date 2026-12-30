@@ -120,9 +120,9 @@ def unsupported_dispatch(idx, geo, limit: int, cores: int) -> str | None:
     return None
 
 
-def dispatch(idx, geo, limit: int, cores: int | None = None):
+def dispatch(idx, geo, limit: int, cores: int | None = None, cached=None):
     """(row map, sorted tokens, jobs), the tensors of moe_grouped.Dispatch. limit: of a job's tile rows, 0: map.rs chooses.
-    cores: fewer than all, for tests, at least one for each chunk"""
+    cores: fewer than all, for tests, at least one for each chunk. cached: moe_grouped.routed's; only pairs that it has count"""
     from models.demos.blackhole.nc95.tt import fused as F
 
     mesh, at = idx.device(), grid(idx.device(), cores)
@@ -131,9 +131,10 @@ def dispatch(idx, geo, limit: int, cores: int | None = None):
     make = lambda pages, numbers, dtype=ttnn.uint32: F.allocate((1, 1, pages, numbers), dtype, ttnn.ROW_MAJOR_LAYOUT, mesh)  # noqa: E731
     hist = make(geo.cores, EXPERTS)
     lists = make(geo.cores, LIST, ttnn.uint16)
-    d = program("count", dict(ids=idx, hist=hist, lists=lists), dict(BYTES=IDS[idx.dtype]),
-                dict(chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, real=geo.tokens), at, mesh)
-    F.run([idx, hist, lists], d)
+    table, entry, front = (None, 0, 0) if cached is None else (cached.table, cached.entry, cached.front)
+    d = program("count", dict(ids=idx, hist=hist, lists=lists, table=table), dict(BYTES=IDS[idx.dtype], CACHE=int(cached is not None)),
+                dict(chunks=geo.cores, chunk=geo.chunk, rows=geo.rows, real=geo.tokens, front=front, entry=entry), at, mesh)
+    F.run([x for x in (idx, hist, lists, table) if x is not None], d)
     runs = make(EXPERTS, RUNS)
     F.run([hist, runs], program("expert", dict(hist=hist, runs=runs), {}, dict(cores=len(at), chunks=geo.cores), at, mesh))
     out = (make(geo.rows, 16), make(geo.cap_tiles, 32), make(geo.columns, JOBS_PAGE))
@@ -169,17 +170,17 @@ def unsupported_gemm(lat_rm, routing, w1, w2, geo, clamp: float) -> str | None:
     return None
 
 
-def gemm(lat_rm, d, routing, w1, w2, out_sorted):
-    """The sorted rows. A core for each column of jobs"""
+def gemm(lat_rm, d, routing, w1, w2, out_sorted, cached=None):
+    """The sorted rows. A core for each column of jobs. cached: w1 and w2 are the cache's slots"""
     from models.demos.blackhole.nc95.tt import fused as F
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     mesh, geo = lat_rm.device(), d.geo
-    tensors = dict(latent=lat_rm, jobs=d.schedule, tokens=d.sorted_tokens, routing=routing, w1=w1.t, w2=w2.t, sorted=out_sorted)
-    p = program("gemm", tensors, dict(WEIGHT_BITS=w1.layout.bits),
-                dict(columns=geo.columns, rows=geo.rows, capacity=geo.cap_tiles), grid(mesh, geo.columns), mesh,
+    tensors = dict(latent=lat_rm, jobs=d.schedule, tokens=d.sorted_tokens, routing=routing, w1=w1.t, w2=w2.t, sorted=out_sorted, table=None if cached is None else cached.table)
+    p = program("gemm", tensors, dict(WEIGHT_BITS=w1.layout.bits, CACHE=int(cached is not None)),
+                dict(columns=geo.columns, rows=geo.rows, capacity=geo.cap_tiles, entry=0 if cached is None else cached.entry), grid(mesh, geo.columns), mesh,
                 compute=ttnn.ComputeConfigDescriptor(math_fidelity=XL.FIDELITY[w1.layout.bits], fp32_dest_acc_en=True))
-    F.run([*tensors.values()], p)
+    F.run([x for x in tensors.values() if x is not None], p)
 
 
 # ---------------------------------------------------------------- combine
@@ -193,12 +194,13 @@ def unsupported_combine(tensors) -> str | None:
     return None
 
 
-def combine(sorted_, row_map, out, cores: int | None = None):
-    """The rows of out. cores: fewer than all, for tests"""
+def combine(sorted_, row_map, out, cores: int | None = None, cached=None):
+    """The rows of out. cores: fewer than all, for tests. cached: its host's rows are added, of tokens front to real - 1"""
     from models.demos.blackhole.nc95.tt import fused as F
 
     mesh, at, rows = out.device(), grid(out.device(), cores), int(out.shape[-2])
-    d = program("combine", dict(sorted=sorted_, map=row_map, out=out), {},
-                dict(cores=len(at), rows=rows, sorted=int(sorted_.shape[-2])), at, mesh,
+    host, front, real = (None, 0, rows) if cached is None else (cached.host, cached.front, cached.real)
+    d = program("combine", dict(sorted=sorted_, map=row_map, out=out, host=host), dict(HOST=int(host is not None)),
+                dict(cores=len(at), rows=rows, sorted=int(sorted_.shape[-2]), front=front, real=real), at, mesh,
                 compute=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True))
-    F.run([sorted_, row_map, out], d)
+    F.run([x for x in (sorted_, row_map, out, host) if x is not None], d)

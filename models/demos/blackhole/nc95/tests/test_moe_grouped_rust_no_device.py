@@ -203,8 +203,37 @@ def test_combine_gives_the_kernel_the_sizes_of_its_tensors(monkeypatch):
     sorted_, map_, out = t(1888), t(256), t(256)
     rust.combine(sorted_, map_, out, cores=7)
     (name, tensors, constants_, numbers, cores, mesh), (io, _) = got
-    assert name == "combine" and constants_ == {} and mesh == "mesh" and len(cores) == 7 and io == [sorted_, map_, out]
-    assert numbers == dict(cores=7, rows=256, sorted=1888) and tensors == dict(sorted=sorted_, map=map_, out=out)
+    assert name == "combine" and constants_ == dict(HOST=0) and mesh == "mesh" and len(cores) == 7 and io == [sorted_, map_, out]
+    assert numbers == dict(cores=7, rows=256, sorted=1888, front=0, real=256) and tensors == dict(sorted=sorted_, map=map_, out=out, host=None)
+
+
+def test_with_an_expert_cache_each_program_gets_its_part_of_it(monkeypatch):
+    """the table and the layer's row of it to those that look an expert up, the host's rows and the rows that count to the combine; what depends on the call is no constant"""
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    got = []
+    monkeypatch.setattr(rust, "grid", lambda mesh, cores=None: [(0, i) for i in range(cores or 110)])
+    monkeypatch.setattr(rust, "program", lambda name, tensors, constants, numbers, *a, **kw: got.append((name, tensors, constants, numbers)) or "program")
+    monkeypatch.setattr(F, "allocate", lambda shape, *a: SimpleNamespace(shape=shape))
+    monkeypatch.setattr(F, "run", lambda io, d: got.append([x for x in io]))
+    monkeypatch.setattr(rust.ttnn, "deallocate", lambda t: None)
+    t = lambda pages, width=768, **kw: SimpleNamespace(shape=(1, 1, pages, width), device=lambda: "mesh", **kw)  # noqa: E731
+    cached = SimpleNamespace(table=t(14, 512), entry=5, host=t(64), front=3, real=40)
+    geo = SimpleNamespace(cores=2, chunk=32, rows=64, tokens=40, columns=110, cap_tiles=99)
+    idx, w = t(64, 10, dtype=ttnn.uint32), SimpleNamespace(t="w", layout=SimpleNamespace(bits=4))
+    rust.dispatch(idx, geo, 0, cached=cached)
+    rust.gemm(t(64), SimpleNamespace(geo=geo, schedule="jobs", sorted_tokens="tokens"), "routing", w, w, "sorted", cached=cached)
+    rust.combine(t(99 * 32), "map", t(64), cached=cached)
+    calls, ios = {x[0]: x[1:] for x in got[::2]}, dict(zip((x[0] for x in got[::2]), got[1::2]))
+    assert list(calls) == ["count", "expert", "map", "gemm", "combine"]
+    (tensors, constants_, numbers) = calls["count"]
+    assert tensors["table"] is cached.table and constants_ == dict(BYTES=4, CACHE=1) and (numbers["front"], numbers["real"], numbers["entry"]) == (3, 40, 5)
+    (tensors, constants_, numbers) = calls["gemm"]
+    assert tensors["table"] is cached.table and constants_ == dict(WEIGHT_BITS=4, CACHE=1) and numbers["entry"] == 5
+    (tensors, constants_, numbers) = calls["combine"]
+    assert tensors["host"] is cached.host and constants_ == dict(HOST=1) and (numbers["front"], numbers["real"]) == (3, 40)
+    assert all(any(x is y for x in ios[k]) for k, y in (("count", cached.table), ("gemm", cached.table), ("combine", cached.host)))
+    assert calls["expert"][1] == calls["map"][1] == {}
 
 
 # ---------------------------------------------------------------- kept programs

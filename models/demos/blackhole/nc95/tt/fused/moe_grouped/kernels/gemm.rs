@@ -8,6 +8,8 @@
 //! settles the bits. Each of two cards has half of the hidden columns of every expert, so the rows are this half's part of the sum. The reader reads one column of the weights at a time: with several on the way it wasn't faster on the cards, as all cores read from the same eight banks (note
 //! "2026-12-27 - nc95 moe_grouped in rust").
 //!
+//! CACHE: the weights are those in the expert cache, and its table's row for the layer has the place of each expert. count.rs has left only experts that have one.
+//!
 //! Rows without a token are 0 in all that is computed, and in the sorted rows.
 //! So are those behind the last expert's, which nobody reads: each core writes a part of them whenever it waits for a product.
 #![forbid(unsafe_code)]
@@ -45,11 +47,13 @@ const USED: u32 = JOBS_PAGE - 1;
 const PLAN_USED: u32 = 1 + 2 * MOST;
 /// In the sorted tokens: nothing
 const NONE: u32 = u32::MAX;
+/// In the table: not in the cache
+const AWAY: u32 = 0xffff;
 
 kernel! {
     moe_gemm
-    // The experts' format: 4 (Bfp4) or 8 (Bfp8). ../rust.py says which fidelity it needs.
-    constants { WEIGHT_BITS }
+    // The experts' format: 4 (Bfp4) or 8 (Bfp8). ../rust.py says which fidelity it needs. CACHE: 1 with a table
+    constants { WEIGHT_BITS, CACHE }
     buffers {
         jobs:    Jobs    = 0,  Line<U32, { JOBS_PAGE }>, Reader => Reader, push 1, pop 1, depth 1;
         // How many jobs, then first sorted row and rows of each
@@ -70,11 +74,12 @@ kernel! {
         out:     Out     = 13, Fp32,       Compute => Writer,  push 1, pop 1, depth 2 * JOB;
         // A sorted row of zeros
         zeros:   Zeros   = 14, Line<Fp32, { LATENT * 32 }>, Writer => Writer, push 1, pop 1, depth 1;
+        table:   Table   = 15, Line<U16, { if CACHE == 1 { EXPERTS } else { 16 } }>, Reader => Reader, push 1, pop 1, depth 1;
     }
-    tensors { latent: Line<Bf16, { LATENT * 32 }>, jobs: Line<U32, { JOBS_PAGE }>, tokens: Line<U32, 32>, routing: Fp32, w1: Weight, w2: Weight, sorted: Line<Fp32, { LATENT * 32 }> }
+    tensors { latent: Line<Bf16, { LATENT * 32 }>, jobs: Line<U32, { JOBS_PAGE }>, tokens: Line<U32, 32>, routing: Fp32, w1: Weight, w2: Weight, sorted: Line<Fp32, { LATENT * 32 }>, table: Line<U16, { if CACHE == 1 { EXPERTS } else { 16 } }> }
     args { core: u32 }
-    // rows: of the prompt's form. capacity: tile rows of the sorted rows
-    shared { columns: u32, rows: u32, capacity: u32 }
+    // rows: of the prompt's form. capacity: tile rows of the sorted rows. entry: the row of the table
+    shared { columns: u32, rows: u32, capacity: u32, entry: u32 }
 }
 
 /// With TT_LANG_ROWS the library looks at each load and store, and the constants would need a register too many between them: they are made again for each part, the same numbers.
@@ -96,17 +101,21 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         let count = job_number(dm, 0).value();
         assert!(count <= MOST);
         b.plan.tx.reserve(dm).numbers(|i| if i == 0 { Element::new(count) } else if i == PLAN_USED { job_number(dm, USED) } else { let (job, what) = ((i - 1) / 2, (i - 1) % 2); if job < count { job_number(dm, 3 + 3 * job + what) } else { Element::new(0) } }).push();
+        let table = (CACHE == 1).then(|| { dm.reads(|r| r.page(b.table.tx.reserve(r), &t.table, a.entry)).push(); b.table.rx.wait(dm) });
         for job in 0..count {
             let [expert, first, rows] = [0, 1, 2].map(|i| job_number(dm, 2 + 3 * job + i).value());
             let tiles = rows.div_ceil(32);
             assert!(expert < EXPERTS && tiles > 0 && tiles <= JOB);
+            // Where its weights are
+            let place = match &table { Some(table) => table.numbers(dm).get(expert).value(), None => expert };
+            assert!(place != AWAY);
             dm.reads(|r| r.pages(b.tokens.tx.reserve(r), &t.tokens, |i| first + Ord::min(i, tiles - 1))).push();
             let tokens = b.tokens.rx.wait(dm);
             let token = |dm: &On<Reader>, tile: u32, i: u32| if tile * 32 + i < rows { tokens.lines(dm).get(tile, i).value() } else { NONE };
             for tile in 0..tiles { dm.reads(|r| r.pages_or_zeros(b.lines.tx.reserve(r), &t.latent, |i| { let token = token(r, tile, i); (token != NONE).then_some(token) })).push() }
             for i in 0..HIDDEN {
                 let part = hidden(i);
-                dm.reads(|r| r.runs(b.w1.tx.reserve(r), t.w1.shard(part % BANKS), 1, LATENT, |_| (0, (part / BANKS + expert * (HIDDEN / BANKS)) * LATENT))).push();
+                dm.reads(|r| r.runs(b.w1.tx.reserve(r), t.w1.shard(part % BANKS), 1, LATENT, |_| (0, (part / BANKS + place * (HIDDEN / BANKS)) * LATENT))).push();
             }
             for tile in 0..tiles {
                 let mut weights = b.weights.tx.reserve(dm).by_rows();
@@ -126,7 +135,7 @@ fn moe_gemm(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
             for i in (0..LATENT).step_by(COLUMNS as usize) {
                 dm.reads(|r| r.runs_of(b.w2.tx.reserve(r), COLUMNS * PIECES, PIECE, |piece| {
                     let part = column(i + piece / PIECES) * PIECES + piece % PIECES;
-                    (t.w2.shard(part % BANKS), (0, (part / BANKS + expert * (PIECES * LATENT / BANKS)) * PIECE))
+                    (t.w2.shard(part % BANKS), (0, (part / BANKS + place * (PIECES * LATENT / BANKS)) * PIECE))
                 })).push();
             }
         }

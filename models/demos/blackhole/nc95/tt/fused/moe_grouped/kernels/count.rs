@@ -5,6 +5,9 @@
 //!
 //! The number of rows and what follows from it are arguments: nothing that is compiled depends on the size.
 //!
+//! CACHE: only pairs whose expert is in the cache count, by its table's row for the layer, and only from row `front` on. Behind this program a pair that
+//! doesn't count is as if the token didn't have it; the host computes it (combine.rs).
+//!
 //! Each id is read once: this takes most of the time. All tables are on the core's stack, which has less than 5 KB.
 #![forbid(unsafe_code)]
 use crate::safe::*;
@@ -14,18 +17,19 @@ use pages::*;
 
 kernel! {
     moe_count
-    // BYTES: of an id
-    constants { BYTES }
+    // BYTES: of an id. CACHE: 1 with a table
+    constants { BYTES, CACHE }
     buffers {
         ids:    Ids    = 0, <Width<BYTES> as Id>::Format, Reader => Reader, push 1, pop 1, depth 3;
         hist:   Hist   = 2, Line<U32, { EXPERTS }>, Reader => Reader, push 1, pop 1, depth 1;
         list:   List   = 3, Line<U16, { LIST }>, Reader => Reader, push 1, pop 1, depth 1;
+        table:  Table  = 4, Line<U16, { EXPERTS }>, Reader => Reader, push 1, pop 1, depth 1;
     }
     // hist: (start in the list, pairs) for each expert
-    tensors { ids: <Width<BYTES> as Id>::Format, hist: Line<U32, { EXPERTS }>, lists: Line<U16, { LIST }> }
-    // chunk: rows of a chunk. real: rows that count, of all.
+    tensors { ids: <Width<BYTES> as Id>::Format, hist: Line<U32, { EXPERTS }>, lists: Line<U16, { LIST }>, table: Line<U16, { EXPERTS }> }
+    // chunk: rows of a chunk. real: the row behind the last that counts, of all. Only for CACHE, front: the first that counts; entry: the row of the table
     args { core: u32 }
-    shared { chunks: u32, chunk: u32, rows: u32, real: u32 }
+    shared { chunks: u32, chunk: u32, rows: u32, real: u32, front: u32, entry: u32 }
 }
 
 /// The model's router gives ids of 32 bits. Those of 16 are for a caller that has them so.
@@ -47,6 +51,9 @@ fn moe_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         // Tiles without a row that counts aren't read.
         let ids = s.reads(|r| from_fn::<_, CHUNK_TILES, _>(|i| (i as u32 * 32 + first < a.real && (i as u32) < tiles).then(|| r.page(room.block(), &t.ids, first / 32 + i as u32))));
         for x in ids { if let Some(x) = x { x.push() } }
+        let table = (CACHE == 1).then(|| { s.reads(|r| r.page(b.table.tx.reserve(r), &t.table, a.entry)).push(); b.table.rx.wait(s) });
+        let table = table.as_ref().map(|x| x.numbers(s));
+        let counted = |row: u32, e: u32| match &table { Some(table) => first + row >= a.front && table.get(e).value() != AWAY, None => true };
 
         // The experts of the pairs, row after row: 8 bits of each number, and the ninth
         let (mut experts, mut high) = ([0u8; LIST as usize], [0u32; LIST as usize / 32]);
@@ -61,7 +68,7 @@ fn moe_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
                     let mut e = ids.get(row as u32, slot as u32).value();
                     // TT_METAL_RUST_FLAGS=--wrong gives the first pair of all to the next expert, for the check.
                     if cfg!(wrong) && first == 0 && tile == 0 && row == 0 && slot == 0 { e = (e + 1) % EXPERTS }
-                    counts[e as usize] += 1;
+                    if counted((tile * 32 + row) as u32, e) { counts[e as usize] += 1 }
                     *expert = e as u8;
                     if e > 0xff { let i = (tile * 32 + row) * SLOTS as usize + slot; high[i / 32] |= 1 << i % 32 }
                 }
@@ -83,7 +90,9 @@ fn moe_count(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         for (row, experts) in experts[..rows * SLOTS as usize].chunks(SLOTS as usize).enumerate() {
             for (slot, e) in experts.iter().enumerate() {
                 let i = row * SLOTS as usize + slot;
-                let at = &mut counts[((high[i / 32] >> i % 32 & 1) << 8 | *e as u32) as usize];
+                let e = (high[i / 32] >> i % 32 & 1) << 8 | *e as u32;
+                if !counted(row as u32, e) { continue }
+                let at = &mut counts[e as usize];
                 list[*at as usize] = (row as u16) << 4 | slot as u16;
                 *at += 1;
             }

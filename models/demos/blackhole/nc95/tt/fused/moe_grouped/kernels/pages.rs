@@ -25,6 +25,8 @@ pub const CHUNKS: usize = 110;
 /// `runs`: one page for an expert, a number for each chunk: where the expert's tokens start in the chunk's list (the upper half), and how many it has in the chunks before (the lower half). After the
 /// last chunk: how many in all.
 pub const RUNS: u32 = 112;
+/// In a row of the expert cache's table (tt/cache_path.py): not in the cache
+pub const AWAY: u32 = 0xffff;
 /// In the row map and the sorted tokens: nothing
 pub const NONE: u32 = u32::MAX;
 

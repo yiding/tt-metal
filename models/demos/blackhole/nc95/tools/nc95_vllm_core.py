@@ -251,6 +251,9 @@ POOL_TOKENS_ENV = "NC95_KV_POOL_TOKENS"
 TARGET_POOL_TOKENS = 524_288  # the user's target (12-25): one pool shared by up to 4 streams, once N38 frees the memory
 
 
+DRAFT_HEAD_MB = 226.5  # per card: the draft passes' own LM head (tt/draft_head.py), in the same memory as the pool
+
+
 def pool_tokens(environ: Mapping[str, str] | None = None) -> int | None:
     """N54 S2: the shared pool's usable rows as its own launch value (q38fn's QWEN38_QSA_POOL_TOKENS); None = unset:
     the pool is sized from --max-model-len (one context plus the reserves, as 6083f9f6). Rounded up to 2048-row
@@ -315,7 +318,8 @@ def shared_pool_plan(max_model_len: int, seqs: int, k: int, vllm_block: int | No
         if need + plugin_extra > blocks * POOL_BLOCK_ROWS - seqs * reserve:
             raise NC95VLLMError(f"--max-model-len {max_model_len} does not fit the {blocks * POOL_BLOCK_ROWS}-row KV pool "
                                 f"({POOL_TOKENS_ENV}) shared by {seqs} streams: at most "
-                                f"{default_max_model_len(pool, seqs, k, vllm_block)}")
+                                f"{default_max_model_len(pool, seqs, k, vllm_block)}. A larger pool needs more of each "
+                                f"card's memory, where the draft passes' LM head takes {DRAFT_HEAD_MB} MB, too")
     budget = blocks * POOL_BLOCK_ROWS - seqs * reserve
     lane_rows = (int(max_model_len) + HEADROOM + 31) // 32 * 32
     if lane_rows > MAX_CTX:

@@ -42,6 +42,17 @@ def test_fits_passes_and_counts_bank_rounding():
         S.table_fits(m, TABLE + 1, _view(TABLE / 1e6))  # one byte more needs one more page row per bank
 
 
+def test_the_messages_name_the_draft_head():
+    """tt/draft_head.py's copy comes on top of the table: 226.5 MB per card"""
+    from models.demos.blackhole.nc95.config import load_dims
+    from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
+
+    m = SimpleNamespace(max_ctx=131072, lanes=2, d=load_dims(), tp=2)
+    with pytest.raises(RuntimeError, match=r"MB in all; behind it the LM head of the draft passes takes another 226\.5 MB per card\)"):
+        S.table_fits(m, TABLE, _view(737.7))
+    assert core.DRAFT_HEAD_MB == 226.5
+
+
 def test_place_embedding_checks_before_the_upload():
     import inspect
 

@@ -558,6 +558,15 @@ def keep_table(m, seg: int, emb, later_gb: float = 0.0) -> dict:
 ROW_BYTES = 11520  # DRAM per cache row per card, every state of a lane (N54, measured; n33 opens: ~11.8 KB)
 
 
+def draft_text(m, begin: str) -> str:
+    """begin + what the draft passes' LM head takes on a card, for messages about memory; "" if m's sizes aren't known"""
+    from models.demos.blackhole.nc95.tt import draft_head
+
+    if getattr(m, "d", None) is None:
+        return ""
+    return f"{begin}{draft_head.bank_bytes(m) * draft_head.BANKS / 1e6:.1f} MB per card"
+
+
 def table_fits(m, need: int, view: dict) -> None:
     """refuse an open whose embedding table has no free block, with what was asked and what would fit (r3 b2_res,
     12-25: 2 x 131072 with the 192 MB resident trace region left a 737.7 MB block for the 805.3 MB table), instead of
@@ -577,8 +586,9 @@ def table_fits(m, need: int, view: dict) -> None:
         f"nc95: the open does not fit: max_ctx {m.max_ctx} x {lanes} lane(s) with a {R.TRACE_MB} MB trace region per "
         f"card ({'NC95_TRACE_RESIDENT=1' if res else 'NC95_TRACE_MB / default'}) leaves a largest free DRAM block of "
         f"{largest / 1e6:.1f} MB, and the embedding table needs {need / 1e6:.1f} MB ({short / 1e6:.1f} MB short; free "
-        f"{view['free_gb'] * 1e3:.1f} MB in all). It would fit with a context of at most ~{ctx} per lane (each "
-        f"1024 rows per lane free ~{ROW_BYTES * 1024 * lanes / 1e6:.1f} MB per card), with the expert cache on (N38: "
+        f"{view['free_gb'] * 1e3:.1f} MB in all{draft_text(m, '; behind it the LM head of the draft passes takes another ')}). It "
+        f"would fit with a context of at most ~{ctx} per lane (each 1024 rows per lane free "
+        f"~{ROW_BYTES * 1024 * lanes / 1e6:.1f} MB per card), with the expert cache on (N38: "
         f"fewer resident experts){', or with the trace residency off (64 MB region)' if res else ''}.")
 
 
@@ -794,7 +804,8 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
                 raise
             how = "resident (kept in place)" if keep["kept"] else "released"
             raise RuntimeError(f"nc95: prefill segment {seg} does not fit at max_ctx {m.max_ctx} x {m.lanes} lane(s): the "
-                               f"serving warm ran out of DRAM with the embedding table {how} ({snap(m.mesh)}). "
+                               f"serving warm ran out of DRAM with the embedding table {how} ({snap(m.mesh)}"
+                               f"{draft_text(m, '; with drafts, their LM head needs another ') if draft_mb else ''}). "
                                "A smaller segment needs less: NC95_PREFILL_SEG=4096 or auto") from e
         info["after_prefill"] = snap(m.mesh)
         info["dram_after_prefill_warm"] = R.dram_view(m.mesh)

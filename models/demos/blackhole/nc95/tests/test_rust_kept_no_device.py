@@ -103,7 +103,7 @@ def test_moe_grouped_drops_its_programs(launched):
         geo = MG.geometry(tokens, columns=110)
         row_map, tokens_, jobs = rust.dispatch(tensor((1, 1, geo.rows, 32), 16 + 8 * i), geo, 0)
         d = SimpleNamespace(geo=geo, schedule=jobs, sorted_tokens=tokens_)
-        w = SimpleNamespace(t=tensor((1,), 72))
+        w = SimpleNamespace(t=tensor((1,), 72), layout=SimpleNamespace(bits=4))
         for _ in range(2):  # each has another address
             sorted_ = F.allocate((1, 1, geo.cap_tiles * 32, 768), None, None, None)
             rust.gemm(tensor((1, 1, geo.rows, 768), 80), d, tensor((1, 1, geo.rows, 32), 88), w, w, sorted_)

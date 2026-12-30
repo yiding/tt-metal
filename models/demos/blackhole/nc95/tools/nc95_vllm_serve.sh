@@ -82,7 +82,12 @@
 #   CPU (auto: CUDA if there is one; cuda without one stops the launch), the cards see its rows only. auto and cuda start
 #   the vLLM environment with CUDA's torch, /data/venvs/vllm-q38fn-cuda, unless NC95_VLLM_VENV names another. At most 4
 #   images per prompt (--limit-mm-per-prompt changes it), up to 1540 x 1540 pixels each (larger ones are shrunk); no video, no
-#   audio. off: the launch is as without the setting, and a request with an image is a 400.
+#   audio. A picture must be inside the request (a data: URL). Web addresses are a 400 and nothing is fetched, unless you pass
+#   --allowed-media-domains HOST ...: vLLM would otherwise fetch any address a client names, from this machine. The launcher
+#   passes a name that can't exist (none.invalid) in its place, VLLM_MEDIA_URL_ALLOW_REDIRECTS* 0 (vLLM doesn't check where a
+#   redirect leads) and VLLM_MEDIA_CONNECTOR* nc95 (vLLM's own with a clearer 400). Name only hosts that you trust: the
+#   tokenizer (mistral_common) loads such a picture a second time and follows redirects then. file: URLs need
+#   --allowed-local-media-path, as in vLLM. off: the launch is as without the setting, and a request with an image is a 400.
 #
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
@@ -224,6 +229,7 @@ user_max_model_len=""
 user_host=0
 user_spec=0
 user_gen=0
+user_media=0
 if [[ "$mode" != offline ]]; then
     user_args=("$@")
     for ((i = 0; i < ${#user_args[@]}; i++)); do
@@ -235,6 +241,7 @@ if [[ "$mode" != offline ]]; then
             --host | --host=*) user_host=1 ;;
             --speculative-config | --speculative-config=*) user_spec=1 ;;
             --generation-config | --generation-config=*) user_gen=1 ;;
+            --allowed[-_]media[-_]domains | --allowed[-_]media[-_]domains=*) user_media=1 ;;
         esac
     done
 fi
@@ -433,6 +440,13 @@ image_kwargs=""
 if [[ "$vision" != off ]]; then
     image_args=(--mm-processor-cache-gb 0)
     image_kwargs=", \"mm_processor_cache_gb\": 0"
+    export VLLM_MEDIA_CONNECTOR="${VLLM_MEDIA_CONNECTOR:-nc95}" VLLM_MEDIA_URL_ALLOW_REDIRECTS="${VLLM_MEDIA_URL_ALLOW_REDIRECTS:-0}"
+    if ((user_media)); then vision_note+=", web addresses of pictures as --allowed-media-domains says"
+    else # (in another spelling it comes after this one on the command line, and vLLM takes the last)
+        image_args+=(--allowed-media-domains none.invalid)
+        image_kwargs+=", \"allowed_media_domains\": [\"none.invalid\"]"
+        vision_note+=", pictures inside the request only (no web addresses)"
+    fi
 fi
 export NC95_VLLM_LLM_KWARGS="{\"config_format\": \"hf\", \"tokenizer\": \"$VIEW\", \"tokenizer_mode\": \"mistral\", \"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$spec_kwargs$chunk_kwargs$image_kwargs, \"additional_config\": $TT_CONFIG}"
 serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mode mistral

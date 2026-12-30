@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from models.demos.blackhole.nc95.tools import nc95_vllm_vision as V
 
 NC95 = Path(__file__).resolve().parents[1]
 SERVE = NC95 / "tools" / "nc95_vllm_serve.sh"
@@ -31,7 +34,7 @@ def test_off_is_the_launch_without_images(setting):
     r = launch(setting)
     assert r.returncode == 0, r.stderr
     out = r.stdout.replace(f"NC95_VLLM_VISION_DEVICE={setting}\n", "")
-    for word in ("VISION", "images on", ", images ", "Images", "mm-processor", "mm_processor", "vllm-q38fn-cuda"):
+    for word in ("VISION", "images on", ", images ", "Images", "mm-processor", "mm_processor", "media", "MEDIA", "vllm-q38fn-cuda"):
         assert word not in out, word
     assert "VIRTUAL_ENV=/data/venvs/vllm-q38fn\n" in out and "tools.nc95_vllm:NC95ForCausalLM\n" in out
 
@@ -47,9 +50,69 @@ def test_on(setting, venv):
     assert "VIRTUAL_ENV=/data/venvs/vllm-q38fn\n" in launch(setting, NC95_VLLM_VENV="/data/venvs/vllm-q38fn").stdout
 
 
+def test_off_passes_on_what_the_caller_says_of_hosts():
+    """images off: naming hosts changes nothing that the launcher makes"""
+    a, b = launch(None), launch(None, "env", "--allowed-media-domains", "a.example")
+    a, b = (re.sub(r"[0-9.]+ GB", "_ GB", r.stdout) for r in (a, b))  # the host's free memory is in it
+    assert a == b and "NC95_VLLM_LLM_KWARGS" in a
+
+
+@pytest.mark.parametrize("given,ours", [
+    ((), True), (("--allowed-media-domains", "a.example", "b.example"), False), (("--allowed-media-domains=a.example",), False),
+    (("--allowed_media_domains", "a.example"), False), (("--allowed_media_domains=a.example",), False),
+    (("--allowed-local-media-path", "/x"), True)])
+def test_pictures_come_inside_the_request_unless_the_caller_names_hosts(given, ours):
+    r = launch("cpu", "env", *given)
+    assert r.returncode == 0, r.stderr
+    serve = r.stdout.splitlines()[-1]
+    kwargs = json.loads(next(x for x in r.stdout.splitlines() if x.startswith("NC95_VLLM_LLM_KWARGS=")).split("=", 1)[1])
+    assert (f" --allowed-media-domains {V.NO_HOST} " in serve) is ours and ("media-domains" in serve) is ours
+    assert kwargs.get("allowed_media_domains") == ([V.NO_HOST] if ours else None)
+    assert ("no web addresses" in r.stdout) is ours
+    assert "VLLM_MEDIA_URL_ALLOW_REDIRECTS=0\n" in r.stdout and f"VLLM_MEDIA_CONNECTOR={V.CONNECTOR}\n" in r.stdout
+
+
+def test_the_callers_settings_of_vllm_stay():
+    out = launch("cpu", VLLM_MEDIA_URL_ALLOW_REDIRECTS="1", VLLM_MEDIA_CONNECTOR="http").stdout
+    assert "VLLM_MEDIA_URL_ALLOW_REDIRECTS=1\n" in out and "VLLM_MEDIA_CONNECTOR=http\n" in out
+
+
+def test_vllm_takes_the_last_of_two_lists_of_hosts():
+    """the caller's comes after the launcher's, should a spelling not be noticed (an abbreviation, for one)"""
+    code = ("from vllm.engine.arg_utils import EngineArgs; from vllm.utils.argparse_utils import FlexibleArgumentParser as P; "
+            "a = EngineArgs.add_cli_args(P()).parse_args(['--allowed-media-domains', 'none.invalid', '--allowed-media-dom', 'a', 'b']); "
+            "print('HOSTS', a.allowed_media_domains)")
+    r = launch("cpu", "offline", "-c", code)
+    assert "HOSTS ['a', 'b']" in r.stdout, (r.stdout + r.stderr)[-2000:]
+
+
+def test_no_address_is_followed():
+    c = cases("cpu", "urls")
+    for way in ("sync", "async"):
+        assert c[f"data {way}"]["code"] == 200, c[f"data {way}"]
+        for name in ("http", "https", "capitals", "space", "tool", "assistant", "system", "developer", "named by the client"):
+            x = c[f"{name} {way}"]
+            assert x["code"] == 400 and x["seen"] == [] and "data: URL" in x["text"] and "--allowed-media-domains HOST" in x["text"], x
+        for name in ("file", "named, file"):
+            assert c[f"{name} {way}"]["code"] == 400 and "read files" in c[f"{name} {way}"]["text"], c[f"{name} {way}"]
+        # the listener does see who comes (twice: vLLM, then mistral_common for the number of tokens), and a redirect isn't followed
+        assert c[f"named host {way}"]["code"] == 200 and c[f"named host {way}"]["seen"] == ["connection", "/a.png"] * 2
+        assert c[f"redirect {way}"]["code"] == 400 and c[f"redirect {way}"]["seen"] == ["connection", "/away"]
+        assert c[f"other host {way}"]["code"] == 400 and c[f"other host {way}"]["seen"] == []
+
+
 def test_another_value_stops_the_launch():
     r = launch("gpu")
     assert r.returncode == 2 and "auto, cuda, cpu or off" in r.stderr
+
+
+def test_the_server_follows_no_address_without_images():
+    """The server renders with the async calls, and vLLM refuses pictures there before it loads any. Its sync calls (LLM in
+    a script of one's own) load first and refuse then; that is vLLM's, and with images off the launcher changes nothing."""
+    c = {k: x for k, x in cases(None, "urls").items() if k.endswith(" async")}
+    assert len(c) > 10
+    for name, x in c.items():
+        assert x["code"] == 400 and x["seen"] == [], (name, x)
 
 
 def cases(setting, *args):

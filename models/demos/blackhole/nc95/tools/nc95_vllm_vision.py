@@ -45,6 +45,8 @@ DEVICE_ENV = "NC95_VLLM_VISION_DEVICE"
 IMAGE_LIMIT = 4  # images per prompt unless --limit-mm-per-prompt says otherwise
 IMG, IMG_BREAK, IMG_END = 10, 12, 13
 CUDA_FAILURES = 3
+NO_HOST = "none.invalid"  # the launcher's --allowed-media-domains: a name that can't exist (RFC 2606)
+CONNECTOR = "nc95"  # VLLM_MEDIA_CONNECTOR, set by the launcher
 FIELDS = ("images", "mm_placeholder_offsets", "mm_placeholder_lengths")  # what the plugin hands over per row
 
 
@@ -285,6 +287,44 @@ def register_multimodal(cls: type) -> type:
     cls.get_placeholder_str = classmethod(get_placeholder_str)
     return MULTIMODAL_REGISTRY.register_processor(
         PixtralMultiModalProcessor, info=NC95ProcessingInfo, dummy_inputs=PixtralDummyInputsBuilder)(cls)
+
+
+def url_refusal(url: str, hosts: Sequence[str] | None, local_path: Any) -> str | None:
+    """Why a picture's address isn't followed: a 400 with the way out, before anything is fetched. Only the text is ours:
+    what this lets through still meets vLLM's own checks (the hosts of --allowed-media-domains, the local path)."""
+    scheme = url.strip()[:5].lower()
+    if scheme.startswith("http") and list(hosts or ()) == [NO_HOST]:
+        return ("this server doesn't fetch pictures from the web: send the picture inside the request as a data: URL "
+                "(data:image/png;base64,...), or start the server with --allowed-media-domains HOST")
+    if scheme == "file:" and local_path is None:
+        return "this server doesn't read files by their address: send the picture inside the request as a data: URL"
+    return None
+
+
+def register_media_connector() -> bool:
+    """vLLM's connector (the way it offers: VLLM_MEDIA_CONNECTOR names a registered class) with url_refusal in front"""
+    try:
+        from vllm.exceptions import VLLMValidationError
+        from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
+    except ImportError:
+        return False
+
+    @MEDIA_CONNECTOR_REGISTRY.register(CONNECTOR)
+    class NC95MediaConnector(MediaConnector):
+        def _refuse(self, url: str) -> None:
+            why = url_refusal(url, self.allowed_media_domains, self.allowed_local_media_path)
+            if why is not None:
+                raise VLLMValidationError(why)
+
+        def load_from_url(self, url, *args, **kwargs):
+            self._refuse(url)
+            return super().load_from_url(url, *args, **kwargs)
+
+        async def load_from_url_async(self, url, *args, **kwargs):
+            self._refuse(url)
+            return await super().load_from_url_async(url, *args, **kwargs)
+
+    return True
 
 
 def host_top_k_top_p_without_triton() -> bool:

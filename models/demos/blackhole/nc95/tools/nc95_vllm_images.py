@@ -17,4 +17,5 @@ class NC95ImagesForCausalLM(NC95ForCausalLM):
 
 
 nc95_vllm_vision.register_multimodal(NC95ImagesForCausalLM)
+nc95_vllm_vision.register_media_connector()
 nc95_vllm_vision.host_top_k_top_p_without_triton()

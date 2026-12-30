@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The oracle (reference/model.py) on one CUDA card, for many sequences at once: the same fp32 math, about 20 times the
-CPU's speed. Dense weights lie on the card in bf16, the type of the masters, and go into every product as fp32 (TF32 stays
-off). The experts stay in the page cache: a pass over many rows brings each one over once; while decoding, a pool on the
-card keeps the ones used most often. Only where and in which order things are computed differs from the CPU:
+CPU's speed. Dense weights lie on the card in bf16, the type of the masters, and go into every product as fp32 (TF32
+stays off). The experts stay in the page cache: a pass over many rows brings each one over once; while decoding, a pool
+on the card keeps the ones used most often. Only where and in which order things are computed differs from the CPU:
 
     m = NC95Cuda()                                      # sets torch's default device to cuda for this process
     hs = m.forward_multi([(tokens, state, rows), ...])  # as reference/model.py
@@ -46,21 +46,22 @@ def _recur(S, eg, beta, v, k, q):
 
 
 class NC95Cuda(R.NC95):
-    def __init__(self, ckpt=None):
-        torch.set_default_device("cuda")
+    def __init__(self, ckpt=None, device="cuda"):  # another device: the test on machines without CUDA
+        self.dev = device
+        torch.set_default_device(device)
         torch.backends.cuda.matmul.allow_tf32 = False
         super().__init__(ckpt, None, load_mtp=False)
-        self.head = self.ck.get("output.weight").to("cuda")
-        self._pair, self._pow2 = nx._PAIR.cuda(), nx._POW2.cuda()
+        self.head = self.ck.get("output.weight").to(device)
+        self._pair, self._pow2 = nx._PAIR.to(device), nx._POW2.to(device)
         self._io = ThreadPoolExecutor(12)
         self._pool_t = None
 
     # weights: bf16 on the card
     def _dense(self, name, kind="lin"):
-        return self.ck.get(name + ".weight").to("cuda")
+        return self.ck.get(name + ".weight").to(self.dev)
 
     def _vec(self, name):
-        return self.ck.f32(name).to("cuda")
+        return self.ck.f32(name).to(self.dev)
 
     def lin(self, x, w, fp8_in=False):
         return F.linear(x, w.float())
@@ -69,7 +70,7 @@ class NC95Cuda(R.NC95):
         return F.linear(h.float(), self.head.float())
 
     def embed(self, tokens, images=None):
-        return super().embed(tokens.cpu(), None if images is None else images.cpu()).to("cuda")
+        return super().embed(tokens.cpu(), None if images is None else images.cpu()).to(self.dev)
 
     def gdp(self, L, x, sts, lens):
         H, DK, DV, NH = R.GDP_H, R.GDP_DK, R.GDP_DV, R.NH
@@ -136,7 +137,10 @@ class NC95Cuda(R.NC95):
             one = self._packed(next(L["expert_prefix"] for L in self.L if L["ffn"] == "moe"), 0)
             n = int(gb * 1e9 / sum(t.numel() for t in one))
             self._pool_t = [torch.empty((n, *t.shape), dtype=torch.uint8) for t in one]
-            self._stage = [torch.empty((512, *t.shape), dtype=torch.uint8, device="cpu").pin_memory() for t in one]
+            pin = torch.device(self.dev).type == "cuda"
+            self._stage = [
+                torch.empty((R.N_EXPERTS, *t.shape), dtype=torch.uint8, device="cpu", pin_memory=pin) for t in one
+            ]
             self._free = list(range(n))
 
     def _slots_of(self, prefix, experts):
@@ -145,8 +149,8 @@ class NC95Cuda(R.NC95):
         for e in experts:
             self._used[prefix, e] += 1
         if miss:
-            # a pass goes round all layers: with more experts than slots the one used longest ago is the next one needed.
-            # Out goes the one used least often.
+            # A pass goes round all layers: with more experts than slots, the one used longest ago is the next one
+            # needed. Out goes the one used least often.
             short, now = len(miss) - len(self._free), {(prefix, e) for e in experts}
             for key in heapq.nsmallest(short, (k for k in self._slots if k not in now), key=self._used.__getitem__):
                 self._free.append(self._slots.pop(key))
@@ -159,7 +163,7 @@ class NC95Cuda(R.NC95):
             list(self._io.map(bring, range(len(miss))))
             at = torch.tensor(to)
             for pool, s in zip(self._pool_t, self._stage):
-                pool.index_copy_(0, at, s[: len(miss)].to("cuda"))
+                pool.index_copy_(0, at, s[: len(miss)].to(self.dev))
             self._slots.update({(prefix, e): s for e, s in zip(miss, to)})
         return torch.tensor([self._slots[prefix, e] for e in experts])
 
@@ -174,7 +178,7 @@ class NC95Cuda(R.NC95):
         if self._pool_t is None:
             at = 0
             for e, n in zip(exp, count):
-                p = [t.to("cuda") for t in self._packed(M["expert_prefix"], e)]
+                p = [t.to(self.dev) for t in self._packed(M["expert_prefix"], e)]
                 h = R.clamped_relu2(F.linear(lat[rows[at : at + n]], self._dequant(p[0], p[1])))
                 acc.index_add_(0, rows[at : at + n], w[at : at + n] * F.linear(h, self._dequant(p[2], p[3])))
                 at += n
@@ -195,12 +199,12 @@ class NC95Cuda(R.NC95):
         return routed + self.lin(R.clamped_relu2(self.lin(x_ffn, M["sw1"])), M["sw2"])
 
     def route(self, M, xs):
-        return super().route({**M, "gate": M["gate"].cuda()}, xs)
+        return super().route({**M, "gate": M["gate"].to(self.dev)}, xs)
 
 
 @torch.no_grad()
 def check(args):
-    """KL of this oracle to the CPU's on the finished cases, all in one pass; then the reply token by token (the pool)"""
+    """KL of this oracle to the CPU's on the finished cases, a few per pass; then token by token (the pool)"""
     m, dirs = NC95Cuda(), sorted(d for d in glob.glob(args.dir + "/*") if glob.glob(d + "/logits_fp32.pt"))
     segs, want = [], []
     for d in dirs:
@@ -211,8 +215,11 @@ def check(args):
     def show(name, d, a, b):
         a, b = a.double().cuda().log_softmax(-1), b.double().cuda().log_softmax(-1)
         k = (a.exp() * (a - b)).sum(-1)
-        print(f"{name} {d.split('/')[-1]}: rows {len(k)}, KL mean {k.mean():.2e} max {k.max():.2e}, top token differs "
-              f"{int((a.argmax(-1) != b.argmax(-1)).sum())}", flush=True)
+        print(
+            f"{name} {d.split('/')[-1]}: rows {len(k)}, KL mean {k.mean():.2e} max {k.max():.2e}, top token differs "
+            f"{int((a.argmax(-1) != b.argmax(-1)).sum())}",
+            flush=True,
+        )
 
     t0, small = time.time(), []
     for i in range(0, len(dirs), args.batch):

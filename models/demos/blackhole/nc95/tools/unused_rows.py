@@ -9,9 +9,14 @@ programs in between write over them, so these places never had its numbers when 
   tokens   the same for its sorted tokens: "none"
   buffers  experts_idx's circular buffers, rows from LIVE on: 0 in `weights`, `ranked`, `partial`, `out` and in the other cores' partial sums
 
+A short prompt pass (tt/short_pass.py) has a fourth place, which this tool looks at from the host:
+
+  host     the missed experts' rows that the CPU writes: 0 outside the pass's new rows and on all cards but the first one
+
 Before: all of `sorted`, `tokens` and the L1 from the buffers' start on get the number `value`. After: programs of this tool look at every number
 of these rows and count (rows_count.rs in DRAM, buffers_count.cpp in L1, which nothing has written since). What they count adds up
-in a tensor, also when a recording is replayed; `counts` reads it.
+in a tensor, also when a recording is replayed; `counts` reads it. For `host`: the buffer on the cards gets `value` before the CPU's rows are written and is read back after it,
+and the host's buffers for what the CPU reads get rubbish before each read. No recording has a short pass.
 
 read: planted reads of some places, which spoil a real row if the number there isn't finite. The kernels write the rows, so they find nothing.
 leak: a planted read of one place, whose rows do hold rubbish: this has to be noticed, by the result and by the count.
@@ -78,9 +83,15 @@ def places_of(cbs, wanted) -> dict:
     return out
 
 
+def outside(cards, first: int, stop: int) -> tuple:
+    """(numbers, those that aren't 0) of the host's rows on the cards ([rows, columns] of each) where a pass with new rows first..stop has none"""
+    rest = [x[a:b] for i, x in enumerate(cards) for a, b in ([(0, first), (stop, len(x))] if i == 0 else [(0, len(x))])]
+    return sum(x.numel() for x in rest), sum(int((x != 0).sum()) for x in rest)  # NaN != 0
+
+
 def wrong(counts, leak=None) -> list:
     """What `UnusedRows.counts` gave, judged: every place looked at and right; the leaked one looked at and with rubbish. [] if so"""
-    bad = [f"{p}: never looked at" for p in PLACES if not counts.get(p, {}).get("launches")]
+    bad = [f"{p}: never looked at" for p in (*PLACES, "host") if not counts.get(p, {}).get("launches")]
     for p, c in counts.items():
         for name, (seen, off, before) in c["numbers"].items():
             if not seen or p == "buffers" and not before:
@@ -95,9 +106,10 @@ def wrong(counts, leak=None) -> list:
 class UnusedRows:
     def __init__(self, value: float | None, read=(), leak: str | None = None):
         """value: the rubbish, None for none (then `leak` has none to find, unless the caller puts it into L1)"""
-        assert leak in (None, *PLACES) and set(read) <= set(PLACES), (read, leak)
+        assert leak in (None, *PLACES, "host") and set(read) <= set(PLACES), (read, leak)
         self.value, self.read, self.leak = value, tuple(read), leak
-        self.stats, self.undo = {"sorted fills": 0, "token fills": 0, "leaks": 0, "buffer fills": 0, "largest buffers": 0}, []
+        self.stats, self.undo = {"sorted fills": 0, "token fills": 0, "leaks": 0, "buffer fills": 0, "host fills": 0, "largest buffers": 0}, []
+        self.short = {"launches": 0, "numbers": {"all": [0, 0, 0]}}  # `host`, as in `counts`
         self.tensor, self.buffers = None, {}  # buffers: {rows of a call: (the cores of its parts, places_of)}
 
     # ---------------------------------------------------------------- this tool's programs
@@ -161,15 +173,16 @@ class UnusedRows:
 
     def counts(self) -> dict:
         """{place: launches on all cards, and for each buffer (numbers seen, wrong ones, numbers in the rows before that aren't 0)}"""
+        host = {"host": self.short} if self.short["launches"] else {}
         if self.tensor is None:
-            return {}
+            return host
         import torch
 
         import ttnn
 
         x = sum((ttnn.to_torch(t).to(torch.int64) & 0xFFFFFFFF).view(len(PLACES), CORES, NUMBERS) for t in ttnn.get_device_tensors(self.tensor))
         return {p: {"launches": int(x[i, 0, 0]), "numbers": {b: [int(v) for v in x[i, :, 1 + 3 * j : 4 + 3 * j].sum(0)] for j, b in enumerate(BUFFERS if p == "buffers" else ("all",))}}
-                for i, p in enumerate(PLACES)}
+                for i, p in enumerate(PLACES)} | host
 
     # ---------------------------------------------------------------- around the model's
 
@@ -178,6 +191,11 @@ class UnusedRows:
         setattr(module, name, new)
 
     def install(self):
+        import torch
+
+        import ttnn
+
+        from models.demos.blackhole.nc95.tt import short_pass as SP
         from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, l1_fill, line_gather as LG, moe_grouped as MG
 
         gemm, combine, run, program, gather, launch = MG.gemm, MG.combine, XI.run, XI.rust.program, XI.rust.gather, LG.launch
@@ -188,10 +206,10 @@ class UnusedRows:
                 self.fill(tensors["sorted"], "token fills")
             return dispatched(name, tensors, *a, **kw)
 
-        def gemm_(lat, d, rl, w1, w2, out_sorted, *, clamp):
+        def gemm_(lat, d, rl, w1, w2, out_sorted, **kw):
             if self.value is not None:
                 self.fill(out_sorted, "sorted fills")
-            got = gemm(lat, d, rl, w1, w2, out_sorted, clamp=clamp)
+            got = gemm(lat, d, rl, w1, w2, out_sorted, **kw)
             if self.value is not None:  # the last page again, which no expert ever has
                 if self.leak == "sorted":
                     self.fill(out_sorted, "sorted fills", first=d.geo.cap_rows - 1)
@@ -199,8 +217,8 @@ class UnusedRows:
                     self.fill(d.sorted_tokens, "token fills", first=d.geo.cap_tiles - 1)
             return got
 
-        def combine_(out_sorted, d, out):
-            combine(out_sorted, d, out)
+        def combine_(out_sorted, d, out, **kw):
+            combine(out_sorted, d, out, **kw)
             for place in ("sorted", "tokens"):
                 if place in self.read or place == self.leak:
                     self.planted(place, out_sorted, d, out)
@@ -243,7 +261,34 @@ class UnusedRows:
             finally:
                 LG.fp.run_program = start
 
-        for m, name, new in ((MG, "gemm", gemm_), (MG, "combine", combine_), (MG.rust, "program", dispatched_), (XI, "run", run_), (XI.rust, "program", program_), (XI.rust, "gather", gather_), (LG, "launch", launch_)):
+        start, finish = SP.Layer.start, SP.Layer.finish
+
+        def start_(layer, *a):
+            f = layer.form
+            if self.value is not None:
+                f.ids[:], f.weights[:] = -1, self.value
+                f.lat.fill_(self.value)
+            start(layer, *a)
+
+        def finish_(layer):
+            f = layer.form
+            if self.value is not None:
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full(tuple(f.out.shape), self.value), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(f.out.device())), f.out)
+                self.stats["host fills"] += 1
+            finish(layer)
+            cards = lambda: [ttnn.to_torch(x).view(f.F, f.latent) for x in ttnn.get_device_tensors(f.out)]  # noqa: E731
+            if self.leak == "host":  # rubbish in the last row, on the card that should have only 0
+                x = cards()
+                x[-1][layer.real - 1] = 1e3
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.stack(x)[:, None], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(f.out.device(), dim=0)), f.out)
+            x = cards()
+            seen, off = outside(x, layer.front, layer.real)
+            off += int(not torch.equal(x[0][layer.front : layer.real], f.rows[layer.front : layer.real]))
+            for i, n in enumerate((seen, off, int((x[0] != 0).sum()))):
+                self.short["numbers"]["all"][i] += n
+            self.short["launches"] += 1
+
+        for m, name, new in ((SP.Layer, "start", start_), (SP.Layer, "finish", finish_), (MG, "gemm", gemm_), (MG, "combine", combine_), (MG.rust, "program", dispatched_), (XI, "run", run_), (XI.rust, "program", program_), (XI.rust, "gather", gather_), (LG, "launch", launch_)):
             self.patch(m, name, new)
         if "buffers" in self.read or self.leak == "buffers":
             self.patch(XI.rust, "SOURCE", experts_source(XI.rust.SOURCE, self.leak == "buffers"))

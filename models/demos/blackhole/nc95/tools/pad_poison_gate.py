@@ -57,10 +57,10 @@ may overwrite it: informational).
 
 Rows that nobody reads: the fills above are before a pass or a step, and what runs in between writes over them, so these places never
 have the poison when their kernel runs: moe_grouped's sorted rows and sorted tokens behind the last expert's (each layer's lie on those of the layer before) and
-experts_idx's rows from LIVE on in its circular buffers (the step's earlier programs have theirs there). tools/unused_rows.py puts the
+experts_idx's rows from LIVE on in its circular buffers (the step's earlier programs have theirs there), and the rows of a short prompt pass that the CPU writes. tools/unused_rows.py puts the
 number there directly before each launch, also in the recordings (verdict unused_filled: all were filled), and looks at each number there after it: the kernels
-have to have written 0, or "none" (unused_zero). Always, but with --poison none. --unused-read: planted reads of all three, which may find nothing.
---unused-leak sorted | tokens | buffers: the control, a planted read of one of them, where rubbish is after the kernels, too. It has to give
+have to have written 0, or "none" (unused_zero). Always, but with --poison none. --unused-read: planted reads of the first three, which may find nothing.
+--unused-leak sorted | tokens | buffers | host: the control, a planted read of one of them, where rubbish is after the kernels, too. It has to give
 a MATERIAL difference with nan, and the count has to notice it.
 
 The comparison reads this run's result through JSON first, as the reference was read (a tuple is a list there).
@@ -749,7 +749,7 @@ def main(argv=None) -> int:
     ap.add_argument("--pad-nan", action="store_true",
                     help="plant NaN in every prefill pass's pad rows at the DSA cache write; check the written ik pad rows")
     ap.add_argument("--unused-read", action="store_true", help="planted reads of the rows that nobody reads: they may find nothing")
-    ap.add_argument("--unused-leak", choices=["sorted", "tokens", "buffers"], help="a planted read of these rows, with rubbish in them")
+    ap.add_argument("--unused-leak", choices=["sorted", "tokens", "buffers", "host"], help="a planted read of these rows, with rubbish in them. host: rubbish where the CPU's rows of a short prompt pass are 0")
     ap.add_argument("--lanes", type=int, default=4)
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--pool", type=int, default=TR.POOL)
@@ -881,7 +881,7 @@ def main(argv=None) -> int:
     if unused is not None:
         out["unused"]["wrong"] = wrong(out["unused"]["counts"], a.unused_leak)
         out["verdict"]["unused_zero"] = not out["unused"]["wrong"]
-        out["verdict"]["unused_filled"] = all(unused.stats[x] > 0 for x in ("sorted fills", "token fills", "buffer fills"))
+        out["verdict"]["unused_filled"] = all(unused.stats[x] > 0 for x in ("sorted fills", "token fills", "buffer fills", "host fills"))
     if a.pad_nan:
         ps = out.get("pad_plant") or {}
         out["verdict"]["pad_rows_zero"] = bool(ps.get("passes")) and not ps.get("bad") and not ps.get("unpaged")

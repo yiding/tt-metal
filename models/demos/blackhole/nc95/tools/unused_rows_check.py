@@ -37,7 +37,7 @@ def judge(name, base, got, tail, tokens, counts):
         return f"{rows} rows are different"
     if any(bool(n) != (p == leak) for p, n in off.items()):
         return f"numbers that are wrong, by the host: {off}"
-    if bad := [x for x in wrong(counts, leak) if not x.startswith("buffers")]:  # experts_idx doesn't run here
+    if bad := [x for x in wrong(counts, leak) if not x.startswith(("buffers", "host"))]:  # neither experts_idx nor a short prompt pass runs here
         return f"counted: {bad}"
     seen = {p: counts[p]["numbers"]["all"][:2] for p in off}
     return None if seen == {"sorted": [tail.size, off["sorted"]], "tokens": [tokens.size, off["tokens"]]} else f"counted {seen}, the host has {off} of {tail.size} and {tokens.size}"

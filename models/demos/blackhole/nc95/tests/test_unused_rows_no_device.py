@@ -19,8 +19,8 @@ from models.demos.blackhole.nc95.tt.fused import experts_idx as XI, l1_fill, lin
 @pytest.fixture
 def log(monkeypatch):
     log = []
-    monkeypatch.setattr(MG, "gemm", lambda *a, clamp: log.append("gemm"))
-    monkeypatch.setattr(MG, "combine", lambda *a: log.append("combine"))
+    monkeypatch.setattr(MG, "gemm", lambda *a, clamp, **kw: log.append("gemm"))
+    monkeypatch.setattr(MG, "combine", lambda *a, **kw: log.append("combine"))
     monkeypatch.setattr(XI, "run", lambda lat: log.append("experts") or "out")
     monkeypatch.setattr(XI.rust, "program", lambda tensors, cs: SimpleNamespace(cbs=[SimpleNamespace(total_size=cs)]))
     monkeypatch.setattr(MG.rust, "program", lambda name, tensors: log.append(("program", name)) or "program")
@@ -145,12 +145,13 @@ def test_where_the_buffers_are():
 
 
 def right():
-    return {"sorted": {"launches": 9, "numbers": {"all": [768, 0, 0]}}, "tokens": {"launches": 9, "numbers": {"all": [32, 0, 0]}}, "buffers": {"launches": 9, "numbers": {b: [90, 0, 7] for b in U.BUFFERS}}}
+    return {"sorted": {"launches": 9, "numbers": {"all": [768, 0, 0]}}, "tokens": {"launches": 9, "numbers": {"all": [32, 0, 0]}}, "buffers": {"launches": 9, "numbers": {b: [90, 0, 7] for b in U.BUFFERS}},
+            "host": {"launches": 9, "numbers": {"all": [60, 0, 5]}}}
 
 
 def test_what_the_count_says():
-    assert U.wrong(right()) == [] and len(U.wrong({})) == 3
-    for place, name in (("sorted", "all"), ("tokens", "all"), ("buffers", "out")):
+    assert U.wrong(right()) == [] and len(U.wrong({})) == 4
+    for place, name in (("sorted", "all"), ("tokens", "all"), ("host", "all"), ("buffers", "out")):
         for at, value in ((0, 0), (1, 5)):  # nothing seen, or rubbish
             x = right()
             x[place]["numbers"][name][at] = value
@@ -173,3 +174,57 @@ def test_what_the_check_notices():
     assert C.judge("sorted", base, one, rubbish, none, seen(768, 0)) is None and C.judge("tokens", base, one, tail, token, seen(0, 32)) is None
     for bad in ((base, rubbish, none, seen(768, 0)), (one, tail, none, seen(0, 0)), (one, rubbish, none, seen(0, 0)), (one, rubbish, token, seen(768, 32))):
         assert C.judge("sorted", base, *bad)
+
+
+def test_the_hosts_rows_of_a_short_pass():
+    import torch
+
+    cards = [torch.zeros(6, 4), torch.zeros(6, 4)]
+    cards[0][2:5] = 7.0
+    assert U.outside(cards, 2, 5) == (3 * 4 + 6 * 4, 0) and U.outside(cards, 2, 6) == (2 * 4 + 6 * 4, 0)
+    for card, row in ((0, 1), (0, 5), (1, 3)):
+        x = [c.clone() for c in cards]
+        x[card][row, 3] = float("nan")
+        assert U.outside(x, 2, 5)[1] == 1
+    assert U.outside(cards, 3, 5)[1] == 4 and U.outside(cards, 2, 4)[1] == 4
+
+
+def test_a_short_pass_is_looked_at_and_left_as_it_was(log, monkeypatch):
+    """Rubbish in the host's buffers before the read and on the cards before the write; then the rows on the cards are looked at"""
+    import torch
+
+    from models.demos.blackhole.nc95.tt import short_pass as SP
+
+    class Rows:
+        def __init__(self, x):
+            self.x, self.shape = x, x.shape
+
+        def device(self):
+            return "mesh"
+
+    out = Rows(torch.zeros(2, 1, 4, 3))
+    form = SimpleNamespace(F=4, latent=3, ids=np.zeros(4, np.int32), weights=np.zeros(8, np.float32), lat=torch.zeros(4, 3), rows=torch.zeros(4, 3), out=out)
+    layer = SimpleNamespace(form=form, front=1, real=3)
+
+    def finish(layer):
+        assert out.x.isnan().all()  # what the write has to replace
+        form.rows[1:3] = 2.0
+        out.x = torch.stack([form.rows.clone(), torch.zeros(4, 3)])[:, None]
+
+    monkeypatch.setattr(SP.Layer, "start", lambda layer, *a: log.append(("start", bool(np.isnan(form.weights).all() and form.lat.isnan().all() and (form.ids == -1).all()))))
+    monkeypatch.setattr(SP.Layer, "finish", finish)
+    t = pytest.importorskip("ttnn")
+    monkeypatch.setattr(t, "from_torch", lambda x, **kw: x)
+    monkeypatch.setattr(t, "copy_host_to_device_tensor", lambda x, to: setattr(to, "x", x.clone()))
+    monkeypatch.setattr(t, "ReplicateTensorToMesh", lambda mesh: None)
+    monkeypatch.setattr(t, "ShardTensorToMesh", lambda mesh, dim: None)
+    monkeypatch.setattr(t, "get_device_tensors", lambda t: list(t.x))
+    monkeypatch.setattr(t, "to_torch", lambda x: x)
+    before = SP.Layer.start, SP.Layer.finish
+    for leak, bad in ((None, 0), ("host", 3)):
+        plant = U.UnusedRows(float("nan"), (), leak).install()
+        SP.Layer.start(layer, "idx", "routing", "latent")
+        SP.Layer.finish(layer)
+        plant.remove()
+        assert log.pop() == ("start", True) and plant.counts() == {"host": {"launches": 1, "numbers": {"all": [6 + 12, bad, 6]}}} and plant.stats["host fills"] == 1
+    assert (SP.Layer.start, SP.Layer.finish) == before

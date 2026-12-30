@@ -93,8 +93,8 @@
 #
 # NC95_EXPERT_FORMAT* (bf4: default; bf8): the format of the routed experts, on the cards, in the streamed prompts and for the CPU's
 #   misses; the drafter's stay bf4. bf8 takes 1.89 times the memory, so the default pool and expert cache don't fit with it. This does
-#   (5 layers with all experts on the cards, 23 with 87 of 256): NC95_KV_POOL_TOKENS=131072 NC95_EXPERT_CACHE=87
-#   NC95_EXPERT_CACHE_LAYERS=23 NC95_VLLM_PREFIX_BUDGET_GB=8, one request then has up to 110,597 tokens.
+#   (7 layers with all experts on the cards, 21 with 71 of 256): NC95_KV_POOL_TOKENS=131072 NC95_EXPERT_CACHE=71
+#   NC95_EXPERT_CACHE_LAYERS=21 NC95_VLLM_PREFIX_BUDGET_GB=8, one request then has up to 110,597 tokens.
 #   It needs its own weights, written once (96 GB each): tools/n3_convert.py --experts bf8, then tt/banked_host.py --format bf8.
 #
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its

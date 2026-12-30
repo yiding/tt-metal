@@ -30,7 +30,7 @@ OWNED = ("NC95_EXPERT_CACHE", "NC95_EXPERT_CACHE_STREAM", "NC95_EXPERT_CACHE_CPU
 TARGET = {"NC95_KV_PAGED": "1", "NC95_KV_POOL_TOKENS": "524288", "NC95_TRACE_RESIDENT": "1", "NC95_EXPERT_CACHE": "on",
           "NC95_EXPERT_CACHE_CPU_THREADS": "24"}
 # what the launcher's header says fits with bf8 experts
-BF8_FITS = {"NC95_KV_POOL_TOKENS": "131072", "NC95_EXPERT_CACHE": "87", "NC95_EXPERT_CACHE_LAYERS": "23", "NC95_VLLM_PREFIX_BUDGET_GB": "8"}
+BF8_FITS = {"NC95_KV_POOL_TOKENS": "131072", "NC95_EXPERT_CACHE": "71", "NC95_EXPERT_CACHE_LAYERS": "21", "NC95_VLLM_PREFIX_BUDGET_GB": "8"}
 # the launcher's serve line without the pool before S3b (test_n54_serve_limits_no_device.SERVE_NOPOOL), VIEW for the view
 SERVE_NOPOOL = (
     "serve: vllm serve VIEW --config-format hf --tokenizer VIEW --tokenizer-mode mistral --max-model-len N_LEN "
@@ -237,6 +237,6 @@ def test_the_format_of_the_experts():
 
     a, b = _env_mode({fmt: ""}), _env_mode({fmt: "bf8"} | BF8_FITS)
     assert a["env"][fmt] == "bf4" and "trunk experts bf4" in a["summary"] and "trunk experts bf8" in b["summary"]
-    assert int(a["env"][pin]) == ST.pinned_cache_bytes(14) and int(b["env"][pin]) == ST.pinned_cache_bytes(23, bits=8)
-    assert "expert images 25.4 GB" in a["mem"] and "expert images 78.7 GB" in b["mem"]
+    assert int(a["env"][pin]) == ST.pinned_cache_bytes(14) and int(b["env"][pin]) == ST.pinned_cache_bytes(21, bits=8)
+    assert "expert images 25.4 GB" in a["mem"] and "expert images 71.9 GB" in b["mem"]
     assert b["tt"]["trace_region_size"] == 192 << 20 and _arg(b["serve"], "--max-num-seqs") == "4"

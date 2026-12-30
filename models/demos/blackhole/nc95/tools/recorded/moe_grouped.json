@@ -2,7 +2,9 @@
 "200:256, 512 experts on each of 1, mixed, seed 0": ["f876ee91b3f899f4026d", "41d72c1ce983ca24dcd1"],
 "200:256, 512 experts on each of 2, mixed, seed 0": ["c3bc59213a2fc479980f", "ae0062708fe93b192ffc"],
 "40:64, 512 experts on each of 1, mixed, seed 0": ["7da5b5374151f05bd3e9", "7633d22c2ab978d55765"],
+"40:64, 512 experts on each of 1, mixed, seed 0, bf8": ["fc92713f10f1c5adb434", "c53945aab2dd2f1c30bc"],
 "40:64, 512 experts on each of 2, mixed, seed 0": ["42ea8b6c9194ea1505a6", "c841a57f4ab5e4640bf6"],
 "96:96, 512 experts on each of 1, mixed, seed 0": ["751c805b103e69ddf3a7", "75681278065a9c3e397b"],
+"96:96, 512 experts on each of 1, mixed, seed 0, bf8": ["b9edae4c31793add4c7f", "47a7228595abce9f8ea9"],
 "96:96, 512 experts on each of 2, mixed, seed 0": ["32b6184a4344f642a412", "d6f59b8c2e2250190100"]
 }

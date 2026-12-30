@@ -5,7 +5,8 @@
 
 The first kernels, in C++, and those in Rust gave the same bits; tools/recorded/NAME.json has a hash of each case's inputs and one of its
 results, from the last revision that had both (2a040200). experts_idx.json, moe_route.json and the moe_grouped files are newer: halves of the
-experts on each card, from 6453e9fc, whose kernels had passed float64, the accuracy test of the model and, for each row of moe_grouped's product, the bits of whole experts. A check calls `same(key, inputs, results)` for each case, which is true if the
+experts on each card, from 6453e9fc, whose kernels had passed float64, the accuracy test of the model and, for each row of moe_grouped's product, the bits of whole experts. The cases that end in "bf8" (weights in bf8) are
+the first bf8 kernels' of 30 Dec 2026, judged by float64 and the model's KL. A check calls `same(key, inputs, results)` for each case, which is true if the
 bits are still these. Other inputs, for example by another torch, and a case that nobody wrote down are errors, not differences: the
 check then says nothing about the kernel. A kernel that is meant to give other bits needs a judge of its own (float64), and then new
 records: --record in the checks writes them. --unrecorded is for forms that aren't in the file: the check then judges only by its reference.

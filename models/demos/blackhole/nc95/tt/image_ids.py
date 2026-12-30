@@ -127,12 +127,16 @@ class PromptImages:
     def ready(self, start: int, stop: int | None = None) -> int:
         """Make the rows that a prefill of [start, stop) reads (stop None: to the end), before the cards are touched.
         The drafter reads one token further than the target: up to `stop` itself, and at `start` for its row start - 1.
-        Images that end before `start` are in the cached prefix and aren't encoded. Returns how many were made."""
+        Images that end before `start` are in the cached prefix and aren't encoded. A picture that is in the prompt more than
+        once is made once. Returns how many were made."""
         n = 0
         for im in self.images:
             if im.rows is None and im.positions[-1] >= start and (stop is None or im.positions[0] <= stop):
                 im.load()
                 n += 1
+                for same in self.images:
+                    if same.number == im.number:
+                        same.rows = im.rows
         return n
 
 
@@ -140,20 +144,19 @@ class ImageRows:
     """The images of the prompts whose passes run now (NC95Device.images): where embed() takes an image's rows from."""
 
     def __init__(self):
-        self.live: dict[int, PromptImage] = {}
+        self.live: dict[int, list[PromptImage]] = {}  # by number: a picture can be in one prompt twice, or in two prompts
         self.late = 0  # images made in the middle of a pass; 0 unless a caller forgot PromptImages.ready
 
     @contextlib.contextmanager
     def using(self, *prompts: PromptImages | None):
         before = self.live
-        live = dict(before)
+        live = {n: list(ims) for n, ims in before.items()}
         for p in prompts:
             for im in p.images if p is not None else ():
-                have = live.get(im.number)
-                if have is not None and have.digest != im.digest:
+                have = live.setdefault(im.number, [])
+                if have and have[0].digest != im.digest:
                     raise ImageRowsError(f"image number {im.number} stands for two images")
-                if have is None or have.rows is None:
-                    live[im.number] = im
+                have.append(im)
         self.live = live
         try:
             yield self
@@ -165,9 +168,10 @@ class ImageRows:
         numbers, places = (ids - IMAGE_BIT) >> PLACE_BITS, ids & (MAX_PLACES - 1)
         out = None
         for n in torch.unique(numbers).tolist():
-            im = self.live.get(n)
-            if im is None:
+            same = self.live.get(n)
+            if not same:
                 raise ImageRowsError(f"the prompt has a place of image {n}, which isn't there")
+            im = next((x for x in same if x.rows is not None), same[0])  # whichever ready() has made
             if im.rows is None:
                 self.late += 1
                 im.load()

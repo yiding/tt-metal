@@ -495,6 +495,76 @@ def test_joined_prompts_with_and_without_images(served):
         check(s, slot, p, 0)
 
 
+def test_a_picture_twice_in_one_prompt(served):
+    a = picture(1)
+    s = served()
+    p = compose(_toks(20, 1), a, _toks(400, 2), a.clone(), _toks(9, 3))  # whole
+    run(s, [p])
+    check(s, 0, p, 0)
+    assert s.enc.calls == 1
+    s = served()  # in chunks: the first one stands in the first chunk, the second in a later one
+    p, end = compose(_toks(20, 1), a, _toks(400, 2), a.clone(), _toks(9, 3)), SEG
+    run(s, [p], end=end)
+    assert s.enc.calls == 1 and s.be._image_rows().late == 0
+    while end < len(p.ids):
+        start, end = end, min(end + SEG, len(p.ids))
+        run(s, [p], start=start, end=end)
+    check(s, 0, p, 0)
+    assert s.enc.calls == 1
+
+
+def test_a_picture_twice_whose_first_place_is_cached(served):
+    s, a = served(), picture(1)
+    first = compose(_toks(20, 1), a, _toks(60, 2))
+    run(s, [first])
+    t0 = s.m.reqs[s.m.slot_lane[0]].toks[0]
+    finish(s, 0)
+    p = compose(_toks(20, 1), a, _toks(60, 2) + [t0] + _toks(40, 3), a.clone(), _toks(9, 4))
+    run(s, [p])
+    assert s.cache.last_decision.start >= len(first.ids) and s.enc.calls == 2
+    check(s, 0, p)
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_the_same_picture_in_two_joined_prompts(served, gone):
+    """gone: both start behind the picture, and the cached points go between the look at them and the setup: nothing was made
+    before the group, each prompt asks for its own"""
+    s, a = served(join=True), picture(1)
+    first = compose(_toks(5, 2), a, _toks(9, 3))
+    run(s, [first])
+    finish(s, 0)
+    ps = [compose(_toks(5, 2), a, _toks(9, 3) + _toks(4, 5)), compose(_toks(5, 2), a.clone(), _toks(9, 3) + _toks(6, 7)) if gone
+          else compose(_toks(25, 4), a.clone(), _toks(7, 6))]
+    real = s.be._group_section
+
+    def section(*x):
+        if gone:
+            assert s.enc.calls == 1
+            s.cache.store.entries.clear()
+            s.cache.lanes = [None] * 4
+        return real(*x)
+
+    s.be._group_section = section
+    run(s, ps, slots=(0, 1))
+    assert SP1.groups(s.ops) and "group_failures" not in s.be.stats
+    assert s.be._image_rows().late == 0
+    for slot, p in enumerate(ps):
+        lane = s.m.slot_lane[slot]
+        for i in range(0 if gone or slot else len(first.ids), len(p.ids)):
+            assert torch.equal(s.ops.target[lane][i], p.rows[i]), (slot, i)
+
+
+def test_rows_are_found_with_whichever_of_the_same_pictures_has_them():
+    one, two = (IM.PromptImages([IM.PromptImage(3, b"d", [k, k + 1], lambda: torch.ones(2, DIM))]) for k in (0, 5))
+    for made in (one, two):
+        im = IM.ImageRows()
+        one.images[0].rows = two.images[0].rows = None
+        with im.using(one, two):
+            made.ready(0)
+            assert IM.embed_rows(TABLE, IM.place_ids(3, 2), im).eq(1).all() and im.late == 0
+        assert im.live == {}
+
+
 def test_a_group_whose_cached_point_goes_meanwhile_makes_the_images_before_it(served):
     s = served(join=True)
     first = compose(_toks(5, 2), picture(1), _toks(9, 3))

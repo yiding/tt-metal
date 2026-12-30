@@ -16,8 +16,8 @@ pixels and where the places are. Here (VisionInputs, in the engine):
   - the encoder (tools/nc95_vision_host, on the host) runs in the prefill, before the cards are touched, and only for
     images that the cached prefix doesn't cover.
 
-NC95_VLLM_VISION_DEVICE: off (default: the server as it is without images), auto (CUDA if there is one, else the CPU),
-cuda, cpu. An image that fails on CUDA is encoded on the CPU; after CUDA_FAILURES in a row the CPU keeps the job until
+NC95_VLLM_VISION_DEVICE: auto (the launcher's default: CUDA if there is one, else the CPU), cuda, cpu, off (text only; also
+when nothing is set, without the launcher). An image that fails on CUDA is encoded on the CPU; after CUDA_FAILURES in a row the CPU keeps the job until
 the server restarts. If the CPU fails too, the request can't be served, and the prefill raises.
 """
 
@@ -42,7 +42,7 @@ from models.demos.blackhole.nc95.tt.image_ids import ImageNumbers, PromptImage, 
 logger = logging.getLogger("vllm.nc95")
 
 DEVICE_ENV = "NC95_VLLM_VISION_DEVICE"
-IMAGE_LIMIT = 4  # images per prompt unless --limit-mm-per-prompt says otherwise
+IMAGE_LIMIT = 32  # images per prompt (earlier turns included) unless --limit-mm-per-prompt says otherwise
 IMG, IMG_BREAK, IMG_END = 10, 12, 13
 CUDA_FAILURES = 3
 NO_HOST = "none.invalid"  # the launcher's --allowed-media-domains: a name that can't exist (RFC 2606)

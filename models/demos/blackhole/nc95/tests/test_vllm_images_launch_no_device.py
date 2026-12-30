@@ -29,7 +29,7 @@ def launch(setting, *args, **env):
     return subprocess.run([str(SERVE), *(args or ("env",))], env={**e, **env}, capture_output=True, text=True, timeout=600)
 
 
-@pytest.mark.parametrize("setting", [None, "off", "OFF"])
+@pytest.mark.parametrize("setting", ["off", "OFF"])
 def test_off_is_the_launch_without_images(setting):
     r = launch(setting)
     assert r.returncode == 0, r.stderr
@@ -39,20 +39,21 @@ def test_off_is_the_launch_without_images(setting):
     assert "VIRTUAL_ENV=/data/venvs/vllm-q38fn\n" in out and "tools.nc95_vllm:NC95ForCausalLM\n" in out
 
 
-@pytest.mark.parametrize("setting,venv", [("auto", "vllm-q38fn-cuda"), ("cuda", "vllm-q38fn-cuda"), ("cpu", "vllm-q38fn")])
+@pytest.mark.parametrize("setting,venv", [(None, "vllm-q38fn-cuda"), ("auto", "vllm-q38fn-cuda"), ("cuda", "vllm-q38fn-cuda"), ("cpu", "vllm-q38fn")])
 def test_on(setting, venv):
     r = launch(setting)
     assert r.returncode == 0, r.stderr
     assert f"VIRTUAL_ENV=/data/venvs/{venv}\n" in r.stdout and "nc95_vllm_images:NC95ImagesForCausalLM\n" in r.stdout
     assert " --mm-processor-cache-gb 0 " in r.stdout.splitlines()[-1]
-    assert f"images on, encoder on the host (NC95_VLLM_VISION_DEVICE={setting})" in r.stdout
-    assert "images 8.6 GB" in r.stdout
+    assert f"images on, encoder on the host (NC95_VLLM_VISION_DEVICE={setting or 'auto'})" in r.stdout
+    assert f"NC95_VLLM_VISION_DEVICE={setting or 'auto'}\n" in r.stdout
+    assert "images 17.2 GB" in r.stdout
     assert "VIRTUAL_ENV=/data/venvs/vllm-q38fn\n" in launch(setting, NC95_VLLM_VENV="/data/venvs/vllm-q38fn").stdout
 
 
 def test_off_passes_on_what_the_caller_says_of_hosts():
     """images off: naming hosts changes nothing that the launcher makes"""
-    a, b = launch(None), launch(None, "env", "--allowed-media-domains", "a.example")
+    a, b = launch("off"), launch("off", "env", "--allowed-media-domains", "a.example")
     a, b = (re.sub(r"[0-9.]+ GB", "_ GB", r.stdout) for r in (a, b))  # the host's free memory is in it
     assert a == b and "NC95_VLLM_LLM_KWARGS" in a
 
@@ -109,7 +110,7 @@ def test_another_value_stops_the_launch():
 def test_the_server_follows_no_address_without_images():
     """The server renders with the async calls, and vLLM refuses pictures there before it loads any. Its sync calls (LLM in
     a script of one's own) load first and refuse then; that is vLLM's, and with images off the launcher changes nothing."""
-    c = {k: x for k, x in cases(None, "urls").items() if k.endswith(" async")}
+    c = {k: x for k, x in cases("off", "urls").items() if k.endswith(" async")}
     assert len(c) > 10
     for name, x in c.items():
         assert x["code"] == 400 and x["seen"] == [], (name, x)
@@ -123,13 +124,14 @@ def cases(setting, *args):
 
 def test_a_launch_never_takes_the_other_ones_facts():
     """vLLM stores whether a class is multimodal on disk: text after images, images after text, each with its own"""
-    for setting in ("cpu", None, "cpu", None):
-        assert cases(setting, "config")["config"]["multimodal"] is (setting is not None), setting
+    for setting in ("cpu", "off", "cpu", "off"):
+        assert cases(setting, "config")["config"]["multimodal"] is (setting != "off"), setting
 
 
 def test_vllms_own_input_side():
     c = cases("cpu")
     assert c["config"]["multimodal"] and c["config"]["whole_images"]
+    assert c["limit"]["images"] == 32 == V.IMAGE_LIMIT
     assert c["text"]["places"] == [] and c["text"]["own"] == 0
     assert c["one"]["places"] == [18 * 23] and c["one"]["left"] == 0 and c["one"]["own"] == 18 * 23
     assert c["same"]["numbers"] == c["one"]["numbers"]
@@ -137,7 +139,7 @@ def test_vllms_own_input_side():
     assert c["uuid a"]["numbers"] != c["uuid b"]["numbers"], "two pictures with one client-given name"
     assert len(set(c["four"]["numbers"])) == 4
     assert all(c[n]["exact"] is True for n in ("one", "same", "largest and two", "uuid a", "uuid b", "four")), "pixels changed"
-    assert "4 image" in c["five"]["text"]
+    assert len(set(c["32"]["numbers"])) == 32 and "32 image" in c["33"]["text"]
     for name, word in (("nan", "finite"), ("ids", "[IMG]")):
         assert c[name]["refused"] == "VLLMValidationError" and word in c[name]["text"], c[name]
 

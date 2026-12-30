@@ -113,6 +113,10 @@ def main():
     from models.demos.blackhole.nc95.tt import image_ids as IM
 
     ip = InputProcessor(config)
+    from vllm.multimodal import MULTIMODAL_REGISTRY
+
+    if config.model_config.is_multimodal_model:
+        say("limit", images=MULTIMODAL_REGISTRY.create_processor(config.model_config).info.allowed_mm_limits["image"])
     inputs = V.VisionInputs(None)
     sent = []  # the files of the images asked with
 
@@ -156,7 +160,8 @@ def main():
     ask("uuid a", [image(5, 640, 480, uuid="x"), text])
     ask("uuid b", [image(6, 640, 480, uuid="x"), text])
     ask("four", [image(i, 64, 64) for i in range(4)] + [text])
-    ask("five", [image(i, 64, 64) for i in range(5)] + [text])
+    ask("32", [image(i, 64, 64) for i in range(32)] + [text])
+    ask("33", [image(i, 64, 64) for i in range(33)] + [text])
 
     def nan(eng):
         eng["mm_kwargs"]["image"][0]["images"].data.view(torch.float32)[0, 5, 5] = float("nan")

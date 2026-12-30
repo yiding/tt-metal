@@ -78,16 +78,17 @@
 #   tt-metal's cache that another checkout compiled from the same sources, so the first start from a new folder doesn't
 #   compile them all again. A ttnn build from before the switch ignores it.
 #
-# NC95_VLLM_VISION_DEVICE* (off: default; auto; cuda; cpu): images in chats. The encoder runs on the host, on CUDA or the
+# NC95_VLLM_VISION_DEVICE* (auto: default; cuda; cpu; off): images in chats. The encoder runs on the host, on CUDA or the
 #   CPU (auto: CUDA if there is one; cuda without one stops the launch), the cards see its rows only. auto and cuda start
-#   the vLLM environment with CUDA's torch, /data/venvs/vllm-q38fn-cuda, unless NC95_VLLM_VENV names another. At most 4
-#   images per prompt (--limit-mm-per-prompt changes it), up to 1540 x 1540 pixels each (larger ones are shrunk); no video, no
-#   audio. A picture must be inside the request (a data: URL). Web addresses are a 400 and nothing is fetched, unless you pass
+#   the vLLM environment with CUDA's torch, /data/venvs/vllm-q38fn-cuda, unless NC95_VLLM_VENV names another (auto: the one
+#   without CUDA where that isn't installed). At most 32 images per prompt, those of earlier turns included
+#   (--limit-mm-per-prompt changes it), up to 1540 x 1540 pixels each (larger ones are shrunk); no video, no audio. A picture
+#   must be inside the request (a data: URL). Web addresses are a 400 and nothing is fetched, unless you pass
 #   --allowed-media-domains HOST ...: vLLM would otherwise fetch any address a client names, from this machine. The launcher
 #   passes a name that can't exist (none.invalid) in its place, VLLM_MEDIA_URL_ALLOW_REDIRECTS* 0 (vLLM doesn't check where a
 #   redirect leads) and VLLM_MEDIA_CONNECTOR* nc95 (vLLM's own with a clearer 400). Name only hosts that you trust: the
 #   tokenizer (mistral_common) loads such a picture a second time and follows redirects then. file: URLs need
-#   --allowed-local-media-path, as in vLLM. off: the launch is as without the setting, and a request with an image is a 400.
+#   --allowed-local-media-path, as in vLLM. off: text only; a request with an image is a 400.
 #
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
@@ -116,14 +117,15 @@ case "$mode" in
         ;;
 esac
 
-vision="$(printf '%s' "${NC95_VLLM_VISION_DEVICE:-off}" | tr '[:upper:]' '[:lower:]')"
+vision="$(printf '%s' "${NC95_VLLM_VISION_DEVICE:-auto}" | tr '[:upper:]' '[:lower:]')"
 default_venv=/data/venvs/vllm-q38fn
 vision_note=""
 case "$vision" in
     off) ;;
     auto | cuda | cpu)
         export NC95_VLLM_VISION_DEVICE="$vision"
-        [[ "$vision" != cpu ]] && default_venv=/data/venvs/vllm-q38fn-cuda
+        cuda_venv=/data/venvs/vllm-q38fn-cuda
+        if [[ "$vision" == cuda || ("$vision" == auto && -f "$cuda_venv/activate-q38fn.sh") ]]; then default_venv="$cuda_venv"; fi
         vision_note="; images on, encoder on the host (NC95_VLLM_VISION_DEVICE=$vision)"
         ;;
     *) echo "nc95_vllm_serve.sh: NC95_VLLM_VISION_DEVICE must be auto, cuda, cpu or off, got '$NC95_VLLM_VISION_DEVICE'" >&2; exit 2 ;;

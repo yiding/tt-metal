@@ -82,7 +82,8 @@ def test_the_default_launch_is_the_target_set_up():
     assert "--enable-chunked-prefill" in line and _arg(line, "--long-prefill-token-threshold") == "8192"
     assert "max_num_seqs 4" in d["summary"] and "paged KV pool of 524288 rows" in d["summary"]
     assert "expert cache: 2 command queues" in d["summary"] and "CPU MoE 24 threads" in d["summary"]
-    assert d["mem"].startswith(("ok host memory: need 93.7 GB", "short host memory: need 93.7 GB"))
+    assert d["mem"].startswith(("ok host memory: need 110.9 GB", "short host memory: need 110.9 GB")) and "images 17.2 GB" in d["mem"]
+    assert e["NC95_VLLM_VISION_DEVICE"] == "auto" and "images on" in d["summary"]  # user, 30 Dec: images on by default
 
 
 def test_the_default_launch_equals_the_explicit_target_launch():
@@ -95,9 +96,9 @@ def test_the_default_launch_equals_the_explicit_target_launch():
 
 @pytest.mark.parametrize("seqs,n", [(1, 262080), (2, 131008)])
 def test_the_way_back_is_the_earlier_launch_byte_for_byte(seqs, n):
-    """NC95_KV_PAGED=0: one stream by default, the expert cache off (unset), no pool size, no CPU threads; the serve
+    """NC95_KV_PAGED=0 (images off here: they came later): one stream by default, the expert cache off (unset), no pool size, no CPU threads; the serve
     line is the launcher's before S3b at 1 and 2 streams"""
-    d = _env_mode({"NC95_KV_PAGED": "0"}, *(("--max-num-seqs", "2") if seqs == 2 else ()))
+    d = _env_mode({"NC95_KV_PAGED": "0", "NC95_VLLM_VISION_DEVICE": "off"}, *(("--max-num-seqs", "2") if seqs == 2 else ()))
     view = _arg(d["serve"], "vllm serve")
     want = SERVE_NOPOOL.replace("VIEW", view).replace("N_LEN", str(n)).replace("N_SEQS", str(seqs))
     assert d["serve"] == want
@@ -170,7 +171,7 @@ def test_offline_defaults_to_one_stream_on_the_target_set_up(tmp_path):
     assert p.returncode == 0, p.stderr[-2000:]
     kw = json.loads(p.stdout.split("KW ", 1)[1])
     assert kw["max_num_seqs"] == 1 and kw["enable_chunked_prefill"] and kw["additional_config"]["tt"]["num_command_queues"] == 2
-    assert "max_num_seqs 1," in p.stderr and "host memory: need 93.7 GB" in p.stderr
+    assert "max_num_seqs 1," in p.stderr and "host memory: need 110.9 GB" in p.stderr
 
 
 def test_a_launch_short_of_host_memory_stops_before_it_runs(tmp_path):

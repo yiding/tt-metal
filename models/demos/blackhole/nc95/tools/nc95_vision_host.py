@@ -49,7 +49,7 @@ PRECISIONS = {
     "tf32": (torch.float32, torch.float32, True),
     "tf32-fp16": (torch.float32, torch.float16, True),
 }
-DEFAULT_CACHE_BYTES = 256 << 20  # 14 images of 1540 x 1540 (18.6 MB each)
+DEFAULT_CACHE_BYTES = 1 << 30  # 57 images of 1540 x 1540 (18.6 MB each); a prompt may have 32
 BLOCK_EPS = 1e-5  # pixtral.py: ln_pre and both norms of a block
 PREFIXES = ("vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter.")
 

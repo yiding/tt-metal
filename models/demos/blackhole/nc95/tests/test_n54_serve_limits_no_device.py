@@ -93,6 +93,7 @@ def _serve_line(paged: bool, seqs: int, pool: int | None = None) -> str:
     # pool is set either way here and the cache held off, so these goldens compare the pool alone, as before)
     env["NC95_KV_PAGED"] = "1" if paged else "0"
     env["NC95_EXPERT_CACHE"] = "off"
+    env["NC95_VLLM_VISION_DEVICE"] = "off"  # (on by default since 30 Dec 2026; these goldens are older)
     if pool is not None:
         env[core.POOL_TOKENS_ENV] = str(pool)
     p = subprocess.run(["bash", str(SERVE), "env", "--max-num-seqs", str(seqs)], env=env, capture_output=True,

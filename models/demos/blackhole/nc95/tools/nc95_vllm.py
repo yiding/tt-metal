@@ -801,7 +801,7 @@ def launch_speculative_config() -> Any:
 
 
 def open_vision(images: bool) -> Any:
-    """The images' side of the adapter, or None (NC95_VLLM_VISION_DEVICE=off, the default). images: the served class takes
+    """The images' side of the adapter, or None (NC95_VLLM_VISION_DEVICE=off, or not set). images: the served class takes
     them. With "cuda" and no CUDA it raises here, before the cards load anything."""
     setting = nc95_vllm_vision.vision_setting()
     if images != (setting != "off"):

@@ -260,6 +260,7 @@ class NC95Device:
         self.tp = ops.tp
         self.d = d = C.load_dims()
         self.ck = ck = Checkpoint(C.CHECKPOINT_DIR)
+        self.cache_dir = cache or C.cache_dir(self.tp)  # of the weights
         self.max_ctx = max_ctx
         sel = set(range(len(d.blocks))) if blocks is None else set(blocks)
         experts = [bi for bi in sorted(sel) if d.blocks[bi]["ffn"] == "moe"]
@@ -1263,10 +1264,13 @@ class NC95Device:
             self.mask_table = grammar.MaskTable(self.mesh, self.d.vocab, self.tp, slots or grammar.SLOTS)
         return self.mask_table
 
-    def head_pair(self, h, masked=False):
+    draft_head = None  # a bf4 copy of the head for the draft passes of a step, once open_serving has placed it (tt/draft_head.py)
+
+    def head_pair(self, h, masked=False, draft=False):
         """the LM head logits fp32 [1, 1, T, V/tp] (kept for the sampler) and the gathered greedy pairs [tp, 1, T, 2]
-        (head_top1's, same programs). masked (N53): the logits under the mask table's current row index"""
-        lg = self.ops.linear(h, self.W["head"], dtype=ttnn.float32)
+        (head_top1's, same programs). masked (N53): the logits under the mask table's current row index. draft: of a
+        step's draft pass"""
+        lg = self.ops.linear(h, draft and self.draft_head or self.W["head"], dtype=ttnn.float32)
         if masked:
             self.mask_table.apply(lg)
         if HEAD_ARGMAX_FUSED and int(tuple(lg.shape)[-2]) <= 16:
@@ -1287,7 +1291,7 @@ class NC95Device:
         """head + head_sample.rows: (lg, gathered pairs, gathered sample rows [tp, 1, T, 16])"""
         from models.demos.blackhole.nc95.tt.fused import head_sample
 
-        lg, pair = self.head_pair(h, masked)
+        lg, pair = self.head_pair(h, masked, draft)
         st = head_sample.rows(lg, pair, sp, drafts, self.vocab_ar, pos, B=B, R=R, K=K, draft=draft, probe=probe, qc=qc,
                               qbase=qbase)
         return lg, pair, self.gather0(st)

@@ -18,8 +18,8 @@ Layouts (in1 = W^T [K, N]; bfp blocks along N exactly as the N1 dev arms emulate
   shared sw1 [3072, 2048 per card] / sw2 [2048, 3072] bfp8, experts w1 [1, 256, 768, 4096] / w2 [1, 256, 4096, 768]
   bfp4 (expert parallel: card c owns experts 256c..256c+255), from the exact MXFP4 dequant. The trunk's experts also in bfp8
   (NC95_EXPERT_FORMAT=bf8), in a directory of their own (`config.expert_cache_dir`) with the same names.
-- dense FFN w1 [3072, 6144 per card] / w2 [6144, 3072] bfp8; LM head [3072, 131072 per card] bfp8; mtp_linear
-  [6144, 3072] bfp8 replicated.
+- dense FFN w1 [3072, 6144 per card] / w2 [6144, 3072] bfp8; LM head [3072, 131072 per card] bfp8, and in bfp4 for the draft
+  passes (draft_head.0 to .3, a quarter of the columns each; made at the first opening if the cache is older); mtp_linear [6144, 3072] bfp8 replicated.
 Vectors (norm weights, residual scalars, conv taps, decay params, router bias) are read from the checkpoint at load.
 """
 
@@ -34,7 +34,13 @@ import torch
 from models.demos.blackhole.nc95 import config as C
 from models.demos.blackhole.nc95.reference import numerics as nx
 
+HEAD_CHUNK = 32768  # columns of the LM head in a chunk (tt/head.CHUNK)
 GDP_HPC = 12  # GDP heads per card at TP2 (24 / tp)
+
+
+def draft_head_names(columns: int) -> list[str]:
+    """The bf4 copy of the LM head for the draft passes, a tensor for each chunk of a card's columns"""
+    return [f"draft_head.{i}" for i in range(columns // HEAD_CHUNK)]
 
 
 def _t(w):
@@ -72,6 +78,8 @@ class Specs:
         self.items["mtp.linear"] = ("bf8", lambda ck, c: _t(ck.get("mtp_linear.weight")))
         V = d.vocab // tp
         self.items["head"] = ("bf8", lambda ck, c: _t(_rows(ck.get("output.weight"), V * c, V)))
+        for i, name in enumerate(draft_head_names(V)):
+            self.items[name] = ("bf4", lambda ck, c, i=i: _t(_rows(ck.get("output.weight"), V * c + i * HEAD_CHUNK, HEAD_CHUNK)))
 
     # each builder returns the card's tensor in bf16 (exact copies of the bf16 masters / MXFP4 dequant)
     def _gdp(self, a, n):
@@ -182,6 +190,16 @@ def convert_one(name: str, dtype: str, build, tp: int, cache: str, ck) -> dict:
     ttnn.dump_tensor(tmp, host)
     os.replace(tmp, path)
     return {"name": name, "shape": shape, "dtype": dtype, "seconds": round(time.time() - t0, 1)}
+
+
+def make_missing(names, tp: int, cache: str, ck) -> list[str]:
+    """Convert those of `names` that the cache doesn't have yet, in this process and on the host (for small tensors that are newer than a cache). Returns their names"""
+    missing = [n for n in names if not os.path.exists(tensor_path(cache, n))]
+    if missing:
+        specs = Specs(C.load_dims(), tp)
+        for n in missing:
+            print("nc95: a weight that the cache doesn't have yet:", json.dumps(convert_one(n, *specs.items[n], tp, cache, ck)), flush=True)
+    return missing
 
 
 def _worker(args):

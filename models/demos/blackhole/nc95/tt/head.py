@@ -55,6 +55,13 @@ class ChunkedHead:
             ttnn.deallocate(wi)
         ttnn.deallocate(w)
 
+    @classmethod
+    def of(cls, chunks, k: int):
+        """the head from chunks that lie as the plan says already, for calls with up to 32 rows"""
+        head = object.__new__(cls)
+        head.k, head.vc, head.plan, head.dtype, head.rank, head.chunks, head.unused = k, len(chunks) * CHUNK, plan(k), chunks[0].dtype, 2, list(chunks), None
+        return head
+
     @property
     def shape(self):
         return ttnn.Shape([1] * (self.rank - 2) + [self.k, self.vc])

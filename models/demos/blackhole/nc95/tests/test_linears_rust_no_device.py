@@ -22,7 +22,7 @@ OWNERS = {(x, 0) for x in range(8)}
 QKVZ, DB = dsmm.Plan(3072, 9216, 8, "r3w6"), dsmm.Plan(3072, 64, 8, "r1w12")
 BF8, BF16, FP32 = ttnn.bfloat8_b, ttnn.bfloat16, ttnn.float32
 DOWN, GATE = dsmm.Plan(3072, 768, 8, "r3w12"), dsmm.Plan(3072, 512, 8, "r2w12")
-PARTS = dict(AHEAD=3, HOLD=3, WHOLE=0, SPREAD=0, OUTS=1)
+PARTS = dict(AHEAD=3, HOLD=3, WHOLE=0, SPREAD=0, OUTS=1, FIDELITY=4)
 QKV, IWP = dsmm.Plan(3072, 2688, 8, "r3w12"), dsmm.Plan(3072, 32, 8, "r1w12", spread=True)
 PARTS_OF_QKV = (2048, 256, 256, 128)
 HEAD = dsmm.Plan(3072, 32768, 8, "r8w2")  # a chunk of the LM head
@@ -68,7 +68,7 @@ def test_forms():
     assert f.constants == dict(ROWS=6, GROUP=2, COLUMNS=6, WIDTH=3, WEIGHT_BITS=8, OUT_BITS=16, **PARTS) and (f.bank_tiles, f.readers, f.banks) == (36, 6, 8)
     f = linears.form(DB, BF16)
     assert f.constants == dict(ROWS=12, GROUP=6, COLUMNS=1, WIDTH=1, WEIGHT_BITS=16, OUT_BITS=16, **PARTS) and (f.bank_tiles, f.readers, f.banks) == (1, 1, 2)
-    whole = dict(AHEAD=3, HOLD=8, WHOLE=1)
+    whole = dict(AHEAD=3, HOLD=8, WHOLE=1, FIDELITY=4)
     f = linears.form(QKV, BF8, outs=4)
     assert f.constants == dict(ROWS=12, GROUP=4, COLUMNS=2, WIDTH=2, WEIGHT_BITS=8, OUT_BITS=16, **whole, SPREAD=0, OUTS=4) and (f.bank_tiles, f.readers, f.banks) == (12, 6, 7)
     f = linears.form(IWP, BF16)

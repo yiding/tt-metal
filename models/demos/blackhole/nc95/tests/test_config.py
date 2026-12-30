@@ -68,6 +68,7 @@ def test_budget_fits_262k_one_seq():
     t = C.budget_table(contexts=(262144,), seqs=(1, 2))
     fam = t["families_gb"]
     assert 25.0 < fam["routed experts"] < 25.7
+    assert 0.2264 < fam["lm head of the draft passes"] < 0.2266 and fam["lm head"] > 1.8 * fam["lm head of the draft passes"]
     r1, r2 = t["rows"]
     assert r1["free_gb"] > 0.5  # 262k x 1 fits
     assert r2["free_gb"] < 0  # 262k x 2 does not at bf16 KV

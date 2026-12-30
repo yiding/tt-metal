@@ -32,6 +32,8 @@ NOC = (17, 12)  # the size of the NoC, whose links go round
 PLACES = (1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15)
 BITS = {ttnn.bfloat4_b: 4, ttnn.bfloat8_b: 8, ttnn.bfloat16: 16}
 OUT_BITS = {ttnn.bfloat16: 16, ttnn.float32: 32}
+# For each format of a weight. HiFi3 has all bits of bf4's products: one phase less, and the bits of ttnn.matmul with HiFi3
+FIDELITY = {ttnn.bfloat4_b: 3, ttnn.bfloat8_b: 4, ttnn.bfloat16: 4}
 # The cores that read from one bank, by the weight's size in tiles, where it isn't the number of ttnn's plan. The weight lies in the same way. gdp's wqkvz: with 3 the products take as long
 # as the reads, and a core that has waited once can't catch up (note "2026-12-28 - nc95 own matmul in rust")
 # The DSA layer's wqkv: 4 and 12 are slower (same note, "DSA").
@@ -57,7 +59,7 @@ def form(plan, dtype, out=ttnn.bfloat16, outs=1) -> Form:
     return Form(k, n, plan.bank_tiles, readers, math.ceil(n / plan.bank_tiles),
                 dict(ROWS=rows, GROUP=group, COLUMNS=columns, WIDTH=width, WEIGHT_BITS=BITS[dtype], OUT_BITS=OUT_BITS[out],
                      AHEAD=3, **(dict(HOLD=WHOLE, WHOLE=1) if (k, n) in (*OWN_COLUMNS, *HOLD_ALL) else dict(HOLD=3, WHOLE=0)),
-                     SPREAD=n if plan.spread else 0, OUTS=outs))
+                     SPREAD=n if plan.spread else 0, OUTS=outs, FIDELITY=FIDELITY[dtype]))
 
 
 def unsupported(x, weights, plans, dtypes, splits) -> str | None:
@@ -178,10 +180,10 @@ def run(x, weights, plans, dtypes=None, splits=None, into=None) -> list:
     kernels = [kernel_of(rust, SOURCE, **f.constants) for f in forms]
     outs = [[to[0]] if to is not None else [fp.allocate([1, 1, rows, n], d, ttnn.TILE_LAYOUT, mesh) for n in s] for s, d, to in zip(widths, dtypes, into)]
     owners = tuple((int(c.x), int(c.y)) for c in ttnn.corerange_to_cores(x.memory_config().shard_spec.grid))
-    compute = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    compute = {n: ttnn.ComputeConfigDescriptor(math_fidelity=f, fp32_dest_acc_en=True) for n, f in ((3, ttnn.MathFidelity.HiFi3), (4, ttnn.MathFidelity.HiFi4))}
 
     def parts(*of):
-        return [k.part(dict(x=x, weights=w, outs=out), of[i] if of else None, compute=compute, shared=dict(rows=rows, start=0 if to is None else to[1] // TILE))
+        return [k.part(dict(x=x, weights=w, outs=out), of[i] if of else None, compute=compute[forms[i].constants["FIDELITY"]], shared=dict(rows=rows, start=0 if to is None else to[1] // TILE))
                 for i, (k, w, out, to) in enumerate(zip(kernels, weights, outs, into))]
 
     key = (SOURCE, owners, *widths, *((f.n, f.bank_tiles, f.readers, *f.constants.values()) for f in forms))

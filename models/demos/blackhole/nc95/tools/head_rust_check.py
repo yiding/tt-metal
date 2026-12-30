@@ -29,6 +29,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=2)
     ap.add_argument("--orders", type=int, default=4, help="how many of the cases of the order of the sums")
     ap.add_argument("--trace", action="store_true")
+    ap.add_argument("--weight", choices=("bf8", "bf4"), default="bf8", help="bf4: the draft passes' head in a test (tt/draft_head.py), against ttnn.matmul with HiFi3")
     ap.add_argument("--source", help="another kernel, for a deliberate error")
     a = ap.parse_args()
     mesh = R.open_mesh(1, trace_region_size=64 << 20)
@@ -40,7 +41,8 @@ def main():
 
     if a.source:
         linears.SOURCE = os.path.abspath(a.source)
-    D, ck = ttnn.DRAM_MEMORY_CONFIG, R.compute_configs(mesh)["hifi4"]
+    D, ck = ttnn.DRAM_MEMORY_CONFIG, R.compute_configs(mesh)["hifi4" if a.weight == "bf8" else "hifi3"]
+    weight = ttnn.bfloat8_b if a.weight == "bf8" else ttnn.bfloat4_b
     res = {"args": vars(a), "load": os.getloadavg(), "cases": [], "on_stale": True, "ok": False}
     bits = lambda v: v.contiguous().view(torch.int32)  # noqa: E731
 
@@ -62,7 +64,7 @@ def main():
             g = torch.Generator().manual_seed(100 + int(seed[6:]) if order else seed)
             wide = lambda *s: torch.randn(s, generator=g) * torch.exp2(torch.randint(-6, 7, (*s[:-1], 1), generator=g).float())  # noqa: E731
             w = torch.zeros(K, a.vc).index_fill_(0, torch.arange(0, K, TILE), 1.0) if order else wide(K, a.vc) * 0.02
-            plain, head = up(w, ttnn.bfloat8_b), H.ChunkedHead(up(w, ttnn.bfloat8_b))
+            plain, head = up(w, weight), H.ChunkedHead(up(w, weight))
             for rows in [32] if order else a.rows:
                 full = -(-rows // TILE) * TILE
                 live = torch.randn(1, 1, full, K, generator=g) * torch.exp2(torch.randint(-8, 9, (1, 1, 1, K), generator=g).float())

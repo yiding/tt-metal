@@ -18,6 +18,8 @@ const _: () = assert!(AHEAD < 8, "one ID is free for the next group");
 const PIECE: u32 = GROUP * WIDTH;
 /// The requests for blocks of x that are under way at the same time, if a core holds all of x
 const X_AHEAD: u32 = 3;
+/// Of all products but the last block's, which have the program's
+const PRODUCTS: Fidelity = match FIDELITY { 0 => Fidelity::LoFi, 2 => Fidelity::HiFi2, 3 => Fidelity::HiFi3, _ => Fidelity::HiFi4 };
 
 type Weight = <Bits<WEIGHT_BITS> as Numbers>::Format;
 type Output = <Bits<OUT_BITS> as Numbers>::Format;
@@ -53,7 +55,8 @@ kernel! {
     // AHEAD: the requests for groups that are under way at the same time, at most 7: an eighth can be started only when the first has come. WHOLE 1: the core has room for all of x and of its weight, HOLD blocks, and gets the blocks of x from `turn` on;
     // 0: room for 4 blocks of x and HOLD of the weight, and all cores get the blocks in the same order.
     // SPREAD 0: W lies in width shards; else it is interleaved, and that is how many tiles a row of it has. OUTS: the columns of W can be spread over several outputs, each core's belong to one.
-    constants { ROWS, GROUP, COLUMNS, WIDTH, WEIGHT_BITS, OUT_BITS, AHEAD, HOLD, WHOLE, SPREAD, OUTS }
+    // FIDELITY: 0, 2, 3 or 4 for LoFi, HiFi2, ...: the program has to have the same.
+    constants { ROWS, GROUP, COLUMNS, WIDTH, WEIGHT_BITS, OUT_BITS, AHEAD, HOLD, WHOLE, SPREAD, OUTS, FIDELITY }
     buffers {
         x:       X    = 0,  Live<Bf16>, Writer => Compute, push ROWS, pop ROWS, depth if WHOLE == 1 { HOLD * ROWS } else { 4 * ROWS };
         weights: W    = 1,  Weight, Reader  => Compute, push PIECE, pop PIECE, depth HOLD * ROWS * COLUMNS;
@@ -96,7 +99,7 @@ fn linear(mut k: Kernel, mut b: Buffers, t: Tensors, a: Args) {
         c.pack.adding(b.sums.tx.reserve(&c.on), |sums| for _ in 0..blocks - 1 {
             zone!("block");
             let x = b.x.rx.wait(&c.on);
-            let mut matmul = c.unpack.matmul_rows::<X, W, { Fidelity::HiFi4 }>(WIDTH);
+            let mut matmul = c.unpack.matmul_rows::<X, W, PRODUCTS>(WIDTH);
             sums.round(|to| for _ in 0..PASSES {
                 c.dst.fill_next(to, WIDTH, |sums| for group in 0..GROUPS {
                     let w = b.weights.rx.wait(&c.on);

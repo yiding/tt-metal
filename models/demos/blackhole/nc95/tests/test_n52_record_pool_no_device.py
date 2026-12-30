@@ -82,6 +82,7 @@ def _model(monkeypatch, lanes, max_ctx, pool_rows, rt_width):
     m.mtp = {"dsa": Layer(cover, "mtp_dsa", max_ctx)}
     m.mesh = SimpleNamespace(set_program_cache_misses_allowed=lambda b: None)
     m.d = SimpleNamespace(dim=8)
+    m.draft_head = "placed"  # no weights here (tests/test_draft_head_no_device.py)
     m.masks, m.emb_dev, m.mask_table, m.vocab_ar, m.serving = {}, None, None, None, None
     for name in ("release_traces", "samp_host", "head_top1", "sample_first"):
         setattr(m, name, lambda *a, **k: None)

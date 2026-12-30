@@ -284,6 +284,8 @@ def per_card_weight_bytes(header: dict, d: NC95Dims, tp: int = 2, experts: str =
             else "norms / residual scalars"
         )
         fam[key] = fam.get(key, 0.0) + n * BYTES[dtype] * share
+        if key == "lm head":
+            fam["lm head of the draft passes"] = n * BYTES["bf4"] * share  # a bf4 copy (tt/draft_head.py)
     return fam
 
 

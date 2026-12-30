@@ -34,6 +34,7 @@ def _target(monkeypatch):
     monkeypatch.setattr(OW, "MAX_CTX", rows)
     monkeypatch.setattr(W, "BS", S.BLOCK_ROWS if hasattr(S, "BLOCK_ROWS") else core.POOL_BLOCK_ROWS)
     m = W.device(monkeypatch, blocks=plan["blocks"], lanes=LANES, max_ctx=rows)
+    m.draft_head = "placed"  # no weights here (tests/test_draft_head_no_device.py)
     # OW._model with this device (it builds W.device itself: rebuild its fakes on ours)
     monkeypatch.setattr(W, "device", lambda mp, blocks, lanes, max_ctx: m)
     m2, cover = OW._model(monkeypatch, plan["blocks"])

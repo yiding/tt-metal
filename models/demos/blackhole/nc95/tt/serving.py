@@ -508,12 +508,13 @@ def record_resident(m, decoders) -> dict:
 KEEP_TABLE_RESERVE_GB = 0.3
 
 
-def keep_table(m, seg: int, emb) -> dict:
+def keep_table(m, seg: int, emb, later_gb: float = 0.0) -> dict:
     """N38 (12-25): keep the device embedding table where it is through the open (no release before the warm, no
     place_embedding, no released-budget measure) when trace residency is on (a prefill never evicts it then) and the
     largest free block with the table resident holds the pass need + KEEP_TABLE_RESERVE_GB. Moving it otherwise leaves
     its old spot as a second hole that the warm's allocations partly fill (probe run 3: 1.059 + 0.71 GB, largest
-    1.059 with the table resident). Returns the decision record (open_serving's info["table_kept"])."""
+    1.059 with the table resident). later_gb: what will be placed there after the warm (the draft passes' head), so not
+    free for a pass. Returns the decision record (open_serving's info["table_kept"])."""
     from models.demos.blackhole.nc95.tt import residency as RS
 
     rec = {"kept": False, "resident": bool(RS.RESIDENT), "reserve_gb": KEEP_TABLE_RESERVE_GB}
@@ -522,7 +523,7 @@ def keep_table(m, seg: int, emb) -> dict:
         return rec
     if not RS.RESIDENT:
         rec["why"] = "trace residency off (a prefill may evict the table: keep the merging placement)"
-    need_gb = M.prefill_need_mb(min(seg, m.cache_rows())) / 1e3
+    need_gb = M.prefill_need_mb(min(seg, m.cache_rows())) / 1e3 + later_gb
     largest = R.dram_view(m.mesh)["largest_free_gb"]
     rec.update(largest_before_gb=round(largest, 4), need_gb=round(need_gb, 4))
     if "why" in rec:
@@ -735,10 +736,11 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     (record_resident; default: the spec decoders of `decoders`). swaps (N54 S3b packed lanes): also the lane swap's
     copy programs (warm_swaps).
     Returns the open record (times, program entries, DRAM / L1_SMALL use of the warmed programs)."""
+    from models.demos.blackhole.nc95.tt import draft_head
     from models.demos.blackhole.nc95.tt import residency as RS
 
     t0 = time.time()
-    states = list(states)
+    states, decoders = list(states), list(decoders)
     seg = M.check_seg(seg or m.prefill_seg())
     m.serve_seg = seg
     m.release_traces()
@@ -753,7 +755,9 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             if hasattr(x, "host_logits_buf") and x.samp is not None:
                 x.host_logits_buf()
     emb = getattr(m, "emb_dev", None)  # the 0.8 GB device embedding table (spec decoders): placed after the prefill warm
-    keep = keep_table(m, seg, emb)  # N38 (12-25): with residency and room, the table stays where it is
+    drafts = any(isinstance(x, (SpecDecoder, LaneSpecDecoder)) for d in decoders for x in ([d.one[0], d.multi] if isinstance(d, LaneDriver) else [d]))
+    draft_mb = draft_head.bank_bytes(m) * draft_head.BANKS / 1e6 if drafts and m.draft_head is None else 0.0  # placed after the warm
+    keep = keep_table(m, seg, emb, draft_mb / 1e3)  # N38 (12-25): with residency and room, the table stays where it is
     if emb is not None and not keep["kept"]:
         emb.release()
     elif keep["kept"]:  # the warm's prefills see a resident budget (model._budgets would release the table to measure)
@@ -806,6 +810,9 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             m.reset_state(st)
         m.masks.clear()
     info["after"] = snap(m.mesh)
+    if draft_mb:  # before the budgets are worked out and the steps are recorded. A table that prompts evict gives its room, too
+        evicted = 0.0 if emb is None or keep["kept"] else info.get("emb_table_gb", 0.0) * 1e3
+        info["draft_head"] = draft_head.place(m, max(0.0, M.prefill_need_mb(min(seg, m.cache_rows())) - evicted))
     b, e = info["before"], info["after"]
     info["programs"] = e["entries"] - b["entries"]
     # (the table was released before "before" and placed after the warm; kept: it was in both)

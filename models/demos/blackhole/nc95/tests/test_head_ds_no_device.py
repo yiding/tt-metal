@@ -65,7 +65,7 @@ def test_the_chunks_take_the_room_that_the_weights_behind_them_are_used_to(monke
 def test_form():
     """2 rows of the weight in a block: ttnn's for the interleaved head, so its bits. All banks have as many columns, without padding"""
     f = linears.form(H.plan(K), ttnn.bfloat8_b, ttnn.float32)
-    assert f.constants == dict(ROWS=2, GROUP=2, COLUMNS=16, WIDTH=4, WEIGHT_BITS=8, OUT_BITS=32, AHEAD=3, HOLD=3, WHOLE=0, SPREAD=0, OUTS=1)
+    assert f.constants == dict(ROWS=2, GROUP=2, COLUMNS=16, WIDTH=4, WEIGHT_BITS=8, OUT_BITS=32, AHEAD=3, HOLD=3, WHOLE=0, SPREAD=0, OUTS=1, FIDELITY=4)
     assert (f.bank_tiles, f.readers, f.banks) == (128, 8, 8) and f.bank_tiles * 8 * 32 == H.CHUNK
     assert H.plan(K).activation_memory_config() == dsmm.act_config(K, 8)
 

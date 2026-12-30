@@ -74,6 +74,7 @@ def _model(monkeypatch, blocks, lanes=2, max_ctx=MAX_CTX, rt_width=0):
     monkeypatch.setattr(DSA, "RT_WIDTH", rt_width)
     monkeypatch.setattr(DSA, "SELECT", True)
     m.d = SimpleNamespace(dim=8)
+    m.draft_head = "placed"  # no weights here (tests/test_draft_head_no_device.py)
     m.masks, m.emb_dev, m.mask_table, m.vocab_ar = {}, None, None, None
     for name in ("release_traces", "samp_host", "head_top1", "sample_first"):
         setattr(m, name, lambda *a, **k: None)

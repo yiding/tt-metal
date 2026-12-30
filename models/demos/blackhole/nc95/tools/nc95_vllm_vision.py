@@ -136,11 +136,13 @@ def request_refusal(processed: Mapping[str, Any], limit: int | None = None) -> s
 
 # ------------------------------------------------------------------------------------------------ in the engine
 def open_encoder(setting: str) -> NC95VisionEncoder:
-    """The encoder on its device, loaded, and asked for one small image: what is wrong with the device or the checkpoint
-    stops the server's start, not its first image."""
+    """The encoder on its device, loaded, and asked for one image: what is wrong with the device or the checkpoint stops the
+    server's start, not its first image. On CUDA it is one of the largest size: torch keeps the memory that took, so
+    another program can't take it from the server later. (The CPU needs half a minute for that: a small one.)"""
     t = time.perf_counter()
     encoder = NC95VisionEncoder(setting)
-    encoder.encode(None, torch.zeros(3, encoder.config.cell, encoder.config.cell))
+    side = encoder.config.image_size if encoder.device == "cuda" else encoder.config.cell
+    encoder.encode(None, torch.zeros(3, side, side))
     logger.info("nc95 images: on, the encoder runs on %s (%s=%s, ready in %.1f s), at most %d per prompt by default",
                 encoder.device, DEVICE_ENV, setting, time.perf_counter() - t, IMAGE_LIMIT)
     return encoder

@@ -695,7 +695,7 @@ class Device:
 
     def __init__(self, setting, fails=99):
         self.device, self.fails, self.asked = "cuda" if setting in ("auto", "cuda") else "cpu", fails, []
-        self.config = SimpleNamespace(cell=28)
+        self.config = SimpleNamespace(cell=28, image_size=1540)
 
     def encode(self, key, image):
         self.asked.append((key, tuple(image.shape)))
@@ -713,12 +713,12 @@ def made(monkeypatch, **kw):
     return out
 
 
-@pytest.mark.parametrize("setting,device", [("auto", "cuda"), ("cuda", "cuda"), ("cpu", "cpu")])
-def test_the_encoder_is_loaded_and_asked_once_at_the_start(setting, device, monkeypatch, caplog):
+@pytest.mark.parametrize("setting,device,side", [("auto", "cuda", 1540), ("cuda", "cuda", 1540), ("cpu", "cpu", 28)])
+def test_the_encoder_is_loaded_and_asked_once_at_the_start(setting, device, side, monkeypatch, caplog):
     all_ = made(monkeypatch)
     with caplog.at_level(logging.INFO, logger="vllm.nc95"):
         e = V.open_encoder(setting)
-    assert all_ == [e] and e.asked == [(None, (3, 28, 28))]
+    assert all_ == [e] and e.asked == [(None, (3, side, side))]  # on CUDA the largest: its memory is the server's from then on
     assert f"the encoder runs on {device} ({V.DEVICE_ENV}={setting}, ready in" in caplog.text
 
 

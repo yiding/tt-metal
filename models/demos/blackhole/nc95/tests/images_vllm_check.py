@@ -14,6 +14,8 @@ import sys
 
 def main():
     import numpy as np
+    import torch
+    from mistral_common.protocol.instruct.chunk import ImageChunk
     from PIL import Image
     from vllm import EngineArgs, SamplingParams
 
@@ -27,17 +29,28 @@ def main():
     if len(sys.argv) > 1:
         return
     from vllm.renderers.params import ChatParams
+    from vllm.v1.engine import EngineCoreRequest
     from vllm.v1.engine.input_processor import InputProcessor
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
     from models.demos.blackhole.nc95.tools import nc95_vllm_vision as V
     from models.demos.blackhole.nc95.tt import image_ids as IM
 
     ip = InputProcessor(config)
     inputs = V.VisionInputs(None)
+    sent = []  # the files of the images asked with
+
+    def exact(images):
+        """the engine's pixels are those of mistral_common, bit for bit"""
+        enc = ip.renderer.get_tokenizer().instruct.mm_encoder
+        want = [torch.from_numpy(enc(ImageChunk(image=Image.open(b))).image.copy()) for b in sent[-len(images):]]
+        return all(w.dtype == torch.float32 and w.shape == x.shape and torch.equal(w.view(torch.int32), V.pixels(x).view(torch.int32))
+                   and not torch.equal(w, w.bfloat16().float()) for w, x in zip(want, images))
 
     def image(seed, w, h, **kw):
         b = io.BytesIO()
         Image.fromarray(np.random.default_rng(seed).integers(0, 255, (h, w, 3), dtype=np.uint8)).save(b, "PNG")
+        sent.append(b)
         return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()}, **kw}
 
     def ask(name, parts, spoil=None):
@@ -49,12 +62,13 @@ def main():
         except Exception as e:  # noqa: BLE001 (the refusal is the case)
             say(name, refused=type(e).__name__, text=str(e)[:300])
             return
+        q = MsgpackDecoder(EngineCoreRequest).decode(MsgpackEncoder().encode(q))  # the way to the engine
         fs = q.mm_features or []
         ids, images = inputs.prompt(list(q.prompt_token_ids), {
             "images": [[f.data["images"].data for f in fs] or None],
             "mm_placeholder_offsets": [[f.mm_position.offset for f in fs] or None],
             "mm_placeholder_lengths": [[f.mm_position.length for f in fs] or None]}, 0, 1)
-        say(name, tokens=len(ids), places=[len(im.positions) for im in images.images] if images else [],
+        say(name, exact=exact([f.data["images"].data for f in fs]) if fs else None, tokens=len(ids), places=[len(im.positions) for im in images.images] if images else [],
             numbers=[im.number for im in images.images] if images else [], left=sum(t == V.IMG for t in ids),
             own=sum(t >= IM.IMAGE_BIT for t in ids))
 
@@ -69,7 +83,7 @@ def main():
     ask("five", [image(i, 64, 64) for i in range(5)] + [text])
 
     def nan(eng):
-        eng["mm_kwargs"]["image"][0]["images"].data[0, 5, 5] = float("nan")
+        eng["mm_kwargs"]["image"][0]["images"].data.view(torch.float32)[0, 5, 5] = float("nan")
 
     ask("nan", [image(9, 64, 64), text], nan)
     ask("ids", [text], lambda eng: eng["prompt_token_ids"].append(10))

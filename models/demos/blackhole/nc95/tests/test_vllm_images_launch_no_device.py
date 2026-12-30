@@ -73,6 +73,7 @@ def test_vllms_own_input_side():
     assert c["largest and two"]["places"] == [55 * 55, 55]
     assert c["uuid a"]["numbers"] != c["uuid b"]["numbers"], "two pictures with one client-given name"
     assert len(set(c["four"]["numbers"])) == 4
+    assert all(c[n]["exact"] is True for n in ("one", "same", "largest and two", "uuid a", "uuid b", "four")), "pixels changed"
     assert "4 image" in c["five"]["text"]
     for name, word in (("nan", "finite"), ("ids", "[IMG]")):
         assert c[name]["refused"] == "VLLMValidationError" and word in c[name]["text"], c[name]

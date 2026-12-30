@@ -39,11 +39,14 @@ TABLE = torch.arange(1, 40001).float().view(-1, 1).repeat(1, DIM).contiguous()  
 
 
 def picture(salt: int, rows: int = 2, cols: int = 3) -> torch.Tensor:
-    return torch.full((3, 28 * rows, 28 * cols), float(salt)) + torch.arange(28 * cols).float() / 1000
+    """as our processor hands it over: fp32's bits as int32"""
+    x = torch.full((3, 28 * rows, 28 * cols), float(salt)) + torch.arange(28 * cols).float() / 1000
+    return x.view(torch.int32)
 
 
 def rows_of(x: torch.Tensor) -> torch.Tensor:
     """what the fake encoder makes of an image: values of its content and the place, below 0"""
+    x = x.view(torch.float32) if x.dtype == torch.int32 else x  # a test's own picture
     n = (x.shape[1] // 28) * (x.shape[2] // 28)
     p = torch.arange(n).float().view(-1, 1)
     return -(x.double().sum().float() + p * torch.tensor([1.0, 3.0, 5.0, 7.0]))
@@ -60,6 +63,7 @@ class Encoder:
         if self.fail:
             self.fail -= 1
             raise RuntimeError("out of memory")
+        assert image.dtype == torch.float32, "the encoder is given pixels, not their bits"
         return rows_of(image)
 
 
@@ -687,6 +691,26 @@ def _grid(x):
     return x.shape[1] // 28, x.shape[2] // 28
 
 
+def test_pixels_come_as_the_bits_of_fp32(monkeypatch):
+    x = torch.tensor([0.1, -0.0, 1e-40, 3.7]).repeat(3, 28, 7)
+    assert torch.equal(V.pixels(x.view(torch.int32)).view(torch.int32), x.view(torch.int32))
+    for bad in (x, x.bfloat16(), x.double(), x.view(torch.int32).long(), None):
+        with pytest.raises(V.NC95VisionError, match="int32"):
+            V.pixels(bad)
+        with pytest.raises(V.NC95VisionError, match="int32"):
+            V.image_grid(bad)
+    monkeypatch.setenv(V.DEVICE_ENV, "cpu")
+    p = compose(_toks(5, 1), picture(1), _toks(5, 2))
+    assert ask(p) is None
+    p.images[0] = V.pixels(p.images[0])
+    assert "int32" in ask(p)
+
+
+def test_the_server_takes_the_encoders_own_precision():
+    e = V.HostEncoder("cpu")
+    assert e.main.precision == "bf16" and e.main.round_rows
+
+
 def test_the_guard_lets_images_pass(images_on):
     p = compose(_toks(5, 1), picture(1), picture(2, 1, 1), _toks(5, 2))
     assert ask(p) is None and ask(compose(_toks(5, 1))) is None
@@ -697,11 +721,11 @@ def test_the_guard_lets_images_pass(images_on):
 def test_the_guard_refuses_what_the_engine_would(images_on, monkeypatch):
     new = lambda: compose(_toks(5, 1), picture(1), _toks(5, 2))  # noqa: E731
     nan = new()
-    nan.images[0][0, 3, 3] = float("nan")
+    nan.images[0].view(torch.float32)[0, 3, 3] = float("nan")
     size = new()
     size.images[0] = picture(1, 3, 2)
     odd = new()
-    odd.images[0] = torch.zeros(3, 57, 84)
+    odd.images[0] = torch.zeros(3, 57, 84).int()
     short, moved, wrong, extra = new(), new(), new(), new()
     short.lens[0] -= 1
     moved.offs[0] += 1

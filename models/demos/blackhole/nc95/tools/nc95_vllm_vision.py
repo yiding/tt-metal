@@ -7,6 +7,8 @@ vLLM's Pixtral processor (in the API server) resizes an image, normalizes it and
 every row of the grid [IMG] x cols and [IMG_BREAK], the last break an [IMG_END]. The plugin hands prefill_forward the
 pixels and where the places are. Here (VisionInputs, in the engine):
 
+  - the pixels travel as int32 with fp32's bits: vLLM casts every floating tensor of a processor to the model's dtype
+    (bf16), which costs more than the encoder's own rounding. pixels() turns them back, bit for bit, where they are read;
   - the places are checked against the image's size (check_places; the request guard runs the same check before, as a 400:
     a refusal in the engine stops the server for everybody);
   - every [IMG] place gets its image's own id (tt/image_ids). The identity is the digest of the pixels that came, not
@@ -43,7 +45,6 @@ DEVICE_ENV = "NC95_VLLM_VISION_DEVICE"
 IMAGE_LIMIT = 4  # images per prompt unless --limit-mm-per-prompt says otherwise
 IMG, IMG_BREAK, IMG_END = 10, 12, 13
 CUDA_FAILURES = 3
-ENCODER_DTYPE = torch.bfloat16  # the encoder's arithmetic and rows, here only: embed() takes either and uploads fp32
 FIELDS = ("images", "mm_placeholder_offsets", "mm_placeholder_lengths")  # what the plugin hands over per row
 
 
@@ -79,14 +80,19 @@ def check_places(ids: Sequence[int], offsets: Sequence[int], lengths: Sequence[i
 _grids = None
 
 
+def pixels(image: Any) -> torch.Tensor:
+    """the fp32 pixels of a processed image (no copy); anything but the int32 of our processor is refused"""
+    if not isinstance(image, torch.Tensor) or image.dtype != torch.int32:
+        raise NC95VisionError(f"an image must be a tensor of int32 (fp32's bits), not {getattr(image, 'dtype', type(image))}")
+    return image.view(torch.float32)
+
+
 def image_grid(image: Any) -> tuple[int, int]:
     """(rows, cols) of a processed image; NC95VisionError for a wrong type, shape or size"""
     global _grids
     if _grids is None:
         _grids = NC95VisionEncoder("cpu")  # reads params.json only
-    if not isinstance(image, torch.Tensor):
-        raise NC95VisionError(f"an image must be a tensor, not {type(image).__name__}")
-    return _grids.grid(image)
+    return _grids.grid(pixels(image))
 
 
 def request_refusal(processed: Mapping[str, Any], limit: int | None = None) -> str | None:
@@ -118,7 +124,7 @@ def request_refusal(processed: Mapping[str, Any], limit: int | None = None) -> s
                 return f"image {i}: no pixels"
             if image_grid(x) != (n // (cols + 1), cols):
                 return f"image {i}: {tuple(x.shape)} pixels don't fit its {n // (cols + 1)} x {cols} places"
-            if not bool(torch.isfinite(x).all()):
+            if not bool(torch.isfinite(pixels(x)).all()):
                 return f"image {i}: pixels that aren't finite"
     except NC95VisionError as e:
         return str(e)
@@ -133,7 +139,7 @@ class HostEncoder:
     """NC95VisionEncoder with the CPU behind CUDA. key: the image's digest. The two devices don't give the same bits for an
     image: after a change its rows can differ from the ones a cached prefix was made with, which stays valid."""
 
-    def __init__(self, setting: str, make=partial(NC95VisionEncoder, dtype=ENCODER_DTYPE)):
+    def __init__(self, setting: str, make=NC95VisionEncoder):
         self.setting, self.make = setting, make
         self.main = make(setting)
         self.in_a_row, self.cpu_only = 0, False
@@ -185,7 +191,7 @@ class VisionInputs:
 
     def _encode(self, digest: bytes, image: torch.Tensor) -> torch.Tensor:
         t = time.perf_counter()
-        x = self.encoder.encode(digest, image)
+        x = self.encoder.encode(digest, pixels(image))
         s = time.perf_counter() - t
         self.stats["encoded"] += 1
         self.stats["encode_s"] += s
@@ -247,11 +253,23 @@ def register_multimodal(cls: type) -> type:
             PixtralMultiModalProcessor,
             PixtralProcessingInfo,
         )
+        from vllm.transformers_utils.processors.pixtral import MistralCommonImageProcessor
         from vllm.multimodal import MULTIMODAL_REGISTRY
     except ImportError:
         return cls
 
+    class NC95ImageProcessor(MistralCommonImageProcessor):
+        def __call__(self, images, return_tensors=None, **kwargs):
+            out = super().__call__(images, return_tensors, **kwargs)
+            if any(x.dtype != torch.float32 for x in out["images"]):
+                raise NC95VisionError("mistral_common's pixels aren't fp32")
+            out["images"] = [x.view(torch.int32) for x in out["images"]]  # see the module's text
+            return out
+
     class NC95ProcessingInfo(PixtralProcessingInfo):
+        def get_image_processor(self) -> NC95ImageProcessor:
+            return NC95ImageProcessor(self.get_tokenizer().instruct.mm_encoder)
+
         @cached_property
         def allowed_mm_limits(self) -> Mapping[str, int]:
             mm = self.ctx.get_mm_config()

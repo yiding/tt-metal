@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""What the sampler's kernels in safe Rust share: head_argmax, spec_ctl, samp_ctl, head_sample, head_unshard and logit_mask."""
+"""What the sampler's kernels in safe Rust share: head_argmax, spec_ctl, samp_ctl, head_sample and logit_mask."""
 
 from __future__ import annotations
 

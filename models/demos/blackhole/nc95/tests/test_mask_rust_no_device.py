@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device checks of head_unshard and logit_mask in Rust (tt/fused/head_unshard/rust.py, tt/fused/logit_mask/rust.py) and of the table
-of permitted tokens with all sets in one tensor (tt/grammar.py). The kernels themselves: tools/unshard_rust_check.py and
-tools/n53_sim_mask.py, on the simulator or a card."""
+"""No-device checks of logit_mask in Rust (tt/fused/logit_mask/rust.py) and of the table of permitted tokens with all sets in
+one tensor (tt/grammar.py). The kernels themselves: tools/n53_sim_mask.py, on the simulator or a card."""
 
 import re
 from types import SimpleNamespace
@@ -15,8 +14,7 @@ ttnn = pytest.importorskip("ttnn")
 
 from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import Tensor, library  # noqa: E402,F401
 from models.demos.blackhole.nc95.tt import grammar as GR  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused import head_unshard, logit_mask  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused.head_unshard import rust as unshard  # noqa: E402
+from models.demos.blackhole.nc95.tt.fused import logit_mask  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.logit_mask import rust as mask  # noqa: E402
 
 VOCAB, TP = 262144, 2
@@ -26,31 +24,6 @@ def typed(shape, address, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT):
     t = Tensor(shape, address)
     t.dtype, t.layout = dtype, layout
     return t
-
-
-# ------------------------------------------------------------------------------------------------ head_unshard
-def test_unshard(library, monkeypatch):  # noqa: F811
-    cores = [SimpleNamespace(x=i % 11, y=i // 11) for i in range(47)]
-    monkeypatch.setattr(head_unshard, "shard_layout", lambda y: (cores, 22, 1024))
-    ys, lg = [typed((1, 1, 3, 32768), 8 * i) for i in range(4)], typed((1, 1, 3, 131072), 100)
-    assert head_unshard.run(ys, [0, 1024, 2048, 3072], lg) is lg
-    ((source, constants, tensors, at, shared),) = library.built
-    assert source == unshard.KERNEL and constants == dict(ROWS=3, CHUNKS=4) and tensors == dict(ys=ys, logits=lg)
-    # Each core has its own shard, in the order of the shards; the last one is the one that isn't full
-    assert at == [((c.x, c.y), dict(shard=i)) for i, c in enumerate(cores)] and shared == dict(start=[0, 1024, 2048, 3072])
-    assert library.ran[0] == ([*ys, lg], [0, 8, 16, 24, 100, 0, 1024, 2048, 3072])
-    # Other tensors and other places: the same program. Another number of rows or chunks: another
-    head_unshard.run([typed((1, 1, 3, 32768), 200 + 8 * i) for i in range(4)], [4, 5, 6, 7], lg)
-    assert len(library.built) == 1 and library.ran[1][1] == [200, 208, 216, 224, 100, 4, 5, 6, 7]
-    head_unshard.run(ys[:1], [0], lg)
-    head_unshard.run(ys, [0, 1024, 2048, 3072], typed((1, 1, 12, 131072), 100))
-    assert [b[1] for b in library.built[1:]] == [dict(ROWS=3, CHUNKS=1), dict(ROWS=12, CHUNKS=4)]
-
-
-def test_a_core_without_columns_gets_no_kernel(library, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(head_unshard, "shard_layout", lambda y: ([SimpleNamespace(x=i, y=0) for i in range(8)], 22, 100))
-    head_unshard.run([typed((1, 1, 1, 3200), 0)], [0], typed((1, 1, 1, 3200), 8))
-    assert [a["shard"] for _, a in library.built[0][3]] == [0, 1, 2, 3, 4]
 
 
 # ------------------------------------------------------------------------------------------------ the table and logit_mask
@@ -148,7 +121,7 @@ def test_the_mask(cards):
 
 def test_sources():
     """no unsafe code, and the numbers that the host and a kernel have to agree on"""
-    text = {p: open(p).read() for p in (unshard.KERNEL, mask.MASK, mask.STORE)}
+    text = {p: open(p).read() for p in (mask.MASK, mask.STORE)}
     assert all("#![forbid(unsafe_code)]" in t and "unsafe" not in t.replace("#![forbid(unsafe_code)]", "") for t in text.values())
     assert "const NONE: u32 = u32::MAX;" in text[mask.MASK] and mask.NONE == 0xFFFFFFFF
     assert int(re.search(r"const PAGE: u32 = (\d+);", text[mask.MASK])[1]) == logit_mask.PAGE_WORDS

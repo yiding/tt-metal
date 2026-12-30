@@ -16,7 +16,6 @@ from models.demos.blackhole.nc95.tests.rust_library import Library  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused import head_sample, resid, rust_kept, sampler_rust  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.head_argmax import rust as argmax  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.head_sample import rust  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused.head_unshard import rust as unshard  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.logit_mask import rust as mask  # noqa: E402
 
 MESH = SimpleNamespace(id=lambda: 0, compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10),
@@ -42,14 +41,14 @@ class Tensor:
 
 def fresh_programs(monkeypatch):
     """no program of an earlier test is kept"""
-    for m in (rust, sampler_rust, unshard, mask, argmax):
+    for m in (rust, sampler_rust, mask, argmax):
         monkeypatch.setattr(m, "PROGRAMS", rust_kept.Programs())
 
 
 @pytest.fixture
 def library(monkeypatch):
     lib, lib.ran, address = Library(), [], iter(range(5000, 9000, 8))
-    for m in (rust, sampler_rust, unshard, mask, argmax):
+    for m in (rust, sampler_rust, mask, argmax):
         monkeypatch.setattr(m, "helper", lambda: lib)
     fresh_programs(monkeypatch)
     monkeypatch.setattr(rust_kept.fp, "plans_mode", lambda: "on")

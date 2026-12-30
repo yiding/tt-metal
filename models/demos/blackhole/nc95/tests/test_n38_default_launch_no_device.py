@@ -29,6 +29,8 @@ OWNED = ("NC95_EXPERT_CACHE", "NC95_EXPERT_CACHE_STREAM", "NC95_EXPERT_CACHE_CPU
 # the explicit target set-up as the soak and the target runs launched it (validation/nc95-n38/soak/q_soak4.sh SENV)
 TARGET = {"NC95_KV_PAGED": "1", "NC95_KV_POOL_TOKENS": "524288", "NC95_TRACE_RESIDENT": "1", "NC95_EXPERT_CACHE": "on",
           "NC95_EXPERT_CACHE_CPU_THREADS": "24"}
+# what the launcher's header says fits with bf8 experts
+BF8_FITS = {"NC95_KV_POOL_TOKENS": "131072", "NC95_EXPERT_CACHE": "87", "NC95_EXPERT_CACHE_LAYERS": "23", "NC95_VLLM_PREFIX_BUDGET_GB": "8"}
 # the launcher's serve line without the pool before S3b (test_n54_serve_limits_no_device.SERVE_NOPOOL), VIEW for the view
 SERVE_NOPOOL = (
     "serve: vllm serve VIEW --config-format hf --tokenizer VIEW --tokenizer-mode mistral --max-model-len N_LEN "
@@ -221,3 +223,20 @@ def test_host_memory_layers_follow_the_cache_setting(tmp_path):
 
     h = core.host_memory({"NC95_EXPERT_CACHE": "on", "NC95_EXPERT_CACHE_LAYERS": "6"}, _meminfo(tmp_path, 1 << 30))
     assert h["parts"]["expert_images"] == ST.host_bytes_for(6, 2)
+
+
+def test_the_format_of_the_experts():
+    """NC95_EXPERT_FORMAT: bf4 by default; bf8 changes the host memory and the pinned limit; anything else is refused by name"""
+    fmt, pin = "NC95_EXPERT_FORMAT", "TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES"
+    clean = {k: v for k, v in _base().items() if k != fmt}
+    _need_env()
+    for value in ("bf6", "BF8", "8"):
+        p = subprocess.run(["bash", str(SERVE), "env"], env=clean | {fmt: value}, capture_output=True, text=True, timeout=180)
+        assert p.returncode == 2 and f"{fmt} must be bf4 or bf8, got '{value}'" in p.stderr
+    from models.demos.blackhole.nc95.tt import stream as ST
+
+    a, b = _env_mode({fmt: ""}), _env_mode({fmt: "bf8"} | BF8_FITS)
+    assert a["env"][fmt] == "bf4" and "trunk experts bf4" in a["summary"] and "trunk experts bf8" in b["summary"]
+    assert int(a["env"][pin]) == ST.pinned_cache_bytes(14) and int(b["env"][pin]) == ST.pinned_cache_bytes(23, bits=8)
+    assert "expert images 25.4 GB" in a["mem"] and "expert images 78.7 GB" in b["mem"]
+    assert b["tt"]["trace_region_size"] == 192 << 20 and _arg(b["serve"], "--max-num-seqs") == "4"

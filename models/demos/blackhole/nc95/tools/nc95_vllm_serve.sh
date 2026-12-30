@@ -91,6 +91,12 @@
 #   tokenizer (mistral_common) loads such a picture a second time and follows redirects then. file: URLs need
 #   --allowed-local-media-path, as in vLLM. off: text only; a request with an image is a 400.
 #
+# NC95_EXPERT_FORMAT* (bf4: default; bf8): the format of the routed experts, on the cards, in the streamed prompts and for the CPU's
+#   misses; the drafter's stay bf4. bf8 takes 1.89 times the memory, so the default pool and expert cache don't fit with it. This does
+#   (5 layers with all experts on the cards, 23 with 87 of 256): NC95_KV_POOL_TOKENS=131072 NC95_EXPERT_CACHE=87
+#   NC95_EXPERT_CACHE_LAYERS=23 NC95_VLLM_PREFIX_BUDGET_GB=8, one request then has up to 110,597 tokens.
+#   It needs its own weights, written once (96 GB each): tools/n3_convert.py --experts bf8, then tt/banked_host.py --format bf8.
+#
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
 # logprobs (vLLM's host sampler) and top_p < 1 / top_k (the model's host fallback) decode one token per step without
@@ -216,6 +222,11 @@ else share_note="compiled kernels per checkout (TT_METAL_SHARE_KERNEL_CACHE=0)";
 export NC95_KV_PAGED="${NC95_KV_PAGED:-1}"
 if [[ "$NC95_KV_PAGED" != 0 && "$NC95_KV_PAGED" != 1 ]]; then
     echo "nc95_vllm_serve.sh: NC95_KV_PAGED must be 0 or 1, got '$NC95_KV_PAGED'" >&2
+    exit 2
+fi
+export NC95_EXPERT_FORMAT="${NC95_EXPERT_FORMAT:-bf4}"
+if [[ "$NC95_EXPERT_FORMAT" != bf4 && "$NC95_EXPERT_FORMAT" != bf8 ]]; then
+    echo "nc95_vllm_serve.sh: NC95_EXPERT_FORMAT must be bf4 or bf8, got '$NC95_EXPERT_FORMAT'" >&2
     exit 2
 fi
 max_num_seqs=1
@@ -383,7 +394,7 @@ cache_note=""
 if [[ "$cache_cqs" == 2 ]]; then
     TT_CONFIG="${TT_CONFIG%\}\}}, \"num_command_queues\": 2}}"
     [[ "$cache_pinned" != - ]] && export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES="$cache_pinned"
-    cache_note="; expert cache: 2 command queues, pinned cache ${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-tt-metal default} bytes, CPU MoE ${NC95_EXPERT_CACHE_CPU_THREADS:-model default} threads"
+    cache_note="; trunk experts $NC95_EXPERT_FORMAT; expert cache: 2 command queues, pinned cache ${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-tt-metal default} bytes, CPU MoE ${NC95_EXPERT_CACHE_CPU_THREADS:-model default} threads"
 fi
 # Host memory preflight (N38, coordinator 12-25): the streamed layers' pinned images, their files in the page cache (the
 # CPU MoE's misses read them), the prefix store's budget and the rest of the process, against MemAvailable

@@ -370,14 +370,14 @@ def cache_launch(environ: Mapping[str, str] | None = None) -> dict:
         return {"cqs": 1, "pinned": None}
     pinned = None
     if cfg.stream and not (env.get(ST.PINNED_ENV) or "").strip():
-        pinned = ST.pinned_cache_bytes(len(cfg.cached))
+        pinned = ST.pinned_cache_bytes(len(cfg.cached), bits=cfg.bits)
     return {"cqs": 2, "pinned": pinned}
 
 
 # N38 (coordinator 12-25): the launcher's host memory preflight. The EngineCore's host memory at the target set-up:
 # run 4 of the soak (validation/nc95-n38/soak/serve_n38soak.log, counters' rss_mb) 54,477 MiB at the first request
 # (prefix store 114 MiB) and 83,355 MiB at the end (store at its 32 GiB budget). The parts: the streamed layers' pinned
-# host images (tt/stream.host_bytes_for: 25,367,150,592 B at 14 layers, TP2), the same images' files in the page cache
+# host images (tt/stream.host_bytes_for: 25,367,150,592 B at 14 layers of bf4, TP2), the same images' files in the page cache
 # (the CPU MoE maps them, cpu/moe.Nc95CpuMoE banked: a miss reads them; dropped pages would be re-read from disk), the
 # prefix store at its budget (NC95_VLLM_PREFIX_BUDGET_GB, default 32 GiB; none with NC95_VLLM_PREFIX_CACHE=0), and the
 # rest of the process: 54,477 MiB - 2 x 24,192 MiB images - 114 MiB store = 5,979 MiB, rounded up to 8 GiB with the
@@ -402,7 +402,7 @@ def host_memory(environ: Mapping[str, str] | None = None, meminfo: str = "/proc/
     parts = {}
     cfg = EC.config_from_env(env)
     if cfg is not None and cfg.stream:
-        img = ST.host_bytes_for(len(cfg.cached), tp)
+        img = ST.host_bytes_for(len(cfg.cached), tp, cfg.bits)
         parts["expert_images"] = img
         parts["expert_page_cache"] = img
     if (env.get("NC95_VLLM_PREFIX_CACHE") or "1").strip() != "0":

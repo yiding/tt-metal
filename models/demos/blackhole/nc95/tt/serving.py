@@ -206,6 +206,7 @@ def warm_prefill(m, st, seg: int, info: dict, full_widths: bool = False):
             ttnn.deallocate(row_pick.run(g, n - 1))
             ttnn.deallocate(g)
         ttnn.deallocate(h)
+    info["short_forms"] = warm_short(m)
     ttnn.synchronize_device(m.mesh)
     info["forms"] = list(forms)
     info["forms_s"] = round(time.time() - t0, 2)
@@ -234,6 +235,23 @@ def warm_prefill(m, st, seg: int, info: dict, full_widths: bool = False):
     info["keep_front_warm"] = warm_keep_front(m, st, mtp)
     info["small_rows_warm"] = warm_small_rows(m, st, mtp)
     info["dsa_s"] = round(time.time() - t0, 2)
+
+
+def warm_short(m) -> list:
+    """the prompt passes without uploads (tt/short_pass): their programs are those of an expert cache's layer, which the block cover needn't have. One of these layers
+    with each of their forms; the numbers are junk"""
+    path = getattr(m, "cache_path", None)
+    if path is None or not path.short.forms or not path.layers:
+        return []
+    layer = path.layers[min(path.layers)]
+    for F in sorted(path.short.forms):
+        assert path.prompt_begin([(F, 0, min(F - 1, path.short.limit))]) is None and path.short.on, F
+        x = ttnn.from_torch(torch.zeros(1, 1, F, m.d.dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
+        ttnn.deallocate(layer(x, x, parts=False, real=min(F - 1, path.short.limit)))
+        ttnn.deallocate(x)
+    path.short.on = False
+    path.short.reset()
+    return sorted(path.short.forms)
 
 
 def keep_front_caches(m, st, mtp: bool) -> dict:

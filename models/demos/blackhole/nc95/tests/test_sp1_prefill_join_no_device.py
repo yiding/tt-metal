@@ -496,7 +496,7 @@ def model(monkeypatch, blocks=5, lanes=4):
     m.paged_shared_blocks = 8
     m.layers = {i: {} for i in range(blocks)}
     m.ops = SimpleNamespace(ds_drop=lambda: log.append(("drop",)))
-    m.cache_path = SimpleNamespace(stream_begin=lambda users: log.append(("begin", users)),
+    m.cache_path = SimpleNamespace(prompt_begin=lambda passes: log.append(("begin", len(passes))),
                                    note_prompt=lambda: log.append(("note",)))
     m.can_join = lambda: True
     m.group_fits = lambda rows, seg: rows <= seg

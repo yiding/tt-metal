@@ -644,7 +644,7 @@ class NC95Device:
         S = ops.write(S, L["conn_a"]["ret"], L["conn_a"]["write"], y)
         if L["ffn"] != "none":
             xf = ops.read(S, L["conn_f"]["read"], L["ffn_norm"])
-            y = L["ffn_mod"](xf) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, real=real)
+            y = L["ffn_mod"](xf) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, real=real, front=getattr(pos, "front", 0))
             if trace is not None:
                 trace[(bi, "ffn")] = y
             S = ops.write(S, L["conn_f"]["ret"], L["conn_f"]["write"], y)
@@ -928,7 +928,7 @@ class NC95Device:
                 x = self.embed(pad[0] + jobs[u["i"]]["tokens"][s0 : s0 + u["n"]] + pad[1])
                 u["S"] = ttnn.multiply(x, self.ones3)
                 if k == 0:
-                    self.cache_path.stream_begin(users=len(run))
+                    self.cache_path.prompt_begin([(v["F"], v["f"], v["n"]) for v in run])
                 if PREFILL_FREE:
                     ttnn.deallocate(x)
                 del x
@@ -1044,7 +1044,8 @@ class NC95Device:
             self.kv_grow(st, int(pos) + rows)  # N54 S2: host-position passes (prefill, warm, eager rows)
         S = ttnn.multiply(x, self.ones3)  # [1, 3, T, D]
         if rows > 16 and self.cache_path is not None:
-            self.cache_path.stream_begin()  # N38 S5: the pass's first streamed uploads, ahead of its first cached layer
+            front = getattr(pos, "front", 0)
+            self.cache_path.prompt_begin([(rows, front, getattr(pos, "nreal", rows) - front)])  # N38 S5: the pass's first streamed uploads, ahead of its first cached layer
         free = PREFILL_FREE and rows > resid.MAX_ROWS and trace is None
         if free and own_x:
             ttnn.deallocate(x)
@@ -1091,6 +1092,8 @@ class NC95Device:
                 resid._nw_bf16(nw)
                 n_nw += 1
         taps = [self.layers[bi]["mixer"].step_taps() for bi in sorted(self.layers) if self.layers[bi]["kind"] == "gdp" and self.layers[bi]["mixer"].fused]
+        if getattr(self, "cache_path", None) is not None:  # the buffers of the prompt passes without uploads
+            self.cache_path.short.make(prefill_forms(getattr(self, "serve_seg", None) or self.prefill_seg()))
         v1 = R.dram_view(self.mesh)
         return {"norm_reads": n_nw, "step_taps": len(taps), "mb_per_card": round((v1["allocated_gb"] - v0["allocated_gb"]) * 1e3, 3)}
 
@@ -1179,7 +1182,7 @@ class NC95Device:
                 elif L["ffn"] == "dense":
                     y = L["ffn_mod"](xf, parts=pp)
                 else:
-                    y = L["ffn_mod"](xs, xf, parts=pp, real=real)
+                    y = L["ffn_mod"](xs, xf, parts=pp, real=real, front=getattr(pos, "front", 0))
                 drop(xf, xs)
                 if trace is not None:
                     trace[(bi, "ffn")] = y

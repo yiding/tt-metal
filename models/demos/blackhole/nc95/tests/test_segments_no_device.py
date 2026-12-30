@@ -556,7 +556,7 @@ def test_moe_down_and_gate_are_one_program_up_to_32_rows(monkeypatch, rows, divi
     moe, _ = _moe_with_fakes(monkeypatch, log)
     if not divided:
         monkeypatch.setattr(moe.ops, "ds_shard", lambda x, *ws: (log.op("ds_shard"), None)[1])
-    moe.cache = None
+    moe.cache, moe.streamed = None, False
     moe.route = moe.route_slots = lambda logits: (log.op(f"route:{logits.name}"), "routing", "idx")[1:]
     moe.experts_slots = moe.experts_grouped = lambda lat, *a, **kw: log.op(f"experts:{lat.name}")
     moe._tail = lambda acc, xf, parts: "out"
@@ -796,7 +796,7 @@ class _FakeFfn:
         self.log.append("abort")
         self._pre = None
 
-    def __call__(self, xs, xf, parts=False, real=None):
+    def __call__(self, xs, xf, parts=False, real=None, front=0):
         self.log.append("call")
         return SimpleNamespace(name="y_ffn")
 
@@ -948,7 +948,7 @@ class _RecMoe:
         self.log.append(("abort",))
         self._pre = None
 
-    def __call__(self, xs, xf, parts=False, real=None):
+    def __call__(self, xs, xf, parts=False, real=None, front=0):
         self.log.append(("ffn", "moe", _nm(xs), _nm(xf), parts, real))
         return SimpleNamespace(name=f"yf{self.bi}")
 

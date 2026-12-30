@@ -51,6 +51,7 @@ import ttnn
 
 from models.demos.blackhole.nc95.tt import expert_cache as EC
 from models.demos.blackhole.nc95.tt import segments as SG
+from models.demos.blackhole.nc95.tt import short_pass as SP
 from models.demos.blackhole.nc95.tt.ops import DRAM
 
 SPEC_DEPTH = 2
@@ -301,6 +302,7 @@ class CachePath:
         self.table = self._upload_table(self.policy.table())
         cqs = mesh_cqs(self.mesh)
         self.recorder = SG.SegmentRecorder(self.mesh, cq_id=0, overlap=cqs > 1)
+        self.short = SP.ShortPass(self)
         self.replayer = SG.SegmentReplayer(self.mesh, cq_id=0, read_cq_id=1 if cqs > 1 else 0)
         m.tracer = SG.Tracer(self.mesh, self.recorder, self.replayer)
         self.rows = {}
@@ -361,11 +363,11 @@ class CachePath:
             self.manager.mask_arrays = "mask" in parts
 
     # ------------------------------------------------------------------------------------------- S5 streaming
-    def stream_begin(self, users: int = 1) -> None:
-        """A prefill pass (> 16 rows) starts: the first two streamed layers' uploads go in now. users (SP1): the
-        prompts whose passes run in lockstep on these uploads."""
-        if self.streamer is not None:
-            self.streamer.begin(users)
+    def prompt_begin(self, passes) -> None:
+        """A prefill pass (> 16 rows) starts. passes: (row form, rows in front, new rows) of each prompt whose passes run in lockstep (SP1). Few new
+        rows take the short way (tt/short_pass); else the first two streamed layers' uploads go in now."""
+        if not self.short.begin(passes) and self.streamer is not None:
+            self.streamer.begin(len(passes))
 
     def stream_weights(self, moe):
         """The streamed layer's full (w1, w2) for its grouped experts (queue 0 waits for its upload)."""
@@ -606,11 +608,13 @@ class CachePath:
                 "boundary_nb": bool(self.manager is not None and self.manager.boundary_nb),
                 "replay": self.replayer.counters.snapshot(),
                 "cache": None if self.manager is None else self.manager.summary(),
+                "short": self.short.summary(),
                 "stream": None if self.streamer is None else self.streamer.summary(),
                 "cpu": None if self.cpu is None else {"threads": self.cpu.threads, "calls": self.cpu_calls,
                                                       "pairs": self.cpu_pairs, "ms": round(self.cpu_ns / 1e6, 3)}}
 
     def close(self) -> None:
+        self.short.close()
         if self.streamer is not None:
             self.streamer.close()
             self.streamer = None

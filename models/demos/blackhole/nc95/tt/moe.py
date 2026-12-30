@@ -6,7 +6,8 @@
 Router (replicated, fp32): logits = xs @ gate (bf16 x bf16, fp32 accumulate; up to 32 rows in one program with the down
 linear, tt/fused/linears), scores = sigmoid, keys = scores + bias, 10th largest key -> weights = scores of the ten, renormalised x 3.16. Each card has half of the hidden columns of every
 expert, so every card computes all routed experts, each its half of an expert's sum at the latent (fp32): calls of up to 16 rows
-with experts_idx (tt/fused/experts_idx), longer ones with moe_grouped. The cards' sums are added by the latent all-reduce.
+with experts_idx (tt/fused/experts_idx), longer ones with moe_grouped; with an expert cache and few rows, the experts that are in it
+(tt/short_pass). The cards' sums are added by the latent all-reduce.
 Routed and shared parts are combined before one exact fp32 all-reduce: card partial = shared_partial + routed_partial,
 routed_partial = (latent partial -> all-reduce -> norm -> up) is replicated after its own latent all-reduce, so it enters the
 final sum as routed / tp.
@@ -172,19 +173,31 @@ class MoELayer:
             ttnn.deallocate(t)
         return out
 
-    def experts_grouped(self, lat, routing, idx, real=None):
+    def experts_grouped(self, lat, routing, idx, real=None, front=0, beside=None):
         """The routed experts of a prompt's rows with the moe_grouped kernels (N7 #2). lat bf16 [1, 1, T, 768], routing fp32
-        [1, 1, T, 512], idx [1, 1, T, k]. Returns fp32 [1, 1, T, 768], this card's part of the sum."""
+        [1, 1, T, 512], idx [1, 1, T, k]. Returns fp32 [1, 1, T, 768], this card's part of the sum. front, beside: only of a short pass (tt/short_pass); the
+        rows in front of the first that counts, which are 0 then, and what to launch before the host computes."""
+        short = self.short()
+        if short is not None:
+            T = int(tuple(lat.shape)[-2])
+            layer = short.layer(self, front, T if real is None else real, T)
+            layer.beside = beside
+            return moe_grouped.routed(lat, idx, routing, *self.cache.weights(self), clamp=self.d.relu2_clamp, real=real, cached=layer)
         w1, w2 = self.cache.stream_weights(self) if self.streamed else (self.w1, self.w2)  # N38 S5: queue 0 waits for the upload
         out = moe_grouped.routed(lat, idx, routing, w1, w2, clamp=self.d.relu2_clamp, real=real)
         if self.streamed:
             self.cache.stream_done(self)  # the buffer is free behind this layer's experts: the next upload into it
         return out
 
-    def __call__(self, xs, xf, parts=False, real=None):
+    def short(self):
+        """The short way (tt/short_pass) if this layer's prompt pass takes it, or None"""
+        short = getattr(self.cache, "short", None) if self.streamed else None
+        return short if short is not None and short.on else None
+
+    def __call__(self, xs, xf, parts=False, real=None, front=0):
         """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced).
         real (N32): of a fixed row form's T rows only the first `real` are routed through the grouped experts (pad
-        rows: router and shared expert only; their routed part is 0)."""
+        rows: router and shared expert only; their routed part is 0). front: rows before the first new one, whose output nobody reads."""
         ops = self.ops
         T = int(tuple(xs.shape)[-2])
         if T > FUSED_ROWS:
@@ -194,6 +207,10 @@ class MoELayer:
             else:
                 lat, logits = self._down_gate(xs)
                 routing, idx = self.route(logits)
+            if self.short() is not None:
+                part = []
+                acc = self.experts_grouped(lat, routing, idx, real=real, front=front, beside=lambda: part.append(self._shared(xf, False)))
+                return self._combine(*part, self._routed(ops.all_reduce(acc)), False, parts)
             return self._tail(ops.all_reduce(self.experts_grouped(lat, routing, idx, real=real)), xf, parts)
         if self.cached_call(T):
             assert self._pre is None, "MoELayer: a pre() without its post()"

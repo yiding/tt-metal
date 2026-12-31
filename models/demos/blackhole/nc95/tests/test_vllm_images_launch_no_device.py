@@ -81,6 +81,63 @@ def test_one_step_takes_the_pictures_of_a_whole_prompt(paged):
     assert json.loads(got[0].split(" ", 1)[1]) == [bool(paged), n, n, n, n]
 
 
+STEP = "--max-num-batched-tokens"
+
+
+@pytest.mark.parametrize("paged", [1, 0])
+@pytest.mark.parametrize("given", [
+    (STEP, "4096"), (f"{STEP}=4096",), ("--max_num_batched_tokens", "4096"), ("--max_num-batched_tokens=4096",), ("--max-num-b", "4096"),
+    ("--max_num_ba=4096",), (STEP, "4k"), (f"{STEP}=4K",), (STEP, "262.079k"), (STEP, "262_079"), (STEP, "-1"), (STEP, "0"),
+    (STEP, "262080", STEP, "262079")])
+def test_a_step_too_small_for_pictures_is_refused(given, paged):
+    r = launch("cpu", "env", *given, NC95_KV_PAGED=str(paged))
+    assert r.returncode == 2 and r.stdout == "", r.stdout[-500:]
+    line = r.stderr.splitlines()[-1]
+    assert "must be at least 262080 " in line and f"got '{given[-1].split('=')[-1]}'" in line
+    assert "would hang or end the server" in line and "Leave it out" in line and "NC95_VLLM_VISION_DEVICE=off" in line
+
+
+@pytest.mark.parametrize("value", ["", "4kb", "auto", "2.5K", "4096.0", "4,096"])
+def test_a_step_that_vllm_cannot_read_is_refused(value):
+    r = launch("cpu", "env", f"{STEP}={value}")
+    assert r.returncode == 2 and f"must be a number of tokens (as 262144 or 256K), got '{value}'" in r.stderr
+    assert launch("cpu", "env", STEP).returncode == 2  # no value at all
+
+
+@pytest.mark.parametrize("given", [
+    (STEP, "262080"), (f"{STEP}=300000",), ("--max_num_b", "256K"), (STEP, "0.3m"), (STEP, "4096", f"{STEP}=1M"),
+    ("--max-model-len", "100000", STEP, "100000"), ("--max-model-len=100000", STEP, "100k"), ("--max-num-seqs", "2")])
+@pytest.mark.parametrize("paged", [1, 0])
+def test_a_large_enough_step_passes(given, paged):
+    r = launch("cpu", "env", *given, NC95_KV_PAGED=str(paged))
+    assert r.returncode == 0, r.stderr
+
+
+def test_the_limit_is_the_launchs_own_length():
+    for args, env, need in ((("--max-model-len", "100000"), {}, 100000), ((), {"NC95_VLLM_MAX_MODEL_LEN": "200000"}, 200000),
+                            (("--max-num-seqs", "2"), {"NC95_KV_PAGED": "0"}, 131008), (("--max-model-len", "128K"), {}, 131072)):
+        r = launch("cpu", "env", *args, STEP, str(need - 1), **env)
+        assert r.returncode == 2 and f"must be at least {need} " in r.stderr, r.stderr
+        assert launch("cpu", "env", *args, STEP, str(need), **env).returncode == 0
+
+
+def test_with_images_off_the_step_is_the_callers():
+    for value in ("4096", "4kb"):
+        assert launch("off", "env", STEP, value).returncode == 0
+
+
+def test_vllm_reads_the_same_spellings_and_numbers():
+    """the launcher's reading against vLLM's own parser, should a later vLLM change it"""
+    code = ("import json; from vllm.entrypoints.launchers.cli_args import make_arg_parser; from vllm.utils.argparse_utils import FlexibleArgumentParser as P; "
+            "p = make_arg_parser(P()); n = lambda *a: p.parse_args(list(a)).max_num_batched_tokens; s = '--max-num-batched-tokens'; "
+            "print('READ', json.dumps([n(s, '4096'), n(s + '=4k'), n('--max_num_batched_tokens', '4K'), n('--max_num_b=0.3m'), n('--max-num-b', '1_000'), "
+            "n(s, '1', s, '2'), sorted(o for a in p._actions for o in a.option_strings if o.startswith('--max-num-b'))]))")
+    r = launch("cpu", "offline", "-c", code)
+    got = [x for x in r.stdout.splitlines() if x.startswith("READ ")]
+    assert got, (r.stdout + r.stderr)[-2000:]
+    assert json.loads(got[0][5:]) == [4096, 4000, 4096, 300000, 1000, 2, [STEP]]
+
+
 def test_off_passes_on_what_the_caller_says_of_hosts():
     """images off: naming hosts changes nothing that the launcher makes"""
     a, b = launch("off"), launch("off", "env", "--allowed-media-domains", "a.example")

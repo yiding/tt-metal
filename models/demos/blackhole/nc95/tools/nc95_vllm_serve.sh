@@ -39,7 +39,7 @@
 #   with the pool (the default; yours may set 1-4: packed lanes on one shared pool, MTP), 1 without it (NC95_KV_PAGED=0;
 #   yours may set 2) or with NC95_VLLM_MTP=0 (one stream only), --no-enable-prefix-caching (N34 reuses prefixes in the model),
 #   --speculative-config '{"method": "mtp", "num_speculative_tokens": K}' (NC95_VLLM_MTP=0: none, --max-num-seqs 1
-#   only), --generation-config auto (unless you pass one), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice (NC95_VLLM_PARSERS=0: none), --host 127.0.0.1, and
+#   only), --max-num-batched-tokens = --max-model-len (yours can't be smaller while images are on), --generation-config auto (unless you pass one), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice (NC95_VLLM_PARSERS=0: none), --host 127.0.0.1, and
 #   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all",
 #   "worker_l1_size": 1394752}}' (worker_l1_size: NC95_KERNEL_CONFIG_EXTRA_KIB*, default 64; 0 leaves it out).
 #
@@ -240,6 +240,7 @@ case "$(printf '%s' "${NC95_EXPERT_CACHE:-}" | tr '[:upper:]' '[:lower:]')" in
     *) export NC95_EXPERT_CACHE_CPU_THREADS="${NC95_EXPERT_CACHE_CPU_THREADS:-24}" ;;
 esac
 user_max_model_len=""
+user_step=0
 user_host=0
 user_spec=0
 user_gen=0
@@ -257,6 +258,14 @@ if [[ "$mode" != offline ]]; then
             --generation-config | --generation-config=*) user_gen=1 ;;
             --allowed[-_]media[-_]domains | --allowed[-_]media[-_]domains=*) user_media=1 ;;
         esac
+        # as vLLM reads it: _ for -, cut short as far as --max-num-b, the last one wins
+        opt="${user_args[i]%%=*}"
+        opt="${opt//_/-}"
+        if [[ "$opt" == --max-num-b* && --max-num-batched-tokens == "$opt"* ]]; then
+            user_step=1
+            if [[ "${user_args[i]}" == *=* ]]; then user_step_tokens="${user_args[i]#*=}"
+            else user_step_tokens="${user_args[i + 1]:-}"; fi
+        fi
     done
 fi
 if [[ ! "$max_num_seqs" =~ ^[1-4]$ ]]; then
@@ -311,6 +320,37 @@ if [[ "${NC95_KV_PAGED:-0}" == 1 && "$max_num_seqs" != 1 && -n "${NC95_KV_POOL_T
     pool_note="paged KV pool of $((pool_blocks_ * 2048)) rows (NC95_KV_POOL_TOKENS) shared by $max_num_seqs streams, vLLM's account = pool - 2558 rows per stream"
 fi
 MAX_MODEL_LEN="${user_max_model_len:-${NC95_VLLM_MAX_MODEL_LEN:-$default_len}}"
+# vLLM makes the room for pictures from --max-num-batched-tokens (see chunk_args below). Both numbers as vLLM reads them
+# (utils/argparse_utils.human_readable_int: 4k = 4000, 4K = 4096); a length that can't be read is left to vLLM.
+if ((user_step)) && [[ "$vision" != off ]]; then
+    step_="$(python -I - "$user_step_tokens" "$MAX_MODEL_LEN" <<'READ'
+import re, sys
+def read(v):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([kKmMgGtT])", v.strip())
+    if not m:
+        return int(v)
+    n, s = m.groups()
+    p = "kmgt".index(s.lower()) + 1
+    return int(float(n) * 1000**p) if s.islower() else int(n) * 1024**p
+try:
+    got = read(sys.argv[1])
+except ValueError:
+    sys.exit(print("unreadable"))
+try:
+    need = read(sys.argv[2])
+except ValueError:
+    sys.exit(print("ok"))
+print("ok" if got >= need else need)
+READ
+)" || step_="unreadable"
+    if [[ "$step_" == unreadable ]]; then
+        echo "nc95_vllm_serve.sh: --max-num-batched-tokens must be a number of tokens (as 262144 or 256K), got '$user_step_tokens'" >&2
+        exit 2
+    elif [[ "$step_" != ok ]]; then
+        echo "nc95_vllm_serve.sh: --max-num-batched-tokens must be at least $step_ (this launch's --max-model-len) while images are on, got '$user_step_tokens': a request with several large pictures would hang or end the server. Leave it out (the launcher passes $step_), or turn images off with NC95_VLLM_VISION_DEVICE=off" >&2
+        exit 2
+    fi
+fi
 mtp="${NC95_VLLM_MTP:-1}"
 if [[ "$mtp" != 0 && "$mtp" != 1 ]]; then
     echo "nc95_vllm_serve.sh: NC95_VLLM_MTP must be 0 or 1, got '$mtp'" >&2

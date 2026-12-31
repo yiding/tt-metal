@@ -462,8 +462,9 @@ class ResultClock:
     milliseconds comes back on a core in a deep idle state at its lowest clock with cold caches, and the host work after
     the read (the step's bookkeeping, vLLM's scheduler, the next step's inputs) then takes 1.3-1.5x as long while the
     cards wait for it (2026-12-31, note `nc95 server overhead per step`). The time from a trace's last enqueue to its
-    result varies by less than 0.4 ms per key, so the thread sleeps until ``LEAD_NS`` before ``MARGIN_NS`` before the
-    shortest of the last ``KEEP`` waits and yields in a loop from there; the rest is the blocking read as before.
+    result varies little per key (4.4 ms with one stream, p1 to p99 0.34 ms apart; 5.7 with four, 0.6 apart), so the
+    thread sleeps until ``LEAD_NS`` before ``MARGIN_NS`` before the shortest of the last ``KEEP`` waits and yields in a
+    loop from there; the rest is the blocking read as before.
     Waking late can't add up: the shortest wait seen minus the margin is always before the result."""
 
     LEAD_NS, MARGIN_NS, KEEP, WARM = 1_000_000, 150_000, 16, 4

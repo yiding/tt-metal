@@ -18,6 +18,7 @@ import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt.fused import gdp_prefill, gdp_step, linears
+from models.demos.blackhole.nc95.tt.fused.linears.joined import Joined
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 PREFILL_CHUNKED = os.environ.get("NC95_GDP_CHUNKED", "1") == "1"  # prefill through chunk_gated_delta_rule (N4 step 3)
@@ -280,6 +281,12 @@ class GDPLayer:
         for j in range(3):
             ttnn.copy(ttnn.slice(st["hist"], [0, 0, a + 1 + j, 0], [1, 1, a + 2 + j, C]), st["conv"][j])
 
+    def joined(self):
+        """The two linears of the input for the program of the residual that makes it as its first read (`joined` of resid.run), or None: weights that aren't DRAM-sharded"""
+        weights = [self.wqkvz, self.wdb]
+        plans = [self.ops.ds.plan(w) for w in weights]
+        return None if any(p is None for p in plans) else Joined(weights, plans)
+
     def __call__(self, x, st, verify=False, chunked=True, parts=False, real=None, front=0):
         """x: bf16 [1, 1, T, 3072] (normed mixer read). Returns the fp32 all-reduced output [1, 1, T, 3072].
         st: the layer's state, or (N13 lanes) the list of every lane's state (x rows lane-major).
@@ -293,7 +300,7 @@ class GDPLayer:
         if xs is None:  # more than 32 rows, or weights that aren't DRAM-sharded
             P, db = ops.linear(x, self.wqkvz), ops.linear(x, self.wdb)
         else:
-            P, db = linears.run(xs, [self.wqkvz, self.wdb], [ops.ds.plan(w) for w in (self.wqkvz, self.wdb)])
+            P, db = ops.outs_take(x) or linears.run(xs, [self.wqkvz, self.wdb], [ops.ds.plan(w) for w in (self.wqkvz, self.wdb)])
             ttnn.deallocate(xs)
         on = self.mix(P, db, st, verify, chunked, real=real, wo_shard=True, front=front)
         out = ops.linear_ar(on, self.wo, parts=parts)

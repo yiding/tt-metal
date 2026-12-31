@@ -1104,8 +1104,7 @@ class NC95Device:
         order = sorted(self.layers)
         xcfg = self._ds_xcfg(S)
         try:
-            _, outs = resid.run(S, reads=self._reads_of(order[0]), shards=self._ds_sh(xcfg, order[0]))
-            outs = self._ds_att(outs)
+            _, outs = self._start(xcfg, order[0], S)
             for n, bi in enumerate(order):
                 S, outs = self._fused_block(bi, S, outs, st, pos, order[n + 1] if n + 1 < len(order) else None, trace,
                                             free, xcfg)
@@ -1131,6 +1130,22 @@ class NC95Device:
         """resid reads (dram, shard) -> dram with the shard attached (ops.ds_take hands it to the DS linear)"""
         return [self.ops.ds_attach(o[0], o[1], self.d.dim, DS_ACT_CORES) if isinstance(o, tuple) else o for o in outs]
 
+    def _cut_first(self, L, x):
+        """whether a cached MoE layer's route, with the cut of the recording after it, runs before the mixer (x: its input)"""
+        return L["ffn"] == "moe" and moe_mod.CACHED_PRE_MIXER and L["ffn_mod"].cached_call(int(tuple(x.shape)[-2]))
+
+    def _start(self, xcfg, bi, S, **kw):
+        """resid.run with the reads that start block bi. A GDP mixer that is the next to run has its first two linears in the same program: they read their weights while the residual computes."""
+        L = None if xcfg is None or bi is None else self.layers[bi]
+        joined = L["mixer"].joined() if L is not None and L["kind"] == "gdp" and not self._cut_first(L, S) else None
+        if joined is not None:
+            kw["joined"] = joined
+        S, outs = resid.run(S, reads=self._reads_of(bi), shards=self._ds_sh(xcfg, bi), **kw)
+        outs = self._ds_att(outs)
+        if joined is not None:
+            self.ops.outs_attach(outs[0], joined.outs)
+        return S, outs
+
     def _fused_block(self, bi, S, outs, st, pos, nxt, trace=None, free=False, xcfg=None):
         """one block of _forward_fused_resid on its reads `outs`; returns (S, the reads of block `nxt`, None: the final
         readout). free: N33's last-use deallocations (S when a write moves it, xm, xf / xs, the block outputs)."""
@@ -1141,12 +1156,11 @@ class NC95Device:
                     if isinstance(t, ttnn.Tensor):
                         ttnn.deallocate(t)
 
-        def write(S, **kw):
-            Sn, outs = resid.run(S, **kw)
+        def written(S, y, Sn, outs):
             if free and Sn.buffer_address() != S.buffer_address():
                 ttnn.deallocate(S)
-            drop(kw.get("y"))
-            return Sn, self._ds_att(outs)
+            drop(y)
+            return Sn, outs
 
         pp = RESID_FOLD and trace is None  # block outputs as the gathered TP partials (summed inside the write)
         real = getattr(pos, "nreal", None)  # N32: a fixed row form's real rows (PrefillPos)
@@ -1158,7 +1172,7 @@ class NC95Device:
         # N38 A: a cached layer's route + record + expert cut before the mixer (decided once here; never a pre without
         # its post: an exception aborts it, a debug run (trace dict) keeps today's order)
         pre = None
-        if ffn is not None and moe_mod.CACHED_PRE_MIXER and ffn.cached_call(int(tuple(xs.shape)[-2])):
+        if self._cut_first(L, xs):
             assert not free, "N38 A: the cached path never meets prefill's frees"
             if trace is None:
                 pre = ffn.pre(xs)
@@ -1175,8 +1189,8 @@ class NC95Device:
             cr = L["conn_a_h"]
             if L["ffn"] != "none":
                 sh = self._ds_sh(xcfg, bi)
-                S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])],
-                                 shards=sh and sh[:1])
+                Sn, outs = resid.run(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])], shards=sh and sh[:1])
+                S, (xf,) = written(S, y, Sn, self._ds_att(outs))
                 if pre is not None:
                     y, pre = ffn.post(xf, pre, parts=pp), None
                 elif L["ffn"] == "dense":
@@ -1190,11 +1204,12 @@ class NC95Device:
         finally:
             if pre is not None:  # the mixer or its write raised after pre(): nothing of this layer runs on
                 ffn.abort_pre()
-        return write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=self._reads_of(nxt), shards=self._ds_sh(xcfg, nxt))
+        return written(S, y, *self._start(xcfg, nxt, S, y=y, ret=cr["ret"], wr=cr["write"]))
 
     def block_cover(self):
         """N32 warm-up: one block per program signature of the fused forward (mixer, ffn, reads in, reads after):
-        [(bi, next bi)] in model order; runs the same programs as every block (the factors are runtime values)."""
+        [(bi, next bi)] in model order; runs the same programs as every block (the factors are runtime values).
+        For passes of more than resid.MAX_ROWS rows: in the others the write also depends on the next block (`_start`)."""
         order = sorted(self.layers)
         seen = {}
         for n, bi in enumerate(order):
@@ -1222,8 +1237,7 @@ class NC95Device:
         xcfg = self._ds_xcfg(S)  # N29: the same shard-writing program variants as forward_x
         try:
             for bi, nxt in self.block_cover():
-                _, outs = resid.run(S, reads=self._reads_of(bi), shards=self._ds_sh(xcfg, bi))
-                outs = self._ds_att(outs)
+                _, outs = self._start(xcfg, bi, S)
                 S, outs = self._fused_block(bi, S, outs, st, pos, nxt, free=free, xcfg=xcfg)  # (S may move: junk values)
                 if nxt is None:
                     h = outs[0]

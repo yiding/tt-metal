@@ -920,6 +920,8 @@ def _nm(v):
 
 
 class _FakeS(SimpleNamespace):
+    shape = (1, 1, 3, 3072)
+
     def buffer_address(self):
         return 0  # the write keeps S in place (no deallocate of a fake)
 
@@ -970,6 +972,8 @@ def _whole_model(monkeypatch, log, cached_blocks):
         def gdp(xm, ls, verify=None, chunked=None, parts=None, real=None, front=None, bi=bi):
             log.append(("mixer", "gdp", _nm(xm), _nm(ls), verify, chunked, parts, real, front))
             return SimpleNamespace(name=f"ym{bi}")
+
+        gdp.joined = lambda: None  # its first two linears stay programs of their own (the other case: test_joined)
 
         def dsa(xm, ls, pos, masks, parts=None, bi=bi):
             log.append(("mixer", "dsa", _nm(xm), _nm(ls), _nm(pos), _nm(masks), parts))

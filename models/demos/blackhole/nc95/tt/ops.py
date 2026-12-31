@@ -67,6 +67,7 @@ class Ops:
 
         self.ds = dsmm.Registry()
         self._ds_att = {}  # N29 producer-written activation shards (ds_attach)
+        self._outs_att = {}  # outs_attach
         if self.tp == 2:
             from models.demos.blackhole.nc95.tt.fused import line_gather
 
@@ -174,8 +175,24 @@ class Ops:
             return self.ds_attach(o[0], o[1], plan.k, plan.cores)
         return o
 
+    # The outputs of linears that ran in the program that made their x (tt/fused/linears/joined.py). Keyed as the shards.
+    def outs_attach(self, x, outs):
+        self._outs_att[id(x)] = (x, outs)
+
+    def outs_take(self, x):
+        """the outputs that are attached to x (removed from the table; the caller frees them), or None"""
+        e = self._outs_att.get(id(x))
+        if e is None or e[0] is not x:
+            return None
+        del self._outs_att[id(x)]
+        return e[1]
+
     def ds_drop(self):
-        """free every attached shard nobody took (end of a forward)"""
+        """free every attached shard and output nobody took (end of a forward)"""
+        for _, outs in self._outs_att.values():
+            for t in outs:
+                ttnn.deallocate(t)
+        self._outs_att.clear()
         for _, xs, _, _ in self._ds_att.values():
             ttnn.deallocate(xs)
         self._ds_att.clear()

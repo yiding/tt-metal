@@ -306,13 +306,15 @@ def test_the_dsa_layer_has_no_other_way_for_a_step(monkeypatch):
 def test_the_gdp_layer_has_no_other_way_for_a_step(monkeypatch):
     done, x = [], lambda rows: SimpleNamespace(shape=(1, 1, rows, 3072))
     ops = SimpleNamespace(ds=SimpleNamespace(plan=lambda w: f"plan of {w}"), ds_shard=lambda x, *w: "shard" if x.shape[-2] <= 32 else None, linear=lambda x, w: done.append(("ttnn", w)) or w,
-                          linear_ar=lambda *a, **k: "out", all_reduce=lambda out, parts: out)
+                          linear_ar=lambda *a, **k: "out", all_reduce=lambda out, parts: out, outs_take=lambda x: getattr(x, "outs", None))
     layer = SimpleNamespace(ops=ops, wqkvz="qkvz", wdb="db", wo="wo", mix=lambda *a, **k: "on")
     monkeypatch.setattr(gdp, "linears", SimpleNamespace(run=lambda *a: done.append(a) or ["P", "db"]))
     monkeypatch.setattr(gdp.ttnn, "deallocate", lambda t: done.append(("freed", t)))
     for rows, want in ((3, [("shard", ["qkvz", "db"], ["plan of qkvz", "plan of db"]), ("freed", "shard")]), (64, [("ttnn", "qkvz"), ("ttnn", "db")])):
         done.clear()
         assert gdp.GDPLayer.__call__(layer, x(rows), None) == "out" and done == [*want, ("freed", "on")]
+    done.clear()  # the residual's program has run them (linears/joined.py): only the shard is left to free
+    assert gdp.GDPLayer.__call__(layer, SimpleNamespace(shape=(1, 1, 3, 3072), outs=["P", "db"]), None) == "out" and done == [("freed", "shard"), ("freed", "on")]
 
 
 def test_forms_without_a_kernel(calls):

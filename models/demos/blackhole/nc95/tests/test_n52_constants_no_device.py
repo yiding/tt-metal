@@ -69,7 +69,8 @@ def test_rows_norms_match_the_forward_reads():
     src = inspect.getsource(M.NC95Device)
     fused = inspect.getsource(M.NC95Device._fused_block)
     assert 'reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])]' in fused
-    assert "reads=self._reads_of(nxt)" in fused
+    assert "self._start(xcfg, nxt, S, " in fused  # the last write, with the reads of the next block
+    assert "reads=self._reads_of(bi)" in inspect.getsource(M.NC95Device._start)
     rr = inspect.getsource(M.NC95Device._reads_of)
     assert set(re.findall(r'L\["(\w+_norm_r)"\]', rr)) == {"attn_norm_r", "short_norm_r"}
     mtp_keys = set(re.findall(r'm\["(\w+_r)"\]\)\]', src))  # the drafter's resid.run(..., reads=[(.., m["x_r"])])

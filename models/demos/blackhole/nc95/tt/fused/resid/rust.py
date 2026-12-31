@@ -20,8 +20,8 @@ from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper, kernel_o
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
-SOURCES = {n: os.path.join(KDIR, f"{n}.rs") for n in ("ln", "summer", "step", "rows")}
-MAX_CORES, PAGE, ADDED = 32, 1024, 1  # as in kernels/sums.rs
+SOURCES = {n: os.path.join(KDIR, f"{n}.rs") for n in ("ln", "summer", "step", "rows", "step_go", "summer_go")}
+MAX_CORES, PAGE, ADDED, DONE = 32, 1024, 1, 3  # as in kernels/sums.rs and go.rs
 _SUMS = fp.MeshCache()
 PROGRAMS = rust_kept.Programs(2048)  # one for each residual write of the model, as their factors differ, and each row count
 
@@ -113,28 +113,34 @@ def three(f):
     return tuple(float(v) for v in f) + (0.0,) * (3 - len(f))
 
 
-def program(source: str, tensors: dict, form: dict, *, n: int, count: int, rows: int, numbers: int, eps: float, norm: int, places: int, mesh, factors=None, shared=None):
+def program(source: str, tensors: dict, form: dict, *, n: int, count: int, rows: int, numbers: int, eps: float, norm: int, places: int, mesh, factors=None, shared=None, joined=None):
     """The ProgramDescriptor: the n cores that share the hidden (kernels/SOURCE.rs with the constants `form` and the
     arguments `factors`), then the summer. rows: an argument of all calls, as those in `shared`, so the program is the same for 1 to 4 rows, 5 to 8 and so on. count: the sums of each core. numbers: of a row of the hidden. norm: as the
-    summer's NORM. places: in Dst, the most that a section uses."""
+    summer's NORM. places: in Dst, the most that a section uses. joined: see resid.run."""
     rust, factors = helper(), factors or {}
     at, summer = cores(mesh, n)
     page = sums_page(mesh, summer)
     k = kernel_of(rust, SOURCES[source], **form)
-    s = kernel_of(rust, SOURCES["summer"], N=n, SUMS=count, INV=bits(1.0 / numbers), EPS=bits(eps), NORM=norm)
+    s = kernel_of(rust, SOURCES["summer" if joined is None else "summer_go"], N=n, SUMS=count, INV=bits(1.0 / numbers), EPS=bits(eps), NORM=norm)
 
     def of_cores():
         noc = lambda c: (lambda v: (v.x, v.y))(mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c)))  # noqa: E731
         to = [noc(c) for c in at]
-        rects = [(*a, *b, (b[0] - a[0] + 1) * (b[1] - a[1] + 1)) for a, b in rust.safe_program.rectangles(to)]
-        return [(c, k.Args(core=i, added=noc(summer), **factors)) for i, c in enumerate(at)], [(summer, s.Args(added=n, to=(to, rects)))]
+        rects = lambda cs: [(*a, *b, (b[0] - a[0] + 1) * (b[1] - a[1] + 1)) for a, b in rust.safe_program.rectangles(cs)]  # noqa: E731
+        if joined is None:
+            return [(c, k.Args(core=i, added=noc(summer), **factors)) for i, c in enumerate(at)], [(summer, s.Args(added=n, to=(to, rects(to))))]
+        more = joined.cores(min(y for _, y in [*at, summer]))
+        told = [noc(c) for _, c in sorted((-a["work"], c) for one in more for c, a in one)]  # those with work first: they wait for it
+        return ([(c, k.Args(core=i, added=noc(summer), done=noc(summer), **factors)) for i, c in enumerate(at)],
+                [(summer, s.Args(added=n, to=(to, rects(to)), done=n, linears=(told, rects(told))))], *more)
 
-    def parts(of=None, of_summer=None):
-        return [k.part({**tensors, "sums": page}, of, compute=compute_config(places), shared=dict(rows=rows, **(shared or {}))), s.part({"sums": page}, of_summer, compute=compute_config(1))]
+    def parts(of=None, of_summer=None, *more):
+        mine = [k.part({**tensors, "sums": page}, of, compute=compute_config(places), shared=dict(rows=rows, **(shared or {}))), s.part({"sums": page}, of_summer, compute=compute_config(1))]
+        return mine if joined is None else mine + joined.parts(*more)
 
     flat = [v for f in factors.values() for v in (f if isinstance(f, tuple) else (f,))]
-    key = (SOURCES[source], n, *k.constants.values(), *s.constants.values(), *flat)
-    return PROGRAMS.program(rust, mesh, key, parts, of_cores, {ADDED: [*at, summer]})
+    key = (SOURCES[source], n, *k.constants.values(), *s.constants.values(), *flat, *(() if joined is None else joined.key))
+    return PROGRAMS.program(rust, mesh, key, parts, of_cores, {n: [*at, summer] for n in ((ADDED,) if joined is None else (ADDED, DONE))})
 
 
 def ln(x, w_rep, b_rep, eps: float, *, n: int, shard=None):
@@ -152,7 +158,7 @@ def ln(x, w_rep, b_rep, eps: float, *, n: int, shard=None):
     return out, sht
 
 
-def step(S, y, a, z, new, reads, outs, shards, *, rows: int, D: int, ret, wr, by, n: int, extra=None):
+def step(S, y, a, z, new, reads, outs, shards, *, rows: int, D: int, ret, wr, by, n: int, extra=None, joined=None):
     """The program of resid.run for a step. S: the streams, or the one stream's gathered parts. y, a, z, new: tensors or
     None. reads: [(factors, fp32 norm weight)]. by: z's factor. rows, D: of the hidden, which the shape of parts in
     ar_rows.pages doesn't say. Row-major: y and, with a, S in such pages; S without a: a page for each row. extra: only with this
@@ -172,9 +178,9 @@ def step(S, y, a, z, new, reads, outs, shards, *, rows: int, D: int, ret, wr, by
                 SHARD=sum(1 << r for r, t in enumerate(shards) if t is not None), SIZE=D)
     inputs = NS * SP + (YP if y is not None else 0) + int(a is not None) + len(room) + int(z is not None)
     factors = dict(keep=three(ret or ()), add=three(wr or ()), **{f"mix{i}": three(reads[i][0] if i < R else ()) for i in range(2)}, by=float(by))
-    d = program("step", tensors, form, n=n, count=R, rows=rows, numbers=D, eps=1e-5, norm=0, places=max(inputs, NS + R, R + fours(rows), 2 * R + 1),
-                mesh=mesh, factors=factors, shared=dict(with_extra=int(extra is not None)))
-    given = [S, *room, y, a, z, *(w for _, w in reads), new, *outs, *shards]
+    d = program("step" if joined is None else "step_go", tensors, form, n=n, count=R, rows=rows, numbers=D, eps=1e-5, norm=0, places=max(inputs, NS + R, R + fours(rows), 2 * R + 1),
+                mesh=mesh, factors=factors, shared=dict(with_extra=int(extra is not None)), joined=joined)
+    given = [S, *room, y, a, z, *(w for _, w in reads), new, *outs, *shards, *([] if joined is None else joined.weights + joined.outs)]
     fp.run_program([t for t in given if t is not None], d)
 
 

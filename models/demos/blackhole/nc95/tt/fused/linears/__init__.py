@@ -144,11 +144,11 @@ def _outputs(split, page) -> dict:
         page -= n // TILE
 
 
-def cores(rust, mesh, forms, taken, splits) -> list:
-    """For each form [(logical core, arguments)]. The channels: as ttnn's matmul chooses them, the best of five ways for the cores of the GDP step"""
+def cores(rust, mesh, forms, taken, splits, height: int | None = None) -> list:
+    """For each form [(logical core, arguments)]. height: only the grid's first rows, so many. The channels: as ttnn's matmul chooses them, the best of five ways for the cores of the GDP step"""
     size = mesh.compute_with_storage_grid_size()
     ports = [(int(c.x), int(c.y)) for c in mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)]
-    placed = place(ports, forms, (int(size.x), int(size.y)), taken)
+    placed = place(ports, forms, (int(size.x), height or int(size.y)), taken)
     busy = [[a for a in at if a[1] is not None] for at in placed]
     together = all(f.constants["WHOLE"] for f in forms)  # the weights have cores in the same rows
     channels = [rust.safe_program.channels([(c, bank) for at in some for c, bank, _ in at]) for some in ([busy] if together else [[at] for at in busy])]
@@ -162,6 +162,10 @@ def cores(rust, mesh, forms, taken, splits) -> list:
             turn += 1
         out[-1] += [(c, dict(work=0, bank=0, column=0, output=0, page=0, channel=0, turn=0, x_channel=0)) for c, bank, _ in idle if bank is None]
     return out
+
+
+def compute_config(f: Form):
+    return ttnn.ComputeConfigDescriptor(math_fidelity=getattr(ttnn.MathFidelity, f"HiFi{f.constants['FIDELITY']}"), fp32_dest_acc_en=True)
 
 
 def run(x, weights, plans, dtypes=None, splits=None, into=None) -> list:
@@ -180,10 +184,9 @@ def run(x, weights, plans, dtypes=None, splits=None, into=None) -> list:
     kernels = [kernel_of(rust, SOURCE, **f.constants) for f in forms]
     outs = [[to[0]] if to is not None else [fp.allocate([1, 1, rows, n], d, ttnn.TILE_LAYOUT, mesh) for n in s] for s, d, to in zip(widths, dtypes, into)]
     owners = tuple((int(c.x), int(c.y)) for c in ttnn.corerange_to_cores(x.memory_config().shard_spec.grid))
-    compute = {n: ttnn.ComputeConfigDescriptor(math_fidelity=f, fp32_dest_acc_en=True) for n, f in ((3, ttnn.MathFidelity.HiFi3), (4, ttnn.MathFidelity.HiFi4))}
 
     def parts(*of):
-        return [k.part(dict(x=x, weights=w, outs=out), of[i] if of else None, compute=compute[forms[i].constants["FIDELITY"]], shared=dict(rows=rows, start=0 if to is None else to[1] // TILE))
+        return [k.part(dict(x=x, weights=w, outs=out), of[i] if of else None, compute=compute_config(forms[i]), shared=dict(rows=rows, start=0 if to is None else to[1] // TILE))
                 for i, (k, w, out, to) in enumerate(zip(kernels, weights, outs, into))]
 
     key = (SOURCE, owners, *widths, *((f.n, f.bank_tiles, f.readers, *f.constants.values()) for f in forms))

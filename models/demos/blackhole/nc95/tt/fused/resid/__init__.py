@@ -97,7 +97,7 @@ class ZParts:
         return ps[0] if tp == 1 else ttnn.concat(ps, dim=0)
 
 
-def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, shards=None, add=None, keep=False, extra=None):
+def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, shards=None, add=None, keep=False, extra=None, joined=None):
     """Returns (S' or None, [outputs of the reads]).
     shards (N29, decode rows only): per read None or an L1 width-sharded memory config (the DRAM-sharded matmul's
     activation layout, tt/dsmm Plan.activation_memory_config): that read's tiles are also written there; the outputs
@@ -108,7 +108,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     or a ZParts; v = sum_c (S_c [+ zs * z]) + add (add fp32 TILE [1, 1, rows, D]; ops.all_reduce's card-order sum, then
     ttnn.add) and the reads mix v; keep: v is also returned as S' fp32 [1, 1, rows, D] (else None).
     extra (reads only, S the gathered parts with a page for each row): a tensor of S's form; its part 0 is added to S's before
-    the parts are summed: (S_0 + extra_0) + S_1. Its other parts have to be 0, they aren't read."""
+    the parts are summed: (S_0 + extra_0) + S_1. Its other parts have to be 0, they aren't read.
+    joined (linears/joined.py): linears of one of the reads, in the same program. This read needs a shard, which is x."""
     from models.demos.blackhole.nc95.tt.fused.ar_rows import pages
     from models.demos.blackhole.nc95.tt.fused.resid import rust
 
@@ -130,7 +131,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         else:
             y, z, zs = y.g, y.z, y.zs
     if rows > MAX_ROWS:
-        assert not shards or not any(shards), "rows form: no shards"
+        assert (not shards or not any(shards)) and joined is None, "rows form: no shards"
         assert sh[0] == 1 and extra is None, "rows form: no S parts"
         return run_rows(S, y=y, ret=ret, wr=wr, reads=reads, cores=cores)
     NS = sh[1]
@@ -183,8 +184,10 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         assert not sh_cores or (cs_r == sh_cores and sw // 32 == tpc), "shards of one program share the grid"
         sh_cores, tpc = cs_r, sw // 32
         sh_t[r] = fp.allocate([1, 1, rows, D], BF16, ttnn.TILE_LAYOUT, mesh, mc)
-    rust.step(S, y, add, z, Sn, reads, outs, sh_t, rows=rows, D=D, ret=ret, wr=wr, by=zs if z is not None else 0.0, n=N, extra=extra)
-    for t in ([Sn] if Sn is not None else []) + outs + [t for t in sh_t if t is not None]:
+    if joined is not None:
+        joined.take(sh_t)
+    rust.step(S, y, add, z, Sn, reads, outs, sh_t, rows=rows, D=D, ret=ret, wr=wr, by=zs if z is not None else 0.0, n=N, extra=extra, joined=joined)
+    for t in ([Sn] if Sn is not None else []) + outs + [t for t in sh_t if t is not None] + ([] if joined is None else joined.outs):
         t.update_tensor_topology(S.tensor_topology())
     return Sn, [o if sh_t[r] is None else (o, sh_t[r]) for r, o in enumerate(outs)]
 

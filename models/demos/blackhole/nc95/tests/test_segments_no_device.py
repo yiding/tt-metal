@@ -1101,3 +1101,94 @@ def test_n38_open_log_splits_the_open_and_the_trace_region_per_key(monkeypatch) 
                    "capture_s": [1.23, 0.0], "dram": {"largest_free_gb": 1.5}, "captures": [{"label": "x"}]}
     monkeypatch.setattr(OL, "_T", {})
     assert OL.open_split(5.0)["streamed"] is False and OL.open_split(5.0)["rest_s"] == 5.0
+
+
+# -- the wait for a step's result (ResultClock, Tracer.result) ---------------------------------------------------------
+
+
+class _Time:
+    """A clock that moves only by sleeping (a yield costs 1 us) and by the fake read."""
+
+    def __init__(self):
+        self.now, self.sleeps, self.yields = 1_000_000_000, [], 0
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        if seconds == 0:
+            self.yields += 1
+            self.now += 1_000
+        else:
+            self.sleeps.append(seconds)
+            self.now += int(seconds * 1e9) + 60_000  # a real sleep returns late
+
+    def card(self, done_ns, log=None):
+        """a blocking read of a result that is there at ``done_ns``"""
+
+        def read():
+            if log is not None:
+                log.append(self.now)
+            self.now = max(self.now, done_ns)
+            return "record"
+
+        return read
+
+
+def test_result_clock_sleeps_then_stays_awake_until_shortly_before_the_result():
+    t = _Time()
+    c = SG.ResultClock(t.clock, t.sleep)
+    waits = [4_400_000, 4_300_000, 4_500_000, 4_350_000]
+    for w in waits:  # nothing is known yet: the plain blocking read
+        t0 = t.now
+        assert c.read("k", t0, t.card(t0 + w)) == "record"
+    assert not t.sleeps and not t.yields and list(c.seen["k"]) == waits
+    t0, entered = t.now, []
+    t.now += 1_200_000  # host work under the trace's tail before the wait
+    assert c.read("k", t0, t.card(t0 + 4_420_000, entered)) == "record"
+    until = t0 + 4_300_000 - c.MARGIN_NS
+    assert len(t.sleeps) == 1 and t0 + 1_200_000 + t.sleeps[0] * 1e9 == pytest.approx(until - c.LEAD_NS, abs=2)
+    assert until <= entered[0] <= until + 1_000 and t.yields > 800  # awake for the last LEAD_NS, then the read
+    assert c.seen["k"][-1] == 4_420_000  # what is remembered is the card's time, not the thread's
+    c.read("other", t.now, t.card(t.now + 9_000_000))  # keys don't mix
+    assert len(t.sleeps) == 1
+
+
+def test_result_clock_follows_shorter_and_longer_waits_and_never_adds_up():
+    t = _Time()
+    c = SG.ResultClock(t.clock, t.sleep)
+    for w in [5_000_000] * 8 + [3_000_000] * 3 + [6_000_000] * 40:
+        t0 = t.now
+        c.read("k", t0, t.card(t0 + w))
+        late = t.now - (t0 + w)
+        assert late <= max(0, 5_000_000 - w), (w, late)  # only the first shorter wait may be found late
+    assert min(c.seen["k"]) == 6_000_000 and len(c.seen["k"]) == c.KEEP  # the old short waits are forgotten
+    t0 = t.now
+    t.now += 7_000_000  # the host came later than the result: no wait at all
+    n = len(t.sleeps), t.yields
+    c.read("k", t0, t.card(t0 + 6_000_000))
+    assert (len(t.sleeps), t.yields) == n
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_tracer_times_only_replays(monkeypatch, segmented):
+    fake = FakeTraceTTNN()
+    monkeypatch.setattr(SG, "ttnn", fake)
+    fake.execute_trace = fake._ttnn_execute_trace
+    if segmented:
+        recorder = SG.SegmentRecorder("mesh")
+        tracer = SG.Tracer("mesh", recorder, SG.SegmentReplayer("mesh"))
+    else:
+        tracer = SG.Tracer("mesh")
+    seen = tracer.clock.seen
+    assert tracer.result("k", lambda: 1) == 1 and not seen  # an eager run: nothing is remembered
+    handle, _ = tracer.capture(lambda: None)
+    assert tracer.result("k", lambda: 2) == 2 and not seen
+    for n in range(3):
+        tracer.replay(handle)
+        assert tracer.result("k", lambda: 3) == 3 and len(seen["k"]) == n + 1
+    assert tracer.result("k", lambda: 4) == 4 and len(seen["k"]) == 3  # a second read of the same replay
+    tracer.replay(handle)
+    tracer.capture(lambda: None)  # a capture's own run is eager
+    tracer.result("k", lambda: 5)
+    assert len(seen["k"]) == 3

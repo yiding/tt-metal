@@ -378,7 +378,7 @@ class LaneSpecDecoder(_Traced):
         self._enter(Sps)
         if emb:
             self._exec((kind, Sps), lambda: self._step_units_s(Sps, masked))
-            rec = ctl.read()
+            rec = SG.tracer(m).result((kind, Sps), ctl.read)
             tg, acc, nxt = ctl.tgt(rec), ctl.acc(rec), ctl.picked(rec, k)
             t1 = t2 = t3 = time.time()
         else:

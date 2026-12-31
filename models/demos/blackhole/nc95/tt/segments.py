@@ -36,6 +36,7 @@ before (begin / end capture, execute, release on cq 0); with one, the segmented 
 
 from __future__ import annotations
 
+import collections
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -322,7 +323,7 @@ class SegmentReplayer:
         self.cut_trace: list[list[int]] | None = None
         self._trace_pending: list[int] | None = None  # serviced, waiting for the next enqueue's time
         self._trace_cut: list[int] | None = None  # opened by _run, filled by the cut's service
-        self._enqueued_ns = 0
+        self.enqueued_ns = 0  # when the last segment went in (Tracer.result)
 
     def run(self, trace: SegmentedTrace, start: int = 0) -> int:
         """Replay from segment ``start`` to the next pause or the end; returns the next segment's index
@@ -391,14 +392,14 @@ class SegmentReplayer:
             # overlapped: the window segment goes in now; the read waits only for the segment before the cut
             if self.cut_trace is not None:
                 record = [0] * len(CUT_TRACE_FIELDS)
-                record[0], record[1], record[2] = int(cut.layer), int(cut.rows), self._enqueued_ns
+                record[0], record[1], record[2] = int(cut.layer), int(cut.rows), self.enqueued_ns
                 self.cut_trace.append(record)
                 self._trace_pending, self._trace_cut = None, record
             event = None if self.read_cq_id == self.cq_id else ttnn.record_event(self.mesh_device, cq_id=self.cq_id)
             self._enqueue(trace.trace_ids[index])
             index += 1
             if self._trace_cut is not None:
-                self._trace_cut[3] = self._enqueued_ns
+                self._trace_cut[3] = self.enqueued_ns
             if event is not None:
                 ttnn.wait_for_event(self.read_cq_id, event)
             self.service(cut, read_cq_id=self.read_cq_id)
@@ -409,11 +410,10 @@ class SegmentReplayer:
         ended = self.clock_ns()
         self.counters.enqueue_ns += ended - started
         self.counters.segments += 1
-        if self.cut_trace is not None:
-            self._enqueued_ns = ended
-            if self._trace_pending is not None:
-                self._trace_pending[11] = ended
-                self._trace_pending = None
+        self.enqueued_ns = ended
+        if self.cut_trace is not None and self._trace_pending is not None:
+            self._trace_pending[11] = ended
+            self._trace_pending = None
 
     def service(self, cut: SegmentCut, *, read_cq_id: int | None = None) -> None:
         """Read the cut's record (blocking: completes the segment before it), compute the miss sum on the host and
@@ -443,6 +443,39 @@ class SegmentReplayer:
             self.flush_deferred()
 
 
+class ResultClock:
+    """Keeps the thread that waits for a replayed trace's result awake for the last part of the wait.
+
+    ttnn's blocking read sleeps on a condition variable (its reader thread polls the card). A thread that sleeps for
+    milliseconds comes back on a core in a deep idle state at its lowest clock with cold caches, and the host work after
+    the read (the step's bookkeeping, vLLM's scheduler, the next step's inputs) then takes 1.3-1.5x as long while the
+    cards wait for it (2026-12-31, note `nc95 server overhead per step`). The time from a trace's last enqueue to its
+    result varies by less than 0.4 ms per key, so the thread sleeps until ``LEAD_NS`` before ``MARGIN_NS`` before the
+    shortest of the last ``KEEP`` waits and yields in a loop from there; the rest is the blocking read as before.
+    Waking late can't add up: the shortest wait seen minus the margin is always before the result."""
+
+    LEAD_NS, MARGIN_NS, KEEP, WARM = 1_000_000, 150_000, 16, 4
+
+    def __init__(self, clock_ns: Callable[[], int] = time.perf_counter_ns,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
+        self.clock_ns, self.sleep = clock_ns, sleep
+        self.seen: dict[Any, collections.deque] = {}  # per key: the last waits, enqueue -> result (ns)
+
+    def read(self, key: Any, since_ns: int, read: Callable[[], Any]) -> Any:
+        """``read()`` (blocking), which returns the result of the trace whose last enqueue was at ``since_ns``."""
+        seen = self.seen.setdefault(key, collections.deque(maxlen=self.KEEP))
+        if len(seen) >= self.WARM:
+            until = since_ns + min(seen) - self.MARGIN_NS
+            ahead = until - self.LEAD_NS - self.clock_ns()
+            if ahead > 0:
+                self.sleep(ahead / 1e9)
+            while self.clock_ns() < until:
+                self.sleep(0)  # yields the core and the interpreter lock, never idles
+        out = read()
+        seen.append(self.clock_ns() - since_ns)
+        return out
+
+
 class Tracer:
     """The decoders' trace calls. ``recorder is None`` (the cache off): exactly ``ttnn.begin_trace_capture`` /
     ``end_trace_capture`` / ``execute_trace(blocking=False)`` / ``release_trace`` on cq 0, as the decoders called them
@@ -453,6 +486,8 @@ class Tracer:
         if (recorder is None) != (replayer is None):
             raise ValueError("Tracer: a recorder needs its replayer and back")
         self.mesh_device, self.recorder, self.replayer = mesh_device, recorder, replayer
+        self.clock = ResultClock()
+        self._replayed_ns: int | None = None  # the last enqueue of a replay whose result was not read yet
 
     @property
     def segmented(self) -> bool:
@@ -462,7 +497,7 @@ class Tracer:
         """Capture ``fn()``; returns (handle, its output). ``on_begin(tid)`` (N52 residency's failure path) right after
         the plain path's begin_trace_capture; a segmented capture ends and releases its own segments on a failure
         (SegmentRecorder.capture), so it reports nothing."""
-        mesh = self.mesh_device
+        mesh, self._replayed_ns = self.mesh_device, None
         if self.recorder is None:
             tid = ttnn.begin_trace_capture(mesh, cq_id=0)
             if on_begin is not None:
@@ -477,10 +512,19 @@ class Tracer:
     def replay(self, handle) -> None:
         if self.recorder is None:
             ttnn.execute_trace(self.mesh_device, handle, cq_id=0, blocking=False)
+            self._replayed_ns = self.clock.clock_ns()
             return
+        self._replayed_ns = None
         end = self.replayer.run(handle)
         if end != handle.segments:
             raise SegmentError(f"segmented trace {handle.label!r} stopped at segment {end} (a pause)")
+        self._replayed_ns = self.replayer.enqueued_ns
+
+    def result(self, key: Any, read: Callable[[], Any]) -> Any:
+        """``read()``, the blocking read of what the unit ``key`` just left on the device: awake for the end of the wait
+        when the unit was a replay (an eager run's duration says nothing about the next one)."""
+        since, self._replayed_ns = self._replayed_ns, None
+        return read() if since is None else self.clock.read(key, since, read)
 
     def release(self, handle) -> None:
         if self.recorder is None:

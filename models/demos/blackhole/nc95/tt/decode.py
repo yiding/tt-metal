@@ -533,7 +533,7 @@ class SpecDecoder:
         self._enter(Sp)
         if emb:
             self._exec((kind, Sp), lambda: self._step_units_s(Sp, masked))
-            rec = ctl.read()
+            rec = SG.tracer(m).result((kind, Sp), ctl.read)
             tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
             nxt = [int(t) for t in ctl.picked(rec, k)[0]]
             t1 = t2 = t3 = time.time()

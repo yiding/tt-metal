@@ -681,3 +681,79 @@ def test_extent_summary_counts_runs_of_finished_and_live_streams():
     s = pool.extent_summary()
     assert s["runs"] == len(runs0) + len(S.SharedBlockPool.runs_of(pool.lanes[1])) and s["min"] >= 1
     assert S.SharedBlockPool.runs_of([3, 4, 5, 9, 10, 2]) == [3, 2, 1]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_flush_builds_the_rows_only_after_a_change_and_never_misses_one(seed):
+    """Random pool operations with flushes in between, also changes that set no `dirty` (the open's warm writes the lanes
+    itself): after every flush the device has the rows that a full build gives, a flush uploads if and only if they
+    changed, and one without a change in the lanes builds nothing."""
+    import random
+
+    rng = random.Random(seed)
+    pool = S.SharedBlockPool(40, BS, 1024, lanes=4)
+    device, builds = [], []
+    mirror = S.TableMirror(P.table_width(pool.width_blocks), lambda rows: device.append([list(r) for r in rows]))
+    build = pool.table_rows
+    pool.table_rows = lambda width: builds.append(1) or build(width)
+    last, skipped, points = None, 0, []
+    for _ in range(400):
+        for _ in range(rng.choice((0, 0, 1, 1, 2, 3))):
+            lane, other = rng.sample(range(4), 2)
+            op = rng.choice(("grow", "grow", "grow", "finish", "keep", "attach", "swap", "move", "idle", "point", "direct"))
+            if op == "grow":
+                if lane not in pool.lanes:
+                    pool.admit(lane)
+                end = min(1024, len(pool.lanes[lane]) * BS + rng.choice((-3, 0, 1, BS)))
+                if end > 0 and pool.available(clean_only=False) > 4:
+                    pool.ensure(lane, end)
+            elif op in ("finish", "keep") and lane in pool.lanes:
+                pool.take_copies()
+                rows = len(pool.lanes[lane]) * BS if op == "keep" else None
+                points += [p for p in [pool.finish(lane, rows, rows or 0)] if p is not None]
+            elif op == "attach" and lane not in pool.lanes and any(p.resident for p in points) and pool.free:
+                p = rng.choice([p for p in points if p.resident])
+                pool.admit(lane, (p, rng.randrange(p.rows + 1)))
+            elif op == "swap":
+                pool.take_copies()
+                pool.swap(lane, other)
+            elif op == "move" and lane in pool.lanes and other not in pool.lanes:
+                pool.take_copies()
+                pool.move(lane, other)
+            elif op == "idle" and lane in pool.lanes:
+                pool.set_idle(lane)
+            elif op == "point" and any(p.resident for p in points):
+                pool.evict(rng.choice([p for p in points if p.resident]))
+            elif op == "direct" and pool.lanes.get(lane) and pool.free and pool.ref[pool.lanes[lane][-1]] == 1:
+                old, new = pool.lanes[lane][-1], pool.free.pop(0)  # as if the stream were another one: a new generation
+                pool.lanes[lane][-1] = new
+                pool.ref[old], pool.ref[new] = 0, 1
+                pool.free = sorted(pool.free + [old])
+                pool.gen[lane] += 1
+                pool.dirty = False
+        want, n, uploads, before = build(mirror.width), len(builds), len(device), dict(mirror.lanes)
+        same = mirror.rows is not None and before == pool.lanes
+        assert mirror.flush(pool) == (want != last) == (len(device) > uploads)
+        assert device[-1] == want == mirror.rows and not mirror.stale(pool) and not pool.dirty and mirror.gens == pool.gen
+        builds.pop()  # stale's
+        assert len(builds) - n == (0 if same else 1)
+        skipped += same
+        last = want
+        pool.check()
+    assert skipped > 50 and len(device) > 100 and pool.stats["admits"] > 20
+
+
+def test_a_block_that_moved_without_a_mark_is_still_refused():
+    """The skip compares the lanes themselves, not a flag: a live lane's block that changed under a clean pool is found."""
+    pool, mirror, _, uploads = new_pool()
+    pool.admit(0)
+    pool.ensure(0, 3 * BS)
+    mirror.flush(pool)
+    assert not pool.dirty and not mirror.flush(pool)
+    pool.lanes[0][1] = pool.free.pop()
+    for _ in range(2):  # and stays refused
+        with pytest.raises(S.PoolError, match="moved lane 0's blocks"):
+            mirror.flush(pool)
+    pool.in_flight = True
+    with pytest.raises(S.PoolError, match="in flight"):
+        mirror.flush(pool)

@@ -644,6 +644,7 @@ class TableMirror:
     def __init__(self, width: int, write: Callable[[list], None]):
         self.width, self.write = int(width), write
         self.rows: list | None = None
+        self.lanes: dict = {}  # the pool's lanes that `rows` stands for (a copy)
         self.gens: dict = {}
         self.uploads = 0
 
@@ -653,12 +654,16 @@ class TableMirror:
     def flush(self, pool) -> bool:
         if getattr(pool, "in_flight", False):
             raise PoolError("nc95 paged: table flush while a step is in flight")
-        rows = pool.table_rows(self.width)
         gens = dict(getattr(pool, "gen", {}))
+        # table_rows reads nothing of the pool but `lanes`: the same lists give the same rows, which needn't be built
+        rows = self.rows
+        if rows is None or pool.lanes != self.lanes:
+            rows = pool.table_rows(self.width)
+        lanes = {lane: list(ids) for lane, ids in pool.lanes.items()} if rows is not self.rows else self.lanes
         if rows == self.rows:
             if hasattr(pool, "dirty"):
                 pool.dirty = False
-            self.gens = gens
+            self.lanes, self.gens = lanes, gens
             return False
         if self.rows is not None:
             for lane in getattr(pool, "lanes", {}):
@@ -668,7 +673,7 @@ class TableMirror:
                         raise PoolError(f"nc95 paged: moved lane {lane}'s blocks {old} -> "
                                         f"{[b for b in rows[lane] if b != NULL]}")
         self.write(rows)
-        self.rows, self.gens = rows, gens
+        self.rows, self.lanes, self.gens = rows, lanes, gens
         self.uploads += 1
         if hasattr(pool, "dirty"):
             pool.dirty = False

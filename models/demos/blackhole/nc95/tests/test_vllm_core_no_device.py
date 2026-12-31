@@ -415,6 +415,26 @@ def test_row_sampling():
     assert core.row_seed(sp(seed=-1), 0) is None and core.row_seed(sp(seed=42), 0) == 42
 
 
+def test_row_sampling_tells_apart_every_value_it_is_reused_by():
+    """row_sampling reuses the answer of equal values: a row that differs in one of them gets its own"""
+    base = dict(temperature=1.0, top_k=20, top_p=0.9, min_p=0.05)
+    row = lambda seed=7, vocab=V, **kw: core.row_sampling(SimpleNamespace(**{k: [v] for k, v in {**base, **kw}.items()}),
+                                                          0, seed, vocab)
+    want = lambda seed=7, **kw: SamplingParams(**{**base, **kw}, seed=seed)
+    for _ in range(2):
+        assert row().params == want()
+        for kw in (dict(temperature=0.7), dict(top_k=21), dict(top_p=0.8), dict(min_p=0.1), dict(seed=8)):
+            assert row(**kw).params == want(**kw) != want()
+        assert row(vocab=20).params == want(top_k=0)  # top_k covers this vocabulary
+        assert row(temperature=0.0).params is GREEDY
+
+
+def test_padded_rows_hold_placeholders_past_their_ids():
+    got = core._padded({0: [5], 2: [6, 7], 3: []}, 4, 2)
+    p = core.PLACEHOLDER_TOKEN_ID
+    assert got.dtype == torch.int32 and got.tolist() == [[5, p], [p, p], [6, 7], [p, p]]
+
+
 def test_spec_plan_and_context(monkeypatch):
     # N54 S3b: 3-4 streams need the shared paged pool; without it (this test's arm) 3 is refused, 5 always is
     monkeypatch.delenv("NC95_KV_PAGED", raising=False)

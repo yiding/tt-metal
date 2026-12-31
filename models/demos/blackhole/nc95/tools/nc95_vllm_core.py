@@ -71,6 +71,7 @@ TTMinPSamplingParams; the device sampler applies it per lane.
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
@@ -522,18 +523,21 @@ def row_sampling(sampling_params: Any, row: int, seed: int, vocab: int = VOCAB) 
     logprobs = _cell(getattr(sampling_params, "enable_log_probs", None), row, False)
     if logprobs:
         raise NC95VLLMError(f"row {row}: a device-routed row asks for logprobs (the plugin's routing changed)")
-    temperature = fp32_decimal(_cell(sampling_params.temperature, row, 0.0))
-    top_k = int(_cell(sampling_params.top_k, row, 0))
-    top_p = fp32_decimal(_cell(sampling_params.top_p, row, 1.0))
     if not hasattr(sampling_params, "min_p"):
         raise NC95VLLMError("device-routed rows without min_p: the class declares device_min_p, so the plugin must "
                             "hand over TTMinPSamplingParams (plugin older than q38fn/nc95-plugin's min_p change?)")
-    min_p = fp32_decimal(_cell(sampling_params.min_p, row, 0.0))
+    return _law(_cell(sampling_params.temperature, row, 0.0), int(_cell(sampling_params.top_k, row, 0)),
+                _cell(sampling_params.top_p, row, 1.0), _cell(sampling_params.min_p, row, 0.0), int(seed), vocab)
+
+
+@functools.lru_cache(maxsize=64)  # a pure function of values that stay the same for a request's whole life
+def _law(temperature: float, top_k: int, top_p: float, min_p: float, seed: int, vocab: int) -> RowSampling:
+    temperature, top_p, min_p = fp32_decimal(temperature), fp32_decimal(top_p), fp32_decimal(min_p)
     if top_k <= 0 or top_k >= vocab:
         top_k = 0
     if temperature <= 0.0 or top_k == 1:
         return RowSampling("greedy", GREEDY)
-    params = SamplingParams(temperature=temperature, top_p=top_p, min_p=min_p, top_k=top_k, seed=int(seed))
+    params = SamplingParams(temperature=temperature, top_p=top_p, min_p=min_p, top_k=top_k, seed=seed)
     return RowSampling("device" if params.device_ok else "model_host", params)
 
 
@@ -734,14 +738,20 @@ def _rows(values: Any, name: str, rows: int, width: int | None = None) -> list[l
         raise NC95VLLMError(f"{name}: {tuple(t.shape)} has fewer than {rows} rows")
     if width is not None and t.shape[1] < width:
         raise NC95VLLMError(f"{name}: {tuple(t.shape)} is narrower than {width}")
-    return [[int(x) for x in t[r].tolist()] for r in range(rows)]
+    return [[int(x) for x in row] for row in t.tolist()[:rows]]
 
 
 def _vector(values: Any, name: str, rows: int) -> list[int]:
-    t = torch.as_tensor(values).reshape(-1)
-    if t.numel() < rows:
-        raise NC95VLLMError(f"{name}: {t.numel()} values for {rows} rows")
-    return [int(x) for x in t[:rows].tolist()]
+    v = torch.as_tensor(values).reshape(-1).tolist()
+    if len(v) < rows:
+        raise NC95VLLMError(f"{name}: {len(v)} values for {rows} rows")
+    return [int(x) for x in v[:rows]]
+
+
+def _padded(rows: Mapping[int, list[int]], n: int, width: int) -> torch.Tensor:
+    """int32 [n, width]: the given rows' ids, PLACEHOLDER_TOKEN_ID after them and in the other rows"""
+    out = [[*ids, *[PLACEHOLDER_TOKEN_ID] * (width - len(ids))] for ids in (rows.get(r, ()) for r in range(n))]
+    return torch.tensor(out, dtype=torch.int32)
 
 
 def one_hot_logits(token: int, vocab: int = VOCAB) -> torch.Tensor:
@@ -1326,10 +1336,7 @@ class NC95VLLMAdapter:
             raise NC95VLLMError(f"lanes {idle} hold running requests this decode does not name")
         self._step_device(live, reqs, drafts, row_kind, call, masks)
         if spec_mode is not None:
-            argmax = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
-            for r in live:
-                ans = self._answer(reqs[r], drafts[r], call)
-                argmax[r, : len(ans)] = torch.tensor(ans, dtype=torch.int32)
+            argmax = _padded({r: self._answer(reqs[r], drafts[r], call) for r in live}, rows, width)
             self.counters["verify_calls"] += 1
             return spec_types().VerifyOutput(spec_mode=ACCEPT_MODE, argmax_ids=argmax)
         if sampling_params is not None:
@@ -1444,8 +1451,7 @@ class NC95VLLMAdapter:
         block = _rows(t, "committed_tokens", rows)
         positions = _rows(committed_positions, "committed_positions", rows)
         counts = _vector(accepted_counts, "accepted_counts", rows)
-        ids = torch.full((rows, self.k), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
-        offered = torch.zeros(rows, dtype=torch.int32)
+        props = {}
         for r in range(rows):
             if positions[r][0] < 0 or r >= self.n_lanes or self.slot_lane[r] is None:
                 continue  # a padding row, or a request released since
@@ -1455,10 +1461,9 @@ class NC95VLLMAdapter:
             for j in range(max(0, counts[r])):
                 if positions[r][j] >= 0:
                     req.sync(block[r][j], positions[r][j])
-            prop = req.proposal(self.k)
-            if prop:
-                ids[r, : len(prop)] = torch.tensor(prop, dtype=torch.int32)
-                offered[r] = len(prop)
+            props[r] = req.proposal(self.k)
+        ids = _padded(props, rows, self.k)
+        offered = torch.tensor([len(props.get(r, ())) for r in range(rows)], dtype=torch.int32)
         return types.DraftOutput(draft_token_ids=ids, num_valid=offered)
 
     # -- warmup and lifecycle

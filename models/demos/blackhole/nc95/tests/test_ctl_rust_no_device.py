@@ -112,7 +112,7 @@ def test_without_embeddings_and_other_decoders(library, address):
 
 def test_the_places_are_those_that_the_host_reads():
     text = {n: open(m.KERNEL).read() for n, m in (("spec", spec), ("samp", samp))}
-    c, rec = object.__new__(spec_ctl.Ctl), torch.arange(spec_ctl.REC_WORDS)
+    c, rec = object.__new__(spec_ctl.Ctl), torch.arange(spec_ctl.REC_WORDS).tolist()
     c.B, c.R, c.k = 4, 3, 2
     for n, t in text.items():
         of = {k: int(v) for k, v in re.findall(r"^const (\w+): u32 = (\d+);", t, re.M)}

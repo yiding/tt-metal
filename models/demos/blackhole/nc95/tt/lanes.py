@@ -397,7 +397,6 @@ class LaneSpecDecoder(_Traced):
                 for l in range(B):
                     nxt[l].append(pk[l][j + 1])
             t3 = time.time()
-        nxt = [[int(t) for t in d] for d in nxt]
         for l in range(B):  # N52 kind merge: greedy lanes' device accept against the host rule on the compared drafts
             if params[l].greedy:
                 ah = 0
@@ -474,7 +473,8 @@ class LaneSpecDecoder(_Traced):
 
         for st, p in zip(self.states, ps):  # N54 S2: each lane's target, drafter and chain rows have blocks
             self.m.kv_grow(st, int(p) + spec_rows_ahead(self.k))
-        gdp.settle([s for g in self.gdp for s in g], keep=self.ctl if self.fold else None)
+        if not (self.fold and gdp.marked(self.ctl, self.gdp)):  # else the last step was this decoder's, too
+            gdp.settle([s for g in self.gdp for s in g], keep=self.ctl if self.fold else None)
         self._in_step = True
         try:
             out = self._step(t0s, drafts, ps, params, masks)

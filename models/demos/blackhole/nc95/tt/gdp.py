@@ -82,8 +82,22 @@ class folding:
         _FOLDING.clear()
 
 
+_MARKS = [0]  # how often any state's "pend" was set or cleared: only mark_pending and settle do
+
+
+def marked(ctl, lanes) -> bool:
+    """whether mark_pending(ctl, lanes) was the last change of any mark: these states' commits are pending in `ctl`, each
+    with its lane's word, and settle(them, keep=ctl) has nothing to do. lanes: the decoder's own lists, always the same"""
+    count, sts = getattr(ctl, "marks", (None, ()))
+    return count == _MARKS[0] and len(sts) == len(lanes) and all(a is b for a, b in zip(sts, lanes))
+
+
 def mark_pending(ctl, lanes):
     """after a device-accept verify of ctl: lane l's states hold their uncommitted verify result (row a in abuf)"""
+    if marked(ctl, lanes):
+        return
+    _MARKS[0] += 1
+    ctl.marks = _MARKS[0], list(lanes)
     pend = ctl.__dict__.setdefault("fold_pend", {})
     for l, sts in enumerate(lanes):
         for s in sts:
@@ -99,6 +113,8 @@ def settle(states, keep=None):
         c = dict.get(s, "pend")
         if c is not None and c is not keep:
             ctls[id(c)] = c
+    if ctls:
+        _MARKS[0] += 1
     for c in ctls.values():
         from models.demos.blackhole.nc95.tt.fused import gdp_commit
 

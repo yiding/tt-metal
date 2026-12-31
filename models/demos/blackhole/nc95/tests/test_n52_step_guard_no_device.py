@@ -106,6 +106,48 @@ def test_greedy_tool_goes_through_the_wrapper():
     assert bad == []
 
 
+# ------------------------------------------------------------------------------------------- marks kept between steps
+def test_skipped_settles_and_marks_change_nothing(monkeypatch):
+    """Random steps of decoders that share the lanes' states (each lane's own, the first n lanes'), with settles of other
+    users (a reset, a swap) in between: the commits run, the buffers reset and every state's mark are those of settle and
+    mark_pending called in full each time. Repeated steps of one decoder skip both."""
+    import random
+
+    from models.demos.blackhole.nc95.tt.fused import gdp_commit
+
+    rng = random.Random(1)
+    ops = [None if rng.random() < 0.1 else rng.randrange(7) if rng.random() < 0.3 else 6 for _ in range(600)]
+
+    def run(marked):
+        log, skips = [], 0
+        monkeypatch.setattr(gdp, "marked", marked)
+        monkeypatch.setattr(gdp_commit, "run", lambda sts, words, abuf: log.append((abuf, [s["name"] for s in sts], words)))
+        states = [[gdp.GDPState(name=(l, i)) for i in range(5)] for l in range(4)]
+        decs = []
+        for lanes in [[l] for l in range(4)] + [list(range(n)) for n in (2, 3, 4)]:
+            ctl = SimpleNamespace(abuf=str(lanes))
+            ctl.reset_abuf = lambda ctl=ctl: log.append((ctl.abuf, "reset"))
+            decs.append((ctl, [states[l] for l in lanes]))
+        for op in ops:
+            if op is None:
+                gdp.settle(states[2])
+            else:
+                ctl, lanes = decs[op]
+                if gdp.marked(ctl, lanes):
+                    skips += 1
+                else:
+                    gdp.settle([s for g in lanes for s in g], keep=ctl)
+                gdp.mark_pending(ctl, lanes)
+                assert all(dict.get(s, "pend") is ctl for g in lanes for s in g)
+            log.append([getattr(dict.get(s, "pend"), "abuf", None) for g in states for s in g])
+        return log, skips
+
+    real = gdp.marked
+    log, skips = run(real)
+    full, none = run(lambda ctl, lanes: False)
+    assert log == full and skips > 200 and none == 0 and sum(isinstance(e, tuple) for e in log) > 100
+
+
 # ------------------------------------------------------------------------------------------- kind merge (a)
 @pytest.mark.parametrize("cls,args,_", CASES)
 @pytest.mark.parametrize("given", ["none", "greedy"])

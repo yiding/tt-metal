@@ -535,7 +535,7 @@ class SpecDecoder:
             self._exec((kind, Sp), lambda: self._step_units_s(Sp, masked))
             rec = SG.tracer(m).result((kind, Sp), ctl.read)
             tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
-            nxt = [int(t) for t in ctl.picked(rec, k)[0]]
+            nxt = ctl.picked(rec, k)[0]
             t1 = t2 = t3 = time.time()
             self._dev_next = (int(tgt[a]), tuple(nxt), int(p) + a + 1)
         else:
@@ -655,7 +655,8 @@ class SpecDecoder:
         from models.demos.blackhole.nc95.tt.paged_pool import spec_rows_ahead
 
         self.m.kv_grow(self.st, int(p) + spec_rows_ahead(self.k))  # N54 S2: target, drafter and chain rows
-        gdp.settle(self.gdp, keep=self.ctl if self.fold else None)
+        if not (self.fold and gdp.marked(self.ctl, [self.gdp])):  # else the last step was this decoder's, too
+            gdp.settle(self.gdp, keep=self.ctl if self.fold else None)
         self._in_step = True
         try:
             out = self._step(t0, drafts, p, params, masks)

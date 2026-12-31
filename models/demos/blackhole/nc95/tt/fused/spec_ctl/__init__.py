@@ -87,18 +87,18 @@ class Ctl:
                                                         mesh_mapper=self._rep), self.drafts)
 
     def read(self, cq_id: int | None = None):
-        """the record (host torch int64 [64]): one device read (on queue 0 unless ``cq_id`` names another)."""
-        return ttnn.to_torch(ttnn.get_device_tensors(self.rec)[0], cq_id=cq_id).reshape(-1).long()
+        """the record (a list of 64 ints): one device read (on queue 0 unless ``cq_id`` names another)."""
+        return ttnn.to_torch(ttnn.get_device_tensors(self.rec)[0], cq_id=cq_id).reshape(-1).tolist()
 
     def tgt(self, rec):
-        return [rec[l * self.R : (l + 1) * self.R].tolist() for l in range(self.B)]
+        return [rec[l * self.R : (l + 1) * self.R] for l in range(self.B)]
 
     def acc(self, rec):
-        return [int(rec[32 + l]) for l in range(self.B)]
+        return rec[32 : 32 + self.B]
 
     def picked(self, rec, n):
         """lane l's picks 0..n-1"""
-        return [rec[48 + l * self.k : 48 + l * self.k + n].tolist() for l in range(self.B)]
+        return [rec[48 + l * self.k : 48 + l * self.k + n] for l in range(self.B)]
 
     def _run(self, mode, pair, bump=0):
         fp.run_program(*rust.program(self, mode, pair, bump))

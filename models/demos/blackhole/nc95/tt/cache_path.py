@@ -29,9 +29,9 @@ free region a long prefill measured.
 Modes:
 - probe (NC95_EXPERT_CACHE_PROBE=1: all experts, expert e in slot e, the resident weights, no host work: the misses are none,
   host_lat stays zero): the bitwise gate of the segmentation (S2);
-- the cache (S3, tt/cache_manager.CacheManager): K-slot weights per cached layer, the LRU policy, uploads at the pass
-  boundary (the replayer's pass hook; an eager pass's at its first cached layer), the decision at the pass tail
-  (deferred behind the pass's last segment). The misses are summed on the CPU (S4: nc95/cpu over the banked host
+- the cache (S3, tt/cache_manager.CacheManager): K-slot weights per cached layer, the LRU policy, the decision and the
+  switch to the next contents at the pass tail (deferred behind the pass's last segment), what the tail leaves at the
+  pass boundary (the replayer's pass hook; an eager pass's at its first cached layer). The misses are summed on the CPU (S4: nc95/cpu over the banked host
   images, one call per cut for both cards; the replayer wakes its workers as a cut's segment is enqueued);
   NC95_EXPERT_CACHE_NO_CPU=1 drops them instead (mechanics checks).
 
@@ -334,8 +334,7 @@ class CachePath:
                 self.cpu = open_cpu(images.root, names, config.bits)
                 self.replayer.wake = self.cpu.wake
             self.manager = CM.CacheManager(self, images, cpu=self.cpu)
-            self.manager.boundary_nb = CM.boundary_nb_from_env()
-            self.manager.defer = self.replayer.defer
+            self.manager.before_switch = self.replayer.mark_result
             if config.stream:  # S5: the streamed layers' bank buffers and host images, made now (the open)
                 from models.demos.blackhole.nc95.tt import stream as ST
 
@@ -499,8 +498,6 @@ class CachePath:
         self.trace_marks = (0, 0, 0)
         mgr = self.manager
         if mgr is not None:
-            if getattr(mgr, "masks_pending", False):  # N38 item 3: the boundary's deferred mask switch must run before any cut's host work
-                raise SG.SegmentError(f"expert cache: cut {cut.label!r} serviced before the pass's mask switch")
             clock = time.perf_counter_ns
             t0 = clock()
             parts, layer, observing = self.cut_host, cut.layer, self.observing
@@ -539,7 +536,9 @@ class CachePath:
                 else:
                     mgr.routed_done(layer)
                 if layer == self._last:
-                    replayer.defer(mgr.pass_tail)
+                    # behind the last segment of a replay the tail switches the contents, too; an eager pass's deferred work
+                    # runs as this cut ends, with the layer's experts still to come
+                    replayer.defer(lambda: mgr.pass_tail(switch=True) if replayer.at_end else mgr.pass_tail())
             t3 = clock()
             self.trace_marks = (t1, t2, pairs) if routed is not None else (0, 0, pairs)  # SegmentReplayer.cut_trace
             p = self.part_ns
@@ -605,7 +604,6 @@ class CachePath:
                 "built": sorted(self.layers), "cqs": mesh_cqs(self.mesh), "overlap": self.recorder.overlap,
                 "rows": sorted(self.rows), "bytes_per_card": self.bytes_per_card(), "eager_cuts": self.eager_cuts,
                 "cut_host": sorted(self.cut_host), "cut_parts": self.cut_parts(), "staged_fallback": self.staged_fallback,
-                "boundary_nb": bool(self.manager is not None and self.manager.boundary_nb),
                 "replay": self.replayer.counters.snapshot(),
                 "cache": None if self.manager is None else self.manager.summary(),
                 "short": self.short.summary(),

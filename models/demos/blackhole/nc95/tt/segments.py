@@ -324,6 +324,8 @@ class SegmentReplayer:
         self._trace_pending: list[int] | None = None  # serviced, waiting for the next enqueue's time
         self._trace_cut: list[int] | None = None  # opened by _run, filled by the cut's service
         self.enqueued_ns = 0  # when the last segment went in (Tracer.result)
+        self.at_end = False  # in a replay: its last segment is enqueued (what deferred work asks)
+        self.result_event = None  # mark_result's, until the result is read or another pass runs
 
     def run(self, trace: SegmentedTrace, start: int = 0) -> int:
         """Replay from segment ``start`` to the next pause or the end; returns the next segment's index
@@ -335,6 +337,7 @@ class SegmentReplayer:
         segments = len(trace.trace_ids)
         if not 0 <= start < segments:
             raise SegmentError(f"segmented trace {trace.label!r}: cursor {start} outside [0, {segments})")
+        self.result_event = None
         if start == 0 and self._depth == 0 and self.pass_hooks and trace.expert_cuts:
             for hook in self.pass_hooks:
                 hook(trace)
@@ -343,9 +346,15 @@ class SegmentReplayer:
             cursor = self._run(trace, start)
         finally:
             self._depth -= 1
+            self.at_end = False
         if self._deferred:
             self.flush_deferred()
         return cursor
+
+    def mark_result(self) -> None:
+        """What the replay leaves is complete at this point of ``cq_id``: deferred work is about to enqueue more there, which
+        the read of the result need not wait for (Tracer.result)."""
+        self.result_event = ttnn.record_event(self.mesh_device, cq_id=self.cq_id)
 
     def defer(self, work: Callable[[], None]) -> None:
         """D43: queue a cut's host bookkeeping nothing on the device waits for (the cache's observation of the routed
@@ -373,6 +382,7 @@ class SegmentReplayer:
         index = start
         while True:
             self._enqueue(trace.trace_ids[index])
+            self.at_end = index == segments - 1
             if self._deferred:  # D43: the previous cut's bookkeeping, under the segment just enqueued
                 self.flush_deferred()
             if index == segments - 1:
@@ -418,6 +428,8 @@ class SegmentReplayer:
     def service(self, cut: SegmentCut, *, read_cq_id: int | None = None) -> None:
         """Read the cut's record (blocking: completes the segment before it), compute the miss sum on the host and
         write it (queued on ``cq_id`` behind the segments enqueued so far)."""
+        if self._depth == 0:  # an eager pass: its result is not what the last replay marked
+            self.result_event = None
         if self._deferred:  # D43: a deferred cut's bookkeeping may still read its record view: before this read
             self.flush_deferred()
         clock, counters, port = self.clock_ns, self.counters, cut.port
@@ -522,9 +534,17 @@ class Tracer:
 
     def result(self, key: Any, read: Callable[[], Any]) -> Any:
         """``read()``, the blocking read of what the unit ``key`` just left on the device: awake for the end of the wait
-        when the unit was a replay (an eager run's duration says nothing about the next one)."""
+        when the unit was a replay (an eager run's duration says nothing about the next one). If work was enqueued behind
+        the replay (SegmentReplayer.mark_result), the read is ``read(cq_id=...)`` on the second queue, behind the mark."""
         since, self._replayed_ns = self._replayed_ns, None
-        return read() if since is None else self.clock.read(key, since, read)
+        if since is None:
+            return read()
+        event = None if self.replayer is None else self.replayer.result_event
+        if event is None:
+            return self.clock.read(key, since, read)
+        cq, self.replayer.result_event = self.replayer.read_cq_id, None
+        ttnn.wait_for_event(cq, event)
+        return self.clock.read(key, since, lambda: read(cq_id=cq))
 
     def release(self, handle) -> None:
         if self.recorder is None:

@@ -86,9 +86,9 @@ class Ctl:
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(v, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                                         mesh_mapper=self._rep), self.drafts)
 
-    def read(self):
-        """the record (host torch int64 [64]): one device read."""
-        return ttnn.to_torch(ttnn.get_device_tensors(self.rec)[0]).reshape(-1).long()
+    def read(self, cq_id: int | None = None):
+        """the record (host torch int64 [64]): one device read (on queue 0 unless ``cq_id`` names another)."""
+        return ttnn.to_torch(ttnn.get_device_tensors(self.rec)[0], cq_id=cq_id).reshape(-1).long()
 
     def tgt(self, rec):
         return [rec[l * self.R : (l + 1) * self.R].tolist() for l in range(self.B)]

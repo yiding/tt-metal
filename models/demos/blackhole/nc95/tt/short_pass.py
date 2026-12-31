@@ -14,7 +14,8 @@ its slots, and the CPU the others. For each of these layers (tt/moe.MoELayer)
     combine                                     adds the host's row to each token's slots
     all-reduce, norm, up                        as in a long pass
 
-What is in the cache stays as it is, as in a long pass: a prompt's experts are not observed. As in decode, which experts the CPU computes depends on
+What is in the cache stays as it is, as in a long pass: a prompt's experts are not observed. Between two steps the slots, the table and the host's masks
+have the same contents: a step's tail switches all three or none (tt/cache_manager.py). As in decode, which experts the CPU computes depends on
 what the cache has, and the CPU's numbers aren't bit for bit the cards': the same prompt gives the same bits with the same contents.
 
 All buffers are made at the opening (``make``), before the recordings, for each form of up to ``LIMIT`` rows and the next one, as a pass has up to 31 rows in front of its
@@ -104,8 +105,6 @@ class ShortPass:
         return self.on
 
     def layer(self, moe, front: int, real: int, rows: int) -> "Layer":
-        if self.path.manager.masks_pending:
-            raise RuntimeError("expert cache: a prompt pass before the last step's contents are switched")
         return Layer(self, moe, self.forms[rows], front, real)
 
     def close(self) -> None:

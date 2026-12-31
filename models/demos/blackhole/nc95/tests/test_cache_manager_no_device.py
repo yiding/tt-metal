@@ -133,7 +133,7 @@ def _fake_cache(log, *, stage, tail_cq, mode="lru", layers=(3, 7), slots=8, stag
     cache.cpu = _FakeCpu(log)
     cache.slots = {l: {"w1": None, "w2": None} for l in layers}
     cache._background = _InlineExecutor(log)
-    cache._write_table = lambda blocking=True: log.append(("table", cache._table_np.tobytes()))
+    cache._write_table = lambda: log.append(("table", cache._table_np.tobytes()))
     cache._log = lambda stats: None
     cache.dropped_misses = 0
     cache.used = {o: np.zeros(EC.ROUTED_EXPERTS, dtype=np.int64) for o in cache.policy.order}
@@ -954,143 +954,311 @@ def _without_warm(writes, old):
     return out
 
 
-# ---------------------------------------------------------------- N38 item 3: the boundary off the critical path
+# ---------------------------------------------------------------- the switch behind the pass's last segment
 
 
-def _drive_nb(cache, data, layers):
-    """_drive with the deferred mask switch: the replayer's defer queue, flushed where the replayer flushes it (right
-    after the pass's first segment is enqueued, before any cut's record read)."""
-    log, queue = cache.stager.log, []
-    cache.boundary_nb, cache.defer = True, queue.append
-    for arr in data["ids"]:
-        log.append(("boundary", "decode"))
+class _Card:
+    """Two command queues and what they change: queued ops run in any order that the queues and the events allow. The
+    staging positions (``places``), the slots and the table are what a pass or a prompt on queue 0 finds when its op runs."""
+
+    def __init__(self, seed, log):
+        self.rng, self.log = np.random.default_rng(seed), log
+        self.queues, self.done, self.n = ([], []), set(), 0
+        self.host, self.places, self.slots, self.table = {}, {}, {}, None
+
+    def put(self, cq, op):
+        self.queues[cq].append(op)
+
+    def record(self, mesh, cq_id=0):
+        self.n += 1
+        n = self.n
+        self.put(cq_id, lambda: self.done.add(n) or True)
+        self.log.append(("record", cq_id, n))
+        return n
+
+    def wait(self, cq_id, n):
+        self.put(cq_id, lambda: n in self.done)
+        self.log.append(("wait", cq_id, n))
+
+    def run(self, until=None):
+        """ops until both queues are empty, or until ``until`` is done"""
+        while any(self.queues) and (until is None or until not in self.done):
+            ready = [q for q in self.queues if q]
+            q = ready[self.rng.integers(len(ready))] if self.rng.random() < 0.7 else ready[0]
+            if q[0]() is False:  # a wait whose event is not there yet
+                other = [r for r in ready if r is not q]
+                assert other, "deadlock"
+                q = other[0]
+                if q[0]() is False:
+                    raise AssertionError("deadlock")
+            q.pop(0)
+
+
+class _CardStager:
+    """The stager's queue work on a _Card: host twins copied at the enqueue (tt-metal's copy path)"""
+
+    def __init__(self, card, room):
+        self.card, self.room, self.log = card, room, card.log
+
+    def stage(self, items):
+        self.log.append(("stage", tuple(items)))
+        self.card.host = {j: (l, e) for j, (l, e, _) in enumerate(items)}
+        return [(j, l, s) for j, (l, _, s) in enumerate(items)]
+
+    def write(self, count, cq_id=0):
+        c, now = self.card, {j: self.card.host[j] for j in range(count)}
+        self.log.append(("write", count, cq_id))
+        c.put(cq_id, lambda: c.places.update(now))
+
+    def copy(self, slots, pairs):
+        c = self.card
+        self.log.append(("copy", tuple(pairs)))
+        c.put(0, lambda: c.slots.update({(l, s): c.places[j] for j, l, s in pairs}))
+
+
+def _card_run(monkeypatch, *, switch, mode="lru", room=24, seed=0, passes=60, prompt_at=(), eager_at=(), layers=(3, 7)):
+    """Passes as the replayer drives them, on a _Card that lags behind the host. Every pass and every prompt between two
+    steps finds, in its place in queue 0, a table whose slots hold the experts that the table names, and the table that the
+    host's masks of that pass stand for. ``eager_at``: passes whose tail may not switch. Returns the log, the contents per
+    pass and the manager."""
+    log = []
+    card = _Card(seed, log)
+    monkeypatch.setattr(ttnn, "record_event", card.record)
+    monkeypatch.setattr(ttnn, "wait_for_event", card.wait)
+    cache = _fake_cache(log, stage="tail", tail_cq=1, mode=mode, layers=layers, budget=5.25)  # 10 or 11 admissions
+    cache.stager = _CardStager(card, room)
+    card.table = cache._table_np.copy()
+    card.slots = {(l, s): (l, e) for l in layers for e, s in cache.policy.layers[l].slot_of.items()}
+
+    def write_table():
+        t = cache._table_np.copy()
+        log.append(("table", t.tobytes()))
+        card.put(0, lambda: setattr(card, "table", t))
+
+    cache._write_table = write_table
+    cache.before_switch = lambda: log.append(("mark", card.record(None)))
+    seen, cache.stats_batches = [], []
+
+    def reads(what):
+        """an op of queue 0 that reads the table and the slots; the host's masks are those of its enqueue"""
+        masks = {l: set(cache._masks[l]) for l in layers}
+
+        def op():
+            for l in layers:
+                row = card.table[0, cache.row[l]]
+                assert {int(e) for e in np.flatnonzero(row != EC.NOT_CACHED)} == masks[l], (what, l)
+                for e in masks[l]:
+                    assert card.slots[(l, int(row[e]))] == (l, e), (what, l, e)
+            seen.append((what, card.table.tobytes()))
+
+        card.put(0, op)
+
+    data = _traffic(passes, layers, 5, seed=11)
+    for k, arr in enumerate(data["ids"]):
+        if k in prompt_at:
+            log.append(("prompt",))
+            cache.note_prompt()
+            reads("prompt")
+        log.append(("boundary", k))
         cache.boundary()
-        log.append(("enqueue", "segment 0"))
-        while queue:
-            queue.pop(0)()
-        assert not cache.masks_pending
+        log.append(("pass", k))
+        reads(k)
+        for l in layers:
+            want = np.array([[e not in cache._masks[l] for e in r] for r in arr[l]])
+            assert np.array_equal(cache.misses(l, arr[l]), want)
+            cache.observe(l, arr[l])
+            cache.routed_done(l)
+        log.append(("tail", k))
+        cache.pass_tail(switch=switch and k not in eager_at)
+        cache.stats_batches.append(len(cache._plan.batches))
+        assert np.array_equal(cache._table_np, cache.policy.table()) or not cache._plan.switched
+        marks = [e[1] for e in log if e[0] == "mark"]
+        if cache._plan.switched:
+            card.run(until=marks[-1])  # the result is read: the copies may still be queued
+        else:
+            card.run()
+    cache.boundary()
+    card.run()
+    return log, seen, cache
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("mode", ["lru", "reset"])
+@pytest.mark.parametrize("room", [24, 10])
+def test_the_tail_switches_to_the_same_contents_as_the_boundary(monkeypatch, mode, room, seed):
+    """Copies, tables and masks are the same in the same order, and every pass runs with the same contents, whether the tail
+    or the next boundary makes the switch: with prompts in between (which find the slots, the table and the masks
+    of one version), resets, eager passes and passes with more than one batch (some with room 10), which the boundary keeps."""
+    kw = dict(mode=mode, room=room, seed=seed, prompt_at=(20, 21, 41), eager_at=(10, 11, 30))
+    old, old_seen, a = _card_run(monkeypatch, switch=False, **kw)
+    new, new_seen, b = _card_run(monkeypatch, switch=True, **kw)
+    ops = lambda log: [e for e in log if e[0] in ("stage", "copy", "table", "mask")]  # noqa: E731
+    if mode == "lru":  # (a reset overtakes the switch of the pass before it, which the tail has made already)
+        assert ops(new) == ops(old)
+    assert [x for x in new_seen if x[0] != "prompt"] == [x for x in old_seen if x[0] != "prompt"]
+    several = sum(a.stats_batches[k] > 1 for k in range(60))
+    assert a.tail_switches == 0 and b.tail_switches > (30 if room == 24 else 15) and (several == 0 if room == 24 else several > 5)
+    assert a.policy.layer_summary() == b.policy.layer_summary() and a.policy.table().tobytes() == b.policy.table().tobytes()
+    assert mode == "reset" or a.policy.passes_with_uploads == b.policy.passes_with_uploads
+
+
+def test_a_switched_pass_leaves_the_boundary_nothing_on_the_queues(monkeypatch):
+    """Order of a tail that switches: staging written and marked on queue 1; the end of the pass marked on queue 0 before
+    everything else there; queue 0 waits for the staging, copies, marks the places free, writes the table; the masks.
+    The next boundary enqueues nothing. A tail that leaves the switch marks no end of the pass."""
+    log, _, cache = _card_run(monkeypatch, switch=True, eager_at=(12, 13, 14, 15), passes=40)
+    parts, name = {}, None
+    for e in log:
+        if e[0] in ("boundary", "pass", "tail"):
+            name = e
+            parts[name] = []
+        else:
+            parts[name].append(e)
+    tails = [k for k in range(40) if any(e[0] == "mark" for e in parts[("tail", k)])]
+    assert len(tails) == cache.tail_switches > 15 and not set(tails) & {12, 13, 14, 15}
+    for k in tails:
+        kinds = [e[:2] if e[0] in ("record", "wait") else e[:1] for e in parts[("tail", k)]]
+        assert [x for x in kinds if x != ("mask",)] == [("stage",)] + ([("wait", 1)] if ("wait", 1) in kinds else []) + [
+            ("write",), ("record", 1), ("record", 0), ("mark",), ("wait", 0), ("copy",), ("record", 0), ("table",)]
+        assert kinds[-1] == ("mask",)
+        if k + 1 < 40:
+            assert parts[("boundary", k + 1)] == []
+    assert any(e[0] == "copy" for k in (13, 14, 15, 16) for e in parts[("boundary", k)])
+
+
+@pytest.mark.parametrize("stage,tail_cq", [("early", 1), ("boundary", None), ("tail", None)])
+def test_other_stages_and_one_queue_switch_at_the_boundary(fake_events, stage, tail_cq):
+    layers, log = (3, 7), []
+    cache = _fake_cache(log, stage=stage, tail_cq=tail_cq)
+    for arr in _traffic(20, layers, 5, seed=3)["ids"]:
+        log.append(("boundary",))
+        cache.boundary()
         for l in layers:
             cache.observe(l, arr[l])
             cache.routed_done(l)
         log.append(("tail",))
-        cache.pass_tail()
-    log.append(("boundary", "decode"))
+        cache.pass_tail(switch=True)
+    where = None
+    for e in log:
+        where = e[0] if e[0] in ("boundary", "tail") else where
+        assert e[0] not in ("copy", "table", "mask") or where == "boundary"
+    assert cache.tail_switches == 0 and any(e[0] == "copy" for e in log)
+
+
+def test_a_switch_that_fails_is_made_again_at_the_boundary(monkeypatch):
+    """A table write that raises in the tail (the step fails): the boundary repeats the copies from the same places, then the
+    table and the masks."""
+    layers, log = (3, 7), []
+    card = _Card(0, log)
+    monkeypatch.setattr(ttnn, "record_event", card.record)
+    monkeypatch.setattr(ttnn, "wait_for_event", card.wait)
+    cache = _fake_cache(log, stage="tail", tail_cq=1)
+    write = cache._write_table
+
+    def fail():
+        raise RuntimeError("write")
+
+    for arr in _traffic(20, layers, 5, seed=3)["ids"]:
+        cache.boundary()
+        for l in layers:
+            cache.observe(l, arr[l])
+            cache.routed_done(l)
+        cache._write_table = fail
+        try:
+            cache.pass_tail(switch=True)
+        except RuntimeError:
+            break
+        finally:
+            cache._write_table = write
+    copies = [e for e in log if e[0] == "copy"]
+    assert not cache._plan.switched and copies and cache.tail_switches == 0
     cache.boundary()
-    log.append(("enqueue", "segment 0"))
-    while queue:
-        queue.pop(0)()
+    assert [e for e in log if e[0] == "copy"][len(copies):] == copies[-1:] and log[-1][0] == "mask"
+    assert np.array_equal(cache._table_np, cache.policy.table())
+    assert all(cache._masks[l] == frozenset(cache.policy.cached(l)) for l in layers)
 
 
-@pytest.mark.parametrize("mode", ["lru", "reset"])
-def test_boundary_nb_defers_the_masks_behind_the_first_segment_with_the_same_decisions(fake_events, mode):
-    """Item 3: the non-blocking boundary makes the same decisions, slot copies and tables as the S4 boundary, and
-    switches every changed layer's mask after the pass's first segment is enqueued (never between the boundary's table
-    write and that enqueue); the masks a pass's cuts see equal the S4 order's."""
-    layers = (3, 7)
-    data = _traffic(60, layers, 5, seed=13)
-    old_log, new_log = [], []
-    old = _fake_cache(old_log, stage="tail", tail_cq=1, mode=mode)
-    _drive(old, data, layers)
-    new = _fake_cache(new_log, stage="tail", tail_cq=1, mode=mode)
-    _drive_nb(new, data, layers)
-    strip = lambda log: [e for e in log if e[0] in ("copy", "table", "boundary")]  # noqa: E731
-    assert strip(new_log) == strip(old_log)
-    assert sorted(e for e in new_log if e[0] == "mask") == sorted(e for e in old_log if e[0] == "mask")
-    assert any(e[0] == "mask" for e in new_log)
-    last_boundary = None
-    for i, e in enumerate(new_log):
-        if e == ("boundary", "decode"):
-            last_boundary = i
-        if e[0] == "mask":  # a switch lands after its pass's first segment, before the pass's cuts
-            seg = max(j for j in range(i) if new_log[j] == ("enqueue", "segment 0"))
-            assert seg > last_boundary, (i, e)
-    assert new.policy.table().tobytes() == old.policy.table().tobytes()
-    assert all(new._masks[l] == old._masks[l] for l in layers)
+def test_assert_mode_checks_the_pass_before_the_switch_and_the_new_contents_after_it(monkeypatch, fake_events):
+    """The device's table is compared twice per switched pass: in the tail before the switch, for the layers of the pass and
+    against the masks that it ran with, and at the next boundary for the layers that changed. A table that differs fails."""
+    layers, log = (3, 7), []
+    cache = _fake_cache(log, stage="tail", tail_cq=1)
+    cache.config = EC.ExpertCacheConfig(slots=8, window=0, budget_mb=6 * EC.expert_mb(4), assert_mode=True)
+    cache.assert_checks = cache.upload_checks = 0
+    cache._check_uploads = lambda chunk: log.append(("uploads",))
+    cache.path = SimpleNamespace(table=[cache._table_np.copy() for _ in range(2)])
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda t: t)
+    monkeypatch.setattr(ttnn, "to_torch", lambda t: log.append(("read table",)) or torch.from_numpy(t.astype(np.int32)))
+
+    def write():
+        log.append(("table",))
+        cache.path.table[:] = [cache._table_np.copy() for _ in range(2)]
+
+    cache._write_table = write
+    data = _traffic(20, layers, 5, seed=3)["ids"]
+    for arr in data:
+        cache.boundary()
+        assert not cache._pass_rows
+        for l in layers:
+            cache.observe(l, arr[l])
+            cache.routed_done(l)
+        del log[:]
+        checks = cache.assert_checks
+        cache.pass_tail(switch=True)
+        kinds = [e[0] for e in log]
+        if "copy" in kinds:
+            assert cache.assert_checks == checks + 2 and kinds.count("read table") == 2 and "uploads" in kinds
+            assert max(i for i, k in enumerate(kinds) if k == "read table") < kinds.index("copy")
+            before = cache.assert_checks
+            changed = len(cache._plan.cached)
+            cache.boundary()
+            assert cache.assert_checks == before + changed
+    assert cache.tail_switches > 5
+    cache.path.table[1][0, 0, 5] ^= 1
+    cache.observe(3, data[0][3])
+    with pytest.raises(RuntimeError, match="card 1's device table differs"):
+        cache.boundary()
 
 
-def test_cut_before_the_mask_switch_raises(monkeypatch):
-    """A cut's host work while the boundary's mask switch is still queued is an error, not a silent stale-mask miss."""
+@pytest.mark.parametrize("overlap", [False, True])
+def test_the_replayers_last_segment_is_what_lets_the_tail_switch(monkeypatch, overlap):
+    """CachePath.compute at the last cached layer: in a replay the tail runs behind the last segment's enqueue, with
+    ``switch``; behind a segment that is not the last (a pause follows) or in an eager pass without."""
     from models.demos.blackhole.nc95.tt import segments as SG
     from models.demos.blackhole.nc95.tt.fused import moe_route
 
     log = []
     path, mgr = _path_with_manager(monkeypatch, log)
-    mgr.masks_pending = True
+    mgr.pass_tail = lambda switch=False: log.append(("pass_tail", switch))
     words = torch.zeros(moe_route.record_words(1, 10, 768), dtype=torch.int32)
-    with pytest.raises(SG.SegmentError, match="mask switch"):
-        path.compute(SimpleNamespace(layer=7, rows=1, label="moe 7"), words, SG.SegmentReplayer(object()))
-    mgr.masks_pending = False
-    path.compute(SimpleNamespace(layer=7, rows=1, label="moe 7"), words, SG.SegmentReplayer(object()))
-
-
-@pytest.mark.parametrize("first_cut_segment", [0, 2])
-def test_replayer_runs_the_deferred_mask_switch_after_the_first_enqueue_and_before_any_cut(first_cut_segment):
-    """The order the item 3 boundary relies on, on the real replayer: pass hook (boundary: table write queued, mask
-    switch deferred) -> first segment enqueued -> deferred switch -> ... -> the first cut's service, whichever segment
-    the first cut ends (first cached layer 22, 14, ...) and for every pass of a step (B=2 lanes, spec: one replay)."""
-    from models.demos.blackhole.nc95.tt import segments as SG
-
-    log = []
-    rp = SG.SegmentReplayer(object())
-    state = {"pending": False}
-
-    def boundary(trace):
-        log.append("boundary")
-        state["pending"] = True
-        rp.defer(lambda: (log.append("switch"), state.update(pending=False)))
-
-    rp.pass_hooks.append(boundary)
+    monkeypatch.setattr(path, "read", lambda cut, cq: words, raising=False)
+    monkeypatch.setattr(path, "write", lambda cut, routed, cq: None, raising=False)
+    monkeypatch.setattr(ttnn, "record_event", lambda mesh, cq_id=0: "event")
+    monkeypatch.setattr(ttnn, "wait_for_event", lambda cq, e: None)
+    rp = path.replayer
+    rp.read_cq_id = int(overlap)
     rp._enqueue = lambda tid: log.append(("enq", tid))
-
-    def service(cut, read_cq_id=None):
-        if rp._deferred:
-            rp.flush_deferred()
-        assert not state["pending"]
-        log.append(("svc", cut.layer))
-
-    rp.service = service
-    pauses = [SG.SegmentCut(SG.PAUSE, f"p{i}", layer=i, rows=1, port=None) for i in range(first_cut_segment)]
-    cuts = pauses + [SG.SegmentCut(SG.EXPERT, "a", layer=14, rows=1, port=None),
-                     SG.SegmentCut(SG.EXPERT, "b", layer=15, rows=1, port=None)]
-    n = len(cuts) + 1
-    trace = SimpleNamespace(trace_ids=list(range(10, 10 + n)), cuts=cuts, label="t", released=False, cq_id=0,
-                            expert_cuts=2)
-    cursor = 0
-    while cursor < n:
-        cursor = rp.run(trace, cursor)
-    assert log[0] == "boundary" and log[1] == ("enq", 10) and log[2] == "switch"
-    assert log.index("switch") < log.index(("svc", 14))
-    assert log.count("boundary") == 1 and log.count("switch") == 1
+    cuts = []
+    for l in (7, 9):
+        cuts.append(SG.SegmentCut(SG.EXPERT, f"moe {l}", layer=l, rows=1, port=path))
+        if overlap:
+            cuts.append(SG.SegmentCut(SG.RESUME, f"moe {l} add", layer=l, rows=1))
+    trace = SG.SegmentedTrace("t", trace_ids=list(range(len(cuts) + 1)), cuts=cuts)
+    assert rp.run(trace) == trace.segments
+    assert log[-2:] == [("routed_done", 9), ("pass_tail", True)] or log[-2:] == [("enq", len(cuts)), ("pass_tail", True)]
+    assert log.index(("pass_tail", True)) > log.index(("enq", len(cuts))) and not rp.at_end
+    del log[:]
+    trace = SG.SegmentedTrace("t", trace_ids=list(range(len(cuts) + 2)), cuts=cuts + [SG.SegmentCut(SG.PAUSE, "p")])
+    assert rp.run(trace) == len(cuts) + 1
+    assert log[-1] == ("pass_tail", False)
+    del log[:]
+    path.cut(SimpleNamespace(cache_layer=9, cache_row=0), 1)
+    assert log[-1] == ("pass_tail", False)
 
 
-def test_eager_pass_switches_the_masks_before_its_first_cut(monkeypatch):
-    """An eager pass (the boundary at its first cached layer's remap): the deferred switch runs at that cut's service,
-    before its read."""
-    from models.demos.blackhole.nc95.tt.fused import moe_route
-
-    log = []
-    path, mgr = _path_with_manager(monkeypatch, log)
-
-    def boundary(trace=None):
-        log.append(("boundary",))
-        mgr.masks_pending = True
-        path.replayer.defer(lambda: (log.append(("switch",)), setattr(mgr, "masks_pending", False)))
-
-    mgr.boundary = boundary
-    mgr.masks_pending = False
-    monkeypatch.setattr(path, "read", lambda cut, cq: (log.append(("read", cut.layer)),
-                                                       torch.zeros(moe_route.record_words(1, 10, 768), dtype=torch.int32))[1], raising=False)
-    monkeypatch.setattr(path, "write", lambda cut, routed, cq: log.append(("write", cut.layer)), raising=False)
-    path.table = "table"
-    moe = SimpleNamespace(cache_layer=6, cache_row=0)
-    path.remap(moe, 1, "lat")
-    path.cut(moe, 1)
-    assert log.index(("switch",)) < log.index(("read", 6))
-
-
-def test_table_write_blocking_flag_and_copy_path_bound(monkeypatch):
-    """The non-blocking table write passes blocking=False and refuses a table above tt-metal's copy-path bound (a
-    pinned write would read the reused twin later)."""
+def test_table_write_does_not_block_and_keeps_to_the_copy_path(monkeypatch):
+    """The table write passes blocking=False and refuses a table above tt-metal's copy-path bound (a pinned write would
+    read the reused twin later)."""
     calls = []
     cache = CM.CacheManager.__new__(CM.CacheManager)
     cache.tp = 2
@@ -1100,22 +1268,13 @@ def test_table_write_blocking_flag_and_copy_path_bound(monkeypatch):
     cache.path = SimpleNamespace(table="dev")
     monkeypatch.setattr(ttnn, "copy_host_to_device_tensor",
                         lambda h, d, cq_id=0, blocking=True: calls.append((h, d, cq_id, blocking)))
-    cache._write_table(blocking=False)
     cache._write_table()
-    assert calls == [("host", "dev", 0, False), ("host", "dev", 0, True)]
+    assert calls == [("host", "dev", 0, False)]
     assert all(np.array_equal(v, np.arange(14 * 512)) for v in cache._table_views)  # every card has the table
     monkeypatch.setattr(CM, "PIN_WRITE_THRESHOLD", 1024)
     with pytest.raises(AssertionError):
-        cache._write_table(blocking=False)
+        cache._write_table()
     assert CM.PIN_WRITE_THRESHOLD == 1024 and 32 * 1024 * 1024 >= 2 * 28 * 512 * 2
-
-
-def test_boundary_env():
-    assert CM.boundary_nb_from_env({}) is True
-    assert CM.boundary_nb_from_env({CM.BOUNDARY_ENV: "old"}) is False
-    assert CM.boundary_nb_from_env({CM.BOUNDARY_ENV: "new"}) is True
-    with pytest.raises(ValueError):
-        CM.boundary_nb_from_env({CM.BOUNDARY_ENV: "maybe"})
 
 
 @pytest.mark.parametrize("resident", [True, False])

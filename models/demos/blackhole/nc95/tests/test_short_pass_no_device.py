@@ -53,12 +53,6 @@ def test_a_check_without_its_parts_takes_the_long_way(kw):
     assert not short(path(**kw)).begin([(32, 0, 20)])
 
 
-def test_no_pass_between_a_step_and_its_switch():
-    s = short(path(manager=SimpleNamespace(masks_pending=True)))
-    with pytest.raises(RuntimeError, match="before the last step"):
-        s.layer(SimpleNamespace(cache_row=0), 0, 20, 32)
-
-
 def test_the_host_picks_ids_and_weights_from_the_tiles():
     from models.demos.blackhole.nc95.tt.cache_path import _shards
 

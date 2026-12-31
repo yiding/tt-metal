@@ -1192,3 +1192,53 @@ def test_tracer_times_only_replays(monkeypatch, segmented):
     tracer.capture(lambda: None)  # a capture's own run is eager
     tracer.result("k", lambda: 5)
     assert len(seen["k"]) == 3
+
+
+def test_result_is_read_on_the_second_queue_behind_the_mark_when_deferred_work_enqueued_more(monkeypatch):
+    """A tail that calls mark_result (the expert cache's switch): the result's read waits on the read queue for the event that
+    queue 0 recorded behind the last segment, before what the tail enqueued. The mark holds for this replay's result
+    only: not for a second read, not after an eager pass or another replay whose tail marked nothing."""
+    fake = FakeTraceTTNN()
+    monkeypatch.setattr(SG, "ttnn", fake)
+    rp = SG.SegmentReplayer("mesh", read_cq_id=1)
+    tracer = SG.Tracer("mesh", SG.SegmentRecorder("mesh"), rp)
+    handle, _ = tracer.capture(lambda: None)
+
+    def tail():
+        fake.events.append(("tail", rp.at_end))
+        if rp.at_end:
+            rp.mark_result()
+            fake.events.append(("copies",))
+
+    def read(cq_id=None):
+        fake.events.append(("read", cq_id))
+        return "record"
+
+    def replay(work=None):
+        del fake.events[:]
+        if work is not None:  # as a cut's service defers it
+            monkeypatch.setattr(rp, "_enqueue", lambda tid: (SG.SegmentReplayer._enqueue(rp, tid), rp.defer(work)))
+        else:
+            monkeypatch.setattr(rp, "_enqueue", lambda tid: SG.SegmentReplayer._enqueue(rp, tid))
+        tracer.replay(handle)
+
+    replay(tail)
+    assert tracer._replayed_ns == rp.enqueued_ns  # the wait still counts from the last segment's enqueue
+    assert tracer.result("k", read) == "record"
+    assert fake.events[1:] == [("tail", True), ("record", 0), ("copies",), ("wait", 1, ("event", 0)), ("read", 1)]
+    assert len(tracer.clock.seen["k"]) == 1
+    del fake.events[:]
+    tracer.result("k", read)
+    assert fake.events == [("read", None)]
+    replay()
+    tracer.result("k", read)
+    assert fake.events[1:] == [("read", None)]
+    replay(tail)  # its result is never read
+    replay()
+    assert rp.result_event is None
+    replay(tail)
+    rp._enqueue = None
+    rp.service(SG.SegmentCut(SG.EXPERT, "eager", layer=6, rows=1, port=FakePort(fake.events)), read_cq_id=0)
+    del fake.events[:]
+    tracer.result("k", read)
+    assert fake.events == [("read", None)]

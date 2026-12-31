@@ -22,8 +22,13 @@ Pass protocol (q38fn's; the replayer's ``pass_hooks`` call :meth:`boundary` befo
 3. in the same host step the masks of the changed layers switch.
 M5 C6 (``stage``): the decision and the first batch's staging and staging write move to the pass tail (``pass_tail``,
 deferred by ``CachePath`` behind the pass's last segment; the write on the replayer's read queue, ``tail_cq``), or to
-a plan thread at the pass's last cached cut (``early``). The visible switch (copies, table, masks) stays at the
-boundary. So every pass reads one table version and the host uses the same version for its misses; a slot is never
+a plan thread at the pass's last cached cut (``early``).
+The switch (copies, table, masks) of a replayed pass follows in the same tail, while the cards still run its last
+segment: queue 0 has pass, copies, table, next pass in the same order as with a switch at the boundary, and the host
+masks are free, because all cuts of this pass are serviced and none of the next one is. The boundary then only does the
+bookkeeping. It makes the switch itself for what a tail leaves: a reset, more than one batch, an eager pass (its
+tail runs before the last cached layer's experts are enqueued), one queue, the stages ``early`` and ``boundary``.
+So every pass reads one table version and the host uses the same version for its misses; a slot is never
 read while it is written (queue order); a staging position is rewritten only after the last copy out of it (events).
 
 Differences from q38fn (N38 note §10): banked per-bank runs instead of ring runs (one copy program for both matrices:
@@ -51,14 +56,6 @@ KINDS = ("w1", "w2")
 # tt-metal's pinned_upload::k_pin_write_threshold_bytes (tt_metal/impl/tensor/pinned_upload.hpp): host writes at or
 # below it take the copy path (bytes copied into the issue ring during the call)
 PIN_WRITE_THRESHOLD = 32 * 1024 * 1024
-BOUNDARY_ENV = "NC95_EXPERT_CACHE_BOUNDARY"  # new (default): non-blocking table write + deferred masks; old: S4
-
-
-def boundary_nb_from_env(env=None) -> bool:
-    value = (os.environ if env is None else env).get(BOUNDARY_ENV, "new").strip().lower()
-    if value not in ("new", "old", "1", "0", "on", "off", ""):
-        raise ValueError(f"{BOUNDARY_ENV}: new / old, got {value!r}")
-    return value in ("new", "1", "on", "")
 FILL_THREADS = 8
 STAGE_THREADS = 4
 LOG_EVERY = 256  # passes per log line
@@ -276,9 +273,9 @@ class _Due:
 @dataclass
 class _Plan:
     """A decided pass (q38fn's): the policy already holds the new contents; the device slots, the table and the masks
-    do not until the boundary. ``pairs``: the first batch staged in the host twins; ``table`` / ``cached``: the next
-    table and each changed layer's cached experts; ``written``: the tail queue's event after the first batch's staging
-    write, which queue 0 waits for before touching the positions."""
+    have them once ``switched`` (at the pass tail), else from the boundary on. ``pairs``: the first batch staged in the
+    host twins; ``table`` / ``cached``: the next table and each changed layer's cached experts; ``written``: the tail
+    queue's event after the first batch's staging write, which queue 0 waits for before touching the positions."""
 
     admissions: list
     batches: list
@@ -286,6 +283,7 @@ class _Plan:
     table: np.ndarray | None = None
     cached: dict | None = None
     written: Any = None
+    switched: bool = False
 
 
 def _miss_array(cached) -> np.ndarray:
@@ -306,12 +304,10 @@ class CacheManager:
     count_used: bool = True
     mask_arrays: bool = False
     _copied = None  # the queue-0 event after the last slot copy out of the staging positions (the tail write waits)
-    # N38 item 3 (BOUNDARY_ENV): the boundary's table write non-blocking (the host does not wait for the slot copies
-    # before the pass is enqueued) and the masks switched after the first segment's enqueue (``defer``: the replayer's
-    # D43 queue, run before any cut's record read). None / False: the S4 boundary (blocking write, masks in place).
-    boundary_nb: bool = False
-    defer = None  # callable(work): CachePath sets the replayer's defer
-    masks_pending: bool = False  # a deferred mask switch not yet run (a cut's compute refuses to run meanwhile)
+    # called right before a tail enqueues its switch: the replayer marks the end of the pass on queue 0, so that the
+    # pass's result needn't wait for the copies (SegmentReplayer.mark_result)
+    before_switch = None
+    tail_switches = 0  # passes whose switch the tail made
 
     def __init__(self, path, images: Images, cpu=None) -> None:
         self.path, self.mesh, self.tp = path, path.mesh, path.tp
@@ -458,9 +454,10 @@ class CacheManager:
         self._plan = plan
         return plan
 
-    def pass_tail(self) -> None:
+    def pass_tail(self, switch: bool = False) -> None:
         """M5 C6: the pass's last device work is enqueued (CachePath defers this behind the pass's last segment). The
-        pending decision is resolved and the first batch's staging write goes out on ``tail_cq``."""
+        pending decision is resolved and the first batch's staging write goes out on ``tail_cq``. ``switch``: nothing of
+        this pass is still to be enqueued or serviced, so the next pass's contents can be switched now."""
         if self.closed or self._plan is None or self.stage == "boundary" or self._pending_reset:
             return
         import ttnn
@@ -475,6 +472,15 @@ class CacheManager:
             self.stager.write(len(plan.pairs), cq_id=self.tail_cq)
             plan.written = ttnn.record_event(self.mesh, cq_id=self.tail_cq)
         self._parts_ms["tail"] += (time.perf_counter() - started) * 1e3
+        if (switch and self.stage == "tail" and self.tail_cq is not None and plan.admissions and len(plan.batches) <= 1
+                and not plan.switched):
+            if self.config.assert_mode:
+                self._check_pass(self._pass_rows)  # against the contents that the pass ran with
+            if self.before_switch is not None:
+                self.before_switch()
+            self._apply(plan.admissions, plan.batches, plan)
+            plan.switched = True  # last: if a write raises, the boundary makes the whole switch again
+            self.tail_switches += 1
 
     def _batches(self, admissions) -> list[list[tuple[int, int, int]]]:
         """Upload items ``(layer, expert, slot)`` in batches of at most the stager's ``room`` (q38fn: the last admission
@@ -490,32 +496,34 @@ class CacheManager:
         if self.closed:
             return
         self._prefilling = False
-        if self.config.assert_mode and self._pass_rows:
-            self._check_pass()
-        started = time.perf_counter()
+        if self.config.assert_mode:
+            switched = isinstance(self._plan, _Plan) and self._plan.switched
+            layers = set(self._pass_rows) | set(self._plan.cached if switched else ())
+            if layers:
+                self._check_pass(layers)
         if self._plan is None:
             self._plan = self._prepare(self.policy.take_seen(), stage=False)
         plan = self._resolve()
         self._plan = None
-        stats = self.policy.current
-        admissions, full = plan.admissions, False
+        admissions, full = [] if plan.switched else plan.admissions, False
         if self._pending_reset:
             admissions = admissions + self.policy.reset_to_warm()
-            plan = _Plan(admissions, self._batches(admissions), written=plan.written)
+            plan = _Plan(admissions, self._batches(admissions), written=None if plan.switched else plan.written)
             self._pending_reset = False
             full = True
         if admissions:
             self._apply(admissions, plan.batches, plan, full=full)
-            stats.upload_ms += (time.perf_counter() - started) * 1e3
-            self.policy.passes_with_uploads += 1
         closed = self.policy.close_pass_stats()
         self.passes += 1
         self._log(closed)
 
     def _apply(self, admissions, batches=None, prepared: _Plan | None = None, *, full: bool = False) -> None:
+        """The switch to the next pass's contents: the copies into the slots and the table on queue 0, then the masks (no
+        cut is outstanding)."""
         import ttnn
 
         clock, parts = time.perf_counter, self._parts_ms
+        started = clock()
         if batches is None:
             batches = self._batches(admissions)
         written = None if prepared is None else prepared.written
@@ -546,28 +554,15 @@ class CacheManager:
         if self.config.assert_mode and not np.array_equal(self._table_np, self.policy.table()):
             raise RuntimeError("expert cache: the next table differs from the policy's contents")
         t1 = clock()
-        nb = bool(self.boundary_nb and self.defer is not None)
-        self._write_table(blocking=not nb)
+        self._write_table()
         t2 = clock()
         parts["table"] += (t2 - t0) * 1e3
-        if nb:
-            # the masks are read only by a cut's host work (misses, the CPU MoE): switched once the pass's first segment
-            # is enqueued, before any record read (SegmentReplayer.defer / flush_deferred; an eager pass: service flushes)
-            changed = {o: cached[o] for o in sorted(cached)}
-            self.masks_pending = True
-
-            def switch():
-                t = clock()
-                for o, c in changed.items():
-                    self._set_mask(o, c)
-                self.masks_pending = False
-                parts["masks"] += (clock() - t) * 1e3
-
-            self.defer(switch)
-        else:
-            for o in sorted(cached):
-                self._set_mask(o, cached[o])
-            parts["masks"] += (clock() - t2) * 1e3
+        for o in sorted(cached):
+            self._set_mask(o, cached[o])
+        t3 = clock()
+        parts["masks"] += (t3 - t2) * 1e3
+        self.policy.current.upload_ms += (t3 - started) * 1e3
+        self.policy.passes_with_uploads += 1
 
     def _set_mask(self, layer: int, cached=None) -> None:
         if cached is None:
@@ -577,25 +572,23 @@ class CacheManager:
         if self.cpu is not None:
             self.cpu.set_layer_mask(layer, cached)
 
-    def _write_table(self, blocking: bool = True) -> None:
-        """The table twin rewritten in place and written on queue 0 (behind the slot copies, before the pass's first
-        segment: every segment reads the new table). Non-blocking reuses the twin safely only on tt-metal's copy path:
-        a host write of at most ``PIN_WRITE_THRESHOLD`` bytes is copied by the host into the issue ring during the call
-        (tt_metal/impl/tensor/distributed_tensor_apis.cpp, pinned_upload::k_pin_write_threshold_bytes; above it the
-        pages are pinned and the prefetcher reads them later), so the next boundary's rewrite never races a transfer."""
+    def _write_table(self) -> None:
+        """The table twin rewritten in place and written on queue 0 (behind the slot copies, before the next pass's first
+        segment). The twin can be rewritten for the next switch at once: a host write of at most ``PIN_WRITE_THRESHOLD``
+        bytes is copied by the host into the issue ring during the call (tt_metal/impl/tensor/distributed_tensor_apis.cpp,
+        pinned_upload::k_pin_write_threshold_bytes; above it the pages are pinned and the prefetcher reads them later)."""
         import ttnn
 
-        if not blocking:
-            assert self._table_np.size * 2 <= PIN_WRITE_THRESHOLD, (self._table_np.shape, PIN_WRITE_THRESHOLD)
+        assert self._table_np.size * 2 <= PIN_WRITE_THRESHOLD, (self._table_np.shape, PIN_WRITE_THRESHOLD)
         for d in range(self.tp):
             self._table_views[d][:] = self._table_np.astype(np.uint16).reshape(-1)
-        ttnn.copy_host_to_device_tensor(self._table_host, self.path.table, cq_id=0, blocking=blocking)
+        ttnn.copy_host_to_device_tensor(self._table_host, self.path.table, cq_id=0, blocking=False)
 
     # -- assert mode
 
-    def _check_pass(self) -> None:
-        """The pass just run: every card's table equals the host's (read back), and a layer's row has a slot exactly for the
-        experts of the host's mask."""
+    def _check_pass(self, layers) -> None:
+        """The contents of now (the pass just run's before a switch, the next one's after it): every card's table equals the
+        host's (read back), and the row of each of ``layers`` has a slot exactly for the experts of the host's mask."""
         import ttnn
 
         dev = [ttnn.to_torch(t).numpy().astype(np.int64).reshape(len(self.policy.order), EC.ROUTED_EXPERTS)
@@ -603,7 +596,7 @@ class CacheManager:
         for d in range(self.tp):
             if not np.array_equal(dev[d], self._table_np[0].astype(np.int64)):
                 raise RuntimeError(f"expert cache assert: pass {self.passes}: card {d}'s device table differs from the host's")
-        for o in self._pass_rows:
+        for o in layers:
             if set(EC.cached_from_rows(self._table_np[:, self.row[o]], 1)) != set(self._masks[o]):
                 raise RuntimeError(f"expert cache assert: layer {o}: the table's cached set differs from the host mask")
             self.assert_checks += 1
@@ -652,6 +645,7 @@ class CacheManager:
                 "policy_ms": round(self.policy_ms, 3), "hits": t.hits, "misses": t.misses,
                 "hit_rate": round(t.hits / seen, 4), "admissions": t.admissions, "evictions": t.evictions,
                 "upload_ms": round(t.upload_ms, 3), "passes_with_uploads": self.policy.passes_with_uploads,
+                "tail_switches": self.tail_switches,
                 "assert_checks": self.assert_checks, "upload_checks": self.upload_checks,
                 "dropped_misses": self.dropped_misses, "per_layer": self.policy.layer_summary()}
 

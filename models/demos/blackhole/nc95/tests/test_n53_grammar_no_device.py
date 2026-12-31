@@ -499,6 +499,53 @@ def test_deferred_validation_keeps_the_payload():
     assert m.sample_deferred_decode(p, sp, grammar_bitmask=torch.from_numpy(pack([9])).view(1, -1)).tolist() == [[9]]
 
 
+def test_an_unchanged_block_is_read_once(monkeypatch):
+    """the plugin's block (its DEVICE_GRAMMAR_CONTRACT, "Reuse"): the same object and the same rows give the same
+    row objects; another object or other rows are read again, whatever they hold"""
+    m, _, _ = dense(2)
+    reads, real = [], core.mask_rows
+    monkeypatch.setattr(core, "mask_rows", lambda *a: reads.append(1) or real(*a))
+    call = lambda valid=(1, 1), live=(0, 1): core.DecodeCall(2, 2, "argmax_ids", [], [4, 4], list(valid), list(live))
+    block = torch.from_numpy(np.stack([pack([1]), pack([2]), pack([3]), pack([])])).view(2, 2, -1)
+    rows = m._masks(block, call())
+    assert [GR.allows(x, 1) for x in rows[0] + rows[1]] == [True, False, False, False]
+    assert GR.allows(rows[1][1], core.EOS) and not rows[0][0].flags.writeable  # the dead end; read-only for the table
+    assert m._masks(block, call()) is rows and len(reads) == 1
+    assert m._masks(None, call()) is None and m._masks(block, call()) is rows and len(reads) == 1
+    for other in (call(valid=(1, 0)), call(live=(1,)), call()):
+        assert sorted(m._masks(block, other)) == other.live
+        assert all(len(m._masks(block, other)[r]) == other.valid[r] + 1 for r in other.live)
+    assert len(reads) == 4
+    twin = m._masks(block.clone(), call())
+    assert twin is not rows and len(reads) == 5
+    # freed blocks: a new tensor in the same memory is not taken for the old one
+    for i in range(1, 60):
+        got = m._masks(torch.from_numpy(np.stack([pack([i])] * 4)).view(2, 2, -1), call())
+        assert GR.allows(got[1][1], i)
+
+
+def test_a_failed_validation_keeps_no_block():
+    m, sp, p = dense()
+    bad = torch.ones(1, 1, dtype=torch.int32)
+    for _ in range(2):
+        with pytest.raises(core.NC95VLLMError):
+            m.sample_deferred_decode(p, sp, grammar_bitmask=bad)
+    assert m._last_masks is None
+
+
+def test_slot_cache_keys_are_exact():
+    """the last row's key is taken again only for equal bytes"""
+    wrote = {}
+    c = GR.SlotCache(64, lambda s, r: wrote.__setitem__(s, r.copy()))
+    r = random.Random(3)
+    m = [pack([i]) for i in range(6)]
+    for _ in range(300):
+        rows = [r.choice(m).copy() for _ in range(5)]
+        if r.random() < 0.2:
+            rows[r.randrange(5)][r.randrange(len(m[0]))] ^= np.int32(1 << r.randrange(31))
+        assert all((wrote[s] == x).all() for s, x in zip(c.assign(rows), rows))
+
+
 def test_failed_deferred_decode_is_terminal():
     m, sp, p = dense()
     m.backend.spec_step = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("device"))

@@ -91,6 +91,53 @@ def test_one_tensor_with_all_sets(cards):
     assert [e[1] for e in cards.log] == [t.idx] and len(cards.built) == 1
 
 
+def frozen(*tokens):
+    a = a_set(*tokens)
+    a.flags.writeable = False
+    return a
+
+
+def test_the_same_objects_as_last_time_are_not_looked_at(cards, monkeypatch):
+    """set_rows by identity: only for the very rows of the last call, all of them read-only, and never after a failure"""
+    seen, real = [], GR.as_words
+    monkeypatch.setattr(GR, "as_words", lambda m, v: seen.append(1) or real(m, v))
+    calls = lambda rows: (seen.clear(), t.set_rows(rows), len(seen))[-1]
+    t = table(slots=4)
+    a, b, c = frozen(1), frozen(2), frozen(3)
+    assert calls([a, None, b]) == 2
+    now, hits = list(t.now), t.cache.stats["hits"]
+    cards.log.clear()
+    assert calls([a, None, b]) == 0 and t.now == now and not cards.log and t.cache.stats["hits"] == hits + 2
+    # anything else is looked at: another order, fewer rows, an equal copy, a row more
+    for rows in ([b, None, a], [b, None], [frozen(2), None], [frozen(2), None, None], [a, None, b]):
+        assert calls(rows) == sum(r is not None for r in rows)
+        slot = {k: s for k, s in t.cache.of.items()}
+        assert t.now[: len(rows)] == [mask.NONE if r is None else slot[r.tobytes()] for r in rows]
+    # other steps in between took the slots away: the old objects get new ones
+    before = t.cache.stats["evictions"]
+    for i in range(10, 18, 4):
+        t.set_rows([frozen(i + j) for j in range(4)])
+    assert t.cache.stats["evictions"] > before and a.tobytes() not in t.cache.of
+    assert calls([a, None, b]) == 2 and t.now[0] == t.cache.of[a.tobytes()]
+    # a row somebody can write into is looked at each time
+    w = a_set(9)
+    t.set_rows([w])
+    w[0] ^= 1
+    assert calls([w]) == 1 and t.now[0] == t.cache.of[w.tobytes()]
+    # a failed upload, or a failed write of the index: the next call does everything again
+    t.set_rows([a, b])
+    with monkeypatch.context() as m:
+        m.setattr(ttnn, "generic_op", lambda *x: (_ for _ in ()).throw(RuntimeError("no")))
+        with pytest.raises(RuntimeError):
+            t.set_rows([a, frozen(77)])
+    assert calls([a, b]) == 2
+    with monkeypatch.context() as m:
+        m.setattr(ttnn, "copy_host_to_device_tensor", lambda *x: (_ for _ in ()).throw(RuntimeError("no")))
+        with pytest.raises(RuntimeError):
+            t.set_rows([b, a])
+    assert calls([b, a]) == 2 and calls([b, a]) == 0
+
+
 def test_a_full_table_and_a_failed_upload(cards, monkeypatch):
     """every place of the tensor is used, a set in use is never written over, and none lies behind the tensor's end"""
     t = table(slots=4)

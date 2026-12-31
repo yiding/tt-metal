@@ -799,13 +799,14 @@ def mask_rows(grammar_bitmask: Any, call: DecodeCall, vocab: int) -> dict[int, l
     if t.dtype != torch.int32 or t.dim() not in (2, 3) or t.shape[-1] * 32 != vocab or t.shape[0] < call.rows:
         raise NC95VLLMError(f"grammar_bitmask {t.dtype} {tuple(t.shape)}: want int32 [{call.rows}, (rows,) {vocab // 32}]")
     a = (t.unsqueeze(1) if t.dim() == 2 else t).cpu().numpy()
+    a.flags.writeable = False  # the rows are views of the plugin's block, which nobody writes (MaskTable.set_rows)
     out = {}
     for r in call.live:
         if call.valid[r] + 1 > a.shape[1]:
             raise NC95VLLMError(f"row {r}: {a.shape[1]} mask rows for {call.valid[r]} drafts")
         out[r] = [GR.as_words(a[r, j], vocab) for j in range(call.valid[r] + 1)]
         for j, m in enumerate(out[r]):
-            if m is not None and not m.any():
+            if m is not None and m[0] == 0 and not m.any():
                 logger.error("nc95: row %d: the grammar allows no token at column %d: the request ends there", r, j)
                 out[r][j] = eos_words(vocab)
     return out
@@ -857,6 +858,7 @@ class NC95VLLMAdapter:
         self.calls = 0
         self.closed = False
         self.pending: DecodeCall | None = None  # N53: the one deferred decode
+        self._last_masks = None  # (_masks) the last block of sets, the call's rows and what mask_rows made of them
         self.failed: str | None = None
 
     # -- vLLM's text-generation protocol: inspected by the registry, never called on the TT path
@@ -1281,13 +1283,23 @@ class NC95VLLMAdapter:
             raise NC95VLLMError("not the pending deferred decode (consumed already, or none was submitted)")
         if sampling_params is None:
             raise NC95VLLMError("a deferred decode samples on the device: sampling_params is missing")
-        masks = mask_rows(grammar_bitmask, payload, self.vocab)
+        masks = self._masks(grammar_bitmask, payload)
         self.pending = None
         try:
             return self._decode(payload, sampling_params, masks)
         except BaseException as e:
             self.failed = f"{type(e).__name__}: {e}"
             raise
+
+    def _masks(self, grammar_bitmask: Any, call: DecodeCall) -> dict[int, list] | None:
+        """mask_rows, once per block: the plugin hands over the same tensor object while no set changes, and never writes
+        into one it handed over (its DEVICE_GRAMMAR_CONTRACT, "Reuse"). The reference held here keeps the object alive"""
+        if grammar_bitmask is None:
+            return None
+        key = (call.rows, tuple(call.live), tuple(call.valid))
+        if self._last_masks is None or self._last_masks[0] is not grammar_bitmask or self._last_masks[1] != key:
+            self._last_masks = (grammar_bitmask, key, mask_rows(grammar_bitmask, call, self.vocab))
+        return self._last_masks[2]
 
     def _decode(self, step: DecodeCall, sampling_params: Any, masks: dict | None) -> Any:
         rows, width, spec_mode, live = step.rows, step.width, step.spec_mode, step.live

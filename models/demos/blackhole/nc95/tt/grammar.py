@@ -99,10 +99,19 @@ class SlotCache:
         self.of = OrderedDict()  # mask bytes -> slot, least recently used first
         self.free = list(range(slots - 1, -1, -1))
         self.stats = {"hits": 0, "uploads": 0, "evictions": 0}
+        self._key = None  # the last row's bytes: they know their hash
+
+    def _bytes(self, row) -> bytes:
+        """row's key. Most rows equal the row before, also over steps: that one's object, because comparing 32 KB takes a
+        tenth of hashing them"""
+        k = row.tobytes()
+        if k != self._key:
+            self._key = k
+        return self._key
 
     def assign(self, rows) -> list[int | None]:
         """the slot of every row (None: not constrained); a slot used by one of these rows is never evicted by another"""
-        keys = [None if r is None else r.tobytes() for r in rows]
+        keys = [None if r is None else self._bytes(r) for r in rows]
         need = {k for k in keys if k is not None}
         if len(need) > self.slots:
             raise ValueError(f"{len(need)} grammar masks in one step, the device table has {self.slots} slots")
@@ -157,6 +166,7 @@ class MaskTable:
         self.now = [self.none] * INDEX_WORDS
         self.idx = ttnn.to_device(self._host_index(self.now), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.cache = SlotCache(slots, self._upload)
+        self._rows = None  # the rows `now` stands for, if nobody can write into them (set_rows)
         self.warmed = set()  # row counts T whose program has run
         self._upload(0, z)  # the program that puts a set to its place exists from now on: an upload between recorded steps allocates nothing
         self.sealed = False  # a serving open warmed every row count it serves (serving.warm_masks): another is an error
@@ -189,16 +199,25 @@ class MaskTable:
         F.run([self.new, self.sets], rust.store(self.new, self.sets, slot, self.pages))
 
     def set_rows(self, rows):
-        """the sets of the next masked step's rows (None / mask words), lane-major; rows past them are not masked"""
+        """the sets of the next masked step's rows (None / mask words), lane-major; rows past them are not masked.
+        The very objects of the last call, and read-only: their sets are in their slots (only this method changes the slots
+        or the index) and the index names them, so there is nothing to do"""
         import ttnn
 
-        rows = [None if r is None else as_words(r, self.vocab) for r in rows]
+        given, last, self._rows = list(rows), self._rows, None  # None until the index is written: an upload may fail
+        if last is not None and len(given) == len(last) and all(a is b for a, b in zip(given, last)):
+            self.cache.stats["hits"] += sum(r is not None for r in given)
+            self._rows = last
+            return
+        rows = [None if r is None else as_words(r, self.vocab) for r in given]
         assert len(rows) <= INDEX_WORDS, len(rows)
         v = [self.none if s is None else s for s in self.cache.assign(rows)]
         v += [self.none] * (INDEX_WORDS - len(v))
         if v != self.now:
             ttnn.copy_host_to_device_tensor(self._host_index(v), self.idx)
             self.now = v
+        if all(r is None or isinstance(r, np.ndarray) and not r.flags.writeable for r in given):
+            self._rows = given
 
     def apply(self, lg):
         """mask the logits fp32 [1, 1, T, V / tp] in place by the current index"""

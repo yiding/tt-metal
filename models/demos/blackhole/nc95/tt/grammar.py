@@ -43,7 +43,7 @@ def as_words(mask, vocab: int) -> np.ndarray | None:
         assert a.dtype.kind in "iu" and a.dtype.itemsize == 4, a.dtype
         a = a.view(np.int32)
     assert a.size * 32 == vocab, (a.size, vocab)
-    return None if bool((a == -1).all()) else a
+    return a if a[0] != -1 or not (a == -1).all() else None  # the first word alone settles nearly every set
 
 
 def allows(mask, token: int) -> bool:

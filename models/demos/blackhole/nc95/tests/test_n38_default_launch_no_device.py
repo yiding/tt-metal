@@ -31,11 +31,12 @@ TARGET = {"NC95_KV_PAGED": "1", "NC95_KV_POOL_TOKENS": "524288", "NC95_TRACE_RES
           "NC95_EXPERT_CACHE_CPU_THREADS": "24"}
 # what the launcher's header says fits with bf8 experts
 BF8_FITS = {"NC95_KV_POOL_TOKENS": "131072", "NC95_EXPERT_CACHE": "71", "NC95_EXPERT_CACHE_LAYERS": "21", "NC95_VLLM_PREFIX_BUDGET_GB": "8"}
-# the launcher's serve line without the pool before S3b (test_n54_serve_limits_no_device.SERVE_NOPOOL), VIEW for the view
+# the launcher's serve line without the pool before S3b (test_n54_serve_limits_no_device.SERVE_NOPOOL), VIEW for the view; since
+# then only --max-num-batched-tokens came to it: the same number that the plugin raises vLLM's 2048 to
 SERVE_NOPOOL = (
     "serve: vllm serve VIEW --config-format hf --tokenizer VIEW --tokenizer-mode mistral --max-model-len N_LEN "
     "--max-num-seqs N_SEQS --no-enable-prefix-caching --speculative-config "
-    r"\{\"method\":\ \"mtp\"\,\ \"num_speculative_tokens\":\ 2\} --generation-config auto --reasoning-parser mistral "
+    r"\{\"method\":\ \"mtp\"\,\ \"num_speculative_tokens\":\ 2\} --max-num-batched-tokens N_LEN --generation-config auto --reasoning-parser mistral "
     "--tool-call-parser mistral --enable-auto-tool-choice --host 127.0.0.1 --additional-config "
     r"\{\"tt\":\ \{\"l1_small_size\":\ 24576\,\ \"trace_region_size\":\ 67108864\,\ \"sample_on_device_mode\":\ "
     r"\"all\"\,\ \"worker_l1_size\":\ 1394752\}\}")
@@ -97,9 +98,9 @@ def test_the_default_launch_equals_the_explicit_target_launch():
 
 
 @pytest.mark.parametrize("seqs,n", [(1, 262080), (2, 131008)])
-def test_the_way_back_is_the_earlier_launch_byte_for_byte(seqs, n):
+def test_the_way_back_is_the_earlier_launch_with_a_step_of_one_context(seqs, n):
     """NC95_KV_PAGED=0 (images off here: they came later): one stream by default, the expert cache off (unset), no pool size, no CPU threads; the serve
-    line is the launcher's before S3b at 1 and 2 streams"""
+    line is the launcher's before S3b at 1 and 2 streams, and --max-num-batched-tokens"""
     d = _env_mode({"NC95_KV_PAGED": "0", "NC95_VLLM_VISION_DEVICE": "off"}, *(("--max-num-seqs", "2") if seqs == 2 else ()))
     view = _arg(d["serve"], "vllm serve")
     want = SERVE_NOPOOL.replace("VIEW", view).replace("N_LEN", str(n)).replace("N_SEQS", str(seqs))

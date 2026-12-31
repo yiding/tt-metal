@@ -102,15 +102,15 @@ def _serve_line(paged: bool, seqs: int, pool: int | None = None) -> str:
     return next(x for x in p.stdout.splitlines() if x.startswith("serve:"))
 
 
-# N54 S3a (user 2026-12-25): with the pool on, and only then, the launcher adds chunked prefill (8192-token chunks, a
-# one-context step budget) and the 1:1 decode interleave; before S3a the pool changed nothing but the default length
-CHUNK_FLAGS = "--enable-chunked-prefill --long-prefill-token-threshold 8192 --max-num-batched-tokens {n}"
+# N54 S3a (user 2026-12-25): with the pool on, and only then, the launcher adds chunked prefill (8192-token chunks) and the
+# 1:1 decode interleave; before S3a the pool changed nothing but the default length. The one-context step budget came with
+# them and is there without the pool too since 31 Dec 2026 (pictures: test_vllm_images_launch_no_device)
+CHUNK_FLAGS = "--enable-chunked-prefill --long-prefill-token-threshold 8192"  # (the step budget is there without the pool too)
 INTERLEAVE = ', "decode_interleave_prefill_steps": 1, "decode_interleave_decode_steps": 1'
 
 
 def _without_chunking(line: str) -> str:
-    n = re.search(r"--max-model-len (\d+)", line).group(1)
-    flags = " " + CHUNK_FLAGS.format(n=n)
+    flags = " " + CHUNK_FLAGS
     assert line.count(flags) == 1, line
     line = line.replace(flags, "")
     q = re.sub(r'([",\s])', r"\\\1", INTERLEAVE)  # printf %q of the --additional-config JSON
@@ -126,10 +126,12 @@ def test_the_launch_command_changes_only_with_the_pool_on():
     off1, off2 = _serve_line(False, 1), _serve_line(False, 2)
     assert "--max-model-len 262080" in off1 and "--max-model-len 131008" in off2  # today's defaults
     assert "chunked" not in off1 + off2 and "interleave" not in off1 + off2
+    assert "--max-num-batched-tokens 262080" in off1 and "--max-num-batched-tokens 131008" in off2
     on2 = _serve_line(True, 2)
     assert "--max-model-len 262080" in on2 and "--max-num-batched-tokens 262080" in on2
     # nothing else differs: the default length and the approved chunked-prefill flags
-    assert re.sub(r"--max-model-len \d+", "", _without_chunking(on2)) == re.sub(r"--max-model-len \d+", "", off2)
+    length = r"--max-(model-len|num-batched-tokens) \d+"
+    assert re.sub(length, "", _without_chunking(on2)) == re.sub(length, "", off2)
     assert _without_chunking(_serve_line(True, 1)) == off1
 
 
@@ -189,11 +191,11 @@ def test_the_launcher_default_length_is_the_pools():
 
 # N54 S3b (coordinator 12-25): 3-4 streams come only with the pool; a launch without it, at 1 or 2 streams, keeps
 # today's flags and limits byte for byte. The serve lines below are the launcher's before S3b (2ed92d7b), with the
-# view's directory (from the checkpoint's hash) as VIEW.
+# view's directory (from the checkpoint's hash) as VIEW, and the step budget of one context (31 Dec 2026, see above).
 SERVE_NOPOOL = (
     "serve: vllm serve VIEW --config-format hf --tokenizer VIEW --tokenizer-mode mistral --max-model-len N_LEN "
     "--max-num-seqs N_SEQS --no-enable-prefix-caching --speculative-config "
-    r"\{\"method\":\ \"mtp\"\,\ \"num_speculative_tokens\":\ 2\} --generation-config auto --reasoning-parser mistral "
+    r"\{\"method\":\ \"mtp\"\,\ \"num_speculative_tokens\":\ 2\} --max-num-batched-tokens N_LEN --generation-config auto --reasoning-parser mistral "
     "--tool-call-parser mistral --enable-auto-tool-choice --host 127.0.0.1 --additional-config "
     r"\{\"tt\":\ \{\"l1_small_size\":\ 24576\,\ \"trace_region_size\":\ 67108864\,\ \"sample_on_device_mode\":\ "
     r"\"all\"\,\ \"worker_l1_size\":\ 1394752\}\}")

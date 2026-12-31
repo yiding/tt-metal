@@ -437,14 +437,17 @@ esac
 # of 8192 tokens (the prefill pass) while other requests run, one decode step of the running requests after every
 # chunk, a step budget of one context. Chunked prefill needs resident decode traces (N52, NC95_TRACE_RESIDENT=1),
 # turned on here with the pool; the model refuses the launch without them.
-chunk_args=()
-chunk_kwargs=""
+# A step budget of one context without the pool too: vLLM fixes how many places of pictures one step may take from it
+# before the plugin raises it for whole prompts. From vLLM's 2048 that is one large picture, the scheduler then cuts the
+# prompt in front of the second one, and the model without chunked prefill ends the server.
+chunk_args=(--max-num-batched-tokens "$MAX_MODEL_LEN")
+chunk_kwargs=", \"max_num_batched_tokens\": $MAX_MODEL_LEN"
 chunk_note="whole prompts (no chunked prefill)"
 if [[ "${NC95_KV_PAGED:-0}" == 1 ]]; then
     export NC95_TRACE_RESIDENT=1
     TT_CONFIG="${TT_CONFIG%\}\}}, \"decode_interleave_prefill_steps\": 1, \"decode_interleave_decode_steps\": 1}}"
-    chunk_args=(--enable-chunked-prefill --long-prefill-token-threshold 8192 --max-num-batched-tokens "$MAX_MODEL_LEN")
-    chunk_kwargs=", \"enable_chunked_prefill\": true, \"long_prefill_token_threshold\": 8192, \"max_num_batched_tokens\": $MAX_MODEL_LEN"
+    chunk_args=(--enable-chunked-prefill --long-prefill-token-threshold 8192 "${chunk_args[@]}")
+    chunk_kwargs=", \"enable_chunked_prefill\": true, \"long_prefill_token_threshold\": 8192$chunk_kwargs"
     chunk_note="chunked prefill (8192-token chunks while other requests run, 1 decode step per chunk; resident decode traces)"
 fi
 # Images: vLLM's cache of processed images goes by the name a client may give an image ("uuid") and would hand over the

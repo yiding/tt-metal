@@ -51,6 +51,36 @@ def test_on(setting, venv):
     assert "VIRTUAL_ENV=/data/venvs/vllm-q38fn\n" in launch(setting, NC95_VLLM_VENV="/data/venvs/vllm-q38fn").stdout
 
 
+BUDGETS = """
+import json, os
+from vllm.engine.arg_utils import EngineArgs
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.encoder_budget import MultiModalBudget
+from vllm.usage.usage_lib import UsageContext
+kw = json.loads(os.environ["NC95_VLLM_LLM_KWARGS"])
+c = EngineArgs(model=kw["tokenizer"], **kw).create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
+s, b = c.scheduler_config, MultiModalBudget(c, MULTIMODAL_REGISTRY)
+print("BUDGETS", json.dumps([s.enable_chunked_prefill, s.max_num_batched_tokens, s.max_num_scheduled_tokens, b.encoder_compute_budget, b.encoder_cache_size]))
+"""
+
+
+@pytest.mark.parametrize("paged", [1, 0])
+def test_one_step_takes_the_pictures_of_a_whole_prompt(paged):
+    """with NC95_KV_PAGED=0 the launcher left vLLM's 2048 tokens per step; the budget for pictures is made from it (3025, one
+    large picture) before the plugin raises the 2048, so vLLM cut a prompt in front of its second large picture: the server ended"""
+    r = launch("cpu", NC95_KV_PAGED=str(paged))
+    assert r.returncode == 0, r.stderr
+    serve = r.stdout.splitlines()[-1]
+    n = int(re.search(r" --max-model-len (\d+) ", serve).group(1))
+    kwargs = json.loads(next(x for x in r.stdout.splitlines() if x.startswith("NC95_VLLM_LLM_KWARGS=")).split("=", 1)[1])
+    assert serve.count(f" --max-num-batched-tokens {n} ") == 1 and kwargs["max_num_batched_tokens"] == kwargs["max_model_len"] == n
+    assert ("--enable-chunked-prefill" in serve) is ("enable_chunked_prefill" in kwargs) is bool(paged)
+    r = launch("cpu", "offline", "-c", BUDGETS, NC95_KV_PAGED=str(paged))
+    got = [x for x in r.stdout.splitlines() if x.startswith("BUDGETS ")]
+    assert got, (r.stdout + r.stderr)[-2000:]
+    assert json.loads(got[0].split(" ", 1)[1]) == [bool(paged), n, n, n, n]
+
+
 def test_off_passes_on_what_the_caller_says_of_hosts():
     """images off: naming hosts changes nothing that the launcher makes"""
     a, b = launch("off"), launch("off", "env", "--allowed-media-domains", "a.example")

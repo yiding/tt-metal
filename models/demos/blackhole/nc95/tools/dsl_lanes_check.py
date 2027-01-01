@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """DSL lanes check (simulator x2 or a card): the lanes step's DSA select path on the shared paged pool, the new form
-(DSALayer.lanes_attend_rows: score rows by offset, one q pack / o unpack for every call, lane pairs through
-sparse_sdpa with DSL2) against today's per-lane form (slices of q / qi / wts, attend_selected per lane, concat),
+(DSALayer.lanes_attend_rows: score rows by offset, one attention program for all lanes) against today's per-lane form (slices of q / qi / wts, attend_selected per lane, concat),
 bitwise on every live row, per card.
 
 Lanes sit in one pool with PERMUTED, interleaved blocks (BlockPool order = seed), each at its own position and key
@@ -32,7 +31,7 @@ import torch
 from models.demos.blackhole.nc95.tools.common import load_avg
 from models.demos.blackhole.nc95.tt import runtime as RT
 
-HD, IHD, HQ = 256, 128, 4
+HD, IHD, HQ = 256, 128, 8
 
 # case -> (rows per lane, [(lane rows (max context), first row position)])
 CASES = {  # lane rows > 2048 (the select path needs a run-time width above the top-k)

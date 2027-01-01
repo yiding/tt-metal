@@ -18,7 +18,6 @@ from models.demos.blackhole.nc95.tt.fused.gdp_commit import rust as commit  # no
 from models.demos.blackhole.nc95.tt.fused.kv_rows import rust as copies  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.kv_write import rust as kv  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.row_pick import rust as pick  # noqa: E402
-from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust as attend  # noqa: E402
 from models.demos.blackhole.nc95.tt.fused.xcache import rust as copier  # noqa: E402
 
 NONE = kv.NONE
@@ -30,22 +29,6 @@ def small(library, monkeypatch):  # noqa: F811
     monkeypatch.setattr(small_rust, "PLANS", small_rust.fp.MeshCache())
     monkeypatch.setattr(small_rust.fp, "plans_mode", lambda: "on")
     return library
-
-
-def test_attend_is_one_program_for_any_calls(small):
-    q, outs = Tensor((1, 1, 6, 1024), 8), [Tensor((1, 32, 3, 512), 16 * i) for i in range(1, 5)]
-    attend.q_rows(q, outs[:2], [3, 3], 4)
-    source, constants, tensors, at, shared = small.built[0]
-    assert source == attend.Q_ROWS and constants == {} and tensors == dict(q=q, outs=[*outs[:2], None, None])
-    assert at == [((h, 0), {"head": h}) for h in range(4)] and shared == dict(heads=4, rows=[3, 3, 0, 0])
-    # A program is kept under the layouts: as one tensor is a list of one, the library's stand-in has another number of them for another number of calls
-    attend.q_rows(q, outs[2:], [1, 6], 4)
-    assert len(small.built) == 1
-    attend.o_rows([Tensor((1, 32, 3, 256), 5)], q, [3], 4)
-    assert small.built[1][0] == attend.O_ROWS and small.built[1][4] == dict(rows=[3, 0, 0, 0])
-    for tensors, rows in ((outs, [6, 6, 6, 6]), (outs[:1], [0]), (outs[:2], [3]), (outs + outs[:1], [1] * 5)):
-        with pytest.raises(ValueError, match="calls of"):
-            attend.q_rows(q, tensors, rows, 4)
 
 
 def lanes_of(count, *, rows=3, small_rows=2048, paged=True):

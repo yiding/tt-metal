@@ -1,19 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""nc95 N43: decode / verify sparse attention as one core op call per DSA layer (q38fn's decode form).
+"""The attention of a decode step's rows, each over its own 2048 selected keys, in one program (kernels/attend.rs, safe Rust) for all streams:
 
-    o = attend(q, idx, kvp, hq)    # q_rows -> ttnn.transformer.sparse_sdpa (key splits) -> o_rows
+    o = attend(q, idx, kvp, hq)                 # one stream
+    o = attend_lanes(q, idxs, kvp, hq, calls)   # several, whose rows follow each other in q
 
-`q_rows`: q bf16 TILE [1, 1, R, hq * 256] -> RM [1, 32, R, 512] = [0 | q_h] (heads >= hq zero); exact RISC copy.
-`sparse_sdpa`: 32 query heads (the key-split programs need a multiple of 32), qk_start_dim 256 (q is zero over the
-packed row's V half: those products are exact zeros), the R live rows, SPLITS key splits for every R (one summation
-tree for a position whatever the pass's row count: the N24 rule), k_chunk 32, scale 1/16, HiFi4 fp32 DEST.
-`o_rows`: the RM output [1, 32, R, 256] heads < hq -> bf16 TILE [1, 1, R, hq * 256] (tile rows >= R zero).
-
-Not bitwise a composed fp32 chain (matmul, softmax, matmul; N43): sparse_sdpa's softmax uses the approximate exp and bf16
-score / running-state tiles (~2% relative output error vs fp64 on the simulator, the chain ~0.25%).
-This is the op nc95's prefill select path and q38fn's decode already run.
+o = softmax(q K^T / 16) V for the 8 heads of a card, with fp32 scores, an exact exponential and one rounding to bf16 at the end: the error against
+float64 is that rounding's, 0.17 %. A row's bits follow from its query, its keys and their order; not from the other rows, the streams or the cores.
+Prompts (dsa.prefill_select) use ttnn's sparse_sdpa.
 """
 
 from __future__ import annotations
@@ -26,76 +21,14 @@ from models.demos.blackhole.nc95.tt import fused as F
 from models.demos.blackhole.nc95.tt.fused.sparse_attend import rust
 
 HD = 256
-HEADS = 32  # sparse_sdpa query heads (key-split programs: a multiple of 32)
-# Key splits for every row count (N24 rule). ROWS_MAX x SPLITS must fit the grid (110 cores): 6 x 16 = 96.
-SPLITS = int(os.environ.get("NC95_DSA_FUSED_SPLITS", "16"))
-ROWS_MAX = 6
+ROWS_MAX = 6  # of a call: of one tensor of ids
 TOPK = 2048
-_CK = {}
 
-
-def _sdpa_ck(mesh):
-    if "ck" not in _CK:
-        _CK["ck"] = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
-                                                           math_approx_mode=False, fp32_dest_acc_en=True,
-                                                           packer_l1_acc=False)
-    return _CK["ck"]
-
-
-def splits_for(R: int, cores: int) -> int:
-    """The key split count: SPLITS for every R (asserted to fit the grid: a capped count would change the tree)."""
-    assert 1 <= R <= ROWS_MAX and R * SPLITS <= cores, (R, SPLITS, cores)
-    return SPLITS
-
-
-def q_rows(q, hq: int):
-    mesh = q.device()
-    sh = tuple(q.padded_shape)
-    R = int(tuple(q.shape)[-2])
-    assert q.dtype == ttnn.bfloat16 and q.layout == ttnn.TILE_LAYOUT and sh[:3] == (1, 1, 32) and sh[3] == hq * HD, sh
-    assert 1 <= R <= 16 and HEADS % hq == 0
-    out = F.allocate((1, HEADS, R, 2 * HD), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
-    F.run([q, out], rust.q_rows(q, [out], [R], hq))
-    return out
-
-
-def o_rows(o, hq: int):
-    mesh = o.device()
-    sh = tuple(o.padded_shape)
-    R = sh[2]
-    assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.ROW_MAJOR_LAYOUT and sh[1] >= hq and sh[3] == HD, sh
-    assert 1 <= R <= 16
-    out = F.allocate((1, 1, R, hq * HD), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
-    F.run([o, out], rust.o_rows([o], out, [R], hq))
-    return out
-
-
-def attend(q, idx, kvp, hq: int):
-    """q bf16 TILE [1, 1, R, hq * 256]; idx uint32 RM [1, 1, R, 2048] (topk_large_indices: sentinel tail); kvp bf16 RM
-    [1, 1, Smax, 512] = [V | K]. Returns bf16 TILE [1, 1, R, hq * 256]."""
-    mesh = q.device()
-    R = int(tuple(q.shape)[-2])
-    assert tuple(idx.shape) == (1, 1, R, TOPK), (tuple(idx.shape), R)
-    g = mesh.compute_with_storage_grid_size()
-    qr = q_rows(q, hq)
-    o = ttnn.transformer.sparse_sdpa(qr, kvp, idx, HD, kv_format=ttnn.transformer.SparseKVFormat.BF16,
-                                     scale=HD**-0.5, k_chunk_size=32, compute_kernel_config=_sdpa_ck(mesh),
-                                     num_key_splits=splits_for(R, int(g.x) * int(g.y)), qk_start_dim=HD)
-    ttnn.deallocate(qr)
-    out = o_rows(o, hq)
-    ttnn.deallocate(o)
-    out.update_tensor_topology(q.tensor_topology())
-    return out
-
-
-# DSL1 (lanes step, paged pool): the step's lane-major rows go to the attention calls by row offset, one q pack and one
-# o unpack program for every call of the step, instead of per-lane slices of q, a q pack / o unpack per lane and the
-# concat. Per call the same bytes as q_rows / o_rows on a slice (bitwise; tests: tools/dsl_lanes_check).
+# DSL1 (lanes step, paged pool): one attention program takes the step's lane-major rows, instead of a slice of q for each lane.
 LANE_ROWS = os.environ.get("NC95_DSA_LANE_ROWS", "1") != "0"
-MAX_CALLS = 4  # as in the kernels
-# DSL2: lanes share sparse_sdpa calls of up to lanes_per_call(R) lanes (q38fn DQ2-A, 86280c03): every row keeps SPLITS
-# key splits (the B=1 tree), so a call holds at most ROWS_MAX rows (ROWS_MAX x SPLITS fits the grid). The ids of a
-# shared call are the lanes' pool rows (one pool), translated straight into the call's id tensor.
+MAX_CALLS = rust.CALLS
+# DSL2: up to lanes_per_call(R) lanes share a tensor of ids (dsa_select's pool_rows makes one for each call, of at most ROWS_MAX rows). All calls of
+# a step are one attention program.
 LANE_PAIRS = os.environ.get("NC95_DSA_LANE_PAIRS", "1") != "0"
 
 
@@ -117,52 +50,21 @@ def _check_calls(calls, T: int):
     assert r == T <= 16 and 1 <= len(calls) <= MAX_CALLS, (calls, T)
 
 
-def q_rows_lanes(q, hq: int, calls):
-    """q bf16 TILE [1, 1, T, hq * 256] (lane-major step rows); calls = [(row0, rows)] covering rows 0..T-1 in order.
-    Returns one sparse_sdpa query per call: bf16 ROW_MAJOR [1, HEADS, rows, 2 * HD] (q_rows of that row range)."""
-    mesh = q.device()
-    sh = tuple(q.padded_shape)
-    T = int(tuple(q.shape)[-2])
-    assert q.dtype == ttnn.bfloat16 and q.layout == ttnn.TILE_LAYOUT and sh[:3] == (1, 1, 32) and sh[3] == hq * HD, sh
-    assert HEADS % hq == 0
-    _check_calls(calls, T)
-    outs = [F.allocate((1, HEADS, rows, 2 * HD), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh) for _, rows in calls]
-    F.run([q] + outs, rust.q_rows(q, outs, [rows for _, rows in calls], hq))
-    return outs
-
-
-def o_rows_lanes(os_, hq: int, calls):
-    """os_ = the calls' sparse_sdpa outputs bf16 ROW_MAJOR [1, >= hq, rows, HD]; calls = [(row0, rows)] in order.
-    Returns bf16 TILE [1, 1, T, hq * HD] (T = the rows of all calls; tile rows >= T zero)."""
-    mesh = os_[0].device()
-    T = sum(rows for _, rows in calls)
-    _check_calls(calls, T)
-    for o, (_, rows) in zip(os_, calls):
-        sh = tuple(o.padded_shape)
-        assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.ROW_MAJOR_LAYOUT and sh[1] >= hq and sh[2] == rows and sh[3] == HD, sh
-        assert o.memory_config().buffer_type == ttnn.BufferType.DRAM and not o.is_sharded(), o.memory_config()
-    out = F.allocate((1, 1, T, hq * HD), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
-    F.run(list(os_) + [out], rust.o_rows(os_, out, [rows for _, rows in calls], hq))
-    return out
+def attend(q, idx, kvp, hq: int):
+    """q bf16 TILE [1, 1, R, hq * 256]; idx uint32 RM [1, 1, R, 2048]: rows of kvp, and sentinels behind a row's last key; kvp bf16 RM
+    [1, 1, Smax, 512] = [V | K]. Returns bf16 TILE [1, 1, R, hq * 256]; the tile's other rows are 0."""
+    return attend_lanes(q, [idx], kvp, hq, [(0, int(tuple(q.shape)[-2]))])
 
 
 def attend_lanes(q, idxs, kvp, hq: int, calls):
-    """The attention of a lanes step: q bf16 TILE [1, 1, T, hq * 256] lane-major; calls = [(row0, rows)]; idxs[c] uint32
-    RM [1, 1, rows_c, 2048] = call c's pool-row ids (one shared pool kvp). One q pack, one sparse_sdpa per call (SPLITS
-    key splits for every row: the B=1 tree), one o unpack. Returns bf16 TILE [1, 1, T, hq * 256]; each row equals the
-    B=1 `attend` of its lane."""
+    """The rows of several calls: calls = [(row0, rows)], one after the other in q, and idxs[c] the ids of call c. All read the pool kvp."""
     mesh = q.device()
-    g = mesh.compute_with_storage_grid_size()
-    qrs = q_rows_lanes(q, hq, calls)
-    os_ = []
-    for qr, idx, (_, rows) in zip(qrs, idxs, calls):
-        assert tuple(idx.shape) == (1, 1, rows, TOPK), (tuple(idx.shape), rows)
-        os_.append(ttnn.transformer.sparse_sdpa(qr, kvp, idx, HD, kv_format=ttnn.transformer.SparseKVFormat.BF16,
-                                                scale=HD**-0.5, k_chunk_size=32, compute_kernel_config=_sdpa_ck(mesh),
-                                                num_key_splits=splits_for(rows, int(g.x) * int(g.y)), qk_start_dim=HD))
-        ttnn.deallocate(qr)
-    out = o_rows_lanes(os_, hq, calls)
-    for o in os_:
-        ttnn.deallocate(o)
+    sh = tuple(q.padded_shape)
+    T = int(tuple(q.shape)[-2])
+    assert q.dtype == ttnn.bfloat16 and q.layout == ttnn.TILE_LAYOUT and sh == (1, 1, 32, hq * HD), sh
+    _check_calls(calls, T)
+    assert [tuple(i.shape) for i in idxs] == [(1, 1, rows, TOPK) for _, rows in calls], ([tuple(i.shape) for i in idxs], calls)
+    out = F.allocate((1, 1, T, hq * HD), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    F.run([q, *idxs, kvp, out], rust.attend(q, idxs, kvp, out, [rows for _, rows in calls], hq))
     out.update_tensor_topology(q.tensor_topology())
     return out

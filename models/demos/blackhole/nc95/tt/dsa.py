@@ -14,7 +14,7 @@ Rows with <= 2048 causal keys keep all of them (the 2048th largest is -inf), whi
 
 Decode / verify rows (DevPos) with a key bucket Sp > 2048 take the N5b selection path by default (`NC95_DSA_SELECT`,
 1 = on, 0 = the composed sort path above): `dsa_select.score` (indexer score, bf16 rows, live-position bound), the top-k
-(the 2048 indices) and one sparse_sdpa over the packed cache (`attend_selected`).
+(the 2048 indices) and tt/fused/sparse_attend over the packed cache (`attend_selected`).
 """
 
 from __future__ import annotations
@@ -54,9 +54,9 @@ PREFILL_SCORE_MB = int(os.environ.get("NC95_DSA_PREFILL_SCORE_MB", "128"))  # bf
 PREFILL_TOPK_SPLITS = int(os.environ.get("NC95_DSA_PREFILL_TOPK_SPLITS", "0"))  # topk num_row_splits (0 = off)
 PREFILL_STAGE_KB = int(os.environ.get("NC95_DSA_PREFILL_STAGE_KB", "1152"))  # sparse_sdpa L1 KV staging per core (0 = off)
 SPARSE_HEADS = 16  # sparse_sdpa's 16-head (16x32 tile) program; the card's 8 heads are padded to 16
-# N30: one persistent packed cache kvp = [V | K] bf16 ROW_MAJOR [1, 1, Smax, 512] (1 KB per key) holds every key; sparse_sdpa
-# reads it directly. The small tile K / V caches of the first 2048 keys serve the dense paths (decode / prefill with <= 2048
-# keys).
+# N30: one persistent packed cache kvp = [V | K] bf16 ROW_MAJOR [1, 1, Smax, 512] (1 KB per key) holds every key; the
+# attention of the selected keys reads it directly. The small tile K / V caches of the first 2048 keys serve the dense
+# paths (decode / prefill with <= 2048 keys).
 
 
 def ceil32(n):
@@ -271,10 +271,7 @@ class DSALayer:
         """Decode / verify rows (DevPos, Sp > 2048): indexer score + top-k, then attention over each row's 2048 selected
         keys. Rows with fewer causal keys keep all of them (the top-k's -inf sentinels are masked).
 
-        N43: the attention is one sparse_sdpa call (tt/fused/sparse_attend: q38fn's decode form, key splits fixed for every
-        row count). It is not bitwise a composed fp32 chain (approximate exp, bf16 score / state tiles: ~2% relative
-        attention error vs fp64, the chain ~0.25%); accepted on reply rows against the CPU oracle (KL ratio 1.004-1.032 at 9k
-        / 32k keys, tokens per speculative step unchanged)."""
+        The attention is one program (tt/fused/sparse_attend), exact but for the output's rounding to bf16."""
         from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
 
         ops = self.ops
@@ -319,10 +316,8 @@ class DSALayer:
     def lanes_attend_rows(self, q, qi, wts, sts, lp):
         """DSL1: lanes_attend's select path on the shared pool without row slices: each lane's score reads its rows of
         the lane-major qi / wts by offset, its top-k ids are translated to pool rows, and tt/fused/sparse_attend's
-        attend_lanes packs every lane's q in one program, runs one sparse_sdpa per call and unpacks every call's
-        output into the step's rows in one program (no concat). DSL2: lanes share sparse_sdpa calls
-        (sparse_attend.call_plan: 2 verify lanes of 3 rows, or up to 6 draft lanes of 1 row, per call, each row at SPLITS
-        key splits); a shared call's ids are the lanes' translated ids in one tensor. Each lane's rows are bitwise its
+        attend_lanes computes the rows of all lanes in one program. DSL2: lanes share tensors of ids (sparse_attend.call_plan: 2 verify
+        lanes of 3 rows, or up to 6 draft lanes of 1 row, have one). Each lane's rows are bitwise its
         attend_selected on a slice (the fused form). Returns bf16 [1, 1, B*R, Hq*256]."""
         from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
         from models.demos.blackhole.nc95.tt.fused import page_rows, sparse_attend
@@ -330,7 +325,7 @@ class DSALayer:
         ops = self.ops
         R = lp.rows
         qb, qib, wf = ops.bf16(q), ops.bf16(qi), ops.f32(wts)
-        plan = sparse_attend.call_plan(len(lp.lanes), R)  # DSL2: lanes sharing a sparse_sdpa call
+        plan = sparse_attend.call_plan(len(lp.lanes), R)  # DSL2: lanes sharing a tensor of ids
         scored = None
         if score_lanes_applies(sts, lp):  # DS3: every lane's score in one program
             scored = DS.score_lanes(qib, wf, sts[0]["ik"], [(lp.lanes[l].pos_f, lp.lanes[l].rt, sts[l]["pv"], l * R, R)

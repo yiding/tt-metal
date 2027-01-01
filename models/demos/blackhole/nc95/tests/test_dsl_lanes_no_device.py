@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """No-device checks of DSL (the lanes step's DSA select path on the shared pool without row slices): when the new form
-applies, and the call plans of the q pack / o unpack.
+applies, and which lanes share a tensor of ids.
 The kernels run on the simulator and the cards (tools/dsl_lanes_check.py)."""
 
 from types import SimpleNamespace
@@ -67,6 +67,5 @@ def test_call_plan_pairs(monkeypatch):
         plan = SA.call_plan(B, R)
         SA._check_calls([(r0, n) for r0, n, _ in plan], B * R)
         assert [l for _, _, ls in plan for l in ls] == list(range(B))
-        assert all(n * SA.SPLITS <= 110 for _, n, _ in plan)  # every row keeps SPLITS splits on the 110-core grid
     monkeypatch.setattr(SA, "LANE_PAIRS", False)
     assert SA.call_plan(3, 3) == [(0, 3, [0]), (3, 3, [1]), (6, 3, [2])]

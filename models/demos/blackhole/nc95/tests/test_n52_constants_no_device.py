@@ -123,7 +123,6 @@ def test_open_serving_makes_constants_first():
 LAZY = {
     # module-level
     ("tt/gdp.py", "_FOLDING"): "host bookkeeping (state id -> buffers owned by the state)",
-    ("tt/fused/sparse_attend/__init__.py", "_CK"): "host compute-kernel config",
     ("tt/fused/rust_toolchain.py", "_kernels"): "descriptions of the kernels, no buffers",
     ("tt/fused/resid/__init__.py", "_NOC"): "host NoC map",
     ("tt/fused/resid/__init__.py", "_BF16_NW"): "NC95Device.make_constants (serving open)",

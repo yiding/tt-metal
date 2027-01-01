@@ -5,7 +5,6 @@
 
 Made up tensors of any bits, NaN too. Each case has what it should give, made on the host, and what the kernel gives is compared with that, all of
 it: what a kernel changes, and what it has to leave.
-- attend: q_rows and o_rows for the calls of one to four streams. The memory of the outputs has other bits before, so a place that a kernel doesn't write is noticed.
 - kv: the rows of one to four lanes, with one position each, that cross tiles, blocks of the pool and the end of the small caches; flat
   caches, the packed cache, and the pools behind a page table, with blocks that no lane has. All rows of all caches are compared.
 
@@ -34,19 +33,16 @@ import time
 
 import numpy as np
 
-HQ, HD, HEADS = 4, 256, 32
-# Rows of the attention calls: a stream's draft and verify, pairs of lanes, four lanes' drafts in one call, and more than a face
-CALLS = [[1], [3], [6], [16], [2], [3, 3], [6, 3], [6, 6], [4], [3, 3, 3, 3], [1, 5, 2, 6]]
+HD = 256
 # name: rows of the small caches (None: caches of all rows, no packed one), rows of a block (None: flat), rows of a lane
 KV = {"old": (None, None, 256), "flat": (64, None, 256), "paged": (64, 64, 256), "blocks": (64, 32, 512)}
 
-PARTS = ("attend", "kv", "slots", "prompt", "pick", "chosen", "commit", "prefix", "layout")
+PARTS = ("kv", "slots", "prompt", "pick", "chosen", "commit", "prefix", "layout")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--parts", nargs="*", default=list(PARTS), choices=PARTS)
-    ap.add_argument("--calls", type=int, nargs="*", default=list(range(len(CALLS))))
     ap.add_argument("--kv", nargs="*", default=list(KV))
     ap.add_argument("--lanes", type=int, nargs="*", default=[1, 2, 3, 4])
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 3])
@@ -66,7 +62,7 @@ def main():
     from models.demos.blackhole.nc95.tt import paged as P
     from models.demos.blackhole.nc95.tt import runtime as R
     from models.demos.blackhole.nc95.tt import banked_host as BH
-    from models.demos.blackhole.nc95.tt.fused import gdp_commit, kv_rows, kv_write, row_pick, sparse_attend
+    from models.demos.blackhole.nc95.tt.fused import gdp_commit, kv_rows, kv_write, row_pick
     from models.demos.blackhole.nc95.tt.fused import xcache as XC
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
@@ -113,43 +109,6 @@ def main():
     def done(case, **right):
         res["results"].append({**case, **right})
         print("CASE", res["results"][-1], f"{time.time() - t0:.0f}s", flush=True)
-
-    def attend(rows):
-        T, first = sum(rows), np.cumsum([0, *rows])
-        calls = [(int(f), r) for f, r in zip(first, rows)]
-        forms = ([("lanes", calls)] if max(rows) <= sparse_attend.ROWS_MAX else []) + ([("one", None)] if len(rows) == 1 else [])
-        x = bits(1, 1, 32, HQ * HD)
-        q = ttnn.reshape(up(x), ttnn.Shape([1, 1, T, HQ * HD]), ttnn.Shape([1, 1, 32, HQ * HD]))
-        want_q = []
-        for f, r in calls:
-            w = np.zeros((1, HEADS, r, 2 * HD), np.uint16)
-            w[0, :HQ, :, HD:] = x[0, 0, f : f + r].reshape(r, HQ, HD).transpose(1, 0, 2)
-            want_q.append(w)
-        ys = [bits(1, HEADS, r, HD) for r in rows]
-        os_ = [up(y, RM) for y in ys]
-        want_o = np.zeros((1, 1, 32, HQ * HD), np.uint16)
-        want_o[0, 0, :T] = np.concatenate([y[0, :HQ].transpose(1, 0, 2).reshape(-1, HQ * HD) for y in ys])
-        for form, c in forms:
-            def q_rows(old):
-                used([(w.shape, RM) for w in want_q], old)
-                outs = [sparse_attend.q_rows(q, HQ)] if c is None else sparse_attend.q_rows_lanes(q, HQ, c)
-                got = [down(o) for o in outs]
-                for o in outs:
-                    ttnn.deallocate(o)
-                return len(got) == len(want_q) and all(np.array_equal(*p) for p in zip(got, want_q))
-
-            def o_rows(old):
-                used([(want_o.shape, TILE)], old)
-                out = sparse_attend.o_rows(os_[0], HQ) if c is None else sparse_attend.o_rows_lanes(os_, HQ, c)
-                assert tuple(out.shape) == (1, 1, T, HQ * HD), out.shape
-                got = down(out)
-                ttnn.deallocate(out)
-                return np.array_equal(got, want_o)
-
-            done({"part": "q_rows", "form": form, "rows": rows}, **arms(q_rows))
-            done({"part": "o_rows", "form": form, "rows": rows}, **arms(o_rows))
-        for t in (q, *os_):
-            ttnn.deallocate(t)
 
     def kv(name, lanes, rows):
         small, bs, S = KV[name]
@@ -427,9 +386,6 @@ def main():
         for name, run_part in (("slots", slots), ("prompt", prompt), ("pick", pick), ("chosen", chosen), ("commit", commit), ("prefix", prefix), ("layout", layout)):
             if name in a.parts:
                 run_part()
-        if "attend" in a.parts:
-            for i in a.calls:
-                attend(CALLS[i])
         if "kv" in a.parts:
             for name in a.kv:
                 for lanes in a.lanes:

@@ -3,7 +3,8 @@
 
 """nc95 N54: selected key ids -> pool rows through a lane's table row, in place (port of q38fn's translate_rows,
 PER_ROW_TABLE: one table row per call here, the callers attend per lane). Data movement only: the ids keep their order,
-sentinels stay, so sparse_sdpa / dsa_select.gather on the pool equal the flat calls bit for bit.
+sentinels stay, so the attention on the pool (sparse_attend in a step, sparse_sdpa in a prompt) equals the flat
+calls bit for bit.
 
     translate(idx, pv)  # idx uint32 ROW_MAJOR [1, 1, R, K] (DRAM interleaved), pv = tt/paged.PageView
 """

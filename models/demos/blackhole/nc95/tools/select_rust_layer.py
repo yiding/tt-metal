@@ -6,7 +6,7 @@ with random keys): scores, selection and attention, against the same without the
 come from the host, in the order that the kernel has to give for these scores. So the attention's output has to be the same bit for bit, on each
 card. Above 65,536 positions blocks may order equal scores in another way, so there it takes positions below, or --unsorted.
 
-The ids that the attention gets are compared too, and that their marks are one tail, which sparse_sdpa needs: it looks for the
+The ids that the attention gets are compared too, and that their marks are one tail, which the attention needs: it looks for the
 first mark by bisection. Without the sort the marks of a row with less than 2048 keys are anywhere, so --unsorted moves these
 rows to 2047 and on. (select_rust_check.py has the short rows.)
 
@@ -33,7 +33,7 @@ from models.demos.blackhole.nc95.tools.common import load_avg
 from models.demos.blackhole.nc95.tools.select_rust_check import unsorted
 from models.demos.blackhole.nc95.tt import runtime as RT
 
-HD, IHD, HQ, S = 256, 128, 4, 262144
+HD, IHD, HQ, S = 256, 128, 8, 262144
 # rows, the lanes' first positions. one: attend_selected
 CASES = {
     "one1": (1, [9000]),
@@ -88,20 +88,16 @@ def main(argv=None) -> int:
         return up(ids.view(1, 1, len(x), D.K), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
 
     DS.topk = topk_host
-    given, real_attend, real_lanes = [], SA.attend, SA.attend_lanes  # the ids of each call of the attention, all cards
+    given, real_lanes = [], SA.attend_lanes  # which SA.attend calls too; the ids of each call of the attention, all cards
 
     def ids_of(idxs):
         given.append([torch.cat([ttnn.to_torch(ttnn.get_device_tensors(i)[c]).to(torch.int64).view(-1, D.K) & D.NONE for i in idxs]) for c in range(a.tp)])
-
-    def attend(q, idx, *x):
-        ids_of([idx])
-        return real_attend(q, idx, *x)
 
     def attend_lanes(q, idxs, *x):
         ids_of(idxs)
         return real_lanes(q, idxs, *x)
 
-    SA.attend, SA.attend_lanes = attend, attend_lanes
+    SA.attend_lanes = attend_lanes
 
     class _Ops:
         bf16 = staticmethod(Ops.bf16)
@@ -162,7 +158,7 @@ def main(argv=None) -> int:
         res["error"] = f"{type(e).__name__}: {e}"
         traceback.print_exc()
     finally:
-        SR.run, DS.topk, SR.pool_rows, SA.attend, SA.attend_lanes = real_run, real_topk, real_rows, real_attend, real_lanes
+        SR.run, DS.topk, SR.pool_rows, SA.attend_lanes = real_run, real_topk, real_rows, real_lanes
         RT.close_mesh(mesh)
     res["ok"] = res["error"] is None and len(res["cases"]) == len(a.cases) and all(c["ok"] for c in res["cases"])
     json.dump(res, open(a.out, "w"), indent=1)

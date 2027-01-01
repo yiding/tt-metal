@@ -11,7 +11,7 @@ pool rows no lane owns did not change. Cases:
   flat in the same program);
 - kv_write.chunk_rows: a prefill chunk crossing blocks, with a continuation front (lo);
 - kv_write.tile_rows + keep_front: the prefill ik write (tile rows across blocks) and a front;
-- page_rows.translate + sparse_attend.attend (N43's sparse_sdpa): translated ids on the pool vs logical ids on the flat
+- page_rows.translate + sparse_attend.attend : translated ids on the pool vs logical ids on the flat
   cache (sentinel tail included);
 - negative control: one wrong table entry must break the kv_write and attend comparisons.
 
@@ -170,9 +170,9 @@ def main():
             print(json.dumps(c), flush=True)
 
         if "attend" in a.cases:
-            # --- translate + sparse_attend (sparse_sdpa key splits) on the pool vs the flat cache
+            # --- translate + sparse_attend on the pool vs the flat cache
             Ra = 3
-            q = up(torch.randn(1, 1, Ra, 4 * HD, generator=g))  # hq = 4 heads on this card
+            q = up(torch.randn(1, 1, Ra, 8 * HD, generator=g))  # a card's 8 heads
             for lane in (0, 1):
                 ids = torch.full((1, 1, Ra, 2048), 0xFFFFFFFF, dtype=torch.int64)
                 for r in range(Ra):
@@ -180,7 +180,7 @@ def main():
                     ids[0, 0, r, :n] = torch.randperm(S, generator=g)[:n]
                 idx_f = up(ids.to(torch.int64), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
                 fkl = up(flat_kvp[lane], lay=ttnn.ROW_MAJOR_LAYOUT)
-                ref = sparse_attend.attend(q, idx_f, fkl, 4)
+                ref = sparse_attend.attend(q, idx_f, fkl, 8)
                 pk, _ = mk_pools()
                 for tag, view in (("", pv[lane]), ("_neg", pv_bad[lane])):
                     idx_p = up(ids.to(torch.int64), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
@@ -193,7 +193,7 @@ def main():
                                 e = bad[0, 0, lane] if tag else tab[0, 0, lane]
                                 host[0, 0, r, j] = int(e[gg // bs]) * bs + gg % bs
                     got_ids = [x.to(torch.int64) & 0xFFFFFFFF for x in cards(idx_p)]
-                    o = sparse_attend.attend(q, idx_p, pk, 4)
+                    o = sparse_attend.attend(q, idx_p, pk, 8)
                     same = [bool(torch.equal(x, y)) for x, y in zip(cards(ref), cards(o))]
                     c = {"case": f"translate_attend{tag}", "lane": lane, "ids_host": [bool(torch.equal(x, host)) for x in got_ids],
                          "attend_equal": same}

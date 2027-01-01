@@ -15,6 +15,9 @@ With the expert cache on (tt/expert_cache, NC95_EXPERT_CACHE) every cached MoE l
   reads the record (on the second command queue, behind an event of the segment before the cut) and computes the
   misses; the host's write of the miss sum (``host_lat``) is queued on cq 0 behind that segment, then the next segment.
 
+If the route sends the record to the host itself (``port.sends``, the library's HostPlaces), the expert cut doesn't end the segment: route and window are in one, which ends at
+the resume cut. ``port.expect`` hears of all routes of a replay before its first segment goes in; the host then waits for each record (``port.read``) while the cards work.
+
 A **pause** (:meth:`SegmentRecorder.pause`) is a cut where the caller works; :meth:`SegmentReplayer.run` returns there.
 
 Capture (an eager run of the body first: every program compiled and every persistent buffer allocated)::
@@ -65,6 +68,9 @@ class SegmentCut:
     layer: int | None = None  # MoE ordinal (0..27)
     rows: int = 0
     port: Any = None  # tt/cache_path.CutPort (expert cuts)
+    # an expert cut whose record the layer's route sends to the host itself (``port.sends``): the segment ends only at the layer's resume cut, and
+    # this cut stands for both
+    sent: bool = False
 
     def __post_init__(self) -> None:
         if self.kind not in CUT_KINDS:
@@ -134,6 +140,7 @@ class SegmentRecorder:
         self.cut_observer: Callable[[SegmentCut], None] | None = None
         self._trace: SegmentedTrace | None = None
         self._trace_id: int | None = None
+        self._sent: SegmentCut | None = None  # the expert cut that ends at the next resume cut
 
     @property
     def capturing(self) -> bool:
@@ -147,10 +154,12 @@ class SegmentRecorder:
             raise SegmentError(f"segmented capture {label!r} inside {self._trace.label!r}")
         trace = SegmentedTrace(label=label, cq_id=self.cq_id)
         started_ns = self.clock_ns()
-        self._trace = trace
+        self._trace, self._sent = trace, None
         self._trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
         try:
             yield trace
+            if self._sent is not None:
+                raise SegmentError(f"segmented capture {label!r}: {self._sent.label!r} without its resume cut")
             trace_id, self._trace_id = self._trace_id, None
             ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=self.cq_id)
             trace.trace_ids.append(trace_id)
@@ -193,11 +202,24 @@ class SegmentRecorder:
 
     def expert_cut(self, port, layer: int, rows: int) -> None:
         """Called by MoELayer right after the layer's record is written (in place of the eager host read)."""
-        self._split(SegmentCut(EXPERT, f"moe {layer}", layer=int(layer), rows=int(rows), port=port))
+        cut = SegmentCut(EXPERT, f"moe {layer}", layer=int(layer), rows=int(rows), port=port, sent=getattr(port, "sends", False))
+        if not cut.sent:
+            self._split(cut)
+        elif self._trace is None:
+            raise SegmentError(f"segment cut {cut.label!r} outside a segmented capture")
+        elif self._sent is not None:
+            raise SegmentError(f"segment cut {cut.label!r} before the resume cut of {self._sent.label!r}")
+        else:
+            self._sent = cut
 
     def resume_cut(self, layer: int, rows: int) -> None:
         """Called before the first program that may not run ahead of the host's write of host_lat; an overlapped capture ends the device window's segment here."""
-        if self.overlap:
+        if self._sent is not None:
+            cut, self._sent = self._sent, None
+            if cut.layer != layer:
+                raise SegmentError(f"resume cut of layer {layer} after the route of {cut.label!r}")
+            self._split(cut)
+        elif self.overlap:
             self._split(SegmentCut(RESUME, f"moe {layer} add", layer=int(layer), rows=int(rows)))
 
 
@@ -380,6 +402,14 @@ class SegmentReplayer:
         segments = len(trace.trace_ids)
         self.counters.runs += 1
         index = start
+        sent = []
+        for cut in trace.cuts[start:]:
+            if cut.kind == PAUSE:
+                break
+            if cut.sent:
+                sent.append(cut)
+        if sent:
+            sent[0].port.expect(sent)
         while True:
             self._enqueue(trace.trace_ids[index])
             self.at_end = index == segments - 1
@@ -395,16 +425,16 @@ class SegmentReplayer:
                 raise SegmentError(f"segmented trace {trace.label!r}: {cut.label!r} ({cut.kind}) without its read")
             if self.wake is not None:
                 self.wake()
+            if cut.sent:  # the window is in the segment that has just gone in
+                self._trace_open(cut)
+                self.service(cut)
+                continue
             resume = trace.cuts[index] if index < len(trace.cuts) else None
             if resume is None or resume.kind != RESUME:
                 self.service(cut)
                 continue
             # overlapped: the window segment goes in now; the read waits only for the segment before the cut
-            if self.cut_trace is not None:
-                record = [0] * len(CUT_TRACE_FIELDS)
-                record[0], record[1], record[2] = int(cut.layer), int(cut.rows), self.enqueued_ns
-                self.cut_trace.append(record)
-                self._trace_pending, self._trace_cut = None, record
+            self._trace_open(cut)
             event = None if self.read_cq_id == self.cq_id else ttnn.record_event(self.mesh_device, cq_id=self.cq_id)
             self._enqueue(trace.trace_ids[index])
             index += 1
@@ -413,6 +443,15 @@ class SegmentReplayer:
             if event is not None:
                 ttnn.wait_for_event(self.read_cq_id, event)
             self.service(cut, read_cq_id=self.read_cq_id)
+
+    def _trace_open(self, cut: SegmentCut) -> None:
+        if self.cut_trace is not None:
+            record = [0] * len(CUT_TRACE_FIELDS)
+            record[0], record[1], record[2] = int(cut.layer), int(cut.rows), self.enqueued_ns
+            if cut.sent:
+                record[3] = self.enqueued_ns
+            self.cut_trace.append(record)
+            self._trace_pending, self._trace_cut = None, record
 
     def _enqueue(self, trace_id) -> None:
         started = self.clock_ns()

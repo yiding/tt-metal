@@ -506,6 +506,7 @@ def _path_with_manager(monkeypatch, log, last=9):
     path.recorder = SG.SegmentRecorder(object())
     path.replayer = SG.SegmentReplayer(object())
     path.eager_cuts, path._last, path._eager_open, path.observing = 0, last, False, True
+    path._expect = lambda layers: None  # the places in the host's memory: test_route_to_host_no_device.py
     path.k, path.latent, path.config = 10, 768, EC.ExpertCacheConfig(no_cpu=True)
     mgr = SimpleNamespace(
         boundary=lambda trace=None: log.append(("boundary",)),

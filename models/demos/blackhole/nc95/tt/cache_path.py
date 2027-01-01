@@ -202,8 +202,7 @@ def mesh_cqs(mesh) -> int:
 
 
 class _Rows:
-    """Persistent per-row-count buffers: the record (uint32 row-major, replicated: every card writes its own copy,
-    the host reads card 0's), host_lat (fp32; rows form: row-major [tp, 1, T, L], replicated; else TILE,
+    """Persistent per-row-count buffers: a record in DRAM that isn't used any more (see there), host_lat (fp32; rows form: row-major [tp, 1, T, L], replicated; else TILE,
     [1, 1, T, L] per card) and their host staging."""
 
     def __init__(self, mesh, tp: int, T: int, k: int, latent: int):
@@ -214,7 +213,9 @@ class _Rows:
         rep = ttnn.ReplicateTensorToMesh(mesh)
         self.record = ttnn.from_torch(torch.zeros(1, 1, 1, self.words, dtype=torch.int32), dtype=ttnn.uint32,
                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, mesh_mapper=rep, memory_config=DRAM)
-        self.record_local = ttnn.get_device_tensors(self.record)[0]
+        # Nobody writes or reads this buffer since the routes send their records to the host. It stays because nearly all weights are allocated behind the first of these, and without them
+        # (220 KB for all row counts) they would move; the time of a step has depended on where they are. So taking them out is a change with its own timed comparison.
+        self.host_words = torch.empty(self.words, dtype=torch.int32)  # the record on the host
         self.mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if tp > 1 else None
         self.tp = tp
         self.rows = rows_form(tp, T)
@@ -226,8 +227,6 @@ class _Rows:
         self.zero_image = self.image(None)
         self.out = torch.empty(T, latent)  # the CPU sum's persistent output (copied into the image at once)
         self.staged = StagedLat(self._build, tp, T, latent, self.rows)
-        self._host = None  # staged host copy of record_local
-        self._view = None
 
     def image(self, routed):
         """host_lat's host image: part 0 = routed (fp32 [T, L]; None: zeros), the other parts zeros. Sharded (one
@@ -240,28 +239,8 @@ class _Rows:
     def _build(self, img):
         return ttnn.from_torch(img, dtype=ttnn.float32, layout=self.layout, mesh_mapper=self.mapper)
 
-    def read(self, cq_id: int) -> torch.Tensor:
-        """card 0's record words (int32 [words]): a persistent host tensor, its storage viewed in place after the first
-        read (checked once against ttnn.to_torch)."""
-        if self._host is None:
-            host = self.record_local.cpu(blocking=True, cq_id=cq_id)
-            ref = ttnn.to_torch(host).to(torch.int32).reshape(-1)
-            view = None
-            try:
-                raw = torch.from_dlpack(host.host_buffer().get_shard(ttnn.MeshCoordinate(0, 0)))
-                view = raw.view(torch.int32).reshape(-1)[: self.words]
-                if not torch.equal(view, ref[: self.words]):
-                    view = None
-            except Exception:  # noqa: BLE001 -- no in-place view: to_torch per read (same values)
-                view = None
-            self._host, self._view = host, view
-            return ref
-        ttnn.copy_device_to_host_tensor(self.record_local, self._host, blocking=True, cq_id=cq_id)
-        if self._view is not None:
-            return self._view
-        return ttnn.to_torch(self._host).to(torch.int32).reshape(-1)
 
-
+READ_LIMIT_S = 60.0  # for a record. A route can be behind a prompt's pass in the queue.
 CPU_THREADS_ENV = "NC95_EXPERT_CACHE_CPU_THREADS"  # the CPU MoE's workers (default: nc95.cpu.moe.default_threads())
 
 
@@ -300,11 +279,25 @@ class CachePath:
             self.layers[ordinal] = moe
         self.k, self.latent = m.d.topk_experts, m.d.latent
         self.table = self._upload_table(self.policy.table())
+        from models.demos.blackhole.nc95.cpu.moe import _lib
+        from models.demos.blackhole.nc95.tt import runtime as RT
+        from models.demos.blackhole.nc95.tt.fused import moe_route
+        from models.demos.blackhole.nc95.tt.fused.rust_toolchain import helper
+
         cqs = mesh_cqs(self.mesh)
         self.recorder = SG.SegmentRecorder(self.mesh, cq_id=0, overlap=cqs > 1)
         self.short = SP.ShortPass(self)
         self.replayer = SG.SegmentReplayer(self.mesh, cq_id=0, read_cq_id=1 if cqs > 1 else 0)
         m.tracer = SG.Tracer(self.mesh, self.recorder, self.replayer)
+        # The library's pinned memory: a place for each cached layer (table row) and row. All are cleared from here on but those that a step has read: `taken`
+        self.places = helper().HostPlaces(self.mesh, len(self.order), ROW_COUNTS[-1], moe_route.place_lines(self.latent), card=0)
+        self.places.clear()
+        self.taken: dict[int, int] = {}  # table rows whose record was read, and how many places it had: to clear before the next launch
+        self.late = False  # after a time-out, until the cards have finished
+        self._record = _lib().nc95_places_record
+        RT.on_close(self.mesh, self._close_places)
+        self.unread: dict[int, int] = {}  # cached layers whose route was launched or is about to be, and nobody has its record yet
+        self.fences = 0  # how often a route was left unread
         self.rows = {}
         decode_rows(int(getattr(m, "lanes", 1) or 1))  # the launch's decode rows fit the record limit
         for T in ROW_COUNTS:
@@ -343,8 +336,6 @@ class CachePath:
                     raise ValueError(f"expert cache: cached layers {missing} hold full weights with streaming on")
                 ST.require_stream_launch(cqs, len(self.layers), self.tp, bits=config.bits)
                 self.streamer = ST.Streamer(self.mesh, self.tp, images, sorted(self.layers), 1 if cqs > 1 else 0)
-                from models.demos.blackhole.nc95.tt import runtime as RT
-
                 RT.on_close(self.mesh, self.close)  # fence + release the pinned host tensors before the mesh closes
             self.manager.tail_cq = 1 if cqs > 1 else None
             self.replayer.pass_hooks.append(self._replay_boundary)
@@ -459,7 +450,9 @@ class CachePath:
         if self.manager is not None and self.observing and not self.recorder.capturing and not self._eager_open:
             self.manager.boundary(None)  # an eager pass: its boundary before its first cached layer reads the table
             self._eager_open = True
-        return moe_route.Remap(self.table, moe.cache_row, self.buffers(T).record, lat)
+        if not self.recorder.capturing:
+            self._expect((moe.cache_layer,))
+        return moe_route.Remap(self.table, moe.cache_row, None, lat, host=lambda row: self.places.at(moe.cache_row, row))
 
     def host_lat(self, T: int, acc):
         """host_lat in the layout of acc (the experts output): the rows form's gathered parts, or this card's in TILE."""
@@ -486,8 +479,46 @@ class CachePath:
             self.recorder.resume_cut(moe.cache_layer, T)
 
     # ------------------------------------------------------------------------------------------- CutPort
+    sends = True  # the routes write their records to the host's memory themselves (the library's HostPlaces), so a capture goes on behind them
+
+    def expect(self, cuts) -> None:
+        """Before a replay with these cuts goes in"""
+        self._expect([cut.layer for cut in cuts])
+
+    def _expect(self, layers) -> None:
+        """These layers' routes are about to be launched. Nothing of the last ones may still be on its way, or it would be taken for the new ones'. They have been read, as a cut is serviced
+        before anything else goes in; if something failed in between, the cards finish first."""
+        if self.unread:
+            self.fences += 1
+            self.places.over()  # waits for the cards
+            self.places.clear()
+            self.late = False
+            self.taken.clear()
+            self.unread.clear()
+        for layer in layers:
+            row = self.layers[layer].cache_row
+            self._clear(row)
+            self.unread[layer] = row
+
+    def _clear(self, row: int) -> None:
+        """The places that the last read took, once: after a failed step this can come a second time, when the next route may have sent its flags already"""
+        rows = self.taken.pop(row, 0)
+        if rows:
+            self.places.clear(row, rows)
+
     def read(self, cut, cq_id: int) -> torch.Tensor:
-        return self.buffers(cut.rows).read(cq_id)
+        """The record as soon as the layer's route has sent it. The queue doesn't matter."""
+        out, row, rows = self.buffers(cut.rows).host_words, self.unread[cut.layer], cut.rows
+        try:
+            words = self.places.wait(row, READ_LIMIT_S, rows)
+        except TimeoutError as e:
+            self.late = True
+            raise SG.SegmentError(f"expert cache: no record of cached layer {cut.layer} ({rows} rows), {e}. The next step waits until the cards have finished; if they never do, close them and open them again") from e
+        self.taken[row] = rows
+        self._record(words.ctypes.data, rows, words.strides[0], self.latent * 2, self.k, out.data_ptr())
+        del self.unread[cut.layer]
+        self.replayer.defer(lambda: self._clear(row))  # for the next launch, while the cards work on the next segment
+        return out
 
     def compute(self, cut, words: torch.Tensor, replayer):
         """The miss sum fp32 [T, L], or None (no misses: host_lat is written with zeros). Probe: never a miss. The
@@ -611,8 +642,14 @@ class CachePath:
                 "cpu": None if self.cpu is None else {"threads": self.cpu.threads, "calls": self.cpu_calls,
                                                       "pairs": self.cpu_pairs, "ms": round(self.cpu_ns / 1e6, 3)}}
 
+    def _close_places(self) -> None:
+        """Before the mesh closes, when no recording runs again. After a time-out the memory stays until the process ends, as the card could still write there, and waiting for it may not end."""
+        if not self.late:
+            self.places.close()
+
     def close(self) -> None:
         self.short.close()
+        self._close_places()
         if self.streamer is not None:
             self.streamer.close()
             self.streamer = None

@@ -618,7 +618,8 @@ def test_eager_cut_is_serviced_at_once_and_a_captured_cut_splits(fake_ttnn, monk
     with path.recorder.capture("step") as trace:
         path.cut(moe, 3)
         path.resume(moe, 3)
-    assert [c.kind for c in trace.cuts] == [SG.EXPERT, SG.RESUME] and trace.cuts[0].port is path
+    # the route sends the record itself: one cut for both, where the window ends
+    assert [(c.kind, c.sent) for c in trace.cuts] == [(SG.EXPERT, True)] and trace.cuts[0].port is path
     assert not any(e[0] in ("read", "write") for e in log)
 
 

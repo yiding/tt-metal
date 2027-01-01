@@ -27,6 +27,7 @@ import json
 import sys
 
 from models.demos.blackhole.nc95.tools import rust_words
+from models.demos.blackhole.nc95.tools.capture import capture
 
 RUBBISH = 0x5A5A5A40
 
@@ -97,7 +98,8 @@ def counts(b, G, forms):
 def count(b, G, call, other=False):
     tensors, sizes = call
     sizes = {**sizes, "real": sizes["real"] - 7} if other else sizes
-    G.F.run([*tensors.values()], b.rust.program("count", tensors, dict(BYTES=4), sizes, b.rust.grid(b.mesh), b.mesh))
+    sizes = {**sizes, "front": 0, "entry": 0}  # both only count with an expert cache's table
+    G.F.run([*tensors.values()], b.rust.program("count", {**tensors, "table": None}, dict(BYTES=4, CACHE=0), sizes, b.rust.grid(b.mesh), b.mesh))
 
 
 def pages(b, calls):
@@ -144,10 +146,9 @@ def recorded(b, G, forms):
     t, calls, more = b.ttnn, counts(b, G, forms), counts(b, G, forms[:1])
     one_by_one(b, G, calls)
     n = b.mesh.num_program_cache_entries()
-    tid = t.begin_trace_capture(b.mesh, cq_id=0)
-    for c in calls:
-        count(b, G, c)
-    t.end_trace_capture(b.mesh, tid, cq_id=0)
+    with capture(b.mesh) as tid:
+        for c in calls:
+            count(b, G, c)
     bad = []
     for _ in range(2):
         for tensors, sizes in calls:

@@ -33,6 +33,7 @@ from types import SimpleNamespace
 
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tools.recorded import Records
 from models.demos.blackhole.nc95.tools.unused_rows import UnusedRows, wrong
 
@@ -269,9 +270,8 @@ def main(argv=None) -> int:
                         eager.append(bits(o))
                         ttnn.deallocate(o)
                     n = mesh.num_program_cache_entries()
-                    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-                    o, _ = launch(dev, form)
-                    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                    with capture(mesh) as tid:
+                        o, _ = launch(dev, form)
                     got = []
                     for case in (first, then, first):
                         write(case)

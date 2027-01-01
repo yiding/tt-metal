@@ -28,6 +28,7 @@ import time
 import numpy as np
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tools.common import load_avg
 from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import EXPERTS, Bench, judge, model, routes
 from models.demos.blackhole.nc95.tt import runtime as R
@@ -63,10 +64,9 @@ def measure(b, arms, calls, reps):
     """arms: {name: (tensors, program)}. {name: us of each replay}"""
     t, tids, us, n = b.ttnn, {}, {a: [] for a in arms}, b.mesh.num_program_cache_entries()
     for a, (io, d) in arms.items():
-        tids[a] = t.begin_trace_capture(b.mesh, cq_id=0)
-        for _ in range(calls):
-            t.generic_op(io, d)
-        t.end_trace_capture(b.mesh, tids[a], cq_id=0)
+        with capture(b.mesh) as tids[a]:
+            for _ in range(calls):
+                t.generic_op(io, d)
     for rep in range(reps + 1):  # the first round does not count
         for a, tid in tids.items():
             t0 = time.perf_counter()

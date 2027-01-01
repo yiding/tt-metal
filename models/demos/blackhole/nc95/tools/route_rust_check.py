@@ -34,6 +34,7 @@ import zlib
 
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tools.recorded import Records
 from models.demos.blackhole.nc95.tt import expert_cache as EC
 from models.demos.blackhole.nc95.tt import runtime as R
@@ -313,9 +314,8 @@ def trace(b, T, keep):
         runs = [read(both())]
         entries, tid = b.mesh.num_program_cache_entries(), None
         if traced:
-            tid = t.begin_trace_capture(b.mesh, cq_id=0)
-            o = both()
-            t.end_trace_capture(b.mesh, tid, cq_id=0)
+            with capture(b.mesh) as tid:
+                o = both()
         for x, bias, lat in steps[1:]:
             for h, d in ((b.host(x.reshape(1, 1, T, EA), t.float32), i["logits"]), (b.host(lat.reshape(1, 1, T, L), t.bfloat16), i["lat"]),
                          (b.host(bias.reshape(1, 1, 1, EA).expand(1, 1, 32, EA), t.float32), i["bias"])):

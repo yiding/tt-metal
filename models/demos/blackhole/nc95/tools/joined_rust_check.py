@@ -19,6 +19,7 @@ import time
 
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tt import runtime as R
 
 FORMS = {"two reads": dict(y=2, m=True, z=True, r=2, shard=2), "one read": dict(y=2, m=True, z=True, r=1, shard=1), "after gdp": dict(y=2, m=True, r=1, shard=1), "two reads after gdp": dict(y=2, m=True, r=2, shard=2),
@@ -129,9 +130,8 @@ def check(case, expect_diff):
         bad.append("other weights give the same bits")
     case.free(got)
     n0 = mesh.num_program_cache_entries()
-    t0 = t.begin_trace_capture(mesh, cq_id=0)
-    got = case.joined(case.inputs)
-    t.end_trace_capture(mesh, t0, cq_id=0)
+    with capture(mesh) as t0:
+        got = case.joined(case.inputs)
     if [int(x.buffer_address()) for x in got] != where or mesh.num_program_cache_entries() != n0:
         bad.append("the trace has another program, or writes elsewhere")
     new = case.step.hosts(case.numbers[1])
@@ -166,10 +166,9 @@ def timed(case, order="0110"):
     for i, call in enumerate((case.two, case.joined)):
         for kind, n in (("row", 50), ("first", 1)):
             case.free(call(case.inputs))
-            tid = t.begin_trace_capture(mesh, cq_id=0)
-            for _ in range(n):
-                case.free(call(case.inputs))
-            t.end_trace_capture(mesh, tid, cq_id=0)
+            with capture(mesh) as tid:
+                for _ in range(n):
+                    case.free(call(case.inputs))
             traces[i, kind], runs[f"{'two joined'.split()[i]} {kind}"] = (tid, n), []
     for i in map(int, order):
         for kind, replays in (("row", 15), ("first", 45)):

@@ -40,6 +40,7 @@ import time
 import numpy as np
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tt import runtime as R
 
 NONE = 0xFFFFFFFF
@@ -248,16 +249,15 @@ def traced(b, sizes, kind, reuse):
     for rows in sizes:
         geo = b.geometry(rows, rows - 5)
         calls.append([geo, b.ids(routes(kind, rows, b.rng), rows - 5, True), None])
-    tid = t.begin_trace_capture(b.mesh, cq_id=0)
-    deallocate, kept = t.deallocate, []
-    if not reuse:
-        t.deallocate = lambda x, *a: kept.append(x)
-    try:
-        for c in calls:
-            c[2] = b.dispatch(c[1], c[0])
-    finally:
-        t.deallocate = deallocate
-    t.end_trace_capture(b.mesh, tid, cq_id=0)
+    with capture(b.mesh) as tid:
+        deallocate, kept = t.deallocate, []
+        if not reuse:
+            t.deallocate = lambda x, *a: kept.append(x)
+        try:
+            for c in calls:
+                c[2] = b.dispatch(c[1], c[0])
+        finally:
+            t.deallocate = deallocate
     bad = {}
     for turn in range(2):
         wants = []

@@ -28,6 +28,7 @@ import time
 import numpy as np
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import FORMS, NONE, OLD, ROUTES, Bench, model, routes
 from models.demos.blackhole.nc95.tt import runtime as R
 
@@ -107,10 +108,9 @@ def traced(c, sizes, kinds, rng):
         geo, _, on = c.inputs(rows, rows - 3, kinds[i % len(kinds)], rng)
         calls.append((geo, on, c.out(rows), kinds[i % len(kinds)]))
     n = b.mesh.num_program_cache_entries()
-    tid = t.begin_trace_capture(b.mesh, cq_id=0)
-    for geo, on, out, _ in calls:
-        c.run(geo, on, out)
-    t.end_trace_capture(b.mesh, tid, cq_id=0)
+    with capture(b.mesh) as tid:
+        for geo, on, out, _ in calls:
+            c.run(geo, on, out)
     bad = {}
     for turn in range(2):
         wants = []

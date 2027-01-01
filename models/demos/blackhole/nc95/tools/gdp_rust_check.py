@@ -30,6 +30,7 @@ import zlib
 
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tools.recorded import Records
 from models.demos.blackhole.nc95.tools.win_pad_check import plant_rows
 from models.demos.blackhole.nc95.tt import runtime as R
@@ -330,9 +331,8 @@ def trace(b, rows, B, shard):
         runs.append(b.got(st, *b.run(st, P, db, rows, fold=fold, shard=shard)))
         entries = b.mesh.num_program_cache_entries()
         if traced:
-            tid = t.begin_trace_capture(b.mesh, cq_id=0)
-            out = b.run(st, P, db, rows, fold=fold, shard=shard, **more)
-            t.end_trace_capture(b.mesh, tid, cq_id=0)
+            with capture(b.mesh) as tid:
+                out = b.run(st, P, db, rows, fold=fold, shard=shard, **more)
         for n in range(1, 4):
             for x, to in ((host(steps[n][0].reshape(1, 1, B * rows, -1), t.bfloat16), P), (host(steps[n][1].reshape(1, 1, B * rows, -1), t.bfloat16), db),
                           (host(words(accs[n]), t.uint32, t.ROW_MAJOR_LAYOUT), ab)):

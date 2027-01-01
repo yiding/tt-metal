@@ -17,6 +17,7 @@ import os
 
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tt import runtime as R
 
 TILE = 32
@@ -135,9 +136,8 @@ def main():
                         note(f"{name} rows {rows} seed {seed} padding {padding}", differ=int((bits(y[:rows]) != bits(z)).sum()), of=z.numel(), numbers=len(torch.unique(z)),
                              unused_not_zero=int((bits(y[rows:]) != 0).sum()), finite=bool(torch.isfinite(z).all()))
                     if a.trace and padding in ("zero", "nan"):
-                        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-                        many = [linears_run(x, mine) for _ in range(3)]
-                        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                        with capture(mesh) as tid:
+                            many = [linears_run(x, mine) for _ in range(3)]
                         for _ in range(20):
                             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
                         same = all(torch.equal(bits(host(y)), bits(z)) for ys in many for y, z in zip(ys, got))

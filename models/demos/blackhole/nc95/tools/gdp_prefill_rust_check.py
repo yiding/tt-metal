@@ -32,6 +32,7 @@ import zlib
 import torch
 
 from models.demos.blackhole.nc95.tools import recorded
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tt import runtime as R
 
 RUBBISH = torch.tensor([float("nan"), 3e38, float("inf"), -3e38, 1.0, float("-inf")])
@@ -386,9 +387,8 @@ def trace(b, k, cases):
         launch()
         n = b.mesh.num_program_cache_entries()
         if traced:
-            tid = t.begin_trace_capture(b.mesh, cq_id=0)
-            launch()
-            t.end_trace_capture(b.mesh, tid, cq_id=0)
+            with capture(b.mesh) as tid:
+                launch()
         for new in given[1:]:
             for to, x in zip([x for one in ins for x in one], [x for one in new for x in one]):
                 t.copy_host_to_device_tensor(b.host(*x), to)

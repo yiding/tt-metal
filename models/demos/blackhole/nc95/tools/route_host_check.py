@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 from models.demos.blackhole.nc95.tools import route_rust_check as RC
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tt import runtime as R
 
 LAUNCHES, ROWS, K, L = 3, 16, RC.K, RC.L
@@ -181,9 +182,8 @@ def trace(s, T, replays):
     places.clear()
     eager = read(both())  # builds the programs
     entries = b.mesh.num_program_cache_entries()
-    tid = t.begin_trace_capture(b.mesh, cq_id=0)
-    o = both()
-    t.end_trace_capture(b.mesh, tid, cq_id=0)
+    with capture(b.mesh) as tid:
+        o = both()
     if b.mesh.num_program_cache_entries() != entries:
         r["bad"]["new programs"] = b.mesh.num_program_cache_entries() - entries
     t0, cqs = time.time(), getattr(b.mesh, "nc95_cqs", 1)

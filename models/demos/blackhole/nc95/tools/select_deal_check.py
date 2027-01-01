@@ -22,6 +22,7 @@ import time
 
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt.fused.dsa_select import deal as D
 
@@ -44,10 +45,10 @@ def times(mesh, progs, io, reps, calls=30):
 
     tids, us = {}, {}
     for n in ("sent", "alone", "sent2", "alone2"):
-        tids[n], us[n] = ttnn.begin_trace_capture(mesh, cq_id=0), []
-        for _ in range(calls):
-            ttnn.generic_op(io, progs[n.rstrip("2")])
-        ttnn.end_trace_capture(mesh, tids[n], cq_id=0)
+        us[n] = []
+        with capture(mesh) as tids[n]:
+            for _ in range(calls):
+                ttnn.generic_op(io, progs[n.rstrip("2")])
     for rep in range(reps + 1):  # the first round does not count
         for n, t in tids.items():
             t0 = time.perf_counter()

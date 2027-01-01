@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tt import runtime as R
 
 NONE = 0xFFFFFFFF
@@ -190,10 +191,9 @@ def traced(b, a):
             for first in (0, 3):
                 x = b.tensor(np.zeros((rows, K)))
                 calls.append((rows, lane, first, x, b.tensor(np.full((rows + first, K), OLD)) if first else None))
-    tid = t.begin_trace_capture(b.mesh, cq_id=0)
-    for rows, lane, first, x, out in calls:
-        b.call(x, lane, out, first)
-    t.end_trace_capture(b.mesh, tid, cq_id=0)
+    with capture(b.mesh) as tid:
+        for rows, lane, first, x, out in calls:
+            b.call(x, lane, out, first)
     bad = {}
     for turn in range(2):
         b.host = tables(32, b.width, b.blocks, b.rng)

@@ -18,6 +18,7 @@ import time
 
 import torch
 
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tools.linears_rust_check import FP32, PAIRS, SPLITS, SPREAD
 from models.demos.blackhole.nc95.tt import runtime as R
 
@@ -72,12 +73,10 @@ def main():
             traces = {}
             for name, which in some.items():
                 for kind, run in (("ttnn", lambda: [y for i in which for y in today(x, i)]), ("rust", lambda: rust(x, which))):
-                    for tid in (None, ttnn.begin_trace_capture):  # first without a trace, so that all programs are made
-                        t = tid and tid(mesh, cq_id=0)
-                        for _ in range(a.calls if tid else 1):
+                    [ttnn.deallocate(y) for y in run()]  # first without a trace, so that all programs are made
+                    with capture(mesh) as traces[f"{name} {kind}"]:
+                        for _ in range(a.calls):
                             [ttnn.deallocate(y) for y in run()]
-                    ttnn.end_trace_capture(mesh, t, cq_id=0)
-                    traces[f"{name} {kind}"] = t
             us = {n: [] for n in traces}
             for i in range(a.rounds + 1):
                 for n, t in traces.items():

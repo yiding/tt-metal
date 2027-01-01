@@ -30,6 +30,7 @@ import numpy as np
 import torch
 
 from models.demos.blackhole.nc95.tools import recorded
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tools.moe_grouped_rust_check import EXPERTS, FILLS, ROUTES, routes
 from models.demos.blackhole.nc95.tt import runtime as R
 
@@ -173,9 +174,8 @@ def main():
         res["filled"] = poisoned.count
         if a.trace:
             entries, ins = mesh.num_program_cache_entries(), [inputs(f"recording {i}", T)[1] for i, (_, T) in enumerate(cases)]
-            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-            outs = [call(x, n) for x, (n, _) in zip(ins, cases)]
-            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            with capture(mesh) as tid:
+                outs = [call(x, n) for x, (n, _) in zip(ins, cases)]
             for turn in range(2):
                 refs = []
                 for i, (x, (_, T)) in enumerate(zip(ins, cases)):

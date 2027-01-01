@@ -33,6 +33,7 @@ import torch
 
 from models.demos.blackhole.nc95.tools import recorded
 from models.demos.blackhole.nc95.tools.ar_pages import to_pages
+from models.demos.blackhole.nc95.tools.capture import capture
 from models.demos.blackhole.nc95.tt import runtime as R
 
 FILLS = (0x7FC07F80, 0x7F61FF80, 0xFFFF7F61)  # NaN, inf and 3e38, as bf16 pairs and as fp32
@@ -384,9 +385,8 @@ def trace(b, case, rows):
         first = [case.call(dev) for _ in range(2)]
         runs, n, tid = [], b.mesh.num_program_cache_entries(), None
         if traced:
-            tid = t.begin_trace_capture(b.mesh, cq_id=0)
-            o = [case.call(dev) for _ in range(2)]
-            t.end_trace_capture(b.mesh, tid, cq_id=0)
+            with capture(b.mesh) as tid:
+                o = [case.call(dev) for _ in range(2)]
         for xs in steps[1:]:
             for h, d in zip(case.hosts(xs), dev):
                 t.copy_host_to_device_tensor(h, d)

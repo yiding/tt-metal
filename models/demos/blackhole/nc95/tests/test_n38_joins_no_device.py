@@ -57,6 +57,7 @@ def test_plain_capture_reports_its_tid_and_segmented_does_not(monkeypatch):
     calls = []
     monkeypatch.setattr(SG.ttnn, "begin_trace_capture", lambda mesh, cq_id=0: calls.append("begin") or 41)
     monkeypatch.setattr(SG.ttnn, "end_trace_capture", lambda mesh, tid, cq_id=0: calls.append(("end", tid)))
+    monkeypatch.setattr(SG, "l1_tensors", lambda mesh: {})
     seen = []
 
     def body():
@@ -160,6 +161,7 @@ def test_open_log_capture_bracket_passes_on_begin_through(monkeypatch):
     ev = []
     monkeypatch.setattr(SG.ttnn, "begin_trace_capture", lambda mesh, cq_id=0: (ev.append("begin"), 7)[1])
     monkeypatch.setattr(SG.ttnn, "end_trace_capture", lambda mesh, tid, cq_id=0: ev.append(("end", tid)))
+    monkeypatch.setattr(SG, "l1_tensors", lambda mesh: {})
     monkeypatch.setattr(RT, "dram_view", lambda mesh: {"allocated_gb": 1.0, "largest_free_gb": 0.5})
     monkeypatch.setattr(RT, "trace_mb", lambda mesh: 3.0)
     OL.install()

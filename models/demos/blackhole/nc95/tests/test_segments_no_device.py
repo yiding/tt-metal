@@ -37,6 +37,9 @@ class FakeTraceTTNN:
         self._ids = itertools.count(100)
         self.open: int | None = None
         self.fail_begin_at: int | None = None
+        self.l1: list = []  # pages of tensors in L1 (in_l1)
+        self.BufferType = SG.ttnn.BufferType
+        self._ttnn = SimpleNamespace(reports=SimpleNamespace(get_buffer_pages=lambda mesh: list(self.l1)))
 
     def begin_trace_capture(self, mesh, cq_id=0):
         if self.open is not None:
@@ -77,7 +80,13 @@ def fake_ttnn(monkeypatch):
     for name in ("begin_trace_capture", "end_trace_capture", "release_trace", "_ttnn_execute_trace", "execute_trace",
                  "record_event", "wait_for_event"):
         monkeypatch.setattr(SG.ttnn, name, getattr(fake, name), raising=False)
+    monkeypatch.setattr(SG.ttnn._ttnn.reports, "get_buffer_pages", fake._ttnn.reports.get_buffer_pages)
     return fake
+
+
+def in_l1(address, cores, pages=1, kind=SG.ttnn.BufferType.L1):
+    """the pages of a tensor, as ttnn's report gives them"""
+    return [SimpleNamespace(address=address, core_x=x, core_y=y, page_size=4096, buffer_type=kind) for x, y in cores for _ in range(pages)]
 
 
 class FakePort:
@@ -389,6 +398,7 @@ class _Log(list):
 
 
 PAIR = ["ds_shard", "linears:shard:down+gate:True:['plan(down)', 'plan(gate)']", "deallocate"]  # MoELayer._down_gate
+SHARED = ["ds_shard", "shared:shard:sw1+sw2:16.0:['plan(sw1)', 'plan(sw2)']", "deallocate", "to_dram:sh:3072:True"]  # MoELayer._shared
 
 
 def _moe_with_fakes(monkeypatch, log, tp=2, tiles=False):
@@ -409,7 +419,7 @@ def _moe_with_fakes(monkeypatch, log, tp=2, tiles=False):
     moe.ops, moe.k, moe.scale = ops, 10, 3.16
     moe.gate, moe.down, moe.up, moe.sw1, moe.sw2 = "gate", "down", "up", "sw1", "sw2"
     moe.bias_rep, moe.lnorm_rep = "bias", "lnorm"
-    moe.d = SimpleNamespace(relu2_clamp=16.0, n_experts=512)
+    moe.d = SimpleNamespace(relu2_clamp=16.0, n_experts=512, dim=3072)
     monkeypatch.setattr(MO.linears, "run", lambda x, ws, plans, dtypes: log.op(f"linears:{x}:{'+'.join(ws)}:{dtypes == [MO.ttnn.bfloat16, MO.ttnn.float32]}:{plans}", [
         SimpleNamespace(name=w, shape=(1, 1, T, 768)) for w in ws]))
     monkeypatch.setattr(MO.moe_route, "run", lambda logits, b, k, scale, remap=None: (
@@ -420,8 +430,8 @@ def _moe_with_fakes(monkeypatch, log, tp=2, tiles=False):
     monkeypatch.setattr(MO.ar_rows, "is_rows", lambda t: getattr(t, "rows", False))
     monkeypatch.setattr(MO.ttnn, "deallocate", lambda t: log.op("deallocate"))
     monkeypatch.setattr(MO.ttnn, "add", lambda a, b: log.op(f"add:{a.name}+{b}", SimpleNamespace(name="acc+h", shape=a.shape)))
-    monkeypatch.setattr(MO, "_relu2_bf16", lambda ops, x, c, w_next=None: log.op(f"relu2:{w_next}",
-                                                                                   SimpleNamespace(name="sh", shape=x.shape)))
+    monkeypatch.setattr(MO.shared_expert, "run", lambda x, ws, plans, clamp: log.op(f"shared:{x}:{'+'.join(ws)}:{clamp}:{plans}", SimpleNamespace(name="sh", shape=(1, 1, T, 3072))))
+    monkeypatch.setattr(MO.dsmm, "to_dram", lambda y, n, rows=False: log.op(f"to_dram:{y.name}:{n}:{rows}", SimpleNamespace(name="sw2", shape=(1, 1, T, n))))
     from models.demos.blackhole.nc95.tt.fused import resid
 
     monkeypatch.setattr(resid, "norm", lambda acc, w, shard=None, extra=None: log.op(f"norm:{acc.name}:{shard}" + (f":+{extra}" if extra else ""),
@@ -449,7 +459,7 @@ def test_cached_moe_call_cuts_after_the_route_and_the_latent_norm_adds_host_lat(
     moe, x = _moe_with_fakes(monkeypatch, log)
     monkeypatch.setattr(MO, "CACHED_SHARED_FIRST", shared_first)
     out = moe(x, SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), parts=True)
-    shared = ["linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True"]
+    shared = [*SHARED, "all_reduce:sw2:True"]
     experts = ["experts:down:rows=True"]
     assert log == [
         *PAIR, "route:gate:remap=remap(down)",
@@ -540,8 +550,7 @@ def test_resident_moe_call_order(monkeypatch) -> None:
     moe.route_slots = lambda logits: (log.op(f"route_slots:{logits.name}"), "ids", "w")[1:]
     out = moe(x, SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), parts=True)
     assert log == [*PAIR, "route_slots:gate", "experts:down:rows=True",
-                   "all_reduce:acc:True", "norm:ar(acc):cfg(up)", "linear:up", "linear:sw1", "relu2:sw2",
-                   "linear_ar:sw2:True", "all_reduce:sw2:True"]
+                   "all_reduce:acc:True", "norm:ar(acc):cfg(up)", "linear:up", *SHARED, "all_reduce:sw2:True"]
     assert out == ("zparts", "ar(sw2)", "up")
 
 
@@ -745,7 +754,7 @@ def test_pre_post_order_puts_the_route_before_the_mixer_and_the_shared_expert_af
                    "cut:3"]
     log.clear()
     out = moe.post(SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), pre, parts=True)
-    assert log == ["experts:down:rows=True", "resume:3", "linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True",
+    assert log == ["experts:down:rows=True", "resume:3", *SHARED, "all_reduce:sw2:True",
                    "norm:acc:cfg(up):+host_lat(acc,rows=True)", "linear:up"]
     assert out == ("zparts", "ar(sw2)", "up") and moe._pre is None
 
@@ -1247,3 +1256,39 @@ def test_result_is_read_on_the_second_queue_behind_the_mark_when_deferred_work_e
     del fake.events[:]
     tracer.result("k", read)
     assert fake.events == [("read", None)]
+
+
+# -- tensors in L1 ------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_a_recording_may_not_leave_a_tensor_in_l1(fake_ttnn, segmented) -> None:
+    """What a step leaves in L1 can be written over by the replay of another recording: the recording fails, and the message says where the tensor is and what to do. The recordings made so far of this step are released."""
+    recorder = SG.SegmentRecorder("mesh")
+    tracer = SG.Tracer("mesh", *((recorder, SG.SegmentReplayer("mesh")) if segmented else ()))
+    always = in_l1(1_529_664, [(0, 0)]) + in_l1(900_000, [(x, 1) for x in range(11)], kind=SG.ttnn.BufferType.L1_SMALL)
+    fake_ttnn.l1 = list(always)
+
+    def step(leave):
+        fake_ttnn.l1 = always + in_l1(1_400_000, [(x, 0) for x in range(8)])  # x's shard, which the next segment reads
+        if segmented:
+            recorder.pause("cut")
+        fake_ttnn.l1 = always + (in_l1(1_310_720, [(6, 0), (7, 0), (2, 5)], pages=32) if leave else [])
+        return "out"
+
+    assert tracer.capture(lambda: step(False), "fine")[1] == "out"
+    with pytest.raises(SG.SegmentError, match=r"recording of 'planted' leaves a tensor of 131072 bytes at 1310720 on 3 cores \(\(2, 5\), \(6, 0\), \(7, 0\)\) in L1.*Free it in the step \(ttnn.deallocate\)"):
+        tracer.capture(lambda: step(True), "planted")
+    if segmented:
+        assert fake_ttnn.open is None and sorted(e[1] for e in fake_ttnn.events if e[0] == "release") == [102, 103]
+    fake_ttnn.open = None  # without segments the caller ends it (tt/residency)
+    # The planted one is still there: no further recording before it is gone
+    with pytest.raises(SG.SegmentError, match="before the recording of 'next'.*at 1310720 on 3 cores.*Allocate it before the first recording"):
+        tracer.capture(lambda: "out", "next")
+    fake_ttnn.l1, fake_ttnn.open = list(always), None
+    assert tracer.capture(lambda: step(False), "again")[1] == "out"
+
+
+def test_l1_tensors(fake_ttnn) -> None:
+    fake_ttnn.l1 = in_l1(64, [(1, 2), (0, 2)], pages=3) + in_l1(99, [(0, 0)], kind=SG.ttnn.BufferType.L1_SMALL)
+    assert SG.l1_tensors("mesh") == {(64, 3 * 4096): [(0, 2), (1, 2)]}

@@ -28,7 +28,7 @@ def walk(progs, labels, chip, f):
         if fm == "ds_linear":
             seq = F.linear_seq(kind if layer >= 0 else "-", u); i = pos[key]; pos[key] += 1
             name = seq[i] if i < len(seq) else f"?{i}"; last_lin = name
-        elif fm in ("gdp_linears", "moe_linears", "dsa_linears"):
+        elif fm in ("gdp_linears", "moe_linears", "moe_shared", "dsa_linears"):
             pos[key] += 2
         elif fm == "dsa_scoregather":
             fm = "ar_unshard" if last_lin == "dsa_wo" else ("dsa_gather" if last_fm == "dsa_topk" else "dsa_score")

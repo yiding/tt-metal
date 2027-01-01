@@ -62,7 +62,7 @@ def family(op, comp, site, kind):
     o = op.replace("ttnn.", "")
     if site == "dsmm.linear" and o == "matmul":
         return "ds_linear"
-    if site in ("dsmm.linear", "dsmm.shard_x") and o == "to_memory_config":
+    if site in ("dsmm.linear", "dsmm.shard_x", "dsmm.to_dram") and o == "to_memory_config":
         return "ds_conv"
     if (site == "ops.linear" and o == "matmul") or (site == "head.__call__" and o == "matmul") or (site == "linears.run" and comp == "ops.linear"):
         return "lm_head"  # tt/head.py
@@ -73,6 +73,8 @@ def family(op, comp, site, kind):
     if site == "linears.run":
         # tt/fused/linears: two of linear_seq's names in one program: wqkvz and wdb, the MoE's down and gate, or the DSA's wqkv and iwp
         return next((f"{c}_linears" for c in ("moe", "dsa") if comp.startswith(c)), "gdp_linears")
+    if site == "shared_expert.run":  # linear_seq's sw1 and sw2 and what is between them
+        return "moe_shared"
     if site == "gdp_step.run":
         return "gdp_step"
     if site == "gdp_commit.run":
@@ -148,6 +150,9 @@ def analyze_step(progs, labels, chip, f, rows, ctx_w, epc):
         elif fm == "moe_linears":
             pos[key] += 2
             b = LIN_B["moe_down"] + LIN_B["moe_gate"]
+        elif fm == "moe_shared":
+            pos[key] += 2
+            b = LIN_B["moe_sw1"] + LIN_B["moe_sw2"]
         elif fm == "dsa_linears":
             pos[key] += 2
             b = LIN_B["dsa_qkv"] + LIN_B["dsa_iwp"]

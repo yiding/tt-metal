@@ -20,11 +20,12 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt import banked_host as BH
-from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, linears, moe_grouped, moe_route, resid, xlayout
+from models.demos.blackhole.nc95.tt import dsmm
+from models.demos.blackhole.nc95.tt.fused import ar_rows, experts_idx, linears, moe_grouped, moe_route, resid, shared_expert, xlayout
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
-# calls with <= 16 rows: clamped relu^2 (+ bf16) and the latent norm as single programs (tt/fused/relu2, resid.norm;
-# N6a item 3); 0 = the composed ops
+# calls with <= 16 rows: the latent norm (resid.norm) and the dense FFN's clamped relu^2 (+ bf16, tt/fused/relu2) as single
+# programs (N6a item 3); 0 = the composed ops. The shared expert is one program either way (tt/fused/shared_expert)
 SMALL_FUSED = os.environ.get("NC95_MOE_SMALL_FUSED", "1") != "0"
 FUSED_ROWS = 16
 # N18: the MoE all-reduce adds folded into the neighbouring fused programs (same fp32 add order, bitwise): the latent
@@ -308,9 +309,16 @@ class MoELayer:
         return parts and AR_FOLD and T <= FUSED_ROWS
 
     def _shared(self, xf, zfold):
-        ops = self.ops
+        """The shared expert, fp32 [1, 1, T, 3072], this card's part. zfold: gathered, as row-major live rows (N39)"""
+        ops, T = self.ops, int(tuple(xf.shape)[-2])
+        if T <= FUSED_ROWS:  # one program (tt/fused/shared_expert)
+            weights = [self.sw1, self.sw2]
+            plans, x = [ops.ds.plan(w) for w in weights], ops.ds_shard(xf, self.sw1)
+            y = shared_expert.run(xf if x is None else x, weights, plans, self.d.relu2_clamp)  # without a shard it says what is missing
+            ttnn.deallocate(x)
+            return dsmm.to_dram(y, self.d.dim, rows=bool(zfold) and ar_rows.admit(T, ops.tp))
         sh = _relu2_bf16(ops, ops.linear(xf, self.sw1), self.d.relu2_clamp, self.sw2)
-        return ops.linear_ar(sh, self.sw2, parts=zfold)  # N39: row-major live rows when gathered for the residual write
+        return ops.linear_ar(sh, self.sw2, parts=zfold)
 
     def _tail(self, acc, xf, parts=False):
         T = int(tuple(acc.shape)[-2])

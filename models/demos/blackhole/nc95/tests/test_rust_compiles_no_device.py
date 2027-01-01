@@ -86,6 +86,8 @@ KERNELS = [
     ("tt/fused/row_pick/kernels/chosen.rs", ""),
     ("tt/fused/row_pick/kernels/pick.rs", "BYTES=2"),
     ("tt/fused/samp_ctl/kernels/ctl.rs", "LANES=1 ROWS=3 CARDS=2 EMBEDS=1"),
+    ("tt/fused/shared_expert/kernels/shared_expert.rs", ""),
+    ("tt/fused/shared_expert/kernels/spread.rs", ""),
     ("tt/fused/sparse_attend/kernels/attend.rs", ""),
     ("tt/fused/spec_ctl/kernels/ctl.rs", "LANES=1 ROWS=3 CARDS=2 EMBEDS=1"),
     ("tt/fused/xcache/kernels/slot_copy.rs", "STAGING=16 SLOTS=28 RUN=192 CHUNK=12 WORDS=64 WEIGHT_BITS=4"),

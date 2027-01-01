@@ -528,6 +528,21 @@ class ResultClock:
         return out
 
 
+def l1_tensors(mesh_device) -> dict[tuple, list]:
+    """{(address, bytes on a core): its cores, as (x, y)} of each tensor in L1"""
+    size, cores = collections.Counter(), collections.defaultdict(set)
+    for p in ttnn._ttnn.reports.get_buffer_pages(mesh_device):
+        if p.buffer_type == ttnn.BufferType.L1:
+            size[p.address, p.core_x, p.core_y] += p.page_size
+            cores[p.address].add((p.core_x, p.core_y))
+    return {(a, max(size[a, *c] for c in of)): sorted(of) for a, of in cores.items()}
+
+
+def _told(tensors: dict, which) -> str:
+    """for a message"""
+    return "; ".join(f"a tensor of {n} bytes at {a} on {len(tensors[a, n])} cores ({', '.join(map(str, tensors[a, n][:8]))}{', ..' if len(tensors[a, n]) > 8 else ''})" for a, n in sorted(which))
+
+
 class Tracer:
     """The decoders' trace calls. ``recorder is None`` (the cache off): exactly ``ttnn.begin_trace_capture`` /
     ``end_trace_capture`` / ``execute_trace(blocking=False)`` / ``release_trace`` on cq 0, as the decoders called them
@@ -540,10 +555,30 @@ class Tracer:
         self.mesh_device, self.recorder, self.replayer = mesh_device, recorder, replayer
         self.clock = ResultClock()
         self._replayed_ns: int | None = None  # the last enqueue of a replay whose result was not read yet
+        self._l1: dict | None = None  # l1_tensors at the first recording
 
     @property
     def segmented(self) -> bool:
         return self.recorder is not None
+
+    def _record(self, fn: Callable[[], Any], label: str) -> Any:
+        """``fn()``, whose programs are being recorded. A replay writes to L1 where its recording did, without the
+        allocator: a tensor that stays in L1 behind a recording, or that came after the first one, could be written over
+        by the replay of another (seen with the middle result of tt/fused/shared_expert in a probe, 2027-01-01). So no
+        recording may leave one. Tensors that one segment leaves for the next are fine: nothing runs between the two."""
+        before = l1_tensors(self.mesh_device)
+        self._l1 = before if self._l1 is None else self._l1
+        new = before.keys() - self._l1.keys()
+        if new:
+            raise SegmentError(f"before the recording of {label!r}: {_told(before, new)} came into L1 after the first recording, and replays of the earlier ones could write over that. "
+                               "Allocate it before the first recording, or put it into DRAM")
+        out = fn()
+        after = l1_tensors(self.mesh_device)
+        left = after.keys() - before.keys()
+        if left:
+            raise SegmentError(f"the recording of {label!r} leaves {_told(after, left)} in L1, and replays of other recordings could write over that. "
+                               "Free it in the step (ttnn.deallocate), or put it into DRAM")
+        return out
 
     def capture(self, fn: Callable[[], Any], label: str = "step", on_begin: Callable[[Any], None] | None = None):
         """Capture ``fn()``; returns (handle, its output). ``on_begin(tid)`` (N52 residency's failure path) right after
@@ -554,11 +589,11 @@ class Tracer:
             tid = ttnn.begin_trace_capture(mesh, cq_id=0)
             if on_begin is not None:
                 on_begin(tid)
-            out = fn()
+            out = self._record(fn, label)
             ttnn.end_trace_capture(mesh, tid, cq_id=0)
             return tid, out
         with self.recorder.capture(label) as trace:
-            out = fn()
+            out = self._record(fn, label)
         return trace, out
 
     def replay(self, handle) -> None:

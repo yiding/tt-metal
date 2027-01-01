@@ -173,6 +173,7 @@ def linear(x, w, plan: Plan, *, dtype, ck, xs=None, rows=False):
     live rows of both cards for an all-reduce, `ar_rows.pages(2, T, N)`: tt/fused/ar_rows.unshard in place of the
     to_memory_config unshard, with the all-gather inside (N49)."""
     assert not plan.spread, f"{plan}: ttnn's matmul reads width shards, only tt/fused/linears reads this weight for a step"
+    assert not rows or dtype == ttnn.float32, dtype
     own = xs is None
     if own:
         xs = shard_x(x, plan)
@@ -180,18 +181,23 @@ def linear(x, w, plan: Plan, *, dtype, ck, xs=None, rows=False):
                     dtype=dtype, compute_kernel_config=ck)
     if own:
         ttnn.deallocate(xs)
+    return to_dram(y, plan.n, rows)
+
+
+def to_dram(y, n: int, rows: bool = False):
+    """A linear's output in its L1 width shard (freed here) -> DRAM, n columns. rows: see `linear`"""
     if rows:
         from models.demos.blackhole.nc95.tt.fused import ar_rows
 
-        assert dtype == ttnn.float32 and int(tuple(y.shape)[-1]) == plan.n, (dtype, tuple(y.shape), plan.n)
+        assert int(tuple(y.shape)[-1]) == n, (tuple(y.shape), n)
         out = ar_rows.unshard(y, gather=True)  # Ops.all_reduce passes it through
         ttnn.deallocate(y)
         return out
     out = ttnn.to_memory_config(y, DRAM)
     ttnn.deallocate(y)
-    if int(tuple(out.shape)[-1]) != plan.n:
+    if int(tuple(out.shape)[-1]) != n:
         T = int(tuple(out.shape)[-2])
-        out = ttnn.slice(out, [0, 0, 0, 0], [1, 1, T, plan.n])
+        out = ttnn.slice(out, [0, 0, 0, 0], [1, 1, T, n])
     return out
 
 

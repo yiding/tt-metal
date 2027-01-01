@@ -60,9 +60,9 @@ class Library:
             found = re.search(r"\n    " + kind + r" \{([^}]*)\}", text)
             KERNEL[kind] = re.findall(r"(\w+):", found[1]) if found else []
 
-        def part(tensors, cores=None, compute=None, defines=(), shared=None):
+        def part(tensors, cores=None, compute=None, defines=(), shared=None, card=None):
             assert not text or set(shared or ()) == set(KERNEL["shared"]), (KERNEL["shared"], shared)
-            return dict(source=source, constants=constants, tensors=tensors, args=cores, compute=compute, defines=list(defines), shared=shared)
+            return dict(source=source, constants=constants, tensors=tensors, args=cores, compute=compute, defines=list(defines), shared=shared, **({} if card is None else dict(card=card)))
 
         return SimpleNamespace(KERNEL=KERNEL, source=source, constants=constants, part=part,
                                program=lambda tensors, cores, shared=None: self.fused([part(tensors, cores, shared=shared)]),

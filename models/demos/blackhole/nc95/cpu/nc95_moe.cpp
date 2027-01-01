@@ -1012,6 +1012,18 @@ void* nc95_create(int nthreads, const int* cpus, int ncpus, double spin_us, int 
 }
 
 void nc95_destroy(void* h) { delete static_cast<Engine*>(h); }
+
+// The record of a cached layer's route (moe_route.unpack_record) from its rows' places in the library's pinned memory, `place` bytes each, which have `lat` bytes of the row of the down projection, `top` experts, and 48 bytes behind these' start their weights (moe_route/kernels/rows.rs: PLACE)
+void nc95_places_record(const uint8_t* base, int rows, long place, long lat, int top, uint8_t* out) {
+    const long part = top * 4L;
+    for (int r = 0; r < rows; r++) {
+        const uint8_t* row = base + r * place;
+        std::memcpy(out + r * part, row + lat, part);
+        std::memcpy(out + (rows + r) * part, row + lat + 48, part);
+        std::memcpy(out + 2 * rows * part + r * lat, row, lat);
+    }
+}
+
 int nc95_threads(void* h) { return static_cast<Engine*>(h)->pool->nthreads; }
 void nc95_set_spin_us(void* h, double us) { static_cast<Engine*>(h)->pool->set_spin_us(us); }
 void nc95_wake(void* h) { static_cast<Engine*>(h)->pool->notify(); }

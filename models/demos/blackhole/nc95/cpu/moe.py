@@ -76,6 +76,8 @@ def _lib() -> ctypes.CDLL:
         lib.nc95_set_layer.restype = i
         lib.nc95_set_layer_mask.argtypes = [vp, i, vp]
         lib.nc95_set_layer_mask.restype = i
+        lib.nc95_places_record.argtypes = [vp, i, ctypes.c_long, ctypes.c_long, i, vp]
+        lib.nc95_places_record.restype = None
         lib.nc95_routed.argtypes = [vp, i, vp, i, i, vp, i, vp, i, vp, vp, i]
         lib.nc95_routed.restype = i
         lib.nc95_finish.argtypes = [vp]

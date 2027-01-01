@@ -29,6 +29,7 @@ LIBRARY = {
     "InHalves": ("rust/safe/halves.rs", "pub struct InHalves<F, const T: u32, const S: u32>(PhantomData<F>);"),
     "adding in L1": ("rust/safe/compute.rs", "    pub fn adding<T>() {}"),
     "reads on a channel": ("rust/safe/data_movement.rs", "    pub fn on_channel<R>() {}"),
+    "records in the host's memory": ("rust/safe/host.rs", "    pub fn to_host<'env, R>() {}"),
 }
 
 

@@ -65,6 +65,8 @@ KERNELS = [
     ("tt/fused/moe_grouped/kernels/gemm.rs", "WEIGHT_BITS=8 CACHE=1"),
     ("tt/fused/moe_grouped/kernels/map.rs", ""),
     ("tt/fused/moe_route/kernels/rows.rs", "ROWS=3 SCALE=1078607217 REMAP=0 LAT=1 RECORD=8 TABLE=32"),
+    ("tt/fused/moe_route/kernels/rows.rs", "ROWS=3 SCALE=1078607217 REMAP=1 LAT=24 RECORD=1216 TABLE=512"),
+    ("tt/fused/moe_route/kernels/rows.rs", "ROWS=3 SCALE=1078607217 REMAP=2 LAT=24 RECORD=8 TABLE=512"),
     ("tt/fused/moe_route/kernels/tiles.rs", "ROWS=1 LINES=1"),
     ("tt/fused/page_rows/kernels/translate.rs", "TABLE=128"),
     ("tt/fused/relu2/kernels/relu2.rs", "SHARD=1"),

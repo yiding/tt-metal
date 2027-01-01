@@ -58,6 +58,7 @@ def test_a_kept_program_for_each_form(monkeypatch):
     from models.demos.blackhole.nc95.tests.test_sample_rust_no_device import MESH, Tensor
     from models.demos.blackhole.nc95.tt.fused import resid, rust_kept
 
+    place = lambda row: (0x613, 3, 4096 + 1728 * row)  # noqa: E731
     lib = Library()
     lib.classes = vars(_kernel())
     monkeypatch.setattr(rust, "helper", lambda: lib)
@@ -65,18 +66,23 @@ def test_a_kept_program_for_each_form(monkeypatch):
     monkeypatch.setattr(rust.fp, "plans_mode", lambda: "on")
     monkeypatch.setattr(resid, "cores_for", lambda mesh, n: [ttnn.CoreCoord(i % 11, i // 11) for i in range(n)])
 
-    def call(at, entry=0, remap=True, rows=3):
+    def call(at, entry=0, remap=True, rows=3, sends=None):
+        # sends: None for a record in DRAM, or whether the card has places in the host's memory
         t = [Tensor((1, 1, rows, 512), at + 8 * i) for i in range(7)]
-        r = SimpleNamespace(table=t[4], lat=t[5], record=t[6], row=entry) if remap else None
-        d = rust.program(*t[:4], scale=1.0, remap=r, mesh=MESH)
+        r = SimpleNamespace(table=t[4], lat=t[5], record=t[6] if sends is None else None, row=entry, host=None if sends is None else place) if remap else None
+        d = rust.program(*t[:4], scale=1.0, remap=r, mesh=MESH, host=place if sends else None)
         a = [x.address for x in t]
         table, lat, record = a[4:] if remap else (0, 0, 0)
+        record = record if sends is None else 0
+        assert [x.host for x in lib.own(d, 1).values()] == [place(r) if sends else None for r in range(rows)]
         assert lib.words(d, 0) == a[:2] and lib.words(d, 1) == [table, lat, a[2], a[3], record]
         assert len(lib.own(d, 0)) == 16 * len(rust.shares(rows)) and [x.entry for x in lib.own(d, 1).values()] == [entry] * rows
         return len(lib.built)
 
     assert [call(0), call(100), call(200, entry=1), call(300), call(400, entry=1)] == [1, 1, 2, 2, 2]
     assert [call(0, remap=False), call(0, rows=1), call(8, remap=False)] == [3, 4, 4]
+    # a record for the host: each card has a program of its own
+    assert [call(0, sends=True), call(0, sends=False), call(8, sends=True), call(8, sends=False), call(8)] == [5, 6, 6, 6, 6]
 
 
 def test_the_checks_expected_outputs():

@@ -12,7 +12,7 @@ logits fp32 [1, 1, T, E_all] (T <= 16), bias fp32 [1, 1, 32, E_all] rows replica
 
 N38 expert cache (`remap=Remap(...)`): ids are the slots of this card's table row (NOT_CACHED -> id 0, weight 0) and the program also
 fills the host record (`record_words`, `unpack_record`): the global ids, the slots' fp32 weights and the lat rows, for the cut's host
-read.
+read. With `host`, a place for each row in the host's memory (the library's HostPlaces), card 0 writes the same there instead, as the program ends.
 
 The kernels are in safe Rust (rust.py).
 """
@@ -39,19 +39,25 @@ NOT_CACHED = 0xFFFF
 
 
 class Remap:
-    """ROUTE_REMAP inputs: table uint16 row-major [1, rows, 512] per card (`expert_cache.card_rows` stacked per cached
+    """ROUTE_REMAP inputs, with either a record or host (row -> its place, HostPlaces.at): table uint16 row-major [1, rows, 512] per card (`expert_cache.card_rows` stacked per cached
     layer), its row for this layer, the persistent record (`record_words` uint32 row-major) and lat (bf16 TILE
     [1, 1, T, L], the down projection, computed before the route)."""
 
-    __slots__ = ("table", "row", "record", "lat")
+    __slots__ = ("table", "row", "record", "lat", "host")
 
-    def __init__(self, table, row: int, record, lat):
-        self.table, self.row, self.record, self.lat = table, int(row), record, lat
+    def __init__(self, table, row: int, record, lat, host=None):
+        assert (record is None) != (host is None), "a record in DRAM or a place in the host's memory"
+        self.table, self.row, self.record, self.lat, self.host = table, int(row), record, lat, host
 
 
 def record_words(T: int, k: int, latent: int) -> int:
     """uint32 words of the host record for T rows (ids, weights, lat rows; padded to 32 bytes)."""
     return (2 * T * k + T * latent // 2 + 7) // 8 * 8
+
+
+def place_lines(latent: int) -> int:
+    """Lines of 64 bytes that a row sends to its place in the host's memory: the row of lat, the experts, their weights and zeros (kernels/rows.rs: PLACE without the flag)"""
+    return latent // 32 + 2
 
 
 def unpack_record(words, T: int, k: int, latent: int):
@@ -71,5 +77,5 @@ def run(logits, bias_rep, *, k: int, scale: float, remap: Remap | None = None):
     if remap is not None:
         L = int(tuple(remap.lat.shape)[-1])
         assert int(tuple(remap.lat.shape)[-2]) == T and remap.lat.dtype == ttnn.bfloat16, tuple(remap.lat.shape)
-        assert int(tuple(remap.record.shape)[-1]) >= record_words(T, k, L), (tuple(remap.record.shape), T)
+        assert remap.record is None or int(tuple(remap.record.shape)[-1]) >= record_words(T, k, L), (tuple(remap.record.shape), T)
     return rust.run(logits, bias_rep, scale=scale, remap=remap)

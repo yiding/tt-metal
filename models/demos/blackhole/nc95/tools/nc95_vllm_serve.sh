@@ -198,6 +198,7 @@ an exchange between two cards|pub fn across<|rust/safe/across.rs
 InHalves|pub struct InHalves<|rust/safe/halves.rs
 adding in L1|pub fn adding<|rust/safe/compute.rs
 reads on a channel|pub fn on_channel<|rust/safe/data_movement.rs
+records in the host's memory|pub fn to_host<|rust/safe/host.rs
 LIBRARY
 export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TT_METAL_RUST_TOOLCHAIN/python"
 kernels_note="kernels in Rust (toolchain $TT_METAL_RUST_TOOLCHAIN)"

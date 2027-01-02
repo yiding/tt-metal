@@ -134,7 +134,9 @@ def warm_dsa_widths(m, st, seg: int, combos, mtp: bool, full: bool = False):
     the DSA layers' projections once, then per width only the width-dependent part, `prefill_select(..., blocks=
     WARM_BLOCKS, warm_rb=...)`: the IK slice (non-paged), indexer_score_dsa, topk_large_indices, sparse_sdpa (its
     stage rows follow W) and o_unpack for one row block, plus the qi / wts / qh row slices of every row block once per
-    (form, block size) (slice keys on its start / end: wp D, 12-25). Ops in the block loop whose key does not hold r0:
+    (form, block size) (slice keys on its start / end: wp D, 12-25). A width whose programs all ran before, for another
+    form or layer (DSALayer.select_programs), is left out: most of them, as the programs follow the block's rows and the width, and
+    most forms share their blocks. Ops in the block loop whose key does not hold r0:
     indexer_score_dsa (chunk_start_idx excluded), topk_large_indices (valid_length value excluded), sparse_sdpa
     (kv_valid_rows excluded), o_unpack / page_rows.translate (r0 / ids in runtime args; generic_op hashes no values).
     Every other program of the pass (cache write, q_pack, wo, all-reduce) does not depend on W: each form's whole layer
@@ -162,18 +164,32 @@ def warm_dsa_widths(m, st, seg: int, combos, mtp: bool, full: bool = False):
     forms = {}
     for (F, W), a in sorted(combos.items()):
         forms.setdefault(F, []).append((W, a))
+    ran = set()  # the keys of the programs that ran
+
+    def new(L, ls, F, a) -> bool:
+        keys = set(L.select_programs(ls, PrefillPos(a, F, gran), F))
+        if keys <= ran:
+            return False
+        ran.update(keys)
+        return True
+
     for F, widths in sorted(forms.items()):
         whole(F, *widths[0])  # the form's whole layer once, at its first width
-        if len(widths) == 1:
+        for L, ls in targets:
+            new(L, ls, F, widths[0][1])
+        todo = [(L, ls, [a for _, a in widths[1:] if new(L, ls, F, a)]) for L, ls in targets]
+        if not any(starts for _, _, starts in todo):
             continue
         x = ttnn.from_torch(torch.zeros(1, 1, F, m.d.dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh,
                             mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
-        for L, ls in targets:
+        for L, ls, starts in todo:
+            if not starts:
+                continue
             q, k, v, qi, ki, wts = L.project(x)
             for t in (k, v, ki):
                 ttnn.deallocate(t)
             done = set()  # the block sizes whose row slices ran (the whole layer at widths[0] ran its own)
-            for W, a in widths[1:]:
+            for a in starts:
                 L.prefill_select(q, qi, wts, ls, PrefillPos(a, F, gran), blocks=WARM_BLOCKS, warm_rb=done)
             for t in (q, qi, wts):
                 ttnn.deallocate(t)

@@ -60,6 +60,9 @@ class Layer:
         self.cover(s["st"], int(pos) + int(x.shape[-2]), self.key)
         return None
 
+    def select_programs(self, s, pos, T):
+        return ((self.key, int(pos), T),)
+
 
 def _model(monkeypatch, blocks, lanes=2, max_ctx=MAX_CTX, rt_width=0):
     from models.demos.blackhole.nc95.tt import dsa as DSA

@@ -3,8 +3,8 @@
 
 """N52 option C, targeted prefill width warm (serving.warm_dsa_widths; q38fn W25's design): each form's whole DSA layer
 (and the drafter's DSA) once, at its first width; every other width of the form only through
-DSALayer.prefill_select(..., blocks=WARM_BLOCKS) on one projection per form. full=True is today's warm (the whole
-layer per (form, width)). The program-set equality of the two is proven on the cards (one open per configuration:
+DSALayer.prefill_select(..., blocks=WARM_BLOCKS) on one projection per form, unless its programs all ran before
+(DSALayer.select_programs). full=True is the old warm (the whole layer per (form, width)). The program-set equality of the two is proven on the cards (one open per configuration:
 targeted warm, then misses forbidden and the full warm); here: which calls each makes, and that the warm path never
 frees a cache or the paged pool's block view."""
 
@@ -23,8 +23,14 @@ COMBOS = {(32, 2048): 0, (128, 2048): 0, (128, 4096): 2048, (128, 8192): 6144, (
 
 
 class FakeLayer:
+    programs = None  # (name, form, start) -> the keys of the programs; None: no two calls have the same
+
     def __init__(self, name, log):
         self.name, self.log = name, log
+
+    def select_programs(self, st, pos, T):
+        key = (self.name, T, int(pos))
+        return (key,) if self.programs is None else self.programs(*key)
 
     def __call__(self, x, st, pos, masks, parts=False):
         self.log.append((self.name, "whole", x.F, pos.F if hasattr(pos, "F") else None, int(pos)))
@@ -75,6 +81,18 @@ def test_targeted_runs_each_form_whole_once_and_every_other_width_selected(fake_
     assert sorted((e[0], e[2]) for e in log if e[1] == "project") == sorted((t, 128) for t in targets)
     # the projection's outputs are freed (q, qi, wts after the widths; k, v, ki at once)
     assert sorted(x for x in fake_ttnn if isinstance(x, str) and x != "out") == sorted(["q", "k", "v", "qi", "ki", "wts"] * len(targets))
+
+
+def test_a_width_whose_programs_all_ran_is_left_out(fake_ttnn, monkeypatch):
+    """One key of two is enough to run it. Programs of another form or of the other layer count, as do those of a form's first width, which
+    the whole layer ran. A layer with nothing left to run projects nothing."""
+    log = []
+    m = _fake_m(log, True)
+    keys = {(32, 0): "ab", (128, 0): "ab", (128, 2048): "ac", (128, 6144): "bc", (256, 2048): "bd"}
+    monkeypatch.setattr(FakeLayer, "programs", lambda self, name, F, a: tuple(keys[(F, a)]))
+    S.warm_dsa_widths(m, {"layers": {3: {}}, "mtp": {}}, 8192, COMBOS, True)
+    assert [e for e in log if e[1] != "whole"] == [("dsa", "project", 128), ("dsa", "select", 2048, S.WARM_BLOCKS)]
+    assert len([e for e in log if e[1] == "whole"]) == 6
 
 
 @pytest.mark.parametrize("mtp", [False, True])
@@ -199,8 +217,10 @@ class _T:
 def _keyed_ttnn(progs):
     """ttnn for tt/dsa.py whose ops add their program-cache key (as the op's compute_program_hash) to `progs`:
     slice keys on start / end + the input's shape / layout / dtype (slice_device_operation.cpp); indexer_score_dsa
-    without chunk_start_idx; topk_large_indices without the valid_length value; sparse_sdpa without kv_valid_rows"""
+    without chunk_start_idx and the slot; topk_large_indices without the valid_length value; sparse_sdpa without kv_valid_rows. An
+    argument that isn't named here counts as part of the key"""
     sh = lambda t: (t.shape, t.layout, t.dtype)  # noqa: E731
+    rest = lambda kw: tuple(sorted((k, sh(v) if isinstance(v, _T) else v) for k, v in kw.items() if v is not None))  # noqa: E731
 
     def slice_(t, s, e):
         progs.add(("slice", tuple(s), tuple(e)) + sh(t))
@@ -218,17 +238,17 @@ def _keyed_ttnn(progs):
         progs.add(("pad", tuple(map(tuple, p))) + sh(t))
         return _T([d + a + b for d, (a, b) in zip(t.shape, p)], t.layout, t.dtype)
 
-    def score(qib, IK, wb, chunk_start_idx, compute_kernel_config=None, seq_shard_axes=None, **pg):
-        progs.add(("score", sh(qib), sh(IK), sh(wb), "page_table" in pg))
-        W = pg.get("paged_user_rows") or IK.shape[-2]
+    def score(qib, IK, wb, chunk_start_idx, seq_shard_axes, cache_batch_idx=None, **kw):
+        progs.add(("score", sh(qib), sh(IK), sh(wb), tuple(seq_shard_axes), cache_batch_idx is None, rest(kw)))
+        W = kw.get("paged_user_rows") or IK.shape[-2]
         return _T((1, 1, qib.shape[-2], W))
 
     def topk(sc, k, valid_length=None, **kw):
-        progs.add(("topk", sh(sc), k, tuple(sorted(kw.items()))))
+        progs.add(("topk", sh(sc), k, rest(kw)))
         return _T((1, 1, sc.shape[-2], k), "RM", "u32")
 
-    def sdpa(qb, kv, idx, hd, kv_l1_stage_rows=None, kv_valid_rows=None, **kw):
-        progs.add(("sdpa", sh(qb), sh(idx), kv_l1_stage_rows))
+    def sdpa(qb, kv, idx, hd, kv_valid_rows=None, **kw):
+        progs.add(("sdpa", sh(qb), sh(kv), sh(idx), hd, kv_valid_rows is None, rest(kw)))
         return _T((1, 16, qb.shape[-2], 256), "RM")
 
     return SimpleNamespace(
@@ -265,11 +285,30 @@ def _real_layer(progs, pool):
     return L, call
 
 
-def _program_set(monkeypatch, max_ctx, pool, full):
+def _program_set(monkeypatch, max_ctx, pool, full, calls=None):
+    """of a layer and the drafter's. calls: a list for the (layer, blocks) of every prefill_select"""
+    progs = set()
+    m, st = _server(monkeypatch, progs, max_ctx, pool, calls)
+    combos = S.dsa_combos(m, st, 8192)
+    S.warm_dsa_widths(m, st, 8192, combos, True, full=full)
+    return progs, combos
+
+
+def _programs_at(monkeypatch, start, real):
+    """of a pass of 1024 rows at a start below the key width of 65536, which takes several blocks"""
+    progs = set()
+    m, st = _server(monkeypatch, progs, 262144, True)
+    L = m.layers[3]["mixer"]
+    q, _, _, qi, _, wts = L.project(_T((1, 1, 1024, 8)))
+    L.prefill_select(q, qi, wts, st["layers"][3], S.PrefillPos(start, real, 8192))
+    return progs
+
+
+def _server(monkeypatch, progs, max_ctx, pool, calls=None):
+    """a model and a state with one layer and the drafter's, whose operations put their programs' keys into progs"""
     from models.demos.blackhole.nc95.tt import fused as FU
     from models.demos.blackhole.nc95.tt.fused import dsa_glue, page_rows
 
-    progs = set()
     fk = _keyed_ttnn(progs)
     monkeypatch.setattr(DS, "ttnn", fk)
     monkeypatch.setattr(S, "ttnn", SimpleNamespace(from_torch=fk.from_torch, deallocate=fk.deallocate,
@@ -280,22 +319,27 @@ def _program_set(monkeypatch, max_ctx, pool, full):
     monkeypatch.setattr(dsa_glue, "q_pack", lambda q, hq: progs.add(("q_pack", q.shape)) or _T((1, 16, q.shape[-2], 512), "RM"))
     monkeypatch.setattr(dsa_glue, "o_unpack", lambda o, out, r0, hq: progs.add(("o_unpack", o.shape, hq)))  # r0: rt arg
     monkeypatch.setattr(page_rows, "translate", lambda idx, pv: progs.add(("translate", idx.shape)) or idx)
-    L, call = _real_layer(progs, pool)
     if pool:
         pv = SimpleNamespace(rows=max_ctx, table=_T((1, 64), "RM", "u32"), bs=2048, lane=0,
                              pool=SimpleNamespace(row=lambda lane, r: r))
         ls = {"pv": pv, "ikb": _T((1, 1, 2048, 128)), "kvp": _T((1, 1, max_ctx, 512), "RM")}
     else:
         ls = {"ik": _T((1, 1, max_ctx, 128)), "kvp": _T((1, 1, max_ctx, 512), "RM")}
-    layer = SimpleNamespace(smax=L.smax, topk=2048)
-    m = SimpleNamespace(layers={3: {"kind": "dsa", "mixer": layer}}, d=SimpleNamespace(dim=8), mesh=None,
-                        masks=SimpleNamespace(clear=lambda: None), mtp=None, cache_rows=lambda: max_ctx)
-    st = {"layers": {3: ls}}
-    combos = S.dsa_combos(m, st, 8192)
-    m.layers[3]["mixer"] = type("Mixer", (), {"__call__": staticmethod(call), "project": staticmethod(L.project),
-                                              "prefill_select": staticmethod(L.prefill_select)})()
-    S.warm_dsa_widths(m, st, 8192, combos, False, full=full)
-    return progs, combos
+    def mixer(name):
+        L, call = _real_layer(progs, pool)
+        L.name = name
+
+        def select(*a, blocks=None, **kw):
+            if calls is not None:
+                calls.append((name, blocks))
+            return L.prefill_select(*a, blocks=blocks, **kw)
+
+        return type("Mixer", (), {"__call__": staticmethod(call), "project": staticmethod(L.project), "smax": staticmethod(L.smax),
+                                  "topk": L.topk, "select_programs": staticmethod(L.select_programs), "prefill_select": staticmethod(select)})()
+
+    m = SimpleNamespace(layers={3: {"kind": "dsa", "mixer": mixer("trunk")}}, d=SimpleNamespace(dim=8), mesh=None,
+                        masks=SimpleNamespace(clear=lambda: None), mtp={"dsa": mixer("drafter")}, cache_rows=lambda: max_ctx)
+    return m, {"layers": {3: ls}, "mtp": dict(ls)}
 
 
 @pytest.mark.parametrize("pool", [False, True])
@@ -310,6 +354,43 @@ def test_targeted_warm_makes_the_full_warms_program_set(monkeypatch, max_ctx, po
     assert len(combos) > 20 and any(k[0] == "slice" and k[1][2] > 0 for k in full)  # row blocks past r0 = 0 exist
     assert full - targeted == set(), sorted(full - targeted)[:5]
     assert targeted == full
+
+
+def test_few_widths_run_and_none_for_the_drafter(monkeypatch):
+    """The server's 672 pairs of form and width: the first width of each of the 21 forms runs with the whole layer, and of the other 651 only 230
+    have a program that none before them has. Without the keys both layers ran all 651."""
+    calls = []
+    _, combos = _program_set(monkeypatch, 262144, True, False, calls)
+    assert len(combos) == 672 and calls == [("trunk", S.WARM_BLOCKS)] * 230
+
+
+POSITIONS = ((56384, 1024), (60000 // 32 * 32, 700), (64512, 1024))  # all with the key width 65536
+
+
+def test_the_programs_of_prefill_select_hold_no_position(monkeypatch):
+    """Every warm runs one start for a pair of form and width, so a program that depended on the start or the real rows would be missing for
+    a prompt"""
+    assert len({frozenset(_programs_at(monkeypatch, *p)) for p in POSITIONS}) == 1
+
+
+@pytest.mark.parametrize("new", ["Tp", "int(pos)", "kv_end", "self.name", "pos + r0"])
+@pytest.mark.parametrize("op", ["ttnn.experimental.indexer_score_dsa(", "ttnn.experimental.topk_large_indices(", "ttnn.transformer.sparse_sdpa("])
+def test_something_new_in_prefill_select_that_select_programs_lacks_is_found(monkeypatch, op, new):
+    """An operation of prefill_select gets one more argument, which depends on something that isn't in the keys: then one of the two tests
+    above fails (the targeted warm lacks programs of the full one, or positions have programs of their own)."""
+    import textwrap
+
+    src = textwrap.dedent(inspect.getsource(DS.DSALayer.prefill_select))
+    assert src.count(op) == 1
+    at = src.index(op)
+    end = src.index(")\n" if "sdpa" not in op else "**stage)", at)
+    end = src.index("  #", at) - 1 if "indexer" in op else end
+    space = {}
+    exec(src[:end] + (f", new={new}" if "sdpa" not in op else f"new={new}, ") + src[end:], vars(DS), space)  # noqa: S102
+    monkeypatch.setattr(DS.DSALayer, "prefill_select", space["prefill_select"])
+    full, _ = _program_set(monkeypatch, 262144, True, True)
+    targeted, _ = _program_set(monkeypatch, 262144, True, False)
+    assert full - targeted or len({frozenset(_programs_at(monkeypatch, *p)) for p in POSITIONS}) > 1
 
 
 def test_warm_proof_gaps_lists_every_combo_with_a_miss(monkeypatch):

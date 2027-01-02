@@ -20,6 +20,7 @@ Decode / verify rows (DevPos) with a key bucket Sp > 2048 take the N5b selection
 from __future__ import annotations
 
 import os
+from typing import NamedTuple
 
 import torch
 import ttnn
@@ -57,6 +58,13 @@ SPARSE_HEADS = 16  # sparse_sdpa's 16-head (16x32 tile) program; the card's 8 he
 # N30: one persistent packed cache kvp = [V | K] bf16 ROW_MAJOR [1, 1, Smax, 512] (1 KB per key) holds every key; the
 # attention of the selected keys reads it directly. The small tile K / V caches of the first 2048 keys serve the dense
 # paths (decode / prefill with <= 2048 keys).
+
+
+class SelectSizes(NamedTuple):
+    Tp: int  # rows, whole tiles
+    W: int  # key width
+    rb: int  # rows of a block
+    stage_rows: int | None  # of sparse_sdpa's L1 staging (None: off)
 
 
 def ceil32(n):
@@ -374,6 +382,38 @@ class DSALayer:
             DSALayer._pf_cks = (mk(False), mk(True))
         return DSALayer._pf_cks
 
+    def select_sizes(self, st, pos, T: int) -> SelectSizes:
+        """The sizes that prefill_select gives its operations for T rows at pos"""
+        Tp = ceil32(T)
+        smax = self.smax(st)
+        gran = getattr(pos, "gran", None)
+        if gran:  # N32: fixed widths: the tail of a pass rounds up to the pass granule (only masked extra keys)
+            W = max(self.topk, min(smax, -(-(pos + Tp) // gran) * gran))
+        else:
+            W = max(self.topk, prefill_keys(pos + Tp, smax))  # key slice width (bucketed: few compiled shapes)
+        assert W <= smax, (W, smax)
+        stage_rows = None
+        if PREFILL_STAGE_KB > 0 and Tp >= 32:
+            g = self.ops.mesh.compute_with_storage_grid_size()
+            stage_rows = min((PREFILL_STAGE_KB * 1024 // (2 * 2 * self.hd)) * int(g.x) * int(g.y), W)  # no more than the pass's keys
+        rb = max(32, min(Tp, (PREFILL_SCORE_MB << 20) // (2 * W) // 32 * 32))
+        if gran:  # N32: power-of-two row blocks (they divide the row forms: few block shapes per width)
+            rw = max(32, (PREFILL_SCORE_MB << 20) // (2 * W))
+            rb = min(Tp, 1 << (rw.bit_length() - 1))
+        return SelectSizes(Tp, W, rb, stage_rows)
+
+    def select_programs(self, st, pos, T: int) -> tuple:
+        """For the warm-up, two keys of the programs that prefill_select needs: of the row slices of all blocks, and of the operations on
+        the first block. A call whose keys both ran before builds nothing, for another prompt size or another layer, too. Everything that
+        prefill_select takes its operations' shapes and attributes from has to be in here, but for the positions, which aren't in any
+        program (test_n52_targeted_warm_no_device)."""
+        n = self.select_sizes(st, pos, T)
+        layer = (self.Hq, self.hd, self.ih, self.ihd, self.topk)
+        pv = st.get("pv")
+        used = [st["kvp"]] + ([st["ik"]] if pv is None else [st["ikb"], pv.table])
+        state = (None if pv is None else pv.bs, *((tuple(t.shape), t.dtype, t.layout) for t in used))
+        return (layer, n.Tp, n.rb), (layer, n.rb, n.W, n.stage_rows, state)
+
     def prefill_select(self, q, qi, wts, st, pos, blocks=None, warm_rb=None):
         """Prefill rows pos..pos+T-1 (host positions; their K / V / IK rows already written) through core ops:
         `indexer_score_dsa` (sum_h relu(qi_h . ik) w_h, bf16 out, -inf past each row's position),
@@ -389,16 +429,9 @@ class DSALayer:
         slices of every other row block run once per block size rb (the first call with that rb adds it to the set)."""
         ops = self.ops
         T = int(tuple(q.shape)[-2])
-        Tp = ceil32(T)
-        smax = self.smax(st)
+        Tp, W, rb, stage_rows = self.select_sizes(st, pos, T)
         real = getattr(pos, "nreal", None)
         kv_end = pos + (T if real is None else real)
-        gran = getattr(pos, "gran", None)
-        if gran:  # N32: fixed widths: the tail of a pass rounds up to the pass granule (only masked extra keys)
-            W = max(self.topk, min(smax, -(-(pos + Tp) // gran) * gran))
-        else:
-            W = max(self.topk, prefill_keys(pos + Tp, smax))  # key slice width (bucketed: few compiled shapes)
-        assert W <= smax, (W, smax)
         Hq, hd = self.Hq, self.hd
         ick, sck = self._prefill_cks()
         if Tp != T:
@@ -414,17 +447,10 @@ class DSALayer:
 
         kv, qh = st["kvp"], dsa_glue.q_pack(ops.bf16(q), Hq)  # rows >= W of the cache are never selected or staged
         stage = {}
-        if PREFILL_STAGE_KB > 0 and Tp >= 32:
-            g = ops.mesh.compute_with_storage_grid_size()
-            stage = {"kv_l1_stage_rows": (PREFILL_STAGE_KB * 1024 // (2 * 2 * hd)) * int(g.x) * int(g.y),
-                     "kv_valid_rows": kv_end}
-            stage["kv_l1_stage_rows"] = min(stage["kv_l1_stage_rows"], W)  # no more than the pass's keys
+        if stage_rows is not None:
+            stage = {"kv_l1_stage_rows": stage_rows, "kv_valid_rows": kv_end}
             if pv is not None:  # N54: the window ends at the pool row after the last valid key (a hint: bitwise either way)
                 stage["kv_valid_rows"] = pv.pool.row(pv.lane, kv_end - 1) + 1
-        rb = max(32, min(Tp, (PREFILL_SCORE_MB << 20) // (2 * W) // 32 * 32))
-        if gran:  # N32: power-of-two row blocks (they divide the row forms: few block shapes per width)
-            rw = max(32, (PREFILL_SCORE_MB << 20) // (2 * W))
-            rb = min(Tp, 1 << (rw.bit_length() - 1))
         out = F.allocate((1, 1, Tp, Hq * hd), ttnn.bfloat16, ttnn.TILE_LAYOUT, ops.mesh)
         for r0 in range(0, Tp, rb)[:blocks]:
             r1 = min(Tp, r0 + rb)

@@ -57,6 +57,9 @@ class Layer:
         self._rows = int(x.shape[-2])
         return (None,) * 6
 
+    def select_programs(self, s, pos, T):  # no two alike: nothing is left out
+        return ((self.key, int(pos), T),)
+
     def prefill_select(self, q, qi, wts, s, pos, blocks=None, warm_rb=None):
         self.cover(s["st"], int(pos) + self._rows, self.key + "_select")
 

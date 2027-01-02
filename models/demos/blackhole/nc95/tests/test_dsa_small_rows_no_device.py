@@ -219,6 +219,9 @@ def _open_warm(monkeypatch, seg, max_ctx, paged, mtp):
         def project(self, x):
             return ("t",) * 6
 
+        def select_programs(self, st, pos, T):  # no two alike: nothing is left out
+            return ((id(st), int(pos), T),)
+
         def prefill_select(self, *a, **k):
             pass
 

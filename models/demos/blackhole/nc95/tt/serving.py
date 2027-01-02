@@ -784,6 +784,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     from models.demos.blackhole.nc95.tt import residency as RS
 
     t0 = time.time()
+    print("nc95: seconds of the load:", ", ".join(f"{k} {s:.1f}" for k, s in getattr(m, "load_parts", {}).items()), flush=True)
     states, decoders = list(states), list(decoders)
     seg = M.check_seg(seg or m.prefill_seg())
     m.serve_seg = seg

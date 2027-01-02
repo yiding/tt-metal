@@ -239,6 +239,8 @@ def release_failed_pass(e: BaseException, masks=None) -> None:
 
 
 class NC95Device:
+    load_parts = {}  # the seconds of the load's parts, for the serving open's log
+
     def __init__(self, mesh, max_ctx: int = 8192, blocks: list[int] | None = None, load_mtp: bool = True,
                  cache: str | None = None, load_head: bool | None = None,
                  lanes: int | None = None, paged_shared_blocks: int | None = None):
@@ -294,6 +296,7 @@ class NC95Device:
         streamed = expert_cache.streamed_blocks(self._xcfg, d.blocks)
         skip = {f"L{d.blocks[bi]['mixer_idx']}.moe{s}" for bi in streamed if bi in sel for s in (".w1", ".w2")}
         names = [n for n in names if n not in skip]
+        t1 = time.time()
         W = {"head": head_mod.ChunkedHead(Wt.load(mesh, self.tp, ["head"], cache)["head"])} if "head" in names else {}
         W.update(Wt.load(mesh, self.tp, [n for n in names if n != "head"], cache, experts_format))
         self.W = W
@@ -301,6 +304,7 @@ class NC95Device:
             dense = (".wqkvz", ".wdb", ".wo", ".wqkv", ".iwq", ".iwp", ".gate", ".down", ".up", ".sw1", ".sw2")
             ops.ds.relayout(W, [n for n in names if n.endswith(dense) or (".ffn." in n and n.endswith((".w1", ".w2")))
                                 or n == "mtp.linear"])
+        self.load_parts = {"weights": time.time() - t1}
         self.layers = {}
         mf = d.max_forget
         for bi, b in enumerate(d.blocks):
@@ -364,6 +368,7 @@ class NC95Device:
             from models.demos.blackhole.nc95.tt.cache_path import CachePath
 
             self.cache_path = CachePath(self, cfg)
+            self.load_parts = {**self.load_parts, **self.cache_path.load_parts}
         self.load_s = time.time() - t0
 
     def _vec_r(self, name):
@@ -420,7 +425,9 @@ class NC95Device:
                 pool = paged.BlockPool(1 + per * nl, bs, self.paged_order)
             dsa = [L["mixer"] for L in self.layers.values() if L["kind"] != "gdp"]
             self._dsa_slot = {id(x): i for i, x in enumerate(dsa + ([self.mtp["dsa"]] if self.mtp is not None else []))}
+            t0 = time.time()
             self._pools = paged.Pools(self.mesh, len(self._dsa_slot), 2 * dsa[0].hd, dsa[0].ihd, pool, self.max_ctx)
+            self.load_parts = {**self.load_parts, "KV pool": time.time() - t0}
             self._paged_held = set()
             if shared:
                 print(f"nc95 paged: shared pool open lanes {nl} rows {self.max_ctx} blocks {pool.nblocks} bs {bs} "

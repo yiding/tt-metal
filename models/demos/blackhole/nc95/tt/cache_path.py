@@ -318,6 +318,7 @@ class CachePath:
         self.part_cuts = 0
         self.staged_fallback = sorted(T for T, b in self.rows.items() if not b.staged.ok)
         self._counting = False
+        self.load_parts = {}  # seconds (model.load_parts)
         if not config.probe:
             from models.demos.blackhole.nc95.tt import cache_manager as CM
 
@@ -326,7 +327,9 @@ class CachePath:
             if not config.no_cpu:
                 self.cpu = open_cpu(images.root, names, config.bits)
                 self.replayer.wake = self.cpu.wake
+            t0 = time.time()
             self.manager = CM.CacheManager(self, images, cpu=self.cpu)
+            self.load_parts["cached experts"] = time.time() - t0
             self.manager.before_switch = self.replayer.mark_result
             if config.stream:  # S5: the streamed layers' bank buffers and host images, made now (the open)
                 from models.demos.blackhole.nc95.tt import stream as ST
@@ -335,7 +338,9 @@ class CachePath:
                 if missing:
                     raise ValueError(f"expert cache: cached layers {missing} hold full weights with streaming on")
                 ST.require_stream_launch(cqs, len(self.layers), self.tp, bits=config.bits)
+                t0 = time.time()
                 self.streamer = ST.Streamer(self.mesh, self.tp, images, sorted(self.layers), 1 if cqs > 1 else 0)
+                self.load_parts["host copies of the experts"] = time.time() - t0
                 RT.on_close(self.mesh, self.close)  # fence + release the pinned host tensors before the mesh closes
             self.manager.tail_cq = 1 if cqs > 1 else None
             self.replayer.pass_hooks.append(self._replay_boundary)

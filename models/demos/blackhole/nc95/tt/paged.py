@@ -135,13 +135,17 @@ class Pools:
         dram = ttnn.DRAM_MEMORY_CONFIG
         rep = ttnn.ReplicateTensorToMesh(mesh)
         self.kvp, self.ik = [], []
+        # Every state's zeros are written from the same two host tensors. bf16 rows are borrowed from torch as they are: no conversion.
+        # The index keys' zeros stay fp32: from_torch tilizes and converts them on the cards, and with other programs there the addresses of
+        # all that is allocated later would move.
+        kv_zeros = ttnn.from_torch(torch.zeros(1, 1, S, hd2, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                   mesh_mapper=rep)
+        ik_zeros = torch.zeros(1, 1, S, ihd)
         for _ in range(nstates):
             # allocated in place, then zeroed by a host write (N30: no staging hole under the pool)
             kvp = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, S, hd2]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, dram)
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.zeros(1, 1, S, hd2), dtype=ttnn.bfloat16,
-                                                            layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), kvp)
-            ik = ttnn.from_torch(torch.zeros(1, 1, S, ihd), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
-                                 mesh_mapper=rep, memory_config=dram)
+            ttnn.copy_host_to_device_tensor(kv_zeros, kvp)
+            ik = ttnn.from_torch(ik_zeros, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep, memory_config=dram)
             self.kvp.append(kvp)
             self.ik.append(ik)
         self.table = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, TABLE_ROWS, self.width]), ttnn.int32,

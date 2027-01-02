@@ -234,15 +234,23 @@ def device_layout(kind: str, experts: int, bits: int = 4):
     return XL.Layout(b.E, b.KT, b.NT, b.BW, b.KS, b.order, b.bits)
 
 
-def fill_slots(mesh, tp: int, images: Images, layer: int, experts: Sequence[int], pool=None):
+def fill_slots(mesh, tp: int, images: Images, layer: int, experts: Sequence[int], pool=None, hosts: dict | None = None):
     """The warm fill of one cached layer: per kind a banked tensor with each card's half of ``experts[j]`` in slot ``j``
-    (-1 = empty, zero bytes), read from the images (``preadv``) into a host twin and written whole on queue 0; returns
-    ``{kind: xlayout.Banked}``."""
+    (-1 = empty, zero bytes), read from the images (``preadv``) into a host tensor and written whole on queue 0; returns
+    ``{kind: xlayout.Banked}``. hosts: a dict that the calls for several layers share: it keeps the host tensors, so that a layer
+    reuses those of the one before (their write has ended: a blocking copy)."""
     from models.demos.blackhole.nc95.tt.fused import xcache as XC
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
-    out = {}
+    out, hosts = {}, {} if hosts is None else hosts
     for k in KINDS:
-        twin = XC.banked_twin(mesh, tp, device_layout(k, len(experts), images.bits))
+        lay = device_layout(k, len(experts), images.bits)
+        if lay not in hosts:
+            hosts[lay] = XC.host_image(tp, lay)
+        twin = XC.BankedTwin(XL.Banked(XL.bank_buffer(lay, mesh), lay), *hosts[lay])
+        for j in [j for j, e in enumerate(experts) if e < 0]:  # (the layer before may have had an expert there)
+            for v in twin.views:
+                v.reshape(XC.BANKS, len(experts), XC.expert_run(lay))[:, j] = 0
         views = [memoryview(v) for v in twin.views]
         jobs = [(j, int(e)) for j, e in enumerate(experts) if e >= 0]
 
@@ -256,7 +264,6 @@ def fill_slots(mesh, tp: int, images: Images, layer: int, experts: Sequence[int]
             list(pool.map(read, jobs))
         twin.write(cq_id=0)
         out[k] = twin.banked
-        del twin, views  # the host twin is released; the device tensor stays
     return out
 
 
@@ -317,13 +324,15 @@ class CacheManager:
         self.stage = self.config.stage
         self.stager = ExpertStager(self.mesh, self.tp, images, staged=self.config.staged)
         self.slots: dict[int, dict] = {}
+        hosts = {}
         pool = ThreadPoolExecutor(FILL_THREADS, thread_name_prefix="nc95-expert-fill")
         try:
             for o in self.layers:
                 state = self.policy.layers[o]
-                self.slots[o] = fill_slots(self.mesh, self.tp, images, o, state.expert_in[0], pool)
+                self.slots[o] = fill_slots(self.mesh, self.tp, images, o, state.expert_in[0], pool, hosts)
         finally:
             pool.shutdown()
+        del hosts  # with their pinned memory, before the streamed layers' images are pinned
         self._table_np = self.policy.table()
         self._table_host = self._table_twin()
         self._write_table()

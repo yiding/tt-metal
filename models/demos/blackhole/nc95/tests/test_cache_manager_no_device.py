@@ -393,9 +393,11 @@ def test_images_give_each_card_its_half_of_an_expert(small_images):
 
 
 def test_warm_fill_and_staging_put_the_halves_in_their_places(small_images, monkeypatch):
-    """fill_slots: slot j of both cards has the halves of the j-th expert, an empty slot zeros. ExpertStager.stage: the j-th expert of a
-    batch is at place j % 2 of position j // 2."""
+    """fill_slots: slot j of both cards has the halves of the j-th expert, an empty slot zeros, also where the layer before had an expert and
+    in host memory that wasn't zero; layers share the host tensors. ExpertStager.stage: the j-th expert of a batch is at place j % 2 of
+    position j // 2."""
     from models.demos.blackhole.nc95.tt.fused import xcache as XC
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     im, want = small_images
     twins = []
@@ -407,18 +409,32 @@ def test_warm_fill_and_staging_put_the_halves_in_their_places(small_images, monk
         twins.append(t)
         return t
 
+    made, size = [], lambda lay: 8 * lay.bank_units * lay.unit_tiles * lay.tile_bytes
+
+    def host(tp, lay, zeros=None):
+        made.append([np.full(size(lay), 255, np.uint8) for _ in range(tp)])
+        return made[-1], made[-1]
+
+    def copy(views, device, cq_id=0):
+        device.views = [v.copy() for v in views]
+
+    monkeypatch.setattr(XC, "host_image", host)
+    monkeypatch.setattr(XL, "bank_buffer", lambda lay, mesh: SimpleNamespace())
+    monkeypatch.setattr(XC.ttnn, "copy_host_to_device_tensor", copy)
     monkeypatch.setattr(XC, "banked_twin", twin)
     monkeypatch.setattr(XC, "SlotCopier", lambda mesh, tp, run, capacity: SimpleNamespace(run=run, capacity=capacity))
 
     def at(t, card, place):
-        return t.views[card].reshape(8, t.layout.E, -1)[:, place]
+        return getattr(t, "t", t).views[card].reshape(8, t.layout.E, -1)[:, place]
 
-    got = CM.fill_slots(None, 2, im, 6, [5, -1, 0])
-    for k in CM.KINDS:
-        assert got[k].layout.E == 3
-        for card in range(2):
-            assert np.array_equal(at(got[k], card, 0), want[k][card][5]) and np.array_equal(at(got[k], card, 2), want[k][card][0])
-            assert not at(got[k], card, 1).any()
+    hosts, layers = {}, ([5, -1, 0], [-1, 3, 1], [2, -1, -1])
+    for experts, got in [(experts, CM.fill_slots(None, 2, im, 6, experts, hosts=hosts)) for experts in layers]:
+        for k in CM.KINDS:
+            assert got[k].layout.E == 3
+            for card in range(2):
+                for j, e in enumerate(experts):
+                    assert np.array_equal(at(got[k], card, j), want[k][card][e]) if e >= 0 else not at(got[k], card, j).any()
+    assert len(made) == len(CM.KINDS)
     st = CM.ExpertStager(None, 2, im, staged=2)
     assert (st.room, st.copier.capacity, st.run) == (4, 8, {4: 110592, 8: 208896}[im.bits])
     assert st.stage([(6, 7, 9), (6, 2, 1), (6, 4, 3)]) == [(0, 6, 9), (1, 6, 1), (2, 6, 3)]
@@ -426,6 +442,47 @@ def test_warm_fill_and_staging_put_the_halves_in_their_places(small_images, monk
         for k in CM.KINDS:
             assert all(np.array_equal(at(st.positions[j // 2][k], card, j % 2), want[k][card][e]) for card in range(2))
     st._pool.shutdown()
+
+
+def test_host_images_are_zero_and_have_memory_of_their_own():
+    """What is written into one image shows neither in the other card's nor in the next image made from the same zeros."""
+    from models.demos.blackhole.nc95.tt.fused import xcache as XC
+
+    zeros, kept = {}, []
+    for bits in (4, 8):
+        lay = CM.device_layout("w1", 2, bits)
+        for _ in range(2):
+            host, views = XC.host_image(2, lay, zeros)
+            assert [v.size for v in views] == [2 * 8 * XC.expert_run(lay)] * 2 and not any(v.any() for v in views)
+            views[0][:] = 255
+            assert not views[1].any() and XC._writable(host, 0).all()
+            views[1][:] = 255
+            kept.append(host)
+    assert len(zeros) == 1 and not any(z.any() for z in zeros.values())
+
+
+def test_streamer_reads_every_byte_of_its_host_images(small_images, monkeypatch):
+    """The images of all layers hold the files' bytes, with host memory that wasn't zero before; a file that can't be read stops the opening."""
+    from models.demos.blackhole.nc95.tt import stream as ST
+    from models.demos.blackhole.nc95.tt.fused import xcache as XC
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+    im, want = small_images
+    monkeypatch.setattr(BH, "ALL_EXPERTS", 8), monkeypatch.setattr(BH, "CARD_EXPERTS", 4)
+
+    def host(tp, lay, zeros):
+        views = [np.full(8 * lay.bank_units * lay.unit_tiles * lay.tile_bytes, 255, np.uint8) for _ in range(tp)]
+        return views, views
+
+    monkeypatch.setattr(XC, "host_image", host)
+    monkeypatch.setattr(XL, "bank_buffer", lambda lay, mesh: SimpleNamespace())
+    s = ST.Streamer(None, 2, im, [6], 0, prepin=False)
+    for k in CM.KINDS:
+        for card in range(2):
+            assert np.array_equal(s.host[6][k][card].reshape(8, 8, -1), np.stack([want[k][card][e] for e in range(8)], 1))
+    monkeypatch.setattr(ST.Streamer, "_read", lambda self, job: 1 // 0)
+    with pytest.raises(ZeroDivisionError):
+        ST.Streamer(None, 2, im, [6], 0, prepin=False)
 
 
 def test_stager_positions_and_copy_items():

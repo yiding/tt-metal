@@ -45,7 +45,7 @@ def _writable(host, d: int) -> np.ndarray:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         arr = np.from_dlpack(host.host_buffer().get_shard(ttnn.MeshCoordinate(0, d)))
-    return torch.from_numpy(arr).view(torch.uint8).reshape(-1).numpy()
+        return torch.from_numpy(arr).view(torch.uint8).reshape(-1).numpy()
 
 
 @dataclass
@@ -69,19 +69,28 @@ class BankedTwin:
         ttnn.deallocate(self.banked.t)
 
 
-def banked_twin(mesh, tp: int, lay) -> BankedTwin:
-    """A zeroed host twin and an (unwritten) bank buffer of layout ``lay`` on ``mesh``."""
+def host_image(tp: int, lay, zeros: dict | None = None):
+    """A zeroed host tensor of the spec of ``lay``'s bank buffer, and its writable uint8 view per card (bank after bank). zeros: a dict that
+    a caller of several images passes to all of them: it keeps the torch zeros that they are made from (making those takes longer than
+    the image)."""
     per_bank = lay.bank_units * lay.unit_tiles
     shape = (1, 1, 32, 32 * per_bank * BANKS)
-    shards = [ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), dtype=XL.DTYPE[lay.bits], layout=ttnn.TILE_LAYOUT)
-              for _ in range(tp)]
+    zeros = {} if zeros is None else zeros
+    if shape not in zeros:
+        zeros[shape] = torch.zeros(shape, dtype=torch.bfloat16)
+    shards = [ttnn.from_torch(zeros[shape], dtype=XL.DTYPE[lay.bits], layout=ttnn.TILE_LAYOUT) for _ in range(tp)]
     host = ttnn.from_host_shards(shards, ttnn.MeshShape(1, tp)) if tp > 1 else shards[0]
     views = [_writable(host, d) for d in range(tp)]
     want = BANKS * per_bank * lay.tile_bytes
     if any(v.size != want for v in views):
-        raise RuntimeError(f"banked twin {lay}: host bytes {[v.size for v in views]} != {want}")
-    t = XL.bank_buffer(lay, mesh)
-    return BankedTwin(XL.Banked(t, lay), host, views)
+        raise RuntimeError(f"banked image {lay}: host bytes {[v.size for v in views]} != {want}")
+    return host, views
+
+
+def banked_twin(mesh, tp: int, lay) -> BankedTwin:
+    """A zeroed host twin and an (unwritten) bank buffer of layout ``lay`` on ``mesh``."""
+    host, views = host_image(tp, lay)
+    return BankedTwin(XL.Banked(XL.bank_buffer(lay, mesh), lay), host, views)
 
 
 class SlotCopier:

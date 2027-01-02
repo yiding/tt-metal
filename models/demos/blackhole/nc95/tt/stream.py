@@ -36,10 +36,7 @@ layer's upload, ``free`` drops an upload's wait for the buffer's last reader; a 
 from __future__ import annotations
 
 import os
-import warnings
 from concurrent.futures import ThreadPoolExecutor
-
-import numpy as np
 
 KINDS = ("w1", "w2")
 STREAM_BUFFERS = 2
@@ -127,26 +124,6 @@ def require_stream_launch(cqs: int, layers: int, tp: int, environ=None, bits: in
             f"sets it with NC95_EXPERT_CACHE on)")
 
 
-def host_image(tp: int, lay):
-    """A host tensor of the bank buffer spec of ``lay`` (``xlayout.Layout``) and its per-card writable uint8 views
-    (bank-major, ``banked_host``'s image order): ``xcache.banked_twin`` without the device buffer."""
-    import torch
-    import ttnn
-
-    from models.demos.blackhole.nc95.tt.fused import xcache as XC
-    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
-
-    per_bank = lay.bank_units * lay.unit_tiles
-    shape = (1, 1, 32, 32 * per_bank * XC.BANKS)
-    shards = [ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), dtype=XL.DTYPE[lay.bits], layout=ttnn.TILE_LAYOUT)
-              for _ in range(tp)]
-    host = ttnn.from_host_shards(shards, ttnn.MeshShape(1, tp)) if tp > 1 else shards[0]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        views = [XC._writable(host, d) for d in range(tp)]
-    return host, views
-
-
 class Plan:
     """The pass protocol without the device (tests): which upload goes into which buffer and what waits for what.
     ``order``: the cached ordinals in forward order. Actions are appended to ``log`` as tuples:
@@ -209,6 +186,7 @@ class Streamer:
                  prepin: bool = True) -> None:
         from models.demos.blackhole.nc95.tt import banked_host as BH
         from models.demos.blackhole.nc95.tt import cache_manager as CM
+        from models.demos.blackhole.nc95.tt.fused import xcache as XC
         from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
         self.mesh, self.tp, self.images, self.cq = mesh, int(tp), images, int(upload_cq)
@@ -217,17 +195,17 @@ class Streamer:
         # device: the two buffer pairs, allocated now (the open), never again
         self.buffers = [{k: XL.Banked(XL.bank_buffer(self.lay[k], mesh), self.lay[k]) for k in KINDS}
                         for _ in range(STREAM_BUFFERS)]
-        # host: every cached layer's images, read once
+        # host: every cached layer's images, read once; the files fill them while the next ones are made
         self.host = {}
-        jobs = []
-        for o in self.plan.order:
-            self.host[o] = {}
-            for k in KINDS:
-                host, views = host_image(self.tp, self.lay[k])
-                self.host[o][k] = host
-                jobs += [(o, k, file, [memoryview(v) for v in views]) for file in range(self.tp)]
+        reads, zeros = [], {}
         with ThreadPoolExecutor(threads) as pool:
-            list(pool.map(self._read, jobs))
+            for o in self.plan.order:
+                self.host[o] = {}
+                for k in KINDS:
+                    self.host[o][k], views = XC.host_image(self.tp, self.lay[k], zeros)
+                    reads += [pool.submit(self._read, (o, k, file, [memoryview(v) for v in views])) for file in range(self.tp)]
+            for read in reads:
+                read.result()
         self._init_state(nonblocking)
         if prepin:
             self.prepin()
